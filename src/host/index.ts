@@ -1,4 +1,4 @@
-import { access } from 'node:fs/promises';
+import { accessSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -356,18 +356,18 @@ export function createHostRuntime(
     },
   });
 
-  const resolveEffectiveSharedDir = async (): Promise<string> => {
+  const resolveEffectiveSharedDir = (): string => {
     const configured = settings.comfySharedDir.trim();
     if (settings.simulatorMode !== 'rx9070xt_twin') {
       return configured;
     }
     const isDefaultWindowsPath =
-      configured.toLowerCase() === 'e:\\comfy-desktop\\comfyui-shared';
+      configured.replace(/\//g, '\\').toLowerCase() === 'e:\\comfy-desktop\\comfyui-shared';
     if (!isDefaultWindowsPath) {
       return configured;
     }
     try {
-      await access(configured);
+      accessSync(configured);
       return configured;
     } catch {
       return deps.runtimeTempDir
@@ -984,7 +984,23 @@ export function apply(
             const backendWarm =
               runtime.processManager.state === 'ready_idle' ||
               runtime.processManager.state === 'executing';
-            const catalog = await runtime.comfyClient.discoverModels(settings.comfySharedDir, {
+            const effectiveShared = settings.comfySharedDir.trim();
+            const resolvedShared =
+              settings.simulatorMode === 'rx9070xt_twin' &&
+              effectiveShared.replace(/\//g, '\\').toLowerCase() ===
+                'e:\\comfy-desktop\\comfyui-shared'
+                ? (() => {
+                    try {
+                      accessSync(effectiveShared);
+                      return effectiveShared;
+                    } catch {
+                      return runtimeDeps?.runtimeTempDir
+                        ? path.join(runtimeDeps.runtimeTempDir, 'ComfyUI-Shared-Twin')
+                        : path.join(os.tmpdir(), 'dsh-comfy-scratch-shared-twin');
+                    }
+                  })()
+                : effectiveShared;
+            const catalog = await runtime.comfyClient.discoverModels(resolvedShared, {
               queryObjectInfo: backendWarm,
             });
             sendJson(res, 200, { ok: true, catalog });

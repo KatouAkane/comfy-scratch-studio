@@ -1987,29 +1987,64 @@ export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
       return null;
     }
 
+    const validDepthsByColorType: Readonly<Record<number, readonly number[]>> = {
+      0: [1, 2, 4, 8, 16],
+      2: [8, 16],
+      3: [1, 2, 4, 8],
+      4: [8, 16],
+      6: [8, 16],
+    };
     const channels =
       colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 3 ? 1 : colorType === 4 ? 2 : colorType === 6 ? 4 : 0;
-    if (channels === 0 || ![1, 2, 4, 8, 16].includes(bitDepth)) {
+    const allowedDepths = validDepthsByColorType[colorType];
+    if (channels === 0 || !allowedDepths || !allowedDepths.includes(bitDepth)) {
       return null;
     }
-    const expectedMinBytes =
-      interlace === 0
-        ? (1 + Math.ceil((width * channels * bitDepth) / 8)) * height
-        : Math.max(1, height);
-    if (expectedMinBytes > MAX_PNG_INFLATED_BYTES) {
+
+    // R1-04 P2: Exact expected scanline byte length for both non-interlaced (interlace=0)
+    // and Adam7 interlaced (interlace=1, 7 sub-images with per-pass filter bytes) PNGs.
+    const passLayouts: Array<{ readonly rowBytes: number; readonly rows: number }> = [];
+    let expectedExactBytes = 0;
+    if (interlace === 0) {
+      const rowBytes = 1 + Math.ceil((width * channels * bitDepth) / 8);
+      passLayouts.push({ rowBytes, rows: height });
+      expectedExactBytes = rowBytes * height;
+    } else {
+      const adam7Passes = [
+        [0, 8, 0, 8],
+        [4, 8, 0, 8],
+        [0, 4, 4, 8],
+        [2, 4, 0, 4],
+        [0, 2, 2, 4],
+        [1, 2, 0, 2],
+        [0, 1, 1, 2],
+      ] as const;
+      for (const [x0, dx, y0, dy] of adam7Passes) {
+        if (width <= x0 || height <= y0) continue;
+        const passWidth = Math.ceil((width - x0) / dx);
+        const passHeight = Math.ceil((height - y0) / dy);
+        if (passWidth <= 0 || passHeight <= 0) continue;
+        const passRowBytes = 1 + Math.ceil((passWidth * channels * bitDepth) / 8);
+        passLayouts.push({ rowBytes: passRowBytes, rows: passHeight });
+        expectedExactBytes += passRowBytes * passHeight;
+      }
+    }
+
+    if (expectedExactBytes <= 0 || expectedExactBytes > MAX_PNG_INFLATED_BYTES) {
       return null;
     }
     try {
       const inflated = inflateSync(Buffer.concat(idatSlices), {
-        maxOutputLength: Math.min(MAX_PNG_INFLATED_BYTES, expectedMinBytes * 2 + 4096),
+        maxOutputLength: Math.min(MAX_PNG_INFLATED_BYTES, expectedExactBytes * 2 + 4096),
       });
-      if (inflated.length < expectedMinBytes) return null;
-      if (interlace === 0) {
-        const rowBytes = 1 + Math.ceil((width * channels * bitDepth) / 8);
-        for (let r = 0; r < height; r += 1) {
-          const filterByte = inflated[r * rowBytes]!;
+      if (inflated.length !== expectedExactBytes) return null;
+      let cursor = 0;
+      for (const pass of passLayouts) {
+        for (let r = 0; r < pass.rows; r += 1) {
+          const filterByte = inflated[cursor + r * pass.rowBytes]!;
           if (filterByte > 4) return null;
         }
+        cursor += pass.rowBytes * pass.rows;
       }
     } catch {
       return null;
@@ -2645,6 +2680,14 @@ export async function withFileCommitLock<T>(
       activeFileCommitLocks.delete(key);
     }
   }
+}
+
+/**
+ * R1-17 P1: Serializes read-and-pin verification against concurrent `atomicReplaceFileWithBackup`
+ * commits on the same target weight path so pinning never observes a transient rename window.
+ */
+export function runWithWeightCommitLock<T>(targetPath: string, fn: () => Promise<T>): Promise<T> {
+  return withFileCommitLock(targetPath, fn);
 }
 
 export interface AtomicReplaceFsOps {

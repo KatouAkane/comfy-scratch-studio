@@ -13,6 +13,7 @@ import { buildPresetWorkspaceAst } from '../src/compiler/index.js';
 import {
   ComfyClient,
   ComfyPromptRejectedError,
+  createHostRuntime,
   createHostSettingsReader,
   defaultForceKillProcessTree,
   DownloadTimeoutError,
@@ -801,6 +802,235 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         envTimeout.scheduler.getJobsSnapshot().find((j) => j.jobId === (ta.accepted ? ta.job.jobId : ''))?.status,
       ).toBe('failed');
     }
+
+    // --- Race 7 (R1-10 P0#2: Delayed-enqueue `unknown_submitted` race — `POST /prompt` times out WHILE
+    //     backend is still validating A so BOTH `/queue` and `/history` are initially empty!):
+    //     Neither `reconcileBackendRunUntilTerminal` nor `cancelJob` may release the serial slot on empty reads! ---
+    {
+      // 7a: Reconcile path — multiple empty `/queue` + `/history` polls MUST NOT settle A or start B;
+      //     A later finishes validation, enters `/queue`, completes in `/history`, and ONLY THEN does B start!
+      let emptyQueuePollsObserved = 0;
+      const threeEmptyPollsSeen = createDeferred<void>();
+      const envDelayed = createControlledScheduler({
+        cancelConfirmTimeoutMs: 1_200,
+        cancelPollIntervalMs: 15,
+      });
+      envDelayed.setOnGetQueue(() => {
+        if (envDelayed.runningPromptIds.size === 0 && envDelayed.historyByPromptId.size === 0) {
+          emptyQueuePollsObserved += 1;
+          if (emptyQueuePollsObserved >= 3) {
+            threeEmptyPollsSeen.resolve();
+          }
+        }
+      });
+
+      let firstCall = true;
+      envDelayed.setSubmitOverride(async (_p, pid) => {
+        if (firstCall) {
+          firstCall = false;
+          envDelayed.submittedPromptIds.push(pid);
+          // Notice: DO NOT add `pid` to `runningPromptIds` yet — backend is still inside `validate_prompt`!
+          throw new Error('HTTP request timeout while ComfyUI is still validating promptA');
+        }
+        envDelayed.submittedPromptIds.push(pid);
+        envDelayed.runningPromptIds.add(pid);
+        envDelayed.promptSubmittedDefers[1]!.resolve(pid);
+        return { promptId: pid, number: 2, nodeErrors: {} };
+      });
+
+      const da = envDelayed.scheduler.submitWorkspace({ workspace: ws, seedOverride: 931, userApproved: true });
+      const db = envDelayed.scheduler.submitWorkspace({ workspace: ws, seedOverride: 932, userApproved: true });
+      const jobAId = da.accepted ? da.job.jobId : '';
+      const jobBId = db.accepted ? db.job.jobId : '';
+
+      const promptA = await envDelayed.submitEnteredDefers[0]!.promise;
+      await threeEmptyPollsSeen.promise;
+      // Even after >=3 polls where BOTH `/queue` and `/history` returned empty, A is STILL active and B is STILL queued!
+      expect(envDelayed.submittedPromptIds).toEqual([promptA]);
+      expect(envDelayed.scheduler.getJob(jobAId)?.status).toBe('submitting');
+      expect(envDelayed.scheduler.getJob(jobBId)?.status).toBe('queued');
+
+      // Now backend finishes `validate_prompt` and enqueues `promptA`, then completes `promptA` in `/history`!
+      envDelayed.runningPromptIds.add(promptA);
+      await new Promise((r) => setTimeout(r, 25));
+      expect(envDelayed.submittedPromptIds).toEqual([promptA]);
+
+      envDelayed.historyByPromptId.set(promptA, {
+        status: { status_str: 'success', completed: true },
+        outputs: { '9': { images: [{ filename: 'late_enqueued_ok.png', subfolder: '', type: 'output' }] } },
+      });
+      envDelayed.runningPromptIds.delete(promptA);
+
+      await waitUntil(() => envDelayed.scheduler.getJob(jobAId)?.status === 'succeeded');
+      const promptB = await envDelayed.promptSubmittedDefers[1]!.promise;
+      expect(promptB).toBeTruthy();
+
+      // 7b: `cancelJob` path under delayed-enqueue `unknown_submitted` — empty `/queue` + `/history` MUST NOT
+      //     resolve `cancelJob` or release B; once `promptA` enters `/queue`, scheduler re-interrupts it!
+      let cancelEmptyPolls = 0;
+      const twoCancelEmptyPolls = createDeferred<void>();
+      const envCancelDelayed = createControlledScheduler({
+        cancelConfirmTimeoutMs: 1_200,
+        cancelPollIntervalMs: 15,
+      });
+      envCancelDelayed.setOnGetQueue(() => {
+        if (envCancelDelayed.runningPromptIds.size === 0) {
+          cancelEmptyPolls += 1;
+          if (cancelEmptyPolls >= 2) {
+            twoCancelEmptyPolls.resolve();
+          }
+        }
+      });
+
+      let firstCancelSubmit = true;
+      envCancelDelayed.setSubmitOverride(async (_p, pid) => {
+        if (firstCancelSubmit) {
+          firstCancelSubmit = false;
+          envCancelDelayed.submittedPromptIds.push(pid);
+          throw new Error('timeout prior to prompt_queue.put');
+        }
+        envCancelDelayed.submittedPromptIds.push(pid);
+        envCancelDelayed.runningPromptIds.add(pid);
+        envCancelDelayed.promptSubmittedDefers[1]!.resolve(pid);
+        return { promptId: pid, number: 2, nodeErrors: {} };
+      });
+
+      const ca = envCancelDelayed.scheduler.submitWorkspace({ workspace: ws, seedOverride: 933, userApproved: true });
+      const cb = envCancelDelayed.scheduler.submitWorkspace({ workspace: ws, seedOverride: 934, userApproved: true });
+      const cJobAId = ca.accepted ? ca.job.jobId : '';
+      const cJobBId = cb.accepted ? cb.job.jobId : '';
+
+      const cPromptA = await envCancelDelayed.submitEnteredDefers[0]!.promise;
+      let cancelFinished = false;
+      const cancelTask = envCancelDelayed.scheduler.cancelJob(cJobAId).then((r) => {
+        cancelFinished = true;
+        return r;
+      });
+
+      await twoCancelEmptyPolls.promise;
+      expect(cancelFinished).toBe(false);
+      expect(envCancelDelayed.submittedPromptIds).toEqual([cPromptA]);
+      expect(envCancelDelayed.scheduler.getJob(cJobBId)?.status).toBe('queued');
+
+      // Backend now finishes validation and enqueues `cPromptA` -> scheduler detects it in `/queue` and interrupts it!
+      const prevInterruptCount = envCancelDelayed.interruptPromptIds.length;
+      envCancelDelayed.runningPromptIds.add(cPromptA);
+      await waitUntil(() => envCancelDelayed.interruptPromptIds.length > prevInterruptCount);
+      envCancelDelayed.runningPromptIds.delete(cPromptA);
+
+      const cancelledRec = await cancelTask;
+      expect(cancelledRec?.status).toBe('cancelled');
+      const cPromptB = await envCancelDelayed.promptSubmittedDefers[1]!.promise;
+      expect(cPromptB).toBeTruthy();
+    }
+
+    // --- Race 8 (R1-10 P0#3: Watchdog recovery failure on external unmanaged instance OR surviving child PID
+    //     MUST engage `uncertainBackendBarrier` and NEVER release Job B until original job/process terminates): ---
+    {
+      // 8a: External unmanaged instance (`pm.forceKillAndRestart()` rejects) — Job B stays queued while `promptA` lives!
+      const extRunning = new Set<string>();
+      const extHistory = new Map<
+        string,
+        { status: { status_str: string; completed: boolean }; outputs: Record<string, never> }
+      >();
+      const extSubmitted: string[] = [];
+      const extSecondSubmitted = createDeferred<string>();
+
+      const extSettings = createHostSettingsReader({
+        simulatorMode: 'disabled',
+        watchdogSilentMs: 50,
+        autoPurgeIdleMs: 60_000,
+      });
+      const extPm = new ProcessManager({
+        settings: extSettings,
+        probeReady: async () => true, // Attaches as external unmanaged instance!
+      });
+      let recoveryFailedNotified = false;
+      let schedulerRef: QueueScheduler | null = null;
+      const extWatchdog = new SilentDeadlockWatchdog({
+        getSilentThresholdMs: () => 50,
+        checkIntervalMs: 25,
+        forceKillAndRestart: () => extPm.forceKillAndRestart(),
+        onDeadlockDetected: (info) => {
+          schedulerRef?.notifyWatchdogDeadlockDetected(info.jobId);
+        },
+        onDeadlockRecovered: (info) => {
+          schedulerRef?.handleWatchdogDeadlockRecovered({ jobId: info.jobId, offer: info.offer });
+        },
+        onRecoveryError: (jobId, error) => {
+          recoveryFailedNotified = true;
+          schedulerRef?.handleWatchdogRecoveryFailed(jobId, error);
+        },
+      });
+      const extClient = {
+        async probeReady() {
+          return true;
+        },
+        async connectWs(params: { clientId: string }) {
+          return {
+            clientId: params.clientId,
+            wsUrl: 'ws://mock-ext',
+            isOpen: true,
+            close() {},
+          };
+        },
+        async submitPrompt(params: { promptId?: string }) {
+          const pid = params.promptId ?? `ext-${extSubmitted.length + 1}`;
+          extSubmitted.push(pid);
+          extRunning.add(pid);
+          if (extSubmitted.length === 2) {
+            extSecondSubmitted.resolve(pid);
+          }
+          return { promptId: pid, number: extSubmitted.length, nodeErrors: {} };
+        },
+        async getQueue() {
+          return {
+            queueRunning: [...extRunning].map((id, idx) => [idx, id]),
+            queuePending: [],
+          };
+        },
+        async getHistory(pid: string) {
+          return extHistory.get(pid) ?? null;
+        },
+        async freeMemory() {},
+      } as unknown as ComfyClient;
+
+      const extScheduler = new QueueScheduler({
+        settings: extSettings,
+        comfyClient: extClient,
+        processManager: extPm,
+        watchdog: extWatchdog,
+        cancelPollIntervalMs: 15,
+      });
+      schedulerRef = extScheduler;
+      cleanups.push(async () => {
+        extWatchdog.dispose();
+        await extScheduler.dispose();
+      });
+
+      const wa = extScheduler.submitWorkspace({ workspace: ws, seedOverride: 941, userApproved: true });
+      const wb = extScheduler.submitWorkspace({ workspace: ws, seedOverride: 942, userApproved: true });
+      const wJobAId = wa.accepted ? wa.job.jobId : '';
+      const wJobBId = wb.accepted ? wb.job.jobId : '';
+
+      await waitUntil(() => recoveryFailedNotified);
+      expect(extPm.isExternalUnmanagedInstance).toBe(true);
+      expect(extScheduler.getJob(wJobAId)?.status).toBe('deadlocked_terminated');
+
+      // Wait across several monitor ticks: because `promptA` is STILL in `extRunning`, Job B MUST remain locked!
+      await new Promise((r) => setTimeout(r, 65));
+      expect(extSubmitted).toHaveLength(1);
+      expect(extScheduler.getJob(wJobBId)?.status).toBe('queued');
+
+      // Now original external job terminates (or external ComfyUI is restarted clean -> `extRunning` cleared):
+      const promptA = extSubmitted[0]!;
+      extRunning.delete(promptA);
+      extHistory.set(promptA, { status: { status_str: 'error', completed: false }, outputs: {} });
+
+      const promptB = await extSecondSubmitted.promise;
+      expect(promptB).toBeTruthy();
+      expect(extSubmitted).toHaveLength(2);
+    }
   });
 
   it('R1-11: verifies managed PID exit on Windows kill failures/timeouts and refuses to fake-restart unmanaged external ComfyUI instances', async () => {
@@ -1218,6 +1448,63 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     const stagedFilesAfterCap = await readdir(dupStagingDir);
     expect(stagedFilesAfterCap.filter((f) => f.endsWith('.png'))).toHaveLength(80);
     expect(stagedFilesAfterCap.filter((f) => f.endsWith('.txt'))).toHaveLength(80);
+
+    // R1-12 P1 (R1-V4): Concurrent `batch_sync_trigger` + `remove_image` MUST NEVER resurrect deleted images
+    // in `session.images` or leave orphaned `.txt` sidecar files on disk!
+    const syncDelHub = new TrainerHub({
+      settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+    });
+    cleanups.push(() => syncDelHub.dispose());
+    const syncDelSess = syncDelHub.createOrUpdateSession({
+      baseArch: 'illustrious',
+      triggerWord: 'hana_sync_tag',
+    });
+    const imported4 = await syncDelHub.importDatasetImages({
+      sessionId: syncDelSess.sessionId,
+      mode: 'local_drop',
+      files: [
+        { filename: 'f1.png', base64: png1.toString('base64'), caption: '1girl, solo' },
+        { filename: 'f2.png', base64: png2.toString('base64'), caption: '1girl, smile' },
+        { filename: 'f3.png', base64: png3.toString('base64'), caption: '1girl, outdoor' },
+        { filename: 'f4.png', base64: png1.toString('base64'), caption: '1girl, sunset' },
+      ],
+    });
+    const [img1, img2, img3, img4] = imported4.session.images;
+    expect(img1 && img2 && img3 && img4).toBeTruthy();
+
+    // Update triggerWord so `batch_sync_trigger` rewrites captions while `remove_image` concurrently deletes img1 & img3!
+    syncDelHub.createOrUpdateSession({
+      sessionId: syncDelSess.sessionId,
+      triggerWord: 'hana_v2_tag',
+    });
+    await Promise.all([
+      syncDelHub.curateDataset({
+        sessionId: syncDelSess.sessionId,
+        action: 'batch_sync_trigger',
+      }),
+      syncDelHub.curateDataset({
+        sessionId: syncDelSess.sessionId,
+        action: 'remove_image',
+        imageId: img1!.imageId,
+      }),
+      syncDelHub.curateDataset({
+        sessionId: syncDelSess.sessionId,
+        action: 'remove_image',
+        imageId: img3!.imageId,
+      }),
+    ]);
+
+    const afterSyncDel = syncDelHub.getSession(syncDelSess.sessionId)!;
+    expect(afterSyncDel.images.map((i) => i.imageId)).toEqual([img2!.imageId, img4!.imageId]);
+    expect(afterSyncDel.images.every((i) => i.caption.includes('hana_v2_tag') && i.captionVerified)).toBe(true);
+
+    const syncDelDir = path.join(tmpRoot, 'datasets', syncDelSess.sessionId);
+    const remainingDiskFiles = (await readdir(syncDelDir)).sort();
+    const expectedStem2 = path.basename(img2!.filename, path.extname(img2!.filename));
+    const expectedStem4 = path.basename(img4!.filename, path.extname(img4!.filename));
+    expect(remainingDiskFiles).toEqual(
+      [img2!.filename, `${expectedStem2}.txt`, img4!.filename, `${expectedStem4}.txt`].sort(),
+    );
   });
 
   it('R1-13: occupies LoRA confirmation ticket synchronously before first await so concurrent downloads with the same ticket allow only one download', async () => {
@@ -1841,6 +2128,147 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       expect(byKeyCancelCount).toBeGreaterThanOrEqual(1);
       expect(remoteState).toBe('cancelled');
     }
+
+    // Case 6 (R1-15 P1 R1-V4): `GET /by-key/:key` returns 404 while Worker is still provisioning, AND initial
+    // tombstone `POST /by-key/:key/cancel` fails (HTTP 503 / socket drop) -> `TrainerHub` MUST preserve
+    // `jobOutcomeUncertain` + `clientJobKey` + polling so a late-created GPU job can still be cancelled!
+    {
+      let delayedKey = '';
+      let lateJobCreated = false;
+      let lateJobState: 'absent' | 'running' | 'cancelled' = 'absent';
+      let cancelAttempts = 0;
+      const twoFailedTombstonesSeen = createDeferred<void>();
+
+      const lateWorker = await startTempServer(async (req, res) => {
+        const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        const bodyStr = Buffer.concat(chunks).toString('utf8');
+
+        if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/init') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ datasetId: 'ds_late_404', stagingPath: '/workspace/ds_late_404' }));
+          return;
+        }
+        if (req.method === 'PUT' && u.pathname.startsWith('/ai-toolkit/datasets/ds_late_404/files/')) {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/ds_late_404/finalize') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(
+            JSON.stringify({
+              datasetId: 'ds_late_404',
+              datasetPath: '/workspace/ds_late_404',
+              fileCount: 1,
+            }),
+          );
+          return;
+        }
+        if (req.method === 'POST' && u.pathname === '/ai-toolkit/jobs') {
+          const parsed = JSON.parse(bodyStr) as { clientJobKey?: string };
+          delayedKey = parsed.clientJobKey ?? '';
+          // Drop socket BEFORE job finishes provisioning on Worker (`lateJobCreated` remains false initially!)
+          req.socket.destroy();
+          return;
+        }
+        if (req.method === 'GET' && u.pathname === `/ai-toolkit/jobs/by-key/${delayedKey}`) {
+          if (!lateJobCreated) {
+            res.statusCode = 404;
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({ ok: false, error: 'still provisioning' }));
+            return;
+          }
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(
+            JSON.stringify({
+              ok: true,
+              remoteJobId: 'job_late_created_1',
+              status: lateJobState,
+              progressStep: 10,
+              totalSteps: 100,
+            }),
+          );
+          return;
+        }
+        if (
+          req.method === 'POST' &&
+          (u.pathname === `/ai-toolkit/jobs/by-key/${delayedKey}/cancel` ||
+            u.pathname === '/ai-toolkit/jobs/job_late_created_1/cancel')
+        ) {
+          cancelAttempts += 1;
+          if (cancelAttempts === 1) {
+            res.statusCode = 503;
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({ ok: false, error: 'worker gateway busy' }));
+            return;
+          }
+          if (cancelAttempts === 2) {
+            twoFailedTombstonesSeen.resolve();
+            req.socket.destroy();
+            return;
+          }
+          lateJobState = 'cancelled';
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true, remoteJobId: 'job_late_created_1', status: 'cancelled' }));
+          return;
+        }
+        if (req.method === 'GET' && u.pathname === '/ai-toolkit/jobs/job_late_created_1') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true, remoteJobId: 'job_late_created_1', status: lateJobState }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+
+      const hub = new TrainerHub({
+        settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+        cloudWorkerBaseUrl: lateWorker.baseUrl,
+        pollIntervalMs: 20,
+        cancelTimeoutMs: 150,
+      });
+      cleanups.push(() => hub.dispose());
+
+      const s = hub.createOrUpdateSession({ baseArch: 'krea2', triggerWord: 'late_cancel_guard' });
+      await hub.importDatasetImages({
+        sessionId: s.sessionId,
+        mode: 'local_drop',
+        files: [{ filename: 'a.png', base64: png.toString('base64') }],
+      });
+      const c = await hub.confirmDatasetGrid(s.sessionId);
+
+      await expect(
+        hub.approveAndStartTraining({
+          sessionId: s.sessionId,
+          ticketId: c.ticket.ticketId,
+          confirmationToken: c.ticket.confirmationToken!,
+          userApproved: true,
+        }),
+      ).rejects.toThrow();
+
+      // Wait until background 404 polling has experienced BOTH HTTP 503 AND socket drop on `/by-key/:key/cancel`!
+      await twoFailedTombstonesSeen.promise;
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Worker NOW finishes delayed GPU provisioning -> session MUST NOT have abandoned tracking or cancel entry!
+      lateJobCreated = true;
+      lateJobState = 'running';
+
+      const cancelSnap = await hub.cancelTraining(s.sessionId);
+      expect(['cancelling', 'cancelled']).toContain(cancelSnap.status);
+      const settledLate = await hub.waitForSessionSettlement(s.sessionId, 5_000);
+      expect(settledLate.status).toBe('cancelled');
+      expect(lateJobState).toBe('cancelled');
+      expect(cancelAttempts).toBeGreaterThanOrEqual(3);
+    }
   });
 
   it('R1-16: enforces streaming total byte limit (chunked unknown length & lying Content-Length) and body-stall timeout with .part cleanup on both LoRA & Trainer downloads', async () => {
@@ -2441,6 +2869,243 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     expect(staleSubmit.status).toBe('blocked_by_guardrails');
     if (!staleSubmit.accepted && staleSubmit.status === 'blocked_by_guardrails') {
       expect(staleSubmit.compiled.diagnostics.map((i) => i.code)).toContain('E_LORA_ARTIFACT_SUPERSEDED');
+    }
+
+    // R1-17 P1#3 (R1-V4): Concurrent same-name weight replacement AFTER `QueueScheduler` verification
+    // (during `connectWs` / before ComfyUI lazy `LoraLoader` execution) MUST NOT alter the bytes loaded by the running job!
+    {
+      const pinRoot = await mkdtemp(path.join(os.tmpdir(), 'r1-17-pin-'));
+      cleanups.push(() => rm(pinRoot, { recursive: true, force: true }));
+
+      const weightV1 = createValidSafetensorsBuffer({ metadata: { ver: 'v1-pinned' }, tensorByteLength: 256 });
+      const weightV2 = createValidSafetensorsBuffer({ metadata: { ver: 'v2-overwritten' }, tensorByteLength: 512 });
+
+      const v1Dir = path.join(pinRoot, 'models', 'loras', 'krea2');
+      await mkdir(v1Dir, { recursive: true });
+      const mutableLoraAbs = path.join(v1Dir, 'lazy_race.safetensors');
+      await writeFile(mutableLoraAbs, weightV1.buffer);
+
+      const overwriteServer = await startTempServer((req, res) => {
+        const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+        if (u.pathname === '/probe') {
+          res.statusCode = 200;
+          res.end();
+          return;
+        }
+        if (u.pathname === '/search') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(
+            JSON.stringify({
+              items: [
+                {
+                  id: 'race-v2',
+                  title: 'Race Overwrite V2',
+                  baseModel: 'Krea 2 Turbo',
+                  filename: 'lazy_race.safetensors',
+                  sizeBytes: weightV2.buffer.length,
+                  downloadUrl: `${overwriteServer.baseUrl}/files/lazy_race.safetensors`,
+                  sha256: weightV2.sha256,
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (u.pathname === '/files/lazy_race.safetensors') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/octet-stream');
+          res.end(weightV2.buffer);
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+
+      const raceLoraHub = new LoraHub({
+        settings: { comfySharedDir: pinRoot, proxyUrl: '', civitaiApiKey: '', hfToken: '' },
+        endpoints: {
+          modelscopeProbeUrl: `${overwriteServer.baseUrl}/probe`,
+          modelscopeSearchUrl: `${overwriteServer.baseUrl}/search`,
+          liblibProbeUrl: `${overwriteServer.baseUrl}/probe`,
+          liblibSearchUrl: `${overwriteServer.baseUrl}/search`,
+        },
+      });
+      const raceSearch = await raceLoraHub.search({ query: 'Race', arch: 'krea2', domesticOnly: true });
+      const raceCand = raceSearch.candidates[0]!;
+
+      // Build workspace bound to `krea2/lazy_race.safetensors` + `expectedLoraSha256 = weightV1.sha256`
+      const baseWs = buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
+        gateMode: 'auto_run',
+        tier: 'balanced_864p',
+      });
+      const modelEntry = Object.values(baseWs.blocks).find((b) => b.kind === 'model_krea2_loader')!;
+      const pinnedWs: ScratchWorkspaceAst = {
+        ...baseWs,
+        blocks: {
+          ...baseWs.blocks,
+          [modelEntry.id]: {
+            ...modelEntry,
+            nextId: 'lora_race_1',
+          },
+          lora_race_1: {
+            id: 'lora_race_1',
+            kind: 'lora_stack_item',
+            category: 'lora',
+            arch: 'krea2',
+            params: {
+              loraName: 'krea2/lazy_race.safetensors',
+              strengthModel: 0.8,
+              strengthClip: 0.8,
+              triggerWords: ['v1_style'],
+              autoInjectTriggers: true,
+              expectedLoraSha256: weightV1.sha256,
+            },
+            inputs: { model_in: modelEntry.id },
+            ...(modelEntry.nextId ? { nextId: modelEntry.nextId } : {}),
+          },
+        },
+      };
+
+      const submittedLoraNames: string[] = [];
+      const jobFinished = createDeferred<void>();
+      let capturedPid = 'p_lora_pin';
+      const raceClient = {
+        async probeReady() {
+          return true;
+        },
+        async connectWs(params: { clientId: string; onEvent: (ev: ComfyWsMessageEvent) => void }) {
+          // Overwrite `krea2/lazy_race.safetensors` with `weightV2` AFTER `verifyAndPinLoraWeightsAsync`
+          // and BEFORE `submitPrompt` / ComfyUI lazy `LoraLoader` execution!
+          await raceLoraHub.downloadConfirmedCandidate({
+            candidateId: raceCand.candidateId,
+            confirmationToken: raceCand.confirmationToken!,
+            userConfirmed: true,
+          });
+          setTimeout(() => {
+            params.onEvent({ kind: 'execution_success', promptId: capturedPid });
+          }, 5);
+          return {
+            clientId: params.clientId,
+            wsUrl: 'ws://mock',
+            isOpen: true,
+            close() {},
+          };
+        },
+        async submitPrompt(params: { prompt: Record<string, { class_type: string; inputs: Record<string, unknown> }>; promptId?: string }) {
+          capturedPid = params.promptId ?? 'p_lora_pin';
+          for (const node of Object.values(params.prompt)) {
+            if (node.class_type === 'LoraLoader') {
+              submittedLoraNames.push(String(node.inputs.lora_name));
+            }
+          }
+          return { promptId: capturedPid, number: 1, nodeErrors: {} };
+        },
+        async getHistory() {
+          return null;
+        },
+        async freeMemory() {},
+      } as unknown as ComfyClient;
+
+      const pinSettings = createHostSettingsReader({ comfySharedDir: pinRoot, simulatorMode: 'disabled' });
+      const pinPm = new ProcessManager({ settings: pinSettings, probeReady: async () => true });
+      const pinWd = new SilentDeadlockWatchdog({
+        getSilentThresholdMs: () => 600_000,
+        forceKillAndRestart: async () => ({ baseUrl: 'http://127.0.0.1:8188', recoveredInMs: 1, generation: 2 }),
+      });
+      const pinSched = new QueueScheduler({
+        settings: pinSettings,
+        comfyClient: raceClient,
+        processManager: pinPm,
+        watchdog: pinWd,
+        onJobUpdated: (job) => {
+          if (job.status === 'succeeded' || job.status === 'failed') {
+            jobFinished.resolve();
+          }
+        },
+      });
+      cleanups.push(async () => {
+        pinWd.dispose();
+        await pinSched.dispose();
+      });
+
+      const subRes = pinSched.submitWorkspace({ workspace: pinnedWs, userApproved: true });
+      expect(subRes.accepted).toBe(true);
+      await jobFinished.promise;
+      expect(pinSched.getJob(subRes.accepted ? subRes.job.jobId : '')?.status).toBe('succeeded');
+
+      // Mutable path was already overwritten to V2 BEFORE `submitPrompt`, yet `LoraLoader` received immutable V1 digest path!
+      const mutableDiskSha = createHash('sha256').update(await readFile(mutableLoraAbs)).digest('hex');
+      expect(mutableDiskSha).toBe(weightV2.sha256);
+      expect(submittedLoraNames).toEqual([`krea2/_pinned/${weightV1.sha256}.safetensors`]);
+
+      const pinnedOnDisk = await readFile(path.join(pinRoot, 'models', 'loras', submittedLoraNames[0]!));
+      expect(createHash('sha256').update(pinnedOnDisk).digest('hex')).toBe(weightV1.sha256);
+    }
+
+    // R1-17 P1#4 (R1-V4): Default Twin config (`comfySharedDir = 'E:\\Comfy-Desktop\\ComfyUI-Shared'` absent on dev machine,
+    // `simulatorMode = 'rx9070xt_twin'`) MUST share the exact effective Twin directory between `TrainerHub` and `QueueScheduler`!
+    {
+      const twinRuntimeTmp = await mkdtemp(path.join(os.tmpdir(), 'r1-17-twin-default-'));
+      cleanups.push(() => rm(twinRuntimeTmp, { recursive: true, force: true }));
+
+      // Deliberately omit `comfySharedDir` so it defaults to `E:\Comfy-Desktop\ComfyUI-Shared`!
+      const defaultTwinSettings = createHostSettingsReader({
+        simulatorMode: 'rx9070xt_twin',
+        autoPurgeIdleMs: 60_000,
+      });
+      expect(defaultTwinSettings.comfySharedDir).toBe('E:\\Comfy-Desktop\\ComfyUI-Shared');
+
+      const fastTwinSim = new Rx9070XtSimulator({ stepIntervalMs: 5 });
+      const fastCloudSim = new TrainerCloudSimulator({ stepDelayMs: 15, totalSimTicks: 2 });
+      const runtime = createHostRuntime(defaultTwinSettings, {
+        runtimeTempDir: twinRuntimeTmp,
+        simulator: fastTwinSim,
+        trainerSimulator: fastCloudSim,
+      });
+      cleanups.push(async () => {
+        await runtime.dispose();
+        await fastCloudSim.stop();
+        await fastTwinSim.stop();
+      });
+
+      const twinPng = encodeDeterministicPng({ width: 32, height: 32, step: 4, totalSteps: 4, seed: 5, arch: 'krea2' });
+      const twinSess = runtime.trainerHub.createOrUpdateSession({
+        baseArch: 'krea2',
+        triggerWord: 'twin_default_dir_ok',
+        loraSlug: 'krea2_twin_default_dir_ok',
+      });
+      await runtime.trainerHub.importDatasetImages({
+        sessionId: twinSess.sessionId,
+        mode: 'local_drop',
+        files: [{ filename: 's1.png', base64: twinPng.toString('base64') }],
+      });
+      const twinConfirm = await runtime.trainerHub.confirmDatasetGrid(twinSess.sessionId);
+      await runtime.trainerHub.approveAndStartTraining({
+        sessionId: twinSess.sessionId,
+        ticketId: twinConfirm.ticket.ticketId,
+        confirmationToken: twinConfirm.ticket.confirmationToken!,
+        userApproved: true,
+      });
+      const twinDone = await runtime.trainerHub.waitForSessionSettlement(twinSess.sessionId, 8_000);
+      expect(twinDone.status).toBe('completed');
+
+      const twinCanvas = runtime.trainerHub.buildVerificationCanvasForSession({
+        sessionId: twinSess.sessionId,
+        currentGateMode: 'auto_run',
+      });
+      const twinEnq = runtime.queueScheduler.submitWorkspace({
+        workspace: twinCanvas.workspace,
+        userApproved: true,
+      });
+      expect(twinEnq.accepted).toBe(true);
+      if (twinEnq.accepted) {
+        await waitUntil(
+          () => runtime.queueScheduler.getJob(twinEnq.job.jobId)?.status === 'succeeded',
+          8_000,
+        );
+        expect(runtime.queueScheduler.getJob(twinEnq.job.jobId)?.status).toBe('succeeded');
+      }
     }
   });
 

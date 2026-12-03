@@ -40,6 +40,8 @@ export interface CompileWorkspaceOptions {
   readonly measuredMasks?: Readonly<Record<string, MeasuredInpaintMaskInfo>>;
   /** When true, unmeasured AST mask claims are treated as unknown area (R1-07). */
   readonly requireHostMaskMeasurement?: boolean;
+  /** R1-17 P1: Content-addressed immutable LoRA relative paths keyed by `lora_stack_item` block.id. */
+  readonly pinnedLoraPaths?: Readonly<Record<string, string>>;
 }
 
 type NodeLinkRef = readonly [string, number];
@@ -287,7 +289,11 @@ export function compileWorkspaceAst(
   const activeTriggerWords: string[] = [];
 
   for (const loraBlock of orderedLoras) {
-    const loraName = String(loraBlock.params.loraName).trim();
+    const pinnedOverride = options?.pinnedLoraPaths?.[loraBlock.id]?.trim();
+    const loraName =
+      pinnedOverride && pinnedOverride.length > 0
+        ? pinnedOverride
+        : String(loraBlock.params.loraName).trim();
     const strengthModel =
       typeof loraBlock.params.strengthModel === 'number' && Number.isFinite(loraBlock.params.strengthModel)
         ? loraBlock.params.strengthModel

@@ -698,12 +698,15 @@ export class ComfyClient {
       if (!resp.ok) {
         throw new Error(`POST /upload/image failed with HTTP ${resp.status}`);
       }
-      const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-      return {
-        name: typeof data.name === 'string' && data.name ? data.name : safeName,
-        subfolder: typeof data.subfolder === 'string' ? data.subfolder : subfolder,
-        type: typeof data.type === 'string' && data.type ? data.type : 'input',
-      };
+      let parsedJson: unknown;
+      try {
+        parsedJson = await resp.json();
+      } catch (err) {
+        throw new Error(
+          `POST /upload/image returned invalid JSON receipt: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      return validateUploadedInputImageReceipt(parsedJson);
     } finally {
       cleanup();
     }
@@ -911,4 +914,64 @@ export class ComfyClient {
       return diskCatalog;
     }
   }
+}
+
+/**
+ * R1-07 P0: Strictly validates the server receipt from `POST /upload/image` with ZERO fallback
+ * to client-requested filenames/subfolders so renamed uploads (`overwrite=false`) ALWAYS bind
+ * `LoadImage` / `LoadImageMask` to the exact stored input object and reject incomplete receipts.
+ */
+export function validateUploadedInputImageReceipt(raw: unknown): {
+  readonly name: string;
+  readonly subfolder: string;
+  readonly type: 'input';
+  readonly relativeInputPath: string;
+} {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('POST /upload/image receipt must be a JSON object');
+  }
+  const data = raw as Record<string, unknown>;
+  const rawName = typeof data.name === 'string' ? data.name.trim() : '';
+  if (
+    !rawName ||
+    rawName === '.' ||
+    rawName === '..' ||
+    rawName.includes('/') ||
+    rawName.includes('\\') ||
+    rawName.includes('..') ||
+    rawName.includes('\0')
+  ) {
+    throw new Error(`POST /upload/image receipt missing valid leaf 'name' (got ${JSON.stringify(data.name)})`);
+  }
+
+  if (typeof data.subfolder !== 'string' || data.subfolder.includes('\0')) {
+    throw new Error(
+      `POST /upload/image receipt missing valid string 'subfolder' (got ${JSON.stringify(data.subfolder)})`,
+    );
+  }
+  const normalizedSubfolder = data.subfolder
+    .replace(/\\/g, '/')
+    .trim()
+    .replace(/^\/+|\/+$/g, '');
+  if (normalizedSubfolder.length > 0) {
+    const segments = normalizedSubfolder.split('/');
+    if (segments.some((seg) => !seg || seg === '.' || seg === '..')) {
+      throw new Error(`POST /upload/image receipt contains unsafe 'subfolder': ${data.subfolder}`);
+    }
+  }
+
+  const rawType = typeof data.type === 'string' ? data.type.trim() : '';
+  if (rawType !== 'input') {
+    throw new Error(
+      `POST /upload/image receipt must confirm type='input' (got ${JSON.stringify(data.type)})`,
+    );
+  }
+
+  const relativeInputPath = normalizedSubfolder ? `${normalizedSubfolder}/${rawName}` : rawName;
+  return {
+    name: rawName,
+    subfolder: normalizedSubfolder,
+    type: 'input',
+    relativeInputPath,
+  };
 }

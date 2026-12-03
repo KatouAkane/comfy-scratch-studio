@@ -14,9 +14,10 @@
 - [x] **T007** 云端 `ai-toolkit` 优先炼丹闭环（图集网格筛选 + 费用/页文件风险审批单 + 自动落盘验收）（`Neon XHigh` + 浏览器视觉验收）— 已交付 `src/host/trainer-hub.ts`（多源图集导入与 Caption 校对、`ostris/ai-toolkit` YAML 适配与费用明细预估、RX 9070 XT 15.92GB 显存 + 8.7GB 页文件高危风险预检、不受 `auto_run` 豁免的加密人工审批单、`.safetensors` 头部与 SHA-256 校验原子落盘 `ComfyUI-Shared` 及一键生成含触发词验收画布）、`src/simulator/trainer-cloud-simulator.ts` 与 `src/client/drawers/TrainingStudioDrawer.tsx`，接入 `comfy_train_prepare`、工作台与 `ToolViewCard`，通过 55 项单测与亮/暗色 + 460px 右栏浏览器验收
 - [x] **R1** 全仓异构红队只读盲审返工清零（基线 `fbcb67d` → `0b57768`，R1-01～R1-21 首轮返工）
 - [x] **R1-V2** 增量复审收官清零（基线 `0b57768` → `16107dd`，18 项返工）
-- [x] **R1-V3** 终审残余缺陷彻底清零（基线 `16107dd`，4 P0 + 7 P1 + 1 P2 全 12 项闭环：`PinnedTunnelHttpsAgent` 绑定 `CONNECT` TLS 隧道与 `https:` 代理加密认证、宿主私有 `frozen_inputs` 隔离 `--input-directory` + 零静默回退 + 外部非托管 `POST /upload/image`、`QueueScheduler` 四态提交与 `/queue`+`/history` 终态对账/受管重启栅栏、`ProcessManager` 单转换互斥锁与 `spawn` 前同步重检、`readFileWithinRealRoot` `O_NOFOLLOW`+双向目录链 `lstat` 三明治、`importDatasetImages` 会话单调序号与同步容量截断、`allowCrossOriginRedirect: false` + 分块 `PUT` 零元数据头、不确定创建态 `by-key` 轮询/取消、`WriteStream` 全生命周期错误监听、跨模块 `CommittedWeightRecord` 权重注册表防错挂及五格式光栅像素/结构深度嗅探；冷态删 `dist` 后 `npm run check` 14 套件 76 测试全绿）
+- [x] **R1-V3** 终审残余缺陷彻底清零（基线 `16107dd` → `c798ba4`，12 项返工）
+- [x] **R1-V4** 终态复核残余 8 项彻底清零（基线 `c798ba4`，3 P0 + 4 P1 + 1 P2 全闭环：外部 `POST /upload/image` 回执强校验与实际 `subfolder/name` 绑定阻断、提交未知态 `unknown_submitted` 空队列/空历史禁提前释放串行槽、Watchdog 恢复失败保持 `uncertainBackendBarrier` 直至原作业终结或原进程退出、`batch_sync_trigger` 按 `imageId` 合并与文件锁防复活已删图片、`by-key` 404 取消墓碑确认前保留 `jobOutcomeUncertain` 与轮询/取消入口、执行前固化 `<arch>/_pinned/<sha256>.safetensors` 只读不可变权重防延迟加载错挂、默认无 E 盘仿真器 `QueueScheduler` 与安装端共享有效根目录、Adam7 七遍子图精确解压预算；冷态删 `dist` 后 `npm run check` 14 套件 76 测试全绿）
 
 ## 当前指针
 
-- **最新完成**：`R1-V3 终审残余缺陷彻底清零`（全部 12 项问题闭环 + 端到端对抗回归补齐 + 冷态 `rm -rf dist && npm run check` 14 套件 76 测试一次全绿）
-- **下一单**：`R1-V4`（Codex 只读终态复核 `16107dd..<HEAD>` 及全量 `R1-01`～`R1-21` `CLOSED` 核验）
+- **最新完成**：`R1-V4 终态复核全部 8 项残余问题清零`（3 P0 + 4 P1 + 1 P2 全闭环 + 确定性对抗单测补齐 + 冷态删 `dist` 后 `npm run check` 14 套件 76 测试一次全绿）
+- **下一单**：`R1-V5`（Codex 只读终态复核 `c798ba4..<HEAD>` 及全量 `R1-01`～`R1-21` `CLOSED` 收官核验）

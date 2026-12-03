@@ -204,6 +204,7 @@ export interface PrepareDraftFromToolInput {
 interface InternalDatasetImage extends TrainingDatasetImage {
   readonly diskPath: string;
   readonly mimeType: string;
+  readonly captionRevision?: number;
 }
 
 interface InternalTrainingSession {
@@ -849,6 +850,7 @@ export class TrainerHub {
     { readonly sessionId: string; readonly sha256: string }
   >();
   private readonly pollTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly imageIoLocks = new Map<string, Promise<void>>();
   private readonly settlementWaiters = new Map<
     string,
     Array<(session: TrainingSessionSnapshot) => void>
@@ -1642,7 +1644,32 @@ export class TrainerHub {
       previewUrl: `comfy-scratch/api/training/image?sessionId=${encodeURIComponent(params.session.sessionId)}&imageId=${encodeURIComponent(imageId)}`,
       diskPath,
       mimeType: parsed.mime,
+      captionRevision: 0,
     };
+  }
+
+  private async withImageIoLock<T>(
+    sessionId: string,
+    imageId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const key = `${sessionId}:${imageId}`;
+    const prev = this.imageIoLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => current);
+    this.imageIoLocks.set(key, chained);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.imageIoLocks.get(key) === chained) {
+        this.imageIoLocks.delete(key);
+      }
+    }
   }
 
   /**
@@ -1961,28 +1988,55 @@ export class TrainerHub {
       }));
       this.invalidateGridApproval(session);
     } else if (request.action === 'batch_sync_trigger') {
-      const updatedImages: InternalDatasetImage[] = [];
-      for (const img of session.images) {
-        const nextCaption = normalizeCaptionForArch(
-          img.caption,
-          session.baseArch,
-          session.triggerWord,
-          true,
-        );
-        const captionPath = path.join(
-          path.dirname(img.diskPath),
-          `${path.basename(img.diskPath, path.extname(img.diskPath))}.txt`,
-        );
-        await writeFile(captionPath, nextCaption, 'utf8').catch(() => {});
+      // R1-12 P1: Never replace `session.images` wholesale with a pre-await snapshot!
+      // Serialize per-image sidecar writes against concurrent `remove_image` / `update_caption`,
+      // skip or clean up deleted records, and merge strictly by `imageId` over surviving images.
+      const snapshotTargets = session.images.map((img) => ({
+        imageId: img.imageId,
+        diskPath: img.diskPath,
+        baseRevision: img.captionRevision ?? 0,
+      }));
+      const syncedById = new Map<string, { readonly caption: string; readonly baseRevision: number }>();
+
+      for (const item of snapshotTargets) {
         assertStillEditable();
-        updatedImages.push({
-          ...img,
-          caption: nextCaption,
-          captionVerified: true,
+        await this.withImageIoLock(session.sessionId, item.imageId, async () => {
+          const live = session.images.find((cur) => cur.imageId === item.imageId);
+          if (!live) {
+            return;
+          }
+          const observedRev = live.captionRevision ?? 0;
+          const nextCaption = normalizeCaptionForArch(
+            live.caption,
+            session.baseArch,
+            session.triggerWord,
+            true,
+          );
+          const captionPath = path.join(
+            path.dirname(live.diskPath),
+            `${path.basename(live.diskPath, path.extname(live.diskPath))}.txt`,
+          );
+          await writeFile(captionPath, nextCaption, 'utf8').catch(() => {});
+          if (!session.images.some((cur) => cur.imageId === item.imageId)) {
+            await rm(captionPath, { force: true }).catch(() => {});
+            return;
+          }
+          syncedById.set(item.imageId, { caption: nextCaption, baseRevision: observedRev });
         });
       }
+
       assertStillEditable();
-      session.images = updatedImages;
+      session.images = session.images.map((cur) => {
+        const synced = syncedById.get(cur.imageId);
+        if (!synced || (cur.captionRevision ?? 0) !== synced.baseRevision) {
+          return cur;
+        }
+        return {
+          ...cur,
+          caption: synced.caption,
+          captionVerified: true,
+        };
+      });
       this.invalidateGridApproval(session);
     } else {
       const imageId = typeof request.imageId === 'string' ? request.imageId.trim() : '';
@@ -1997,12 +2051,14 @@ export class TrainerHub {
         session.images.splice(idx, 1);
         this.invalidateGridApproval(session);
         const snapshot = this.emitSession(session);
-        await rm(target.diskPath, { force: true }).catch(() => {});
-        const captionPath = path.join(
-          path.dirname(target.diskPath),
-          `${path.basename(target.diskPath, path.extname(target.diskPath))}.txt`,
-        );
-        await rm(captionPath, { force: true }).catch(() => {});
+        await this.withImageIoLock(session.sessionId, target.imageId, async () => {
+          await rm(target.diskPath, { force: true }).catch(() => {});
+          const captionPath = path.join(
+            path.dirname(target.diskPath),
+            `${path.basename(target.diskPath, path.extname(target.diskPath))}.txt`,
+          );
+          await rm(captionPath, { force: true }).catch(() => {});
+        });
         return snapshot;
       } else if (request.action === 'toggle_include') {
         assertStillEditable();
@@ -2015,20 +2071,29 @@ export class TrainerHub {
           typeof request.caption === 'string'
             ? request.caption.replace(/\r\n/g, '\n').trim()
             : target.caption;
-        const captionPath = path.join(
-          path.dirname(target.diskPath),
-          `${path.basename(target.diskPath, path.extname(target.diskPath))}.txt`,
-        );
-        await writeFile(captionPath, nextCaption, 'utf8').catch(() => {});
-        assertStillEditable();
-        const curIdx = session.images.findIndex((img) => img.imageId === imageId);
-        if (curIdx >= 0) {
-          session.images[curIdx] = {
-            ...session.images[curIdx]!,
-            caption: nextCaption,
-            captionVerified: request.captionVerified ?? true,
-          };
-        }
+        await this.withImageIoLock(session.sessionId, target.imageId, async () => {
+          if (!session.images.some((cur) => cur.imageId === imageId)) {
+            return;
+          }
+          const captionPath = path.join(
+            path.dirname(target.diskPath),
+            `${path.basename(target.diskPath, path.extname(target.diskPath))}.txt`,
+          );
+          await writeFile(captionPath, nextCaption, 'utf8').catch(() => {});
+          assertStillEditable();
+          const curIdx = session.images.findIndex((img) => img.imageId === imageId);
+          if (curIdx >= 0) {
+            const current = session.images[curIdx]!;
+            session.images[curIdx] = {
+              ...current,
+              caption: nextCaption,
+              captionVerified: request.captionVerified ?? true,
+              captionRevision: (current.captionRevision ?? 0) + 1,
+            };
+          } else {
+            await rm(captionPath, { force: true }).catch(() => {});
+          }
+        });
         this.invalidateGridApproval(session);
       }
     }
@@ -2801,24 +2866,76 @@ export class TrainerHub {
           await this.cancelByClientJobKey(session);
           return;
         }
-        // Uncertain failed submit confirmed absent on worker -> plant tombstone so late arrival cannot bill!
-        await performSafeHttpRequest({
-          url: `${session.remoteWorkerBaseUrl}/ai-toolkit/jobs/by-key/${encodeURIComponent(session.clientJobKey)}/cancel`,
-          method: 'POST',
-          resolveHeaders: (hopUrl) => this.buildSafeHeadersForHop(hopUrl),
-          timeoutMs: this.cancelTimeoutMs,
-          allowCrossOriginRedirect: false,
-          ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
-          policy: this.buildOutboundPolicy(),
-        })
-          .then((r) => {
-            r.bodyStream.destroy();
-            r.dispose();
-          })
-          .catch(() => {});
-        session.jobOutcomeUncertain = false;
-        this.emitSession(session);
-        return;
+        // R1-15 P1: Uncertain failed submit returned 404 on `GET /by-key/:key` -> plant tombstone via
+        // `POST /by-key/:key/cancel`, and ONLY clear `jobOutcomeUncertain` / stop polling AFTER Worker
+        // affirmatively confirms tombstone/cancellation registration (`status === 'cancelled'`) or terminal state!
+        try {
+          const cancelResp = await performSafeHttpRequest({
+            url: `${session.remoteWorkerBaseUrl}/ai-toolkit/jobs/by-key/${encodeURIComponent(session.clientJobKey)}/cancel`,
+            method: 'POST',
+            resolveHeaders: (hopUrl) => this.buildSafeHeadersForHop(hopUrl),
+            timeoutMs: this.cancelTimeoutMs,
+            allowCrossOriginRedirect: false,
+            ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+            policy: this.buildOutboundPolicy(),
+          });
+          const cancelBuf = await readSafeStreamToBuffer(cancelResp, 512 * 1024, {
+            totalTimeoutMs: this.cancelTimeoutMs,
+          }).catch(() => Buffer.alloc(0));
+
+          if (this.isDefinitivelyTerminal(session)) {
+            return;
+          }
+
+          if (cancelResp.status < 200 || cancelResp.status >= 300 || cancelBuf.length === 0) {
+            this.schedulePoll(sessionId);
+            return;
+          }
+
+          const parsedCancel = asRecord(JSON.parse(cancelBuf.toString('utf8')) as unknown);
+          if (typeof parsedCancel.remoteJobId === 'string' && parsedCancel.remoteJobId.trim()) {
+            session.remoteJobId = parsedCancel.remoteJobId.trim();
+          }
+          const confirmedStatus =
+            typeof parsedCancel.status === 'string' ? parsedCancel.status.trim().toLowerCase() : '';
+
+          if (confirmedStatus === 'cancelled') {
+            session.jobOutcomeUncertain = false;
+            if (session.cancelRequested || (session.status as string) === 'cancelling') {
+              session.status = 'cancelled';
+              session.etaSeconds = 0;
+              session.errorZh = null;
+            }
+            this.emitSession(session);
+            return;
+          }
+
+          if (confirmedStatus === 'failed') {
+            session.jobOutcomeUncertain = false;
+            session.status = 'failed';
+            this.emitSession(session);
+            return;
+          }
+
+          if (confirmedStatus === 'completed') {
+            session.jobOutcomeUncertain = false;
+            this.emitSession(session);
+            await this.pollCloudJobOnce(sessionId);
+            return;
+          }
+
+          // Worker created the job right before `/cancel` arrived and returned `cancelling` / `running`:
+          // keep `jobOutcomeUncertain = true` + `cancelRequested = true` and continue polling!
+          session.cancelRequested = true;
+          this.schedulePoll(sessionId);
+          return;
+        } catch {
+          // Transport/timeout/parse failure on `/by-key/:key/cancel` -> NEVER clear `jobOutcomeUncertain`!
+          if (!this.isDefinitivelyTerminal(session)) {
+            this.schedulePoll(sessionId);
+          }
+          return;
+        }
       }
 
       if (resp.status < 200 || resp.status >= 300) {
@@ -2880,8 +2997,11 @@ export class TrainerHub {
         return;
       }
 
+      const nowCancelling =
+        wasCancelling || session.cancelRequested || session.status === 'cancelling';
+
       if (remoteStatus === 'completed') {
-        if (wasCancelling) {
+        if (nowCancelling) {
           session.errorZh = null;
           session.logTail.push(
             '[trainer-hub] 注意：取消请求与远端完成并发，远端在中止生效前已完成训练，正在校验并回收产物权重。',
@@ -2898,7 +3018,7 @@ export class TrainerHub {
       }
 
       // Recovered a live running job after uncertain create response!
-      if (session.status === 'failed' && !wasCancelling) {
+      if (session.status === 'failed' && !nowCancelling) {
         session.status = 'training_running';
         session.errorZh = null;
         session.logTail.push(
@@ -2906,9 +3026,16 @@ export class TrainerHub {
         );
       }
 
-      if (wasCancelling && (remoteStatus === 'running' || remoteStatus === 'queued') && session.remoteJobId) {
-        void this.cancelTraining(session.sessionId).catch(() => {});
-        return;
+      if (nowCancelling && (remoteStatus === 'running' || remoteStatus === 'queued')) {
+        if (session.remoteJobId) {
+          void this.cancelTraining(session.sessionId).catch(() => {});
+          return;
+        }
+        if (session.clientJobKey) {
+          session.jobOutcomeUncertain = true;
+          void this.cancelByClientJobKey(session).catch(() => {});
+          return;
+        }
       }
 
       this.emitSession(session);
@@ -3347,7 +3474,7 @@ export class TrainerHub {
       }).catch(() => Buffer.alloc(0));
 
       // Check if concurrent poll already settled the session to a real terminal state
-      if (this.isSessionTerminal(session)) {
+      if (this.isDefinitivelyTerminal(session)) {
         return this.buildSnapshot(session);
       }
 
@@ -3378,6 +3505,7 @@ export class TrainerHub {
           clearTimeout(timer);
           this.pollTimers.delete(session.sessionId);
         }
+        session.jobOutcomeUncertain = false;
         session.status = 'cancelled';
         session.etaSeconds = 0;
         session.errorZh = null;
@@ -3386,6 +3514,7 @@ export class TrainerHub {
       }
 
       if (remoteStatus === 'completed') {
+        session.jobOutcomeUncertain = false;
         session.errorZh = null;
         session.logTail.push(
           '[trainer-hub] 远端报告任务已在取消到达前完成，正在拉取并校验最终训练产物…',
@@ -3401,6 +3530,7 @@ export class TrainerHub {
           clearTimeout(timer);
           this.pollTimers.delete(session.sessionId);
         }
+        session.jobOutcomeUncertain = false;
         session.status = 'failed';
         session.errorZh = '远端任务已处于失败终态。';
         return this.emitSession(session);
@@ -3413,7 +3543,7 @@ export class TrainerHub {
       this.schedulePoll(session.sessionId);
       return this.emitSession(session);
     } catch (err) {
-      if (this.isSessionTerminal(session)) {
+      if (this.isDefinitivelyTerminal(session)) {
         return this.buildSnapshot(session);
       }
       const errMsg = err instanceof Error ? err.message : String(err);

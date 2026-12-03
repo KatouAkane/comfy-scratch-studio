@@ -32,7 +32,8 @@ import {
   sniffSafeRasterImage,
   TrainerHub,
   TrainerHubError,
-  type ComfyClient,
+  ComfyClient,
+  validateUploadedInputImageReceipt,
   type ComfyWsMessageEvent,
   type HostPluginRawConfig,
   type HostRuntimeDeps,
@@ -1163,6 +1164,155 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
     oversizedAvif.writeUInt32BE(16384, ispeIdx + 8);
     oversizedAvif.writeUInt32BE(8192, ispeIdx + 12);
     expect(sniffSafeRasterImage(oversizedAvif)).toBeNull();
+
+    // 5. R1-04 P2: Valid Adam7 interlaced PNGs (`256x256` 8-bit RGBA = 262,624 inflated bytes across 7 passes,
+    //    plus tiny `3x3` RGBA with empty early passes) MUST pass both `sniffSafeRasterImage` and `/api/lora/cover`,
+    //    while corrupted Adam7 scanline filter bytes MUST reject!
+    const encodeAdam7RgbaPng = (width: number, height: number, badLastPassFilter = false): Buffer => {
+      const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const crcTable = new Uint32Array(256);
+      for (let n = 0; n < 256; n += 1) {
+        let c = n;
+        for (let k = 0; k < 8; k += 1) c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        crcTable[n] = c >>> 0;
+      }
+      const crc32 = (buf: Buffer): number => {
+        let c = 0xffffffff;
+        for (let i = 0; i < buf.length; i += 1) c = crcTable[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
+        return (c ^ 0xffffffff) >>> 0;
+      };
+      const mkChunk = (type: string, data: Buffer): Buffer => {
+        const t = Buffer.from(type, 'ascii');
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length, 0);
+        const crc = Buffer.alloc(4);
+        crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+        return Buffer.concat([len, t, data, crc]);
+      };
+
+      const passes = [
+        [0, 8, 0, 8],
+        [4, 8, 0, 8],
+        [0, 4, 4, 8],
+        [2, 4, 0, 4],
+        [0, 2, 2, 4],
+        [1, 2, 0, 2],
+        [0, 1, 1, 2],
+      ] as const;
+      const subBuffers: Buffer[] = [];
+      for (let pIdx = 0; pIdx < passes.length; pIdx += 1) {
+        const [x0, dx, y0, dy] = passes[pIdx]!;
+        if (width <= x0 || height <= y0) continue;
+        const pw = Math.ceil((width - x0) / dx);
+        const ph = Math.ceil((height - y0) / dy);
+        const rowBytes = 1 + pw * 4;
+        const passBuf = Buffer.alloc(rowBytes * ph);
+        for (let r = 0; r < ph; r += 1) {
+          const rowStart = r * rowBytes;
+          passBuf[rowStart] = badLastPassFilter && pIdx === 6 && r === ph - 1 ? 9 : (r % 5);
+          for (let c = 0; c < pw; c += 1) {
+            const px = rowStart + 1 + c * 4;
+            passBuf[px] = (c + r + pIdx * 17) & 0xff;
+            passBuf[px + 1] = (c * 3 + r) & 0xff;
+            passBuf[px + 2] = (r * 5 + pIdx) & 0xff;
+            passBuf[px + 3] = 255;
+          }
+        }
+        subBuffers.push(passBuf);
+      }
+
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(width, 0);
+      ihdr.writeUInt32BE(height, 4);
+      ihdr[8] = 8; // 8-bit
+      ihdr[9] = 6; // RGBA
+      ihdr[10] = 0;
+      ihdr[11] = 0;
+      ihdr[12] = 1; // Adam7 interlaced!
+      return Buffer.concat([
+        PNG_SIG,
+        mkChunk('IHDR', ihdr),
+        mkChunk('IDAT', deflateSync(Buffer.concat(subBuffers))),
+        mkChunk('IEND', Buffer.alloc(0)),
+      ]);
+    };
+
+    const adam7Rgba256 = encodeAdam7RgbaPng(256, 256);
+    expect(sniffSafeRasterImage(adam7Rgba256)).toEqual({
+      mime: 'image/png',
+      width: 256,
+      height: 256,
+    });
+    const adam7Tiny3x3 = encodeAdam7RgbaPng(3, 3);
+    expect(sniffSafeRasterImage(adam7Tiny3x3)).toEqual({
+      mime: 'image/png',
+      width: 3,
+      height: 3,
+    });
+    const badFilterAdam7 = encodeAdam7RgbaPng(256, 256, true);
+    expect(sniffSafeRasterImage(badFilterAdam7)).toBeNull();
+
+    // End-to-end `/api/lora/cover` proxy accepts 256x256 Adam7 interlaced PNG cover!
+    const adam7CoverServer = await startTempHttpServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (u.pathname === '/probe') {
+        res.statusCode = 200;
+        res.end();
+        return;
+      }
+      if (u.pathname === '/search') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            items: [
+              {
+                id: 'adam7-cover',
+                title: 'Adam7 Interlaced Cover LoRA',
+                baseModel: 'Krea 2 Turbo',
+                filename: 'adam7_cover.safetensors',
+                sizeBytes: validLora.buffer.length,
+                coverUrl: `${adam7CoverServer.baseUrl}/adam7.png`,
+                downloadUrl: `${adam7CoverServer.baseUrl}/file.safetensors`,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (u.pathname === '/adam7.png') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'image/png');
+        res.end(adam7Rgba256);
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    const adam7Harness = createMockHostHarness({
+      config: { comfySharedDir: tmpDir, simulatorMode: 'disabled' },
+      runtimeDeps: {
+        loraEndpoints: {
+          modelscopeProbeUrl: `${adam7CoverServer.baseUrl}/probe`,
+          modelscopeSearchUrl: `${adam7CoverServer.baseUrl}/search`,
+          liblibProbeUrl: `${adam7CoverServer.baseUrl}/probe`,
+          liblibSearchUrl: `${adam7CoverServer.baseUrl}/search`,
+        },
+      },
+    });
+    const adam7Search = await adam7Harness.request('POST', '/comfy-scratch/api/lora/search', {
+      query: 'Adam7',
+      arch: 'krea2',
+      domesticOnly: true,
+    });
+    const adam7Cand = adam7Search.json<{ candidates: Array<{ candidateId: string }> }>().candidates[0]!;
+    const adam7CoverRes = await adam7Harness.request(
+      'GET',
+      `/comfy-scratch/api/lora/cover?candidateId=${encodeURIComponent(adam7Cand.candidateId)}`,
+    );
+    expect(adam7CoverRes.statusCode).toBe(200);
+    expect(adam7CoverRes.getHeader('content-type')).toBe('image/png');
+    expect(adam7CoverRes.buffer().equals(adam7Rgba256)).toBe(true);
   });
 
   it('R1-05: enforces canonical realpath boundary against Windows junctions/symlinks for /api/media/view and training image reads', async () => {
@@ -1643,5 +1793,185 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
     expect(frozenOnDisk.equals(smallMaskPng)).toBe(true);
     await expect(writeFile(frozenMaskAbs, largeMaskPng)).rejects.toThrow();
     expect(uploadedExternalImages).toEqual([expectedFrozenRel, expectedFrozenSubjectRel]);
+
+    // 9. R1-07 P0 (Renamed external upload receipt binding + missing/unsafe receipt fail-closed):
+    //    9a) `ComfyClient.uploadInputImage` MUST NEVER fabricate local `safeName` when receipt omits `name`/`subfolder`
+    //        or returns non-`input` type / path traversal!
+    for (const invalidReceipt of [
+      {},
+      { subfolder: '_frozen_masks', type: 'input' },
+      { name: 'valid.png', type: 'input' },
+      { name: 'valid.png', subfolder: '', type: 'temp' },
+      { name: '../escape.png', subfolder: '', type: 'input' },
+      { name: 'valid.png', subfolder: 'a/../b', type: 'input' },
+    ]) {
+      expect(() => validateUploadedInputImageReceipt(invalidReceipt)).toThrow();
+      const strictClient = new ComfyClient({
+        getBaseUrl: () => 'http://127.0.0.1:8188',
+        fetchImpl: (async () =>
+          new Response(JSON.stringify(invalidReceipt), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })) as typeof fetch,
+      });
+      await expect(
+        strictClient.uploadInputImage({
+          filename: 'local_fallback_trap.png',
+          subfolder: '_frozen_masks',
+          bytes: smallMaskPng,
+          overwrite: false,
+        }),
+      ).rejects.toThrow();
+    }
+
+    //    9b) External backend renames colliding uploads (`overwrite=false`) -> `QueueScheduler` MUST bind
+    //        `LoadImage` & `LoadImageMask` in the submitted `ComfyPromptGraph` to the ACTUAL returned locations!
+    const renamedSubmission: { prompt: ComfyPromptGraph | null } = { prompt: null };
+    let resolveRenamedSubmitted!: () => void;
+    const renamedSubmittedDone = new Promise<void>((r) => {
+      resolveRenamedSubmitted = r;
+    });
+    let uploadCallSeq = 0;
+    const renamingClient = {
+      async probeReady() {
+        return true;
+      },
+      async uploadInputImage(params: { filename: string; subfolder?: string; overwrite?: boolean }) {
+        expect(params.overwrite).toBe(false);
+        uploadCallSeq += 1;
+        if (uploadCallSeq === 1) {
+          return {
+            name: 'server_mask_collision_0001.png',
+            subfolder: 'external_masks_bucket',
+            type: 'input',
+          };
+        }
+        return {
+          name: 'server_subject_collision_0001.png',
+          subfolder: '',
+          type: 'input',
+        };
+      },
+      async connectWs(params: { clientId: string; onEvent: (ev: ComfyWsMessageEvent) => void }) {
+        setTimeout(() => {
+          params.onEvent({ kind: 'execution_success', promptId: renamedPromptId });
+        }, 5);
+        return {
+          clientId: params.clientId,
+          wsUrl: 'ws://mock',
+          isOpen: true,
+          close() {},
+        };
+      },
+      async submitPrompt(params: { prompt: ComfyPromptGraph; promptId?: string }) {
+        renamedPromptId = params.promptId ?? 'p_renamed';
+        renamedSubmission.prompt = params.prompt;
+        resolveRenamedSubmitted();
+        return { promptId: renamedPromptId, number: 1, nodeErrors: {} };
+      },
+      async getHistory() {
+        return null;
+      },
+      async freeMemory() {},
+    } as unknown as ComfyClient;
+    let renamedPromptId = 'p_renamed';
+
+    const pmRenamed = new ProcessManager({
+      settings: schedSettings,
+      probeReady: async () => true,
+      runtimeTempDir: path.join(tmpRoot, 'pm-renamed-temp'),
+    });
+    const wdRenamed = new SilentDeadlockWatchdog({
+      getSilentThresholdMs: () => 600_000,
+      forceKillAndRestart: async () => ({ baseUrl: 'http://127.0.0.1:8188', recoveredInMs: 1, generation: 2 }),
+    });
+    const schedRenamed = new QueueScheduler({
+      settings: schedSettings,
+      comfyClient: renamingClient,
+      processManager: pmRenamed,
+      watchdog: wdRenamed,
+      getActiveInputDir: () => inputDir,
+      getActiveFrozenInputDir: () => isolatedFrozenDir,
+    });
+    cleanupTasks.push(async () => {
+      wdRenamed.dispose();
+      await schedRenamed.dispose();
+    });
+
+    await writeFile(path.join(inputDir, 'live_mask.png'), smallMaskPng);
+    await writeFile(path.join(inputDir, 'subject.png'), rgbNoAlphaPng);
+    const renamedEnq = schedRenamed.submitWorkspace({
+      workspace: makeInpaintWorkspace('live_mask.png'),
+      userApproved: true,
+    });
+    expect(renamedEnq.accepted).toBe(true);
+    await renamedSubmittedDone;
+
+    const renamedMaskNode = Object.values(renamedSubmission.prompt ?? {}).find(
+      (n) => n.class_type === 'LoadImageMask',
+    );
+    const renamedImgNode = Object.values(renamedSubmission.prompt ?? {}).find(
+      (n) => n.class_type === 'LoadImage',
+    );
+    expect(renamedMaskNode?.inputs.image).toBe(
+      'external_masks_bucket/server_mask_collision_0001.png',
+    );
+    expect(renamedImgNode?.inputs.image).toBe('server_subject_collision_0001.png');
+
+    //    9c) External backend returns incomplete upload receipt -> `QueueScheduler` MUST fail closed BEFORE `submitPrompt`!
+    let badReceiptSubmitCalls = 0;
+    let resolveBadReceiptJobFailed!: () => void;
+    const badReceiptJobFailed = new Promise<void>((r) => {
+      resolveBadReceiptJobFailed = r;
+    });
+    const brokenReceiptClient = {
+      async probeReady() {
+        return true;
+      },
+      async uploadInputImage() {
+        return { name: '', subfolder: '_frozen_masks', type: 'input' };
+      },
+      async submitPrompt() {
+        badReceiptSubmitCalls += 1;
+        return { promptId: 'never', number: 1, nodeErrors: {} };
+      },
+      async freeMemory() {},
+    } as unknown as ComfyClient;
+
+    const pmBadReceipt = new ProcessManager({
+      settings: schedSettings,
+      probeReady: async () => true,
+      runtimeTempDir: path.join(tmpRoot, 'pm-bad-receipt-temp'),
+    });
+    const wdBadReceipt = new SilentDeadlockWatchdog({
+      getSilentThresholdMs: () => 600_000,
+      forceKillAndRestart: async () => ({ baseUrl: 'http://127.0.0.1:8188', recoveredInMs: 1, generation: 2 }),
+    });
+    const schedBadReceipt = new QueueScheduler({
+      settings: schedSettings,
+      comfyClient: brokenReceiptClient,
+      processManager: pmBadReceipt,
+      watchdog: wdBadReceipt,
+      getActiveInputDir: () => inputDir,
+      getActiveFrozenInputDir: () => isolatedFrozenDir,
+      onJobUpdated: (job) => {
+        if (job.status === 'failed') resolveBadReceiptJobFailed();
+      },
+    });
+    cleanupTasks.push(async () => {
+      wdBadReceipt.dispose();
+      await schedBadReceipt.dispose();
+    });
+
+    const badEnq = schedBadReceipt.submitWorkspace({
+      workspace: makeInpaintWorkspace('live_mask.png'),
+      userApproved: true,
+    });
+    expect(badEnq.accepted).toBe(true);
+    await badReceiptJobFailed;
+    expect(badReceiptSubmitCalls).toBe(0);
+    expect(
+      schedBadReceipt.getJob(badEnq.accepted ? badEnq.job.jobId : '')?.status,
+    ).toBe('failed');
   });
 });

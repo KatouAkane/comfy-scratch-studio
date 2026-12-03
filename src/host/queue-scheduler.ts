@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { accessSync, readFileSync } from 'node:fs';
+import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import {
   applyHardwareTierToWorkspace,
@@ -19,9 +20,11 @@ import type {
   QueueJobRecord,
   ScratchBlockNode,
   ScratchWorkspaceAst,
+  SimulatorMode,
 } from '../shared/index.js';
 import {
   ComfyPromptRejectedError,
+  validateUploadedInputImageReceipt,
   type ComfyClient,
   type ComfyOutputImageRef,
   type ComfyPromptHistoryEntry,
@@ -35,7 +38,9 @@ import {
 import {
   getCommittedWeightRecord,
   isPathInsideRoot,
+  PathBoundaryViolationError,
   readFileWithinRealRoot,
+  runWithWeightCommitLock,
 } from './network-security.js';
 import type { ProcessManager } from './process-manager.js';
 import type { SilentDeadlockWatchdog } from './watchdog.js';
@@ -126,6 +131,7 @@ export interface QueueSchedulerSettingsView {
   readonly autoPurgeIdleMs: number;
   readonly belowNormalPriority: boolean;
   readonly comfySharedDir?: string;
+  readonly simulatorMode?: SimulatorMode;
 }
 
 export interface QueueSchedulerOptions {
@@ -178,6 +184,8 @@ interface ActiveRunControl {
   submitPhase: BackendSubmitPhase;
   submitPromise: Promise<void> | null;
   reconcilePromise: Promise<void> | null;
+  readonly reconcileBarrierEngagedPromise: Promise<void>;
+  notifyReconcileBarrierEngaged: () => void;
   /** R1-10: Cancel fence — Job B MUST NOT start until both A's terminal state AND A's cancel/interrupt request finish. */
   cancelOperationPromise: Promise<void> | null;
   cancelRequested: boolean;
@@ -329,6 +337,13 @@ export class QueueScheduler {
   private resolveDeadlockBarrier: (() => void) | null = null;
   private uncertainBackendBarrier: Promise<void> | null = null;
   private resolveUncertainBackendBarrier: (() => void) | null = null;
+  private uncertainBackendContext: {
+    externalUnmanaged: boolean;
+    promptId?: string;
+    wasAccepted: boolean;
+  } | null = null;
+  private uncertainBackendMonitorTimer: ReturnType<typeof setTimeout> | null = null;
+  private cachedResolvedSharedDir: string | null = null;
 
   private autoPurgeTimer: ReturnType<typeof setTimeout> | null = null;
   private modelsPotentiallyLoaded = false;
@@ -394,11 +409,16 @@ export class QueueScheduler {
           `ComfyUI 后端进程异常退出（code=${String(code)}, signal=${String(signal)}）`,
         );
       }
+      void this.pump();
     });
 
     this.unsubscribeBackendState = this.processManager.onStateChange((nextState) => {
-      if (nextState === 'cold_stopped') {
+      if (
+        nextState === 'cold_stopped' &&
+        this.uncertainBackendContext?.externalUnmanaged !== true
+      ) {
         this.clearUncertainBackendBarrier();
+        void this.pump();
       }
     });
   }
@@ -503,6 +523,7 @@ export class QueueScheduler {
       });
     }
 
+    this.clearUncertainBackendBarrier();
     const release = this.resolveDeadlockBarrier;
     this.resolveDeadlockBarrier = null;
     this.deadlockRecoveryBarrier = null;
@@ -512,16 +533,26 @@ export class QueueScheduler {
   }
 
   handleWatchdogRecoveryFailed(jobId: string, error: Error): void {
+    const matchingRun = this.activeRun?.entry.record.jobId === jobId ? this.activeRun : null;
+    // R1-10 P0: Managed restart failed or external unmanaged instance refused restart ->
+    // the original job/process MAY STILL BE ALIVE! Engage `uncertainBackendBarrier` BEFORE
+    // finishing the run or releasing `deadlockRecoveryBarrier` so Job B NEVER overlaps!
+    this.engageUncertainBackendBarrier({
+      externalUnmanaged: this.processManager.isExternalUnmanagedInstance,
+      wasAccepted: matchingRun ? matchingRun.submitPhase === 'accepted' : false,
+      ...(matchingRun ? { promptId: matchingRun.promptId } : {}),
+    });
+
     const entry = this.jobsById.get(jobId);
     if (entry) {
       this.updateJobRecord(entry, {
         status: 'deadlocked_terminated',
         retryForbiddenSameSeed: true,
         finishedAt: new Date(this.now()).toISOString(),
-        errorMessage: `Watchdog 重启恢复失败：${error.message}`,
+        errorMessage: `Watchdog 重启恢复失败：${error.message}（已锁定串行槽位，直至确认原作业终结或原进程退出）`,
       });
-      if (this.activeRun?.entry.record.jobId === jobId) {
-        this.activeRun.finish('deadlock');
+      if (matchingRun) {
+        matchingRun.finish('deadlock');
       }
     }
     const release = this.resolveDeadlockBarrier;
@@ -538,19 +569,79 @@ export class QueueScheduler {
     return this.lastPurgeError;
   }
 
-  private engageUncertainBackendBarrier(): void {
+  private engageUncertainBackendBarrier(ctx: {
+    readonly externalUnmanaged: boolean;
+    readonly promptId?: string;
+    readonly wasAccepted: boolean;
+  }): void {
+    this.uncertainBackendContext = {
+      externalUnmanaged: ctx.externalUnmanaged,
+      ...(ctx.promptId ? { promptId: ctx.promptId } : {}),
+      wasAccepted: ctx.wasAccepted,
+    };
     if (!this.uncertainBackendBarrier) {
       this.uncertainBackendBarrier = new Promise<void>((resolve) => {
         this.resolveUncertainBackendBarrier = resolve;
       });
     }
+    this.scheduleUncertainBackendMonitor();
   }
 
   private clearUncertainBackendBarrier(): void {
+    if (this.uncertainBackendMonitorTimer) {
+      clearTimeout(this.uncertainBackendMonitorTimer);
+      this.uncertainBackendMonitorTimer = null;
+    }
+    this.uncertainBackendContext = null;
     const release = this.resolveUncertainBackendBarrier;
     this.resolveUncertainBackendBarrier = null;
     this.uncertainBackendBarrier = null;
     release?.();
+  }
+
+  private scheduleUncertainBackendMonitor(): void {
+    if (this.disposed || !this.uncertainBackendBarrier || this.uncertainBackendMonitorTimer) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.uncertainBackendMonitorTimer = null;
+      void this.probeUncertainBackendTerminalState();
+    }, this.cancelPollIntervalMs);
+    timer.unref?.();
+    this.uncertainBackendMonitorTimer = timer;
+  }
+
+  private async probeUncertainBackendTerminalState(): Promise<void> {
+    if (this.disposed || !this.uncertainBackendBarrier || !this.uncertainBackendContext) {
+      return;
+    }
+    const ctx = this.uncertainBackendContext;
+    if (
+      ctx.promptId &&
+      typeof this.comfyClient.getQueue === 'function' &&
+      typeof this.comfyClient.getHistory === 'function'
+    ) {
+      try {
+        const queueInfo = await this.comfyClient.getQueue();
+        if (this.disposed || !this.uncertainBackendBarrier) return;
+        if (this.isPromptInQueue(queueInfo, ctx.promptId)) {
+          ctx.wasAccepted = true;
+        } else {
+          const history = await this.comfyClient.getHistory(ctx.promptId);
+          if (this.disposed || !this.uncertainBackendBarrier) return;
+          if (history !== null || ctx.wasAccepted) {
+            this.clearUncertainBackendBarrier();
+            void this.pump();
+            return;
+          }
+        }
+      } catch {
+        // Backend still unreachable or wedged -> keep uncertainBackendBarrier locked!
+      }
+    }
+    if (!this.disposed && this.uncertainBackendBarrier !== null) {
+      this.scheduleUncertainBackendMonitor();
+    }
   }
 
   private resolveFrozenStagingDir(): string {
@@ -559,8 +650,55 @@ export class QueueScheduler {
       : this.processManager.activeFrozenInputDir;
   }
 
+  private resolveEffectiveSharedDirSync(): string {
+    if (this.resolveSharedDirFn) {
+      const maybeSync = this.resolveSharedDirFn();
+      if (typeof maybeSync === 'string') {
+        const trimmed = maybeSync.trim();
+        this.cachedResolvedSharedDir = trimmed;
+        return trimmed;
+      }
+      void Promise.resolve(maybeSync)
+        .then((resolved) => {
+          if (typeof resolved === 'string' && resolved.trim()) {
+            this.cachedResolvedSharedDir = resolved.trim();
+          }
+        })
+        .catch(() => {});
+      if (this.cachedResolvedSharedDir) {
+        return this.cachedResolvedSharedDir;
+      }
+    }
+
+    const configured = this.settings.comfySharedDir?.trim() ?? '';
+    if (!configured) return '';
+    if (
+      this.settings.simulatorMode === 'rx9070xt_twin' &&
+      configured.replace(/\//g, '\\').toLowerCase() === 'e:\\comfy-desktop\\comfyui-shared'
+    ) {
+      try {
+        accessSync(configured);
+        return configured;
+      } catch {
+        return path.join(os.tmpdir(), 'dsh-comfy-scratch-shared-twin');
+      }
+    }
+    return configured;
+  }
+
+  private async resolveEffectiveSharedDirAsync(): Promise<string> {
+    if (this.resolveSharedDirFn) {
+      const resolved = (await this.resolveSharedDirFn()).trim();
+      if (resolved) {
+        this.cachedResolvedSharedDir = resolved;
+      }
+      return resolved;
+    }
+    return this.resolveEffectiveSharedDirSync();
+  }
+
   private verifyPinnedLoraShaSync(workspace: ScratchWorkspaceAst): CompileDiagnostic | null {
-    const sharedDir = this.settings.comfySharedDir?.trim();
+    const sharedDir = this.resolveEffectiveSharedDirSync();
     const lorasBase = sharedDir ? path.resolve(sharedDir, 'models', 'loras') : null;
 
     for (const block of Object.values(workspace.blocks)) {
@@ -621,12 +759,22 @@ export class QueueScheduler {
     return null;
   }
 
-  private async verifyPinnedLoraShaAsync(workspace: ScratchWorkspaceAst): Promise<string | null> {
-    const sharedDirRaw = this.resolveSharedDirFn
-      ? await this.resolveSharedDirFn()
-      : (this.settings.comfySharedDir?.trim() ?? '');
-    if (!sharedDirRaw) return null;
+  /**
+   * R1-17 P1: Verifies LoRA weights under `runWithWeightCommitLock` AND materializes content-addressed
+   * immutable `<arch>/_pinned/<sha256>.safetensors` (`0o444`) files so concurrent `LoraHub`/`TrainerHub`
+   * overwrites between verification, mask inspection, WS handshake, `POST /prompt`, and ComfyUI's lazy
+   * `LoraLoader` execution can NEVER swap the loaded bytes!
+   */
+  private async verifyAndPinLoraWeightsAsync(workspace: ScratchWorkspaceAst): Promise<{
+    readonly error: string | null;
+    readonly pinnedLoraPaths: Readonly<Record<string, string>>;
+  }> {
+    const sharedDirRaw = await this.resolveEffectiveSharedDirAsync();
+    if (!sharedDirRaw) {
+      return { error: null, pinnedLoraPaths: {} };
+    }
     const lorasBase = path.resolve(sharedDirRaw, 'models', 'loras');
+    const pinnedLoraPaths: Record<string, string> = {};
 
     for (const block of Object.values(workspace.blocks)) {
       if (block.kind !== 'lora_stack_item' || block.disabled) continue;
@@ -634,26 +782,105 @@ export class QueueScheduler {
         typeof block.params.expectedLoraSha256 === 'string'
           ? block.params.expectedLoraSha256.trim().toLowerCase()
           : '';
-      if (!expectedSha) continue;
       const loraName =
         typeof block.params.loraName === 'string' ? block.params.loraName.trim() : '';
       if (!loraName) continue;
 
       const candidatePath = path.resolve(lorasBase, loraName);
-      const committed = getCommittedWeightRecord(candidatePath);
-      if (committed && committed.sha256 !== expectedSha) {
-        return `提交后端前检测到验收画布绑定的 LoRA 权重「${loraName}」已被替换（期望 sha256=${expectedSha.slice(0, 12)}…，当前=${committed.sha256.slice(0, 12)}…），已终止提交。`;
+      if (!isPathInsideRoot(lorasBase, candidatePath, { allowEqual: false })) {
+        return {
+          error: `提交后端前检测到 LoRA 路径「${loraName}」越出安全目录边界，已终止提交。`,
+          pinnedLoraPaths: {},
+        };
       }
-      const read = await readFileWithinRealRoot(lorasBase, candidatePath).catch(() => null);
-      if (!read) {
-        return `提交后端前无法核验验收画布绑定的 LoRA 权重「${loraName}」，已终止提交。`;
+
+      const stepOutcome = await runWithWeightCommitLock(candidatePath, async () => {
+        if (expectedSha) {
+          const committed = getCommittedWeightRecord(candidatePath);
+          if (committed && committed.sha256 !== expectedSha) {
+            return {
+              error: `提交后端前检测到验收画布绑定的 LoRA 权重「${loraName}」已被替换（期望 sha256=${expectedSha.slice(0, 12)}…，当前=${committed.sha256.slice(0, 12)}…），已终止提交。`,
+            };
+          }
+        }
+
+        const read = await readFileWithinRealRoot(lorasBase, candidatePath).catch((err) => {
+          if (err instanceof PathBoundaryViolationError) {
+            throw err;
+          }
+          return null;
+        });
+
+        if (!read) {
+          if (expectedSha) {
+            return {
+              error: `提交后端前无法核验验收画布绑定的 LoRA 权重「${loraName}」，已终止提交。`,
+            };
+          }
+          return { pinnedRelPath: null };
+        }
+
+        const actualSha = createHash('sha256').update(read.bytes).digest('hex');
+        if (expectedSha && actualSha !== expectedSha) {
+          return {
+            error: `提交后端前检测到磁盘 LoRA 权重「${loraName}」摘要变更（期望 sha256=${expectedSha.slice(0, 12)}…，实际=${actualSha.slice(0, 12)}…），禁止错挂旧摘要运行。`,
+          };
+        }
+
+        const normalizedRel = loraName.replace(/\\/g, '/').replace(/^\/+/, '');
+        const relDir = path.posix.dirname(normalizedRel);
+        const pinnedRelPath =
+          relDir && relDir !== '.'
+            ? `${relDir}/_pinned/${actualSha}.safetensors`
+            : `_pinned/${actualSha}.safetensors`;
+        const pinnedAbsPath = path.resolve(lorasBase, pinnedRelPath);
+        if (!isPathInsideRoot(lorasBase, pinnedAbsPath, { allowEqual: false })) {
+          return {
+            error: `无法构建不可变摘要权重路径「${pinnedRelPath}」，已终止提交。`,
+          };
+        }
+
+        let alreadyValid = false;
+        const existingPinned = await readFile(pinnedAbsPath).catch(() => null);
+        if (existingPinned) {
+          const existingSha = createHash('sha256').update(existingPinned).digest('hex');
+          alreadyValid = existingSha === actualSha;
+        }
+
+        if (!alreadyValid) {
+          const pinnedDir = path.dirname(pinnedAbsPath);
+          await mkdir(pinnedDir, { recursive: true });
+          const tempPart = `${pinnedAbsPath}.part.${randomUUID()}`;
+          try {
+            await writeFile(tempPart, read.bytes);
+            await chmod(tempPart, 0o444).catch(() => {});
+            await rename(tempPart, pinnedAbsPath);
+          } catch (pinErr) {
+            await unlink(tempPart).catch(() => {});
+            const afterRace = await readFile(pinnedAbsPath).catch(() => null);
+            if (
+              !afterRace ||
+              createHash('sha256').update(afterRace).digest('hex') !== actualSha
+            ) {
+              throw pinErr;
+            }
+          }
+        }
+
+        return { pinnedRelPath };
+      }).catch((err: unknown) => ({
+        error: `核验并固化不可变 LoRA 权重「${loraName}」失败：${err instanceof Error ? err.message : String(err)}`,
+      }));
+
+      if ('error' in stepOutcome && stepOutcome.error) {
+        return { error: stepOutcome.error, pinnedLoraPaths: {} };
       }
-      const actualSha = createHash('sha256').update(read.bytes).digest('hex');
-      if (actualSha !== expectedSha) {
-        return `提交后端前检测到磁盘 LoRA 权重「${loraName}」摘要变更（期望 sha256=${expectedSha.slice(0, 12)}…，实际=${actualSha.slice(0, 12)}…），禁止错挂旧摘要运行。`;
+      if ('pinnedRelPath' in stepOutcome && stepOutcome.pinnedRelPath) {
+        pinnedLoraPaths[block.id] = stepOutcome.pinnedRelPath;
       }
     }
-    return null;
+
+    return { error: null, pinnedLoraPaths };
   }
 
   private async resolveMaskMetricsForWorkspaceAsync(
@@ -1061,13 +1288,16 @@ export class QueueScheduler {
                 return;
               }
 
-              // Both `/queue` (HTTP 200) and `/history/{promptId}` (HTTP 200) succeeded and confirmed
-              // `promptId` is neither running/queued nor recorded -> backend is idle for `promptId`!
-              targetRun.finish(
-                targetRun.cancelRequested ? 'cancelled' : 'failed',
-                fallbackErrorMsg,
-              );
-              return;
+              // R1-10 P0: Empty `/queue` + empty `/history` ONLY proves completion/removal when
+              // `promptId` was ALREADY positively observed as `accepted` (HTTP 200, `/queue`, or WS)!
+              // Under `unknown_submitted`, ComfyUI may still be validating `POST /prompt` prior to enqueue!
+              if (targetRun.submitPhase === 'accepted') {
+                targetRun.finish(
+                  targetRun.cancelRequested ? 'cancelled' : 'failed',
+                  fallbackErrorMsg,
+                );
+                return;
+              }
             }
           } catch {
             // Backend HTTP unreachable or errored -> NEVER assume idle; retry until deadline!
@@ -1088,26 +1318,37 @@ export class QueueScheduler {
         return;
       }
 
-      // Reconciliation timed out while backend is unreachable or `promptId` is still wedged in `/queue`:
+      // Reconciliation timed out while backend is unreachable, `unknown_submitted` never resolved,
+      // or `promptId` is still wedged in `/queue`:
       // Complete managed hard-kill & restart BEFORE releasing the serial slot to Job B!
       try {
         await this.processManager.forceKillAndRestart();
         this.modelsPotentiallyLoaded = false;
         this.clearUncertainBackendBarrier();
         targetRun.finish(
-          'failed',
-          `${fallbackErrorMsg}（后端终态未知超时，已完成受管重启恢复后再释放串行槽位）`,
+          targetRun.cancelRequested ? 'cancelled' : 'failed',
+          targetRun.cancelRequested
+            ? undefined
+            : `${fallbackErrorMsg}（后端终态未知超时，已完成受管重启恢复后再释放串行槽位）`,
         );
       } catch (restartErr) {
         // Managed restart unavailable/failed -> hold `uncertainBackendBarrier` so Job B NEVER starts!
-        this.engageUncertainBackendBarrier();
+        this.engageUncertainBackendBarrier({
+          externalUnmanaged: this.processManager.isExternalUnmanagedInstance,
+          promptId,
+          wasAccepted: targetRun.submitPhase === 'accepted',
+        });
+        targetRun.notifyReconcileBarrierEngaged();
         const lockReason = `${fallbackErrorMsg}；后端终态未知且无法自动受管重启（${restartErr instanceof Error ? restartErr.message : String(restartErr)}），已保持串行队列锁定防止并发重叠。`;
         this.updateJobRecord(targetRun.entry, { errorMessage: lockReason });
         if (this.uncertainBackendBarrier) {
           await this.uncertainBackendBarrier;
         }
         if (!targetRun.settled) {
-          targetRun.finish(this.disposed ? 'cancelled' : 'failed', lockReason);
+          targetRun.finish(
+            this.disposed || targetRun.cancelRequested ? 'cancelled' : 'failed',
+            targetRun.cancelRequested ? undefined : lockReason,
+          );
         }
       }
     };
@@ -1124,6 +1365,16 @@ export class QueueScheduler {
     while (!targetRun.settled && !targetRun.deadlockOwned) {
       const remaining = deadline - this.now();
       if (remaining <= 0) {
+        if (targetRun.submitPhase === 'unknown_submitted') {
+          void this.reconcileBackendRunUntilTerminal(targetRun, '取消终态未知任务超时');
+          await Promise.race([
+            targetRun.donePromise,
+            targetRun.reconcileBarrierEngagedPromise,
+          ]);
+          if (targetRun.settled) {
+            return;
+          }
+        }
         throw new Error(
           `后端在 ${this.cancelConfirmTimeoutMs}ms 内未确认取消任务 ${targetRun.entry.record.jobId}，已保持串行槽位锁定防止并发重叠。`,
         );
@@ -1159,10 +1410,13 @@ export class QueueScheduler {
         }
         if (history) {
           this.settleFromCompletedHistory(targetRun, history, '任务在取消过程中执行异常');
-        } else {
-          targetRun.finish('cancelled');
+          return;
         }
-        return;
+        // R1-10 P0: NEVER release the serial slot on empty `/queue` + empty `/history` while `submitPhase === 'unknown_submitted'`!
+        if (targetRun.submitPhase === 'accepted') {
+          targetRun.finish('cancelled');
+          return;
+        }
       } catch {
         // Backend `/queue` or `/history` unreachable -> DO NOT settle cancelled; keep polling until timeout!
       }
@@ -1310,6 +1564,10 @@ export class QueueScheduler {
     this.unsubscribeUnexpectedExit();
     this.unsubscribeBackendState();
     this.clearUncertainBackendBarrier();
+    const releaseDeadlock = this.resolveDeadlockBarrier;
+    this.resolveDeadlockBarrier = null;
+    this.deadlockRecoveryBarrier = null;
+    releaseDeadlock?.();
     if (this.activeRun) {
       this.activeRun.wsSession?.close();
       this.activeRun.finish('cancelled');
@@ -1454,6 +1712,10 @@ export class QueueScheduler {
     const donePromise = new Promise<void>((resolve) => {
       resolveDone = resolve;
     });
+    let notifyReconcileBarrierEngaged!: () => void;
+    const reconcileBarrierEngagedPromise = new Promise<void>((resolve) => {
+      notifyReconcileBarrierEngaged = resolve;
+    });
 
     const runControl: ActiveRunControl = {
       entry,
@@ -1466,6 +1728,8 @@ export class QueueScheduler {
       submitPhase: 'not_submitted',
       submitPromise: null,
       reconcilePromise: null,
+      reconcileBarrierEngagedPromise,
+      notifyReconcileBarrierEngaged,
       cancelOperationPromise: null,
       cancelRequested: false,
       deadlockOwned: false,
@@ -1543,52 +1807,117 @@ export class QueueScheduler {
         return;
       }
 
-      const loraTamperErr = await this.verifyPinnedLoraShaAsync(entry.workspaceSnapshot);
-      if (loraTamperErr) {
-        runControl.finish('failed', loraTamperErr);
+      const pinnedLoras = await this.verifyAndPinLoraWeightsAsync(entry.workspaceSnapshot);
+      if (pinnedLoras.error) {
+        runControl.finish('failed', pinnedLoras.error);
         return;
       }
+      const hasPinnedLoras = Object.keys(pinnedLoras.pinnedLoraPaths).length > 0;
 
       const preSubmitMask = await this.resolveMaskMetricsForWorkspaceAsync(entry.workspaceSnapshot);
       if (preSubmitMask.measuredMasks) {
-        const recompiled = compileWorkspaceAst(preSubmitMask.workspace, {
+        let boundMeasuredMasks: Readonly<Record<string, MeasuredInpaintMaskInfo>> =
+          preSubmitMask.measuredMasks;
+
+        const initialCompiled = compileWorkspaceAst(preSubmitMask.workspace, {
           seedOverride: entry.record.seed,
-          measuredMasks: preSubmitMask.measuredMasks,
+          measuredMasks: boundMeasuredMasks,
           requireHostMaskMeasurement: true,
+          ...(hasPinnedLoras ? { pinnedLoraPaths: pinnedLoras.pinnedLoraPaths } : {}),
         });
-        if (!recompiled.ok || !recompiled.comfyPrompt) {
-          runControl.finish('failed', recompiled.summaryZh);
+        if (!initialCompiled.ok || !initialCompiled.comfyPrompt) {
+          runControl.finish('failed', initialCompiled.summaryZh);
           return;
         }
-        // R1-07: If connected to an external unmanaged ComfyUI whose `--input-directory` was not mounted
-        // to our private `frozen_inputs`, upload the verified immutable snapshots via `POST /upload/image`!
-        if (
-          this.processManager.isExternalUnmanagedInstance &&
-          typeof this.comfyClient.uploadInputImage === 'function'
-        ) {
-          for (const info of Object.values(preSubmitMask.measuredMasks)) {
-            if (info.frozenMaskAbsPath && info.frozenRelPath) {
+
+        // R1-07 P0: When targeting an external unmanaged ComfyUI instance, upload the verified immutable
+        // snapshots via `POST /upload/image` (`overwrite: false`), strictly validate each returned receipt,
+        // and re-compile `LoadImage` / `LoadImageMask` to bind the EXACT server-returned `subfolder/name`!
+        if (this.processManager.isExternalUnmanagedInstance) {
+          if (typeof this.comfyClient.uploadInputImage !== 'function') {
+            runControl.finish(
+              'failed',
+              '外部非托管 ComfyUI 实例缺少 POST /upload/image 上传接口，拒绝提交未绑定的本地输入路径。',
+            );
+            return;
+          }
+
+          const remapped: Record<string, MeasuredInpaintMaskInfo> = {};
+          for (const [blockId, info] of Object.entries(preSubmitMask.measuredMasks)) {
+            let boundMaskRel = info.frozenRelPath;
+            let boundImageRel = info.frozenImageRelPath;
+
+            if (info.frozenRelPath) {
+              if (!info.frozenMaskAbsPath) {
+                runControl.finish(
+                  'failed',
+                  `局部重绘遮罩（${blockId}）缺少本地固化快照句柄，已阻断外部上传。`,
+                );
+                return;
+              }
               const maskBytes = await readFile(info.frozenMaskAbsPath);
-              await this.comfyClient.uploadInputImage({
+              const rawMaskReceipt = await this.comfyClient.uploadInputImage({
                 filename: path.posix.basename(info.frozenRelPath),
                 subfolder: path.posix.dirname(info.frozenRelPath),
                 bytes: maskBytes,
                 mimeType: 'image/png',
                 overwrite: false,
               });
+              const validMaskReceipt = validateUploadedInputImageReceipt(rawMaskReceipt);
+              boundMaskRel = validMaskReceipt.relativeInputPath;
             }
-            if (info.frozenImageAbsPath && info.frozenImageRelPath) {
+
+            if (info.frozenImageRelPath) {
+              if (!info.frozenImageAbsPath) {
+                runControl.finish(
+                  'failed',
+                  `局部重绘参考底图（${blockId}）缺少本地固化快照句柄，已阻断外部上传。`,
+                );
+                return;
+              }
               const imgBytes = await readFile(info.frozenImageAbsPath);
-              await this.comfyClient.uploadInputImage({
+              const rawImgReceipt = await this.comfyClient.uploadInputImage({
                 filename: path.posix.basename(info.frozenImageRelPath),
                 subfolder: path.posix.dirname(info.frozenImageRelPath),
                 bytes: imgBytes,
                 overwrite: false,
               });
+              const validImgReceipt = validateUploadedInputImageReceipt(rawImgReceipt);
+              boundImageRel = validImgReceipt.relativeInputPath;
             }
+
+            remapped[blockId] = {
+              ...info,
+              ...(boundMaskRel ? { frozenRelPath: boundMaskRel } : {}),
+              ...(boundImageRel ? { frozenImageRelPath: boundImageRel } : {}),
+            };
           }
+          boundMeasuredMasks = remapped;
+
+          const boundCompiled = compileWorkspaceAst(preSubmitMask.workspace, {
+            seedOverride: entry.record.seed,
+            measuredMasks: boundMeasuredMasks,
+            requireHostMaskMeasurement: true,
+            ...(hasPinnedLoras ? { pinnedLoraPaths: pinnedLoras.pinnedLoraPaths } : {}),
+          });
+          if (!boundCompiled.ok || !boundCompiled.comfyPrompt) {
+            runControl.finish('failed', boundCompiled.summaryZh);
+            return;
+          }
+          entry.comfyPrompt = boundCompiled.comfyPrompt;
+        } else {
+          entry.comfyPrompt = initialCompiled.comfyPrompt;
         }
-        entry.comfyPrompt = recompiled.comfyPrompt;
+      } else if (hasPinnedLoras) {
+        const loraPinnedCompiled = compileWorkspaceAst(entry.workspaceSnapshot, {
+          seedOverride: entry.record.seed,
+          pinnedLoraPaths: pinnedLoras.pinnedLoraPaths,
+        });
+        if (!loraPinnedCompiled.ok || !loraPinnedCompiled.comfyPrompt) {
+          runControl.finish('failed', loraPinnedCompiled.summaryZh);
+          return;
+        }
+        entry.comfyPrompt = loraPinnedCompiled.comfyPrompt;
       }
 
       const handleWsEvent = (ev: ComfyWsMessageEvent): void => {
@@ -1597,6 +1926,7 @@ export class QueueScheduler {
         switch (ev.kind) {
           case 'execution_start': {
             if (ev.promptId === promptId) {
+              runControl.submitPhase = 'accepted';
               runControl.lastStepTimestampMs = this.now();
               this.watchdog.recordHeartbeat({ source: 'ws_execution_start' });
             }
@@ -1604,6 +1934,9 @@ export class QueueScheduler {
           }
           case 'executing': {
             if (ev.promptId && ev.promptId !== promptId) break;
+            if (ev.promptId === promptId) {
+              runControl.submitPhase = 'accepted';
+            }
             if (ev.nodeId !== null) {
               this.watchdog.recordHeartbeat({ source: 'ws_executing', nodeId: ev.nodeId });
             } else if (ev.promptId === promptId) {
@@ -1618,6 +1951,9 @@ export class QueueScheduler {
           }
           case 'progress': {
             if (ev.promptId && ev.promptId !== promptId) break;
+            if (ev.promptId === promptId) {
+              runControl.submitPhase = 'accepted';
+            }
             const nowMs = this.now();
             const elapsedSec = Math.max(0.001, (nowMs - runControl.lastStepTimestampMs) / 1_000);
             runControl.lastStepTimestampMs = nowMs;
@@ -1656,6 +1992,9 @@ export class QueueScheduler {
           }
           case 'executed': {
             if (ev.promptId && ev.promptId !== promptId) break;
+            if (ev.promptId === promptId) {
+              runControl.submitPhase = 'accepted';
+            }
             this.watchdog.recordHeartbeat({ source: 'ws_executed', nodeId: ev.nodeId });
             for (const img of ev.images) {
               if (!collectedImages.some((existing) => existing.filename === img.filename)) {
@@ -1666,6 +2005,7 @@ export class QueueScheduler {
           }
           case 'execution_success': {
             if (ev.promptId === promptId) {
+              runControl.submitPhase = 'accepted';
               void this.finalizeSuccessWithHistoryFallback(
                 entry,
                 promptId,
