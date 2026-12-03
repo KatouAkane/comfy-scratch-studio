@@ -1,11 +1,16 @@
+import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import path from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
-import type { LiveConfigValue } from '../dsh-ambient.js';
 import {
   buildPresetWorkspaceAst,
+  compileWorkspaceAst,
+  isHardwareTierId,
   QUICK_STYLE_PRESETS,
-  type BackendProcessState,
+} from '../compiler/index.js';
+import type { LiveConfigValue } from '../dsh-ambient.js';
+import {
   type ExecutionGateMode,
   type HardwareTierId,
   type HealthSnapshotPayload,
@@ -15,6 +20,25 @@ import {
   type SseEventEnvelope,
   type SseEventType,
 } from '../shared/index.js';
+import type { Rx9070XtSimulator } from '../simulator/index.js';
+import { ComfyClient } from './comfy-client.js';
+import {
+  ProcessManager,
+  type ProcessPrioritySetter,
+  type ProcessSpawner,
+  type ProcessTreeKiller,
+} from './process-manager.js';
+import {
+  QueueScheduler,
+  SameSeedForbiddenError,
+  type QueueLane,
+} from './queue-scheduler.js';
+import { SilentDeadlockWatchdog } from './watchdog.js';
+
+export * from './comfy-client.js';
+export * from './process-manager.js';
+export * from './watchdog.js';
+export * from './queue-scheduler.js';
 
 export const PLUGIN_VERSION = '0.1.0';
 export const API_PREFIX = '/comfy-scratch';
@@ -27,7 +51,10 @@ export const inject = ['webServer', 'connection', 'tools'] as const;
 
 export const Config = z.object({
   comfyBaseUrl: z.string().default('http://127.0.0.1:8188').volatile(),
-  comfyInstallDir: z.string().default('E:\\Comfy-Desktop\\ComfyUI-Installs\\ComfyUI\\ComfyUI').volatile(),
+  comfyInstallDir: z
+    .string()
+    .default('E:\\Comfy-Desktop\\ComfyUI-Installs\\ComfyUI\\ComfyUI')
+    .volatile(),
   comfySharedDir: z.string().default('E:\\Comfy-Desktop\\ComfyUI-Shared').volatile(),
   simulatorMode: z
     .union([z.const('disabled'), z.const('rx9070xt_twin')])
@@ -80,6 +107,36 @@ export interface ResolvedHostSettings {
   readonly civitaiApiKey: string;
   readonly hfToken: string;
   readonly cloudTrainerApiKey: string;
+}
+
+export interface HostRuntimeDeps {
+  readonly simulator?: Rx9070XtSimulator;
+  readonly simulatorFactory?: (hooks: {
+    readonly onStdoutLine: (line: string) => void;
+  }) => Rx9070XtSimulator;
+  readonly spawner?: ProcessSpawner;
+  readonly processTreeKiller?: ProcessTreeKiller;
+  readonly prioritySetter?: ProcessPrioritySetter;
+  readonly resolvePythonExecutable?: (installDir: string) => string;
+  readonly runtimeTempDir?: string;
+  readonly getSystemIdleMs?: () => Promise<number> | number;
+  readonly watchdogCheckIntervalMs?: number;
+  readonly idlePollIntervalMs?: number;
+  readonly coldStartTimeoutMs?: number;
+  readonly restartReadyTimeoutMs?: number;
+  readonly pollIntervalMs?: number;
+  readonly now?: () => number;
+  readonly randomSeedGenerator?: () => number;
+  readonly fetchImpl?: typeof fetch;
+}
+
+export interface HostRuntimeInstance {
+  readonly settings: ResolvedHostSettings;
+  readonly comfyClient: ComfyClient;
+  readonly processManager: ProcessManager;
+  readonly watchdog: SilentDeadlockWatchdog;
+  readonly queueScheduler: QueueScheduler;
+  dispose(): Promise<void>;
 }
 
 /** Reads either a plain value or a schemastery `.volatile()` live reference. */
@@ -136,7 +193,7 @@ export function createHostSettingsReader(config?: HostPluginRawConfig): Resolved
         : 'balanced_864p';
     },
     get watchdogSilentMs() {
-      return Math.max(1_000, num(raw.watchdogSilentMs, 600_000));
+      return Math.max(50, num(raw.watchdogSilentMs, 600_000));
     },
     get autoPurgeIdleMs() {
       return Math.max(0, num(raw.autoPurgeIdleMs, 15_000));
@@ -159,9 +216,124 @@ export function createHostSettingsReader(config?: HostPluginRawConfig): Resolved
   };
 }
 
+export function createHostRuntime(
+  settings: ResolvedHostSettings,
+  deps: HostRuntimeDeps = {},
+  callbacks?: {
+    readonly onSseBroadcast?: <T>(type: SseEventType, payload: T) => void;
+    readonly onStateSnapshotChange?: () => void;
+  },
+): HostRuntimeInstance {
+  let processManagerRef: ProcessManager | null = null;
+
+  const comfyClient = new ComfyClient({
+    getBaseUrl: () => (processManagerRef ? processManagerRef.activeBaseUrl : settings.comfyBaseUrl),
+    ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+  });
+
+  const processManager = new ProcessManager({
+    settings,
+    probeReady: (timeoutMs) => comfyClient.probeReady(timeoutMs),
+    ...(deps.simulator ? { simulator: deps.simulator } : {}),
+    ...(deps.simulatorFactory ? { simulatorFactory: deps.simulatorFactory } : {}),
+    ...(deps.spawner ? { spawner: deps.spawner } : {}),
+    ...(deps.processTreeKiller ? { processTreeKiller: deps.processTreeKiller } : {}),
+    ...(deps.prioritySetter ? { prioritySetter: deps.prioritySetter } : {}),
+    ...(deps.resolvePythonExecutable
+      ? { resolvePythonExecutable: deps.resolvePythonExecutable }
+      : {}),
+    ...(deps.runtimeTempDir ? { runtimeTempDir: deps.runtimeTempDir } : {}),
+    ...(deps.coldStartTimeoutMs !== undefined
+      ? { coldStartTimeoutMs: deps.coldStartTimeoutMs }
+      : {}),
+    ...(deps.restartReadyTimeoutMs !== undefined
+      ? { restartReadyTimeoutMs: deps.restartReadyTimeoutMs }
+      : {}),
+    ...(deps.pollIntervalMs !== undefined ? { pollIntervalMs: deps.pollIntervalMs } : {}),
+    ...(deps.now ? { now: deps.now } : {}),
+    onStateChange: () => {
+      callbacks?.onStateSnapshotChange?.();
+    },
+  });
+  processManagerRef = processManager;
+
+  let queueSchedulerRef: QueueScheduler | null = null;
+
+  const watchdog = new SilentDeadlockWatchdog({
+    getSilentThresholdMs: () => settings.watchdogSilentMs,
+    forceKillAndRestart: () => processManager.forceKillAndRestart(),
+    ...(deps.watchdogCheckIntervalMs !== undefined
+      ? { checkIntervalMs: deps.watchdogCheckIntervalMs }
+      : {}),
+    ...(deps.now ? { now: deps.now } : {}),
+    ...(deps.randomSeedGenerator ? { randomSeedGenerator: deps.randomSeedGenerator } : {}),
+    onDeadlockDetected: (info) => {
+      queueSchedulerRef?.notifyWatchdogDeadlockDetected(info.jobId);
+    },
+    onDeadlockRecovered: (info) => {
+      queueSchedulerRef?.handleWatchdogDeadlockRecovered({
+        jobId: info.jobId,
+        offer: info.offer,
+        ...(info.deadlockNodeId ? { deadlockNodeId: info.deadlockNodeId } : {}),
+      });
+    },
+    onRecoveryError: (jobId, error) => {
+      queueSchedulerRef?.handleWatchdogRecoveryFailed(jobId, error);
+    },
+  });
+
+  const queueScheduler = new QueueScheduler({
+    settings,
+    comfyClient,
+    processManager,
+    watchdog,
+    ...(deps.getSystemIdleMs ? { getSystemIdleMs: deps.getSystemIdleMs } : {}),
+    ...(deps.idlePollIntervalMs !== undefined
+      ? { idlePollIntervalMs: deps.idlePollIntervalMs }
+      : {}),
+    ...(deps.now ? { now: deps.now } : {}),
+    onJobUpdated: (job) => {
+      callbacks?.onSseBroadcast?.('job_progress', {
+        job,
+        backendState: processManager.state,
+        queueDepth: queueScheduler.getQueueDepth(),
+        idleQueueDepth: queueScheduler.getIdleQueueDepth(),
+      });
+    },
+    onPreviewFrame: (frame) => {
+      callbacks?.onSseBroadcast?.('preview_frame', frame);
+    },
+    onDeadlockTerminated: (event) => {
+      callbacks?.onSseBroadcast?.('watchdog_deadlock', event);
+    },
+    onVramPurged: (event) => {
+      callbacks?.onSseBroadcast?.('vram_purged', event);
+    },
+    onIdleStateChanged: () => {
+      callbacks?.onStateSnapshotChange?.();
+    },
+  });
+  queueSchedulerRef = queueScheduler;
+
+  return {
+    settings,
+    comfyClient,
+    processManager,
+    watchdog,
+    queueScheduler,
+    async dispose(): Promise<void> {
+      watchdog.dispose();
+      await queueScheduler.dispose();
+      await processManager.stop();
+    },
+  };
+}
+
 const WRITE_METHODS = new Set(['POST', 'PUT', 'DELETE']);
 const ALLOWED_SEC_FETCH_SITES = new Set(['same-origin', 'none']);
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
+const SSE_REPLAY_BUFFER_LIMIT = 64;
+const REPLAYABLE_ALERT_EVENTS = new Set<SseEventType>(['watchdog_deadlock', 'vram_purged']);
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.statusCode = status;
@@ -189,39 +361,44 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   return parsed as Record<string, unknown>;
 }
 
-function pathnameOf(req: IncomingMessage): string {
+function parseUrl(req: IncomingMessage): URL {
   try {
-    return new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    return new URL(req.url ?? '/', 'http://127.0.0.1');
   } catch {
-    return '/';
+    return new URL('http://127.0.0.1/');
   }
 }
 
-export function apply(ctx: Context, config?: HostPluginRawConfig): void {
+function isScratchWorkspaceCandidate(raw: unknown): raw is ScratchWorkspaceAst {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const obj = raw as Record<string, unknown>;
+  return (
+    obj.schemaVersion === 1 &&
+    typeof obj.workspaceId === 'string' &&
+    typeof obj.rootHatId === 'string' &&
+    Boolean(obj.blocks && typeof obj.blocks === 'object' && !Array.isArray(obj.blocks))
+  );
+}
+
+export function apply(
+  ctx: Context,
+  config?: HostPluginRawConfig,
+  runtimeDeps?: HostRuntimeDeps,
+): void {
   const settings = createHostSettingsReader(config);
-  const backendState: BackendProcessState = 'cold_stopped';
-  let activeWorkspace: ScratchWorkspaceAst = buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
-    gateMode: settings.defaultGateMode,
-    tier: settings.defaultTier,
-  });
+  let activeWorkspace: ScratchWorkspaceAst = buildPresetWorkspaceAst(
+    'break_dimension_cinema_lighting',
+    {
+      gateMode: settings.defaultGateMode,
+      tier: settings.defaultTier,
+    },
+  );
 
   let eventSeq = 0;
   const sseClients = new Set<ServerResponse>();
+  const recentAlertFrames: Array<{ readonly seq: number; readonly frame: string }> = [];
 
-  const buildHealthSnapshot = (): HealthSnapshotPayload => ({
-    ok: true,
-    plugin: name,
-    version: PLUGIN_VERSION,
-    simulatorMode: settings.simulatorMode,
-    backendState,
-    defaultGateMode: settings.defaultGateMode,
-    defaultTier: settings.defaultTier,
-    activeWorkspaceId: activeWorkspace.workspaceId,
-    queueDepth: 0,
-    idleQueueDepth: 0,
-  });
-
-  const formatSseFrame = <T,>(type: SseEventType, payload: T): string => {
+  const formatSseFrame = <T,>(type: SseEventType, payload: T): { seq: number; frame: string } => {
     eventSeq += 1;
     const envelope: SseEventEnvelope<T> = {
       seq: eventSeq,
@@ -229,12 +406,19 @@ export function apply(ctx: Context, config?: HostPluginRawConfig): void {
       timestamp: new Date().toISOString(),
       payload,
     };
-    return `id: ${eventSeq}\nevent: ${type}\ndata: ${JSON.stringify(envelope)}\n\n`;
+    const frame = `id: ${eventSeq}\nevent: ${type}\ndata: ${JSON.stringify(envelope)}\n\n`;
+    if (REPLAYABLE_ALERT_EVENTS.has(type)) {
+      recentAlertFrames.push({ seq: eventSeq, frame });
+      if (recentAlertFrames.length > SSE_REPLAY_BUFFER_LIMIT) {
+        recentAlertFrames.shift();
+      }
+    }
+    return { seq: eventSeq, frame };
   };
 
   const broadcastSse = <T,>(type: SseEventType, payload: T): void => {
-    if (sseClients.size === 0) return;
-    const frame = formatSseFrame(type, payload);
+    if (sseClients.size === 0 && !REPLAYABLE_ALERT_EVENTS.has(type)) return;
+    const { frame } = formatSseFrame(type, payload);
     for (const clientRes of sseClients) {
       if (!clientRes.writableEnded) {
         clientRes.write(frame);
@@ -242,11 +426,42 @@ export function apply(ctx: Context, config?: HostPluginRawConfig): void {
     }
   };
 
+  let buildSnapshotPayloadRef: (() => Record<string, unknown>) | null = null;
+
+  const runtime = createHostRuntime(settings, runtimeDeps, {
+    onSseBroadcast: broadcastSse,
+    onStateSnapshotChange: () => {
+      if (buildSnapshotPayloadRef && sseClients.size > 0) {
+        broadcastSse('snapshot', buildSnapshotPayloadRef());
+      }
+    },
+  });
+
+  const buildHealthSnapshot = (): HealthSnapshotPayload => ({
+    ok: true,
+    plugin: name,
+    version: PLUGIN_VERSION,
+    simulatorMode: settings.simulatorMode,
+    backendState: runtime.processManager.state,
+    defaultGateMode: settings.defaultGateMode,
+    defaultTier: settings.defaultTier,
+    activeWorkspaceId: activeWorkspace.workspaceId,
+    queueDepth: runtime.queueScheduler.getQueueDepth(),
+    idleQueueDepth: runtime.queueScheduler.getIdleQueueDepth(),
+  });
+
+  const buildSnapshotPayload = (): Record<string, unknown> => ({
+    health: buildHealthSnapshot(),
+    workspace: activeWorkspace,
+    jobs: runtime.queueScheduler.getJobsSnapshot(),
+    idleState: runtime.queueScheduler.getIdlePolicyState(),
+    recoveryOffers: runtime.queueScheduler.getRecoveryOffersSnapshot(),
+  });
+  buildSnapshotPayloadRef = buildSnapshotPayload;
+
   ctx.on('loader/volatile-update', () => {
-    broadcastSse('snapshot', {
-      health: buildHealthSnapshot(),
-      workspace: activeWorkspace,
-    });
+    void runtime.processManager.syncPriorityPolicy();
+    broadcastSse('snapshot', buildSnapshotPayload());
   });
 
   ctx.effect(() => {
@@ -271,72 +486,317 @@ export function apply(ctx: Context, config?: HostPluginRawConfig): void {
           }
         }
 
-        const pathname = pathnameOf(req);
+        const urlObj = parseUrl(req);
+        const pathname = urlObj.pathname;
 
-        if (method === 'GET' && pathname === `${API_PREFIX}/api/health`) {
-          sendJson(res, 200, buildHealthSnapshot());
-          return;
-        }
+        try {
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/health`) {
+            sendJson(res, 200, buildHealthSnapshot());
+            return;
+          }
 
-        if (method === 'GET' && pathname === `${API_PREFIX}/api/workspace`) {
-          sendJson(res, 200, { ok: true, workspace: activeWorkspace });
-          return;
-        }
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/workspace`) {
+            sendJson(res, 200, {
+              ok: true,
+              workspace: activeWorkspace,
+              compiled: compileWorkspaceAst(activeWorkspace),
+            });
+            return;
+          }
 
-        if (method === 'POST' && pathname === `${API_PREFIX}/api/workspace/preset`) {
-          try {
+          if (method === 'PUT' && pathname === `${API_PREFIX}/api/workspace`) {
+            const body = await readJsonBody(req);
+            const candidate = body.workspace;
+            if (!isScratchWorkspaceCandidate(candidate)) {
+              sendJson(res, 400, { ok: false, error: 'Invalid ScratchWorkspaceAst payload' });
+              return;
+            }
+            activeWorkspace = candidate;
+            const compiled = compileWorkspaceAst(activeWorkspace);
+            broadcastSse('workspace_updated', { workspace: activeWorkspace, compiled });
+            sendJson(res, 200, { ok: true, workspace: activeWorkspace, compiled });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/workspace/preset`) {
             const body = await readJsonBody(req);
             const presetId = body.presetId as QuickStylePresetId | undefined;
             if (!presetId || !Object.prototype.hasOwnProperty.call(QUICK_STYLE_PRESETS, presetId)) {
               sendJson(res, 400, { ok: false, error: 'Unknown quick style presetId' });
               return;
             }
-            const tier =
-              body.tier === 'safe_720p' || body.tier === 'balanced_864p' || body.tier === 'high_1080p'
-                ? body.tier
-                : settings.defaultTier;
+            const tier = isHardwareTierId(body.tier) ? body.tier : settings.defaultTier;
             activeWorkspace = buildPresetWorkspaceAst(presetId, {
               gateMode: activeWorkspace.gateMode,
               tier,
             });
             broadcastSse('workspace_updated', { workspace: activeWorkspace });
             sendJson(res, 200, { ok: true, workspace: activeWorkspace });
-          } catch (err) {
-            const status =
-              typeof err === 'object' && err !== null && 'status' in err && typeof err.status === 'number'
-                ? err.status
-                : 400;
-            sendJson(res, status, {
-              ok: false,
-              error: err instanceof Error ? err.message : 'Invalid request payload',
-            });
+            return;
           }
-          return;
-        }
 
-        if (method === 'GET' && pathname === `${API_PREFIX}/api/events`) {
-          res.statusCode = 200;
-          res.setHeader('content-type', 'text/event-stream; charset=utf-8');
-          res.setHeader('cache-control', 'no-store, no-transform');
-          res.setHeader('connection', 'keep-alive');
-          res.setHeader('x-accel-buffering', 'no');
-          res.flushHeaders?.();
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/workspace/compile`) {
+            const body = await readJsonBody(req);
+            const targetWorkspace = isScratchWorkspaceCandidate(body.workspace)
+              ? body.workspace
+              : activeWorkspace;
+            const seedOverride =
+              typeof body.seedOverride === 'number' && Number.isFinite(body.seedOverride)
+                ? body.seedOverride
+                : undefined;
+            const compiled = compileWorkspaceAst(targetWorkspace, {
+              ...(seedOverride !== undefined ? { seedOverride } : {}),
+            });
+            sendJson(res, 200, { ok: true, compiled });
+            return;
+          }
 
-          sseClients.add(res);
-          res.write(
-            formatSseFrame('snapshot', {
-              health: buildHealthSnapshot(),
-              workspace: activeWorkspace,
-            }),
-          );
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/models`) {
+            const backendWarm =
+              runtime.processManager.state === 'ready_idle' ||
+              runtime.processManager.state === 'executing';
+            const catalog = await runtime.comfyClient.discoverModels(settings.comfySharedDir, {
+              queryObjectInfo: backendWarm,
+            });
+            sendJson(res, 200, { ok: true, catalog });
+            return;
+          }
 
-          req.on('close', () => {
-            sseClients.delete(res);
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/queue`) {
+            sendJson(res, 200, {
+              ok: true,
+              backendState: runtime.processManager.state,
+              belowNormalApplied: runtime.processManager.belowNormalApplied,
+              queueDepth: runtime.queueScheduler.getQueueDepth(),
+              idleQueueDepth: runtime.queueScheduler.getIdleQueueDepth(),
+              jobs: runtime.queueScheduler.getJobsSnapshot(),
+              recoveryOffers: runtime.queueScheduler.getRecoveryOffersSnapshot(),
+              idleState: runtime.queueScheduler.getIdlePolicyState(),
+              purgeCount: runtime.queueScheduler.getPurgeCount(),
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/queue/submit`) {
+            const body = await readJsonBody(req);
+            const workspace = isScratchWorkspaceCandidate(body.workspace)
+              ? body.workspace
+              : activeWorkspace;
+            const targetQueue: QueueLane = body.targetQueue === 'idle' ? 'idle' : 'normal';
+            const seedOverride =
+              typeof body.seedOverride === 'number' && Number.isFinite(body.seedOverride)
+                ? body.seedOverride
+                : undefined;
+            const userApproved = body.userApproved === true;
+
+            const result = runtime.queueScheduler.submitWorkspace({
+              workspace,
+              targetQueue,
+              userApproved,
+              ...(seedOverride !== undefined ? { seedOverride } : {}),
+            });
+
+            if (!result.accepted) {
+              if (result.status === 'awaiting_user_approval') {
+                sendJson(res, 202, { ok: true, ...result });
+                return;
+              }
+              sendJson(res, 422, {
+                ok: false,
+                ...result,
+                error: result.compiled.summaryZh,
+              });
+              return;
+            }
+
+            sendJson(res, 200, { ok: true, ...result });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/queue/retry-deadlock`) {
+            const body = await readJsonBody(req);
+            if (typeof body.jobId !== 'string' || !body.jobId.trim()) {
+              sendJson(res, 400, { ok: false, error: 'jobId is required' });
+              return;
+            }
+            const seed =
+              typeof body.seed === 'number' && Number.isFinite(body.seed) ? body.seed : undefined;
+            const tier = isHardwareTierId(body.tier) ? body.tier : undefined;
+            const targetQueue: QueueLane | undefined =
+              body.targetQueue === 'idle' || body.targetQueue === 'normal'
+                ? body.targetQueue
+                : undefined;
+
+            const result = runtime.queueScheduler.retryDeadlockedJob(body.jobId, {
+              ...(seed !== undefined ? { seed } : {}),
+              ...(tier !== undefined ? { tier } : {}),
+              ...(targetQueue !== undefined ? { targetQueue } : {}),
+            });
+
+            if (!result.accepted) {
+              sendJson(res, 422, { ok: false, ...result });
+              return;
+            }
+            sendJson(res, 200, { ok: true, ...result });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/queue/cancel`) {
+            const body = await readJsonBody(req);
+            if (typeof body.jobId !== 'string' || !body.jobId.trim()) {
+              sendJson(res, 400, { ok: false, error: 'jobId is required' });
+              return;
+            }
+            const job = await runtime.queueScheduler.cancelJob(body.jobId);
+            if (!job) {
+              sendJson(res, 404, { ok: false, error: `Job not found: ${body.jobId}` });
+              return;
+            }
+            sendJson(res, 200, { ok: true, job });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/queue/free`) {
+            const purge = await runtime.queueScheduler.purgeNow('manual');
+            sendJson(res, 200, { ok: true, purge });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/queue/idle-config`) {
+            const body = await readJsonBody(req);
+            if (body.userReturned === true) {
+              const idleState = runtime.queueScheduler.reportUserReturn();
+              sendJson(res, 200, { ok: true, idleState });
+              return;
+            }
+            const idleState = runtime.queueScheduler.updateIdlePolicy({
+              ...(typeof body.awayModeEnabled === 'boolean'
+                ? { awayModeEnabled: body.awayModeEnabled }
+                : {}),
+              ...(typeof body.autoIdleDetectionEnabled === 'boolean'
+                ? { autoIdleDetectionEnabled: body.autoIdleDetectionEnabled }
+                : {}),
+              ...(typeof body.systemIdleThresholdMs === 'number' &&
+              Number.isFinite(body.systemIdleThresholdMs)
+                ? { systemIdleThresholdMs: body.systemIdleThresholdMs }
+                : {}),
+              ...(typeof body.pauseOnUserReturn === 'boolean'
+                ? { pauseOnUserReturn: body.pauseOnUserReturn }
+                : {}),
+            });
+            sendJson(res, 200, { ok: true, idleState });
+            return;
+          }
+
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/media/view`) {
+            const filename = urlObj.searchParams.get('filename') ?? '';
+            const subfolder = urlObj.searchParams.get('subfolder') ?? '';
+            const type = urlObj.searchParams.get('type') ?? 'output';
+            if (!filename || filename.includes('..') || subfolder.includes('..')) {
+              sendJson(res, 400, { ok: false, error: 'Invalid media filename' });
+              return;
+            }
+
+            const baseOutputDir = path.resolve(runtime.processManager.activeOutputDir);
+            const candidatePath = path.resolve(baseOutputDir, subfolder, filename);
+            const rel = path.relative(baseOutputDir, candidatePath);
+            if (rel.startsWith('..') || path.isAbsolute(rel)) {
+              sendJson(res, 403, { ok: false, error: 'Media path traversal denied' });
+              return;
+            }
+
+            try {
+              const diskBytes = await readFile(candidatePath);
+              const mime = filename.toLowerCase().endsWith('.jpg') || filename.toLowerCase().endsWith('.jpeg')
+                ? 'image/jpeg'
+                : 'image/png';
+              res.statusCode = 200;
+              res.setHeader('content-type', mime);
+              res.setHeader('content-length', String(diskBytes.length));
+              res.setHeader('cache-control', 'no-store');
+              res.end(diskBytes);
+              return;
+            } catch {
+              // Fallback to live ComfyUI /view if backend is warm
+            }
+
+            if (
+              runtime.processManager.state === 'ready_idle' ||
+              runtime.processManager.state === 'executing'
+            ) {
+              try {
+                const fetched = await runtime.comfyClient.fetchOutputImage({
+                  filename,
+                  subfolder,
+                  type,
+                });
+                res.statusCode = 200;
+                res.setHeader('content-type', fetched.contentType);
+                res.setHeader('content-length', String(fetched.bytes.length));
+                res.setHeader('cache-control', 'no-store');
+                res.end(fetched.bytes);
+                return;
+              } catch {
+                // fall through to 404
+              }
+            }
+
+            sendJson(res, 404, { ok: false, error: 'Output image not found' });
+            return;
+          }
+
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/events`) {
+            res.statusCode = 200;
+            res.setHeader('content-type', 'text/event-stream; charset=utf-8');
+            res.setHeader('cache-control', 'no-store, no-transform');
+            res.setHeader('connection', 'keep-alive');
+            res.setHeader('x-accel-buffering', 'no');
+            res.flushHeaders?.();
+
+            sseClients.add(res);
+            const lastEventIdHeader = req.headers['last-event-id'];
+            const lastSeq = Number.parseInt(
+              Array.isArray(lastEventIdHeader) ? (lastEventIdHeader[0] ?? '') : (lastEventIdHeader ?? ''),
+              10,
+            );
+
+            const { frame: snapshotFrame } = formatSseFrame('snapshot', buildSnapshotPayload());
+            res.write(snapshotFrame);
+
+            if (Number.isFinite(lastSeq) && lastSeq >= 0) {
+              for (const entry of recentAlertFrames) {
+                if (entry.seq > lastSeq) {
+                  res.write(entry.frame);
+                }
+              }
+            }
+
+            req.on('close', () => {
+              sseClients.delete(res);
+            });
+            return;
+          }
+
+          sendJson(res, 404, { ok: false, error: `Route not found: ${method} ${pathname}` });
+        } catch (err) {
+          if (err instanceof SameSeedForbiddenError) {
+            sendJson(res, 409, {
+              ok: false,
+              code: err.code,
+              forbiddenSeed: err.forbiddenSeed,
+              error: err.message,
+            });
+            return;
+          }
+          const status =
+            typeof err === 'object' && err !== null && 'status' in err && typeof err.status === 'number'
+              ? err.status
+              : 400;
+          sendJson(res, status, {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Invalid request payload',
           });
-          return;
         }
-
-        sendJson(res, 404, { ok: false, error: `Route not found: ${method} ${pathname}` });
       },
     });
 
@@ -348,6 +808,7 @@ export function apply(ctx: Context, config?: HostPluginRawConfig): void {
         }
       }
       sseClients.clear();
+      void runtime.dispose();
     };
   });
 }

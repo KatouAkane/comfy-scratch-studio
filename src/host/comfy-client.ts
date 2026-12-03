@@ -1,0 +1,804 @@
+import { access, readdir } from 'node:fs/promises';
+import path from 'node:path';
+import type { ComfyPromptGraph, ComfySystemStatsPayload } from '../shared/index.js';
+
+export interface ComfyOutputImageRef {
+  readonly filename: string;
+  readonly subfolder: string;
+  readonly type: string;
+}
+
+export interface ComfyPromptHistoryEntry {
+  readonly status: {
+    readonly status_str: string;
+    readonly completed: boolean;
+    readonly messages?: readonly unknown[];
+  };
+  readonly outputs: Readonly<Record<string, { readonly images?: readonly ComfyOutputImageRef[] }>>;
+}
+
+export interface ComfyBinaryPreviewEvent {
+  readonly eventType: number;
+  readonly imageFormat: 'png' | 'jpeg';
+  readonly mimeType: 'image/png' | 'image/jpeg';
+  readonly imageBytes: Buffer;
+  readonly dataUrl: string;
+}
+
+export type ComfyWsMessageEvent =
+  | { readonly kind: 'status'; readonly queueRemaining: number; readonly sid?: string }
+  | { readonly kind: 'execution_start'; readonly promptId: string; readonly timestamp?: number }
+  | { readonly kind: 'executing'; readonly promptId?: string; readonly nodeId: string | null }
+  | {
+      readonly kind: 'progress';
+      readonly promptId?: string;
+      readonly nodeId?: string;
+      readonly value: number;
+      readonly max: number;
+    }
+  | {
+      readonly kind: 'executed';
+      readonly promptId?: string;
+      readonly nodeId: string;
+      readonly images: readonly ComfyOutputImageRef[];
+    }
+  | { readonly kind: 'execution_success'; readonly promptId: string; readonly timestamp?: number }
+  | {
+      readonly kind: 'execution_error';
+      readonly promptId?: string;
+      readonly nodeId?: string;
+      readonly nodeType?: string;
+      readonly exceptionMessage: string;
+    }
+  | { readonly kind: 'execution_interrupted'; readonly promptId?: string }
+  | { readonly kind: 'preview_binary'; readonly preview: ComfyBinaryPreviewEvent }
+  | { readonly kind: 'unknown_json'; readonly rawType: string; readonly data: unknown };
+
+export interface ComfyWsSession {
+  readonly clientId: string;
+  readonly wsUrl: string;
+  readonly isOpen: boolean;
+  close(): void;
+}
+
+export interface SharedModelsCatalog {
+  readonly sharedRoot: string;
+  readonly directoryExists: boolean;
+  readonly unetModels: readonly string[];
+  readonly clipModels: readonly string[];
+  readonly vaeModels: readonly string[];
+  readonly checkpoints: readonly string[];
+  readonly loras: readonly string[];
+  readonly upscaleModels: readonly string[];
+}
+
+export interface ComfyClientOptions {
+  readonly getBaseUrl: () => string;
+  readonly defaultTimeoutMs?: number;
+  readonly fetchImpl?: typeof fetch;
+}
+
+function normalizeBaseUrl(rawBaseUrl: string): string {
+  return rawBaseUrl.trim().replace(/\/+$/, '');
+}
+
+export function deriveComfyWsUrl(baseUrl: string, clientId: string): string {
+  const parsed = new URL(normalizeBaseUrl(baseUrl));
+  parsed.protocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+  parsed.pathname = '/ws';
+  parsed.search = '';
+  parsed.searchParams.set('clientId', clientId);
+  return parsed.toString();
+}
+
+/**
+ * Decodes a ComfyUI binary WebSocket preview frame:
+ * - uint32BE(0): eventType (1 = PREVIEW_IMAGE)
+ * - uint32BE(4): format (2 = PNG, 1 = JPEG)
+ * - bytes[8..]: image payload
+ */
+export function parseComfyBinaryFrame(raw: Buffer): ComfyBinaryPreviewEvent | null {
+  if (raw.length <= 8) return null;
+  const eventType = raw.readUInt32BE(0);
+  if (eventType !== 1) return null;
+  const formatCode = raw.readUInt32BE(4);
+  const imageFormat: 'png' | 'jpeg' = formatCode === 1 ? 'jpeg' : 'png';
+  const mimeType = imageFormat === 'jpeg' ? 'image/jpeg' : 'image/png';
+  const imageBytes = raw.subarray(8);
+  return {
+    eventType,
+    imageFormat,
+    mimeType,
+    imageBytes,
+    dataUrl: `data:${mimeType};base64,${imageBytes.toString('base64')}`,
+  };
+}
+
+function normalizeImageList(rawImages: unknown): ComfyOutputImageRef[] {
+  if (!Array.isArray(rawImages)) return [];
+  const list: ComfyOutputImageRef[] = [];
+  for (const item of rawImages) {
+    if (item && typeof item === 'object' && 'filename' in item) {
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.filename === 'string' && rec.filename.length > 0) {
+        list.push({
+          filename: rec.filename,
+          subfolder: typeof rec.subfolder === 'string' ? rec.subfolder : '',
+          type: typeof rec.type === 'string' ? rec.type : 'output',
+        });
+      }
+    }
+  }
+  return list;
+}
+
+export function parseComfyJsonFrame(rawText: string): ComfyWsMessageEvent | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const envelope = parsed as Record<string, unknown>;
+  const type = typeof envelope.type === 'string' ? envelope.type : '';
+  if (!type) return null;
+  const data =
+    envelope.data && typeof envelope.data === 'object'
+      ? (envelope.data as Record<string, unknown>)
+      : {};
+
+  switch (type) {
+    case 'status': {
+      const statusObj =
+        data.status && typeof data.status === 'object'
+          ? (data.status as Record<string, unknown>)
+          : {};
+      const execInfo =
+        statusObj.exec_info && typeof statusObj.exec_info === 'object'
+          ? (statusObj.exec_info as Record<string, unknown>)
+          : {};
+      const queueRemaining =
+        typeof execInfo.queue_remaining === 'number' && Number.isFinite(execInfo.queue_remaining)
+          ? execInfo.queue_remaining
+          : 0;
+      return {
+        kind: 'status',
+        queueRemaining,
+        ...(typeof data.sid === 'string' ? { sid: data.sid } : {}),
+      };
+    }
+    case 'execution_start': {
+      if (typeof data.prompt_id !== 'string') return null;
+      return {
+        kind: 'execution_start',
+        promptId: data.prompt_id,
+        ...(typeof data.timestamp === 'number' ? { timestamp: data.timestamp } : {}),
+      };
+    }
+    case 'executing': {
+      const nodeId = typeof data.node === 'string' ? data.node : null;
+      return {
+        kind: 'executing',
+        nodeId,
+        ...(typeof data.prompt_id === 'string' ? { promptId: data.prompt_id } : {}),
+      };
+    }
+    case 'progress': {
+      const value = typeof data.value === 'number' ? data.value : 0;
+      const max = typeof data.max === 'number' && data.max > 0 ? data.max : 1;
+      return {
+        kind: 'progress',
+        value,
+        max,
+        ...(typeof data.prompt_id === 'string' ? { promptId: data.prompt_id } : {}),
+        ...(typeof data.node === 'string' ? { nodeId: data.node } : {}),
+      };
+    }
+    case 'executed': {
+      if (typeof data.node !== 'string') return null;
+      const outputObj =
+        data.output && typeof data.output === 'object'
+          ? (data.output as Record<string, unknown>)
+          : {};
+      return {
+        kind: 'executed',
+        nodeId: data.node,
+        images: normalizeImageList(outputObj.images),
+        ...(typeof data.prompt_id === 'string' ? { promptId: data.prompt_id } : {}),
+      };
+    }
+    case 'execution_success': {
+      if (typeof data.prompt_id !== 'string') return null;
+      return {
+        kind: 'execution_success',
+        promptId: data.prompt_id,
+        ...(typeof data.timestamp === 'number' ? { timestamp: data.timestamp } : {}),
+      };
+    }
+    case 'execution_error': {
+      return {
+        kind: 'execution_error',
+        exceptionMessage:
+          typeof data.exception_message === 'string'
+            ? data.exception_message
+            : 'ComfyUI execution failed',
+        ...(typeof data.prompt_id === 'string' ? { promptId: data.prompt_id } : {}),
+        ...(typeof data.node_id === 'string' ? { nodeId: data.node_id } : {}),
+        ...(typeof data.node_type === 'string' ? { nodeType: data.node_type } : {}),
+      };
+    }
+    case 'execution_interrupted': {
+      return {
+        kind: 'execution_interrupted',
+        ...(typeof data.prompt_id === 'string' ? { promptId: data.prompt_id } : {}),
+      };
+    }
+    default:
+      return {
+        kind: 'unknown_json',
+        rawType: type,
+        data,
+      };
+  }
+}
+
+async function collectSafetensorsInDir(baseDir: string, currentRel = ''): Promise<string[]> {
+  const fullDir = currentRel ? path.join(baseDir, currentRel) : baseDir;
+  let entries;
+  try {
+    entries = await readdir(fullDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const collected: string[] = [];
+  for (const entry of entries) {
+    const relPath = currentRel ? `${currentRel}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      collected.push(...(await collectSafetensorsInDir(baseDir, relPath)));
+    } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.safetensors')) {
+      collected.push(relPath);
+    }
+  }
+  return collected.sort((a, b) => a.localeCompare(b));
+}
+
+function dedupeSorted(lists: readonly (readonly string[])[]): string[] {
+  const set = new Set<string>();
+  for (const list of lists) {
+    for (const item of list) {
+      if (item.trim().length > 0) set.add(item);
+    }
+  }
+  return [...set].sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * Scans `ComfyUI-Shared/models/*` for `.safetensors` assets without touching ComfyUI source dir
+ * or starting any Python process (PROJECT_RULES.md §1 & §4.1).
+ */
+export async function scanSharedModelsDir(sharedDir: string): Promise<SharedModelsCatalog> {
+  const resolvedRoot = path.resolve(sharedDir);
+  let directoryExists = false;
+  try {
+    await access(resolvedRoot);
+    directoryExists = true;
+  } catch {
+    directoryExists = false;
+  }
+
+  if (!directoryExists) {
+    return {
+      sharedRoot: resolvedRoot,
+      directoryExists: false,
+      unetModels: [],
+      clipModels: [],
+      vaeModels: [],
+      checkpoints: [],
+      loras: [],
+      upscaleModels: [],
+    };
+  }
+
+  const modelsRoot = path.join(resolvedRoot, 'models');
+  const [unetA, unetB, clipA, clipB, vaeModels, checkpoints, loras, upscaleModels] =
+    await Promise.all([
+      collectSafetensorsInDir(path.join(modelsRoot, 'unet')),
+      collectSafetensorsInDir(path.join(modelsRoot, 'diffusion_models')),
+      collectSafetensorsInDir(path.join(modelsRoot, 'clip')),
+      collectSafetensorsInDir(path.join(modelsRoot, 'text_encoders')),
+      collectSafetensorsInDir(path.join(modelsRoot, 'vae')),
+      collectSafetensorsInDir(path.join(modelsRoot, 'checkpoints')),
+      collectSafetensorsInDir(path.join(modelsRoot, 'loras')),
+      collectSafetensorsInDir(path.join(modelsRoot, 'upscale_models')),
+    ]);
+
+  return {
+    sharedRoot: resolvedRoot,
+    directoryExists: true,
+    unetModels: dedupeSorted([unetA, unetB]),
+    clipModels: dedupeSorted([clipA, clipB]),
+    vaeModels,
+    checkpoints,
+    loras,
+    upscaleModels,
+  };
+}
+
+function readComboChoices(
+  objectInfo: Readonly<Record<string, unknown>>,
+  nodeClass: string,
+  fieldName: string,
+): string[] {
+  const nodeDef = objectInfo[nodeClass];
+  if (!nodeDef || typeof nodeDef !== 'object') return [];
+  const inputDef = (nodeDef as Record<string, unknown>).input;
+  if (!inputDef || typeof inputDef !== 'object') return [];
+  const requiredDef = (inputDef as Record<string, unknown>).required;
+  if (!requiredDef || typeof requiredDef !== 'object') return [];
+  const fieldTuple = (requiredDef as Record<string, unknown>)[fieldName];
+  if (!Array.isArray(fieldTuple) || !Array.isArray(fieldTuple[0])) return [];
+  return (fieldTuple[0] as unknown[]).filter((x): x is string => typeof x === 'string');
+}
+
+export function extractModelsFromObjectInfo(
+  objectInfo: Readonly<Record<string, unknown>>,
+  sharedRoot: string,
+): SharedModelsCatalog {
+  return {
+    sharedRoot,
+    directoryExists: false,
+    unetModels: readComboChoices(objectInfo, 'UNETLoader', 'unet_name'),
+    clipModels: readComboChoices(objectInfo, 'CLIPLoader', 'clip_name'),
+    vaeModels: readComboChoices(objectInfo, 'VAELoader', 'vae_name'),
+    checkpoints: readComboChoices(objectInfo, 'CheckpointLoaderSimple', 'ckpt_name'),
+    loras: readComboChoices(objectInfo, 'LoraLoader', 'lora_name'),
+    upscaleModels: readComboChoices(objectInfo, 'UpscaleModelLoader', 'model_name'),
+  };
+}
+
+function createTimeoutSignal(timeoutMs: number, externalSignal?: AbortSignal): {
+  readonly signal: AbortSignal;
+  readonly cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`ComfyUI HTTP request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+
+  const onExternalAbort = (): void => {
+    controller.abort(externalSignal?.reason ?? new Error('Aborted'));
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort(externalSignal.reason ?? new Error('Aborted'));
+      return { signal: controller.signal, cleanup: () => {} };
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+  };
+}
+
+/**
+ * Protocol-accurate HTTP + WebSocket client for ComfyUI Desktop v0.42.1 and Rx9070XtSimulator.
+ */
+export class ComfyClient {
+  private readonly getBaseUrlFn: () => string;
+  private readonly defaultTimeoutMs: number;
+  private readonly fetchFn: typeof fetch;
+
+  constructor(options: ComfyClientOptions) {
+    this.getBaseUrlFn = options.getBaseUrl;
+    this.defaultTimeoutMs = Math.max(250, options.defaultTimeoutMs ?? 10_000);
+    this.fetchFn = options.fetchImpl ?? fetch;
+  }
+
+  get baseUrl(): string {
+    return normalizeBaseUrl(this.getBaseUrlFn());
+  }
+
+  async probeReady(timeoutMs = 1_500): Promise<boolean> {
+    const { signal, cleanup } = createTimeoutSignal(Math.max(100, timeoutMs));
+    try {
+      const resp = await this.fetchFn(`${this.baseUrl}/system_stats`, {
+        method: 'GET',
+        signal,
+      });
+      if (!resp.ok) return false;
+      const data = (await resp.json()) as unknown;
+      return Boolean(
+        data &&
+          typeof data === 'object' &&
+          'system' in data &&
+          'devices' in data &&
+          Array.isArray((data as { devices?: unknown }).devices),
+      );
+    } catch {
+      return false;
+    } finally {
+      cleanup();
+    }
+  }
+
+  async getSystemStats(signal?: AbortSignal): Promise<ComfySystemStatsPayload> {
+    const { signal: merged, cleanup } = createTimeoutSignal(this.defaultTimeoutMs, signal);
+    try {
+      const resp = await this.fetchFn(`${this.baseUrl}/system_stats`, {
+        method: 'GET',
+        signal: merged,
+      });
+      if (!resp.ok) {
+        throw new Error(`GET /system_stats failed with HTTP ${resp.status}`);
+      }
+      return (await resp.json()) as ComfySystemStatsPayload;
+    } finally {
+      cleanup();
+    }
+  }
+
+  async getObjectInfo(nodeClass?: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const { signal: merged, cleanup } = createTimeoutSignal(this.defaultTimeoutMs, signal);
+    try {
+      const suffix = nodeClass ? `/object_info/${encodeURIComponent(nodeClass)}` : '/object_info';
+      const resp = await this.fetchFn(`${this.baseUrl}${suffix}`, {
+        method: 'GET',
+        signal: merged,
+      });
+      if (!resp.ok) {
+        throw new Error(`GET ${suffix} failed with HTTP ${resp.status}`);
+      }
+      return (await resp.json()) as Record<string, unknown>;
+    } finally {
+      cleanup();
+    }
+  }
+
+  async submitPrompt(params: {
+    readonly prompt: ComfyPromptGraph;
+    readonly clientId: string;
+    readonly promptId?: string;
+    readonly extraData?: Record<string, unknown>;
+    readonly signal?: AbortSignal;
+  }): Promise<{
+    readonly promptId: string;
+    readonly number: number;
+    readonly nodeErrors: Record<string, unknown>;
+  }> {
+    const { signal: merged, cleanup } = createTimeoutSignal(this.defaultTimeoutMs, params.signal);
+    try {
+      const payload: Record<string, unknown> = {
+        prompt: params.prompt,
+        client_id: params.clientId,
+      };
+      if (params.promptId) payload.prompt_id = params.promptId;
+      if (params.extraData) payload.extra_data = params.extraData;
+
+      const resp = await this.fetchFn(`${this.baseUrl}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: merged,
+      });
+
+      const parsed = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!resp.ok) {
+        const msg =
+          typeof parsed.error === 'string'
+            ? parsed.error
+            : `POST /prompt failed with HTTP ${resp.status}`;
+        throw new Error(msg);
+      }
+
+      const nodeErrors =
+        parsed.node_errors && typeof parsed.node_errors === 'object'
+          ? (parsed.node_errors as Record<string, unknown>)
+          : {};
+      if (Object.keys(nodeErrors).length > 0) {
+        throw new Error(`ComfyUI rejected prompt with node_errors: ${JSON.stringify(nodeErrors)}`);
+      }
+      const promptId = typeof parsed.prompt_id === 'string' ? parsed.prompt_id : '';
+      if (!promptId) {
+        throw new Error('POST /prompt response missing prompt_id');
+      }
+      return {
+        promptId,
+        number: typeof parsed.number === 'number' ? parsed.number : 0,
+        nodeErrors,
+      };
+    } finally {
+      cleanup();
+    }
+  }
+
+  async getQueue(signal?: AbortSignal): Promise<{
+    readonly queueRunning: readonly unknown[];
+    readonly queuePending: readonly unknown[];
+  }> {
+    const { signal: merged, cleanup } = createTimeoutSignal(this.defaultTimeoutMs, signal);
+    try {
+      const resp = await this.fetchFn(`${this.baseUrl}/queue`, {
+        method: 'GET',
+        signal: merged,
+      });
+      if (!resp.ok) {
+        throw new Error(`GET /queue failed with HTTP ${resp.status}`);
+      }
+      const data = (await resp.json()) as Record<string, unknown>;
+      return {
+        queueRunning: Array.isArray(data.queue_running) ? data.queue_running : [],
+        queuePending: Array.isArray(data.queue_pending) ? data.queue_pending : [],
+      };
+    } finally {
+      cleanup();
+    }
+  }
+
+  async getHistory(
+    promptId: string,
+    signal?: AbortSignal,
+  ): Promise<ComfyPromptHistoryEntry | null> {
+    const { signal: merged, cleanup } = createTimeoutSignal(this.defaultTimeoutMs, signal);
+    try {
+      const resp = await this.fetchFn(
+        `${this.baseUrl}/history/${encodeURIComponent(promptId)}`,
+        {
+          method: 'GET',
+          signal: merged,
+        },
+      );
+      if (!resp.ok) return null;
+      const map = (await resp.json()) as Record<string, unknown>;
+      const rawEntry = map[promptId];
+      if (!rawEntry || typeof rawEntry !== 'object') return null;
+      const rec = rawEntry as Record<string, unknown>;
+      const statusObj =
+        rec.status && typeof rec.status === 'object'
+          ? (rec.status as Record<string, unknown>)
+          : {};
+      const outputsObj =
+        rec.outputs && typeof rec.outputs === 'object'
+          ? (rec.outputs as Record<string, unknown>)
+          : {};
+      const normalizedOutputs: Record<string, { readonly images?: readonly ComfyOutputImageRef[] }> =
+        {};
+      for (const [nodeId, outVal] of Object.entries(outputsObj)) {
+        if (outVal && typeof outVal === 'object') {
+          normalizedOutputs[nodeId] = {
+            images: normalizeImageList((outVal as Record<string, unknown>).images),
+          };
+        }
+      }
+      return {
+        status: {
+          status_str: typeof statusObj.status_str === 'string' ? statusObj.status_str : 'unknown',
+          completed: Boolean(statusObj.completed),
+          ...(Array.isArray(statusObj.messages) ? { messages: statusObj.messages } : {}),
+        },
+        outputs: normalizedOutputs,
+      };
+    } finally {
+      cleanup();
+    }
+  }
+
+  async fetchOutputImage(params: {
+    readonly filename: string;
+    readonly subfolder?: string;
+    readonly type?: string;
+    readonly signal?: AbortSignal;
+  }): Promise<{ readonly bytes: Buffer; readonly contentType: string }> {
+    const { signal: merged, cleanup } = createTimeoutSignal(this.defaultTimeoutMs, params.signal);
+    try {
+      const url = new URL(`${this.baseUrl}/view`);
+      url.searchParams.set('filename', params.filename);
+      if (params.subfolder) url.searchParams.set('subfolder', params.subfolder);
+      url.searchParams.set('type', params.type ?? 'output');
+      const resp = await this.fetchFn(url.toString(), {
+        method: 'GET',
+        signal: merged,
+      });
+      if (!resp.ok) {
+        throw new Error(`GET /view failed with HTTP ${resp.status}`);
+      }
+      const bytes = Buffer.from(await resp.arrayBuffer());
+      return {
+        bytes,
+        contentType: resp.headers.get('content-type') ?? 'image/png',
+      };
+    } finally {
+      cleanup();
+    }
+  }
+
+  /**
+   * Auto-Purge VRAM & system RAM/pagefile cache (`POST /free`).
+   */
+  async freeMemory(options?: {
+    readonly unloadModels?: boolean;
+    readonly freeMemory?: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<void> {
+    const { signal: merged, cleanup } = createTimeoutSignal(this.defaultTimeoutMs, options?.signal);
+    try {
+      const resp = await this.fetchFn(`${this.baseUrl}/free`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          unload_models: options?.unloadModels ?? true,
+          free_memory: options?.freeMemory ?? true,
+        }),
+        signal: merged,
+      });
+      if (!resp.ok) {
+        throw new Error(`POST /free failed with HTTP ${resp.status}`);
+      }
+    } finally {
+      cleanup();
+    }
+  }
+
+  /**
+   * Sends `POST /interrupt` for healthy user-initiated cancellation only.
+   * Note: Silent deadlocks on RX 9070 XT MUST NOT rely on `/interrupt` (Watchdog uses hard kill).
+   */
+  async interrupt(signal?: AbortSignal): Promise<void> {
+    const { signal: merged, cleanup } = createTimeoutSignal(2_500, signal);
+    try {
+      const resp = await this.fetchFn(`${this.baseUrl}/interrupt`, {
+        method: 'POST',
+        signal: merged,
+      });
+      if (!resp.ok) {
+        throw new Error(`POST /interrupt failed with HTTP ${resp.status}`);
+      }
+    } finally {
+      cleanup();
+    }
+  }
+
+  async connectWs(params: {
+    readonly clientId: string;
+    readonly connectTimeoutMs?: number;
+    readonly onEvent: (event: ComfyWsMessageEvent) => void;
+    readonly onClose?: () => void;
+    readonly onError?: (err: Error) => void;
+  }): Promise<ComfyWsSession> {
+    const wsUrl = deriveComfyWsUrl(this.baseUrl, params.clientId);
+    const connectTimeoutMs = Math.max(250, params.connectTimeoutMs ?? 5_000);
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = 'arraybuffer';
+
+    let closedByCaller = false;
+    let closeNotified = false;
+
+    const notifyClose = (): void => {
+      if (closeNotified) return;
+      closeNotified = true;
+      params.onClose?.();
+    };
+
+    ws.addEventListener('message', (ev) => {
+      if (typeof ev.data === 'string') {
+        const decoded = parseComfyJsonFrame(ev.data);
+        if (decoded) params.onEvent(decoded);
+        return;
+      }
+      if (ev.data instanceof ArrayBuffer) {
+        const preview = parseComfyBinaryFrame(Buffer.from(ev.data));
+        if (preview) {
+          params.onEvent({ kind: 'preview_binary', preview });
+        }
+        return;
+      }
+      if (typeof Blob !== 'undefined' && ev.data instanceof Blob) {
+        void ev.data.arrayBuffer().then((ab) => {
+          const preview = parseComfyBinaryFrame(Buffer.from(ab));
+          if (preview) {
+            params.onEvent({ kind: 'preview_binary', preview });
+          }
+        });
+      }
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        reject(new Error(`ComfyUI WebSocket handshake timed out after ${connectTimeoutMs}ms`));
+      }, connectTimeoutMs);
+
+      ws.addEventListener(
+        'open',
+        () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        },
+        { once: true },
+      );
+
+      ws.addEventListener(
+        'error',
+        () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(new Error(`ComfyUI WebSocket failed to connect to ${wsUrl}`));
+          }
+        },
+        { once: true },
+      );
+    });
+
+    ws.addEventListener('close', () => {
+      notifyClose();
+    });
+    ws.addEventListener('error', () => {
+      if (!closedByCaller) {
+        params.onError?.(new Error('ComfyUI WebSocket stream error'));
+      }
+    });
+
+    return {
+      clientId: params.clientId,
+      wsUrl,
+      get isOpen(): boolean {
+        return !closedByCaller && ws.readyState === WebSocket.OPEN;
+      },
+      close(): void {
+        if (closedByCaller) return;
+        closedByCaller = true;
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        notifyClose();
+      },
+    };
+  }
+
+  async discoverModels(
+    sharedDir: string,
+    options?: { readonly queryObjectInfo?: boolean },
+  ): Promise<SharedModelsCatalog> {
+    const diskCatalog = await scanSharedModelsDir(sharedDir);
+    if (!options?.queryObjectInfo) {
+      return diskCatalog;
+    }
+    try {
+      const objectInfo = await this.getObjectInfo();
+      const remoteCatalog = extractModelsFromObjectInfo(objectInfo, diskCatalog.sharedRoot);
+      return {
+        sharedRoot: diskCatalog.sharedRoot,
+        directoryExists: diskCatalog.directoryExists,
+        unetModels: dedupeSorted([diskCatalog.unetModels, remoteCatalog.unetModels]),
+        clipModels: dedupeSorted([diskCatalog.clipModels, remoteCatalog.clipModels]),
+        vaeModels: dedupeSorted([diskCatalog.vaeModels, remoteCatalog.vaeModels]),
+        checkpoints: dedupeSorted([diskCatalog.checkpoints, remoteCatalog.checkpoints]),
+        loras: dedupeSorted([diskCatalog.loras, remoteCatalog.loras]),
+        upscaleModels: dedupeSorted([diskCatalog.upscaleModels, remoteCatalog.upscaleModels]),
+      };
+    } catch {
+      return diskCatalog;
+    }
+  }
+}
