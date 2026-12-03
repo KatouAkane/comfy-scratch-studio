@@ -31,6 +31,7 @@ import {
   PathBoundaryViolationError,
   performSafeHttpRequest,
   readSafeStreamToBuffer,
+  recordCommittedWeightFile,
   resolveRealPathWithinRoot,
   sniffSafeRasterImage,
   streamDownloadToPartFile,
@@ -171,6 +172,9 @@ export interface LoraMountOptions {
   readonly strengthModel?: number;
   readonly strengthClip?: number;
   readonly autoInjectTriggers?: boolean;
+  /** R1-17: Optional expected `.safetensors` SHA-256 pinned onto verification canvas blocks. */
+  readonly expectedLoraSha256?: string;
+  readonly sourceTrainingSessionId?: string;
 }
 
 export type LoraMountResult =
@@ -1075,17 +1079,24 @@ export function mountLoraIntoWorkspace(
   if (sameSlot || emptySlot) {
     const slot = sameSlot ?? emptySlot!;
     targetBlockId = slot.id;
+    const cleanedPrevParams: Record<string, unknown> = { ...slot.params };
+    delete cleanedPrevParams.expectedLoraSha256;
+    delete cleanedPrevParams.sourceTrainingSessionId;
     blocks[slot.id] = {
       ...slot,
       arch: inferredArch,
       disabled: false,
       params: {
-        ...slot.params,
+        ...cleanedPrevParams,
         loraName: trimmedName,
         strengthModel,
         strengthClip,
         triggerWords: triggers,
         autoInjectTriggers,
+        ...(options.expectedLoraSha256 ? { expectedLoraSha256: options.expectedLoraSha256 } : {}),
+        ...(options.sourceTrainingSessionId
+          ? { sourceTrainingSessionId: options.sourceTrainingSessionId }
+          : {}),
       },
     };
   } else {
@@ -1109,6 +1120,10 @@ export function mountLoraIntoWorkspace(
         strengthClip,
         triggerWords: triggers,
         autoInjectTriggers,
+        ...(options.expectedLoraSha256 ? { expectedLoraSha256: options.expectedLoraSha256 } : {}),
+        ...(options.sourceTrainingSessionId
+          ? { sourceTrainingSessionId: options.sourceTrainingSessionId }
+          : {}),
       },
       inputs: {
         ...(modelBlock ? { model_in: modelBlock.id } : {}),
@@ -2008,8 +2023,23 @@ export class LoraHub {
 
       const verified = await verifySafetensorsFile(partPath);
 
-      // R1-18: Transactional `.bak` backup & rollback replacement (NEVER unlinks existing weight prior to commit!)
-      await atomicReplaceFileWithBackup(partPath, finalPath, this.fileOps);
+      // R1-17 & R1-18: Transactional `.bak` replacement + shared weight SHA-256 registry update inside commit lock!
+      const committedAt = new Date(this.now()).toISOString();
+      await atomicReplaceFileWithBackup(partPath, finalPath, {
+        ...(this.fileOps ?? {}),
+        onCommitted: async () => {
+          if (this.fileOps?.onCommitted) {
+            await this.fileOps.onCommitted();
+          }
+          recordCommittedWeightFile({
+            absolutePath: finalPath,
+            sha256: computedSha256,
+            ownerId: `lora_hub:${downloadId}`,
+            source: 'lora_hub',
+            committedAt,
+          });
+        },
+      });
       partPath = null;
 
       // Consume one-time ticket after successful atomic commit

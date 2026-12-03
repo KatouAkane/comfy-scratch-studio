@@ -1,11 +1,15 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import {
   applyHardwareTierToWorkspace,
   compileWorkspaceAst,
   resolveArchSamplingDefaults,
 } from '../compiler/index.js';
 import type {
+  CompileDiagnostic,
   CompileOutput,
   ComfyPromptGraph,
   DeadlockRecoveryOffer,
@@ -16,16 +20,23 @@ import type {
   ScratchBlockNode,
   ScratchWorkspaceAst,
 } from '../shared/index.js';
-import type {
-  ComfyClient,
-  ComfyOutputImageRef,
-  ComfyWsMessageEvent,
-  ComfyWsSession,
+import {
+  ComfyPromptRejectedError,
+  type ComfyClient,
+  type ComfyOutputImageRef,
+  type ComfyPromptHistoryEntry,
+  type ComfyWsMessageEvent,
+  type ComfyWsSession,
 } from './comfy-client.js';
 import {
   measureWorkspaceInpaintMasks,
   measureWorkspaceInpaintMasksSync,
 } from './mask-inspector.js';
+import {
+  getCommittedWeightRecord,
+  isPathInsideRoot,
+  readFileWithinRealRoot,
+} from './network-security.js';
 import type { ProcessManager } from './process-manager.js';
 import type { SilentDeadlockWatchdog } from './watchdog.js';
 
@@ -114,6 +125,7 @@ export interface RetryDeadlockedJobOptions {
 export interface QueueSchedulerSettingsView {
   readonly autoPurgeIdleMs: number;
   readonly belowNormalPriority: boolean;
+  readonly comfySharedDir?: string;
 }
 
 export interface QueueSchedulerOptions {
@@ -123,6 +135,8 @@ export interface QueueSchedulerOptions {
   readonly watchdog: SilentDeadlockWatchdog;
   readonly mediaUrlBuilder?: (image: ComfyOutputImageRef) => string;
   readonly getActiveInputDir?: () => string;
+  readonly getActiveFrozenInputDir?: () => string;
+  readonly resolveSharedDir?: () => Promise<string> | string;
   readonly getCurrentGateMode?: () => ExecutionGateMode;
   readonly getSystemIdleMs?: () => Promise<number> | number;
   readonly idlePollIntervalMs?: number;
@@ -137,7 +151,14 @@ export interface QueueSchedulerOptions {
   readonly onIdleStateChanged?: (state: IdleQueuePolicyState) => void;
 }
 
-type BackendSubmitPhase = 'not_submitted' | 'submitting' | 'accepted';
+/**
+ * R1-10 P0: 4-state backend submission lifecycle:
+ * - `not_submitted`: never sent OR ComfyUI explicitly rejected prompt validation (`ComfyPromptRejectedError`)
+ * - `submitting`: `POST /prompt` currently in flight
+ * - `unknown_submitted`: `POST /prompt` failed with transport/timeout/5xx — backend MAY have accepted `promptId`!
+ * - `accepted`: ComfyUI HTTP 200 confirmed `promptId` accepted
+ */
+type BackendSubmitPhase = 'not_submitted' | 'submitting' | 'unknown_submitted' | 'accepted';
 
 interface InternalJobEntry {
   record: QueueJobRecord;
@@ -152,10 +173,11 @@ interface ActiveRunControl {
   readonly promptId: string;
   readonly donePromise: Promise<void>;
   wsSession: ComfyWsSession | null;
+  wsClosedBeforeSubmit: boolean;
   lastStepTimestampMs: number;
-  /** R1-10: Strict 3-state backend submission phase (never settles cancelled on empty /queue during 'submitting'). */
   submitPhase: BackendSubmitPhase;
   submitPromise: Promise<void> | null;
+  reconcilePromise: Promise<void> | null;
   /** R1-10: Cancel fence — Job B MUST NOT start until both A's terminal state AND A's cancel/interrupt request finish. */
   cancelOperationPromise: Promise<void> | null;
   cancelRequested: boolean;
@@ -281,6 +303,8 @@ export class QueueScheduler {
   private readonly watchdog: SilentDeadlockWatchdog;
   private readonly mediaUrlBuilder: (image: ComfyOutputImageRef) => string;
   private readonly getActiveInputDirFn?: () => string;
+  private readonly getActiveFrozenInputDirFn?: () => string;
+  private readonly resolveSharedDirFn?: () => Promise<string> | string;
   private readonly getCurrentGateModeFn?: () => ExecutionGateMode;
   private readonly getSystemIdleMs: () => Promise<number> | number;
   private readonly idlePollIntervalMs: number;
@@ -303,6 +327,8 @@ export class QueueScheduler {
   private pumpInFlight = false;
   private deadlockRecoveryBarrier: Promise<void> | null = null;
   private resolveDeadlockBarrier: (() => void) | null = null;
+  private uncertainBackendBarrier: Promise<void> | null = null;
+  private resolveUncertainBackendBarrier: (() => void) | null = null;
 
   private autoPurgeTimer: ReturnType<typeof setTimeout> | null = null;
   private modelsPotentiallyLoaded = false;
@@ -324,6 +350,7 @@ export class QueueScheduler {
   private disposed = false;
   private readonly unsubscribeStepOutput: () => void;
   private readonly unsubscribeUnexpectedExit: () => void;
+  private readonly unsubscribeBackendState: () => void;
 
   constructor(options: QueueSchedulerOptions) {
     this.settings = options.settings;
@@ -332,6 +359,10 @@ export class QueueScheduler {
     this.watchdog = options.watchdog;
     this.mediaUrlBuilder = options.mediaUrlBuilder ?? buildRelativeMediaViewUrl;
     if (options.getActiveInputDir) this.getActiveInputDirFn = options.getActiveInputDir;
+    if (options.getActiveFrozenInputDir) {
+      this.getActiveFrozenInputDirFn = options.getActiveFrozenInputDir;
+    }
+    if (options.resolveSharedDir) this.resolveSharedDirFn = options.resolveSharedDir;
     if (options.getCurrentGateMode) this.getCurrentGateModeFn = options.getCurrentGateMode;
     this.getSystemIdleMs = options.getSystemIdleMs ?? queryWindowsSystemIdleMs;
     this.idlePollIntervalMs = Math.max(25, options.idlePollIntervalMs ?? 5_000);
@@ -356,11 +387,18 @@ export class QueueScheduler {
 
     this.unsubscribeUnexpectedExit = this.processManager.onUnexpectedExit(({ code, signal }) => {
       this.modelsPotentiallyLoaded = false;
+      this.clearUncertainBackendBarrier();
       if (this.activeRun && !this.activeRun.deadlockOwned && !this.activeRun.settled) {
         this.activeRun.finish(
           'failed',
           `ComfyUI 后端进程异常退出（code=${String(code)}, signal=${String(signal)}）`,
         );
+      }
+    });
+
+    this.unsubscribeBackendState = this.processManager.onStateChange((nextState) => {
+      if (nextState === 'cold_stopped') {
+        this.clearUncertainBackendBarrier();
       }
     });
   }
@@ -500,6 +538,124 @@ export class QueueScheduler {
     return this.lastPurgeError;
   }
 
+  private engageUncertainBackendBarrier(): void {
+    if (!this.uncertainBackendBarrier) {
+      this.uncertainBackendBarrier = new Promise<void>((resolve) => {
+        this.resolveUncertainBackendBarrier = resolve;
+      });
+    }
+  }
+
+  private clearUncertainBackendBarrier(): void {
+    const release = this.resolveUncertainBackendBarrier;
+    this.resolveUncertainBackendBarrier = null;
+    this.uncertainBackendBarrier = null;
+    release?.();
+  }
+
+  private resolveFrozenStagingDir(): string {
+    return this.getActiveFrozenInputDirFn
+      ? this.getActiveFrozenInputDirFn()
+      : this.processManager.activeFrozenInputDir;
+  }
+
+  private verifyPinnedLoraShaSync(workspace: ScratchWorkspaceAst): CompileDiagnostic | null {
+    const sharedDir = this.settings.comfySharedDir?.trim();
+    const lorasBase = sharedDir ? path.resolve(sharedDir, 'models', 'loras') : null;
+
+    for (const block of Object.values(workspace.blocks)) {
+      if (block.kind !== 'lora_stack_item' || block.disabled) continue;
+      const expectedSha =
+        typeof block.params.expectedLoraSha256 === 'string'
+          ? block.params.expectedLoraSha256.trim().toLowerCase()
+          : '';
+      if (!expectedSha) continue;
+      const loraName =
+        typeof block.params.loraName === 'string' ? block.params.loraName.trim() : '';
+      if (!loraName) continue;
+
+      if (lorasBase) {
+        const candidatePath = path.resolve(lorasBase, loraName);
+        if (!isPathInsideRoot(lorasBase, candidatePath, { allowEqual: false })) {
+          return {
+            code: 'E_LORA_ARTIFACT_SUPERSEDED',
+            severity: 'BLOCK',
+            blockId: block.id,
+            messageZh: `验收画布绑定的 LoRA 路径「${loraName}」超出安全目录边界，已拦截提交。`,
+            remediationZh: '请从最新炼丹会话重新生成验收画布。',
+          };
+        }
+        const committed = getCommittedWeightRecord(candidatePath);
+        if (committed && committed.sha256 !== expectedSha) {
+          return {
+            code: 'E_LORA_ARTIFACT_SUPERSEDED',
+            severity: 'BLOCK',
+            blockId: block.id,
+            messageZh: `验收画布绑定的 LoRA 权重「${loraName}」已被新权重覆盖替换（期望 sha256=${expectedSha.slice(0, 12)}…，当前=${committed.sha256.slice(0, 12)}…），禁止错挂旧摘要出图。`,
+            remediationZh: '请使用最新完成的炼丹会话重新生成验收画布。',
+          };
+        }
+        try {
+          const diskBytes = readFileSync(candidatePath);
+          const actualSha = createHash('sha256').update(diskBytes).digest('hex');
+          if (actualSha !== expectedSha) {
+            return {
+              code: 'E_LORA_ARTIFACT_SUPERSEDED',
+              severity: 'BLOCK',
+              blockId: block.id,
+              messageZh: `验收画布绑定的磁盘 LoRA 权重「${loraName}」摘要不匹配（期望 sha256=${expectedSha.slice(0, 12)}…，实际=${actualSha.slice(0, 12)}…），已拦截错挂提交。`,
+              remediationZh: '请使用最新完成的炼丹会话重新生成验收画布。',
+            };
+          }
+        } catch {
+          return {
+            code: 'E_LORA_ARTIFACT_SUPERSEDED',
+            severity: 'BLOCK',
+            blockId: block.id,
+            messageZh: `未找到验收画布绑定的 LoRA 权重文件「${loraName}」，已拦截提交。`,
+            remediationZh: '请确认权重文件存在或重新安装后再试。',
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  private async verifyPinnedLoraShaAsync(workspace: ScratchWorkspaceAst): Promise<string | null> {
+    const sharedDirRaw = this.resolveSharedDirFn
+      ? await this.resolveSharedDirFn()
+      : (this.settings.comfySharedDir?.trim() ?? '');
+    if (!sharedDirRaw) return null;
+    const lorasBase = path.resolve(sharedDirRaw, 'models', 'loras');
+
+    for (const block of Object.values(workspace.blocks)) {
+      if (block.kind !== 'lora_stack_item' || block.disabled) continue;
+      const expectedSha =
+        typeof block.params.expectedLoraSha256 === 'string'
+          ? block.params.expectedLoraSha256.trim().toLowerCase()
+          : '';
+      if (!expectedSha) continue;
+      const loraName =
+        typeof block.params.loraName === 'string' ? block.params.loraName.trim() : '';
+      if (!loraName) continue;
+
+      const candidatePath = path.resolve(lorasBase, loraName);
+      const committed = getCommittedWeightRecord(candidatePath);
+      if (committed && committed.sha256 !== expectedSha) {
+        return `提交后端前检测到验收画布绑定的 LoRA 权重「${loraName}」已被替换（期望 sha256=${expectedSha.slice(0, 12)}…，当前=${committed.sha256.slice(0, 12)}…），已终止提交。`;
+      }
+      const read = await readFileWithinRealRoot(lorasBase, candidatePath).catch(() => null);
+      if (!read) {
+        return `提交后端前无法核验验收画布绑定的 LoRA 权重「${loraName}」，已终止提交。`;
+      }
+      const actualSha = createHash('sha256').update(read.bytes).digest('hex');
+      if (actualSha !== expectedSha) {
+        return `提交后端前检测到磁盘 LoRA 权重「${loraName}」摘要变更（期望 sha256=${expectedSha.slice(0, 12)}…，实际=${actualSha.slice(0, 12)}…），禁止错挂旧摘要运行。`;
+      }
+    }
+    return null;
+  }
+
   private async resolveMaskMetricsForWorkspaceAsync(
     workspace: ScratchWorkspaceAst,
   ): Promise<{
@@ -516,7 +672,8 @@ export class QueueScheduler {
     const inputDir = this.getActiveInputDirFn
       ? this.getActiveInputDirFn()
       : this.processManager.activeInputDir;
-    const measured = await measureWorkspaceInpaintMasks(workspace, inputDir);
+    const frozenDir = this.resolveFrozenStagingDir();
+    const measured = await measureWorkspaceInpaintMasks(workspace, inputDir, frozenDir);
     return {
       workspace: measured.hydratedWorkspace,
       measuredMasks: measured.measuredMasks,
@@ -548,7 +705,8 @@ export class QueueScheduler {
     const inputDir = this.getActiveInputDirFn
       ? this.getActiveInputDirFn()
       : this.processManager.activeInputDir;
-    const measured = measureWorkspaceInpaintMasksSync(workspace, inputDir);
+    const frozenDir = this.resolveFrozenStagingDir();
+    const measured = measureWorkspaceInpaintMasksSync(workspace, inputDir, frozenDir);
     return {
       workspace: measured.hydratedWorkspace,
       measuredMasks: measured.measuredMasks,
@@ -572,6 +730,20 @@ export class QueueScheduler {
         accepted: false,
         status: 'blocked_by_guardrails',
         compiled,
+      };
+    }
+
+    const loraSupersedeDiag = this.verifyPinnedLoraShaSync(maskCheck.workspace);
+    if (loraSupersedeDiag) {
+      return {
+        accepted: false,
+        status: 'blocked_by_guardrails',
+        compiled: {
+          ...compiled,
+          ok: false,
+          diagnostics: [...compiled.diagnostics, loraSupersedeDiag],
+          summaryZh: loraSupersedeDiag.messageZh,
+        },
       };
     }
 
@@ -747,37 +919,45 @@ export class QueueScheduler {
         }
 
         // Phase 2: If `POST /prompt` is currently in flight (`submitting`), wait for submission outcome FIRST
-        // so we NEVER judge cancelled from an empty `/queue` before knowing whether backend accepted A!
         if (targetRun.submitPhase === 'submitting' && targetRun.submitPromise) {
           await targetRun.submitPromise.catch(() => {});
           if (targetRun.settled || targetRun.deadlockOwned) {
             return targetRun.entry.record;
           }
-          if ((targetRun.submitPhase as BackendSubmitPhase) !== 'accepted') {
+          // R1-10 P0: ONLY settle `cancelled` locally when backend DEFINITIVELY rejected/never received prompt!
+          // If `submitPhase === 'unknown_submitted'` (response timeout/drop), proceed to interrupt & reconcile!
+          if ((targetRun.submitPhase as BackendSubmitPhase) === 'not_submitted') {
             targetRun.finish('cancelled');
             return targetRun.entry.record;
           }
         }
 
-        // Phase 3: Prompt was accepted by backend -> send prompt-scoped `POST /interrupt { prompt_id }`
+        // Phase 3: Prompt was accepted OR submission outcome is unknown (`unknown_submitted`) ->
+        // send prompt-scoped `POST /interrupt { prompt_id }` and verify terminal state via `/queue` + `/history`!
+        let interruptErr: Error | null = null;
         try {
           await this.comfyClient.interrupt({ promptId: targetRun.promptId });
         } catch (err) {
-          // If WS already finalized targetRun (e.g. finished/interrupted while /interrupt failed), preserve its settled result
           if (targetRun.settled) {
             return targetRun.entry.record;
           }
-          // Interrupt failed while backend is still executing targetRun -> DO NOT settle or free serial slot!
-          targetRun.cancelRequested = false;
-          throw err instanceof Error ? err : new Error(String(err));
+          interruptErr = err instanceof Error ? err : new Error(String(err));
+          if (targetRun.submitPhase === 'accepted') {
+            // Interrupt failed while backend is known executing targetRun -> DO NOT settle or free serial slot!
+            targetRun.cancelRequested = false;
+            throw interruptErr;
+          }
         }
 
-        // If WS already settled targetRun while /interrupt HTTP was in flight, return A's record untouched!
         if (targetRun.settled) {
           return targetRun.entry.record;
         }
 
-        // Wait for backend terminal confirmation (WS execution_interrupted/success/error OR /queue empty verification)
+        if (targetRun.submitPhase === 'unknown_submitted' && interruptErr) {
+          targetRun.cancelRequested = false;
+          throw interruptErr;
+        }
+
         await this.waitForBackendCancelConfirmation(targetRun);
         return targetRun.entry.record;
       } finally {
@@ -786,6 +966,155 @@ export class QueueScheduler {
     }
 
     return this.jobsById.get(jobId)?.record ?? null;
+  }
+
+  private isPromptInQueue(
+    queueInfo: { readonly queueRunning: readonly unknown[]; readonly queuePending: readonly unknown[] },
+    promptId: string,
+  ): boolean {
+    const checkList = (items: readonly unknown[]): boolean =>
+      items.some((item) => Array.isArray(item) && item[1] === promptId);
+    return checkList(queueInfo.queueRunning) || checkList(queueInfo.queuePending);
+  }
+
+  private settleFromCompletedHistory(
+    targetRun: ActiveRunControl,
+    history: ComfyPromptHistoryEntry,
+    fallbackErrorMsg: string,
+  ): void {
+    if (history.status.completed && history.status.status_str === 'success') {
+      const urls: string[] = [];
+      for (const outVal of Object.values(history.outputs)) {
+        for (const img of outVal.images ?? []) {
+          urls.push(this.mediaUrlBuilder(img));
+        }
+      }
+      if (urls.length > 0) {
+        this.updateJobRecord(targetRun.entry, { outputImageUrls: urls }, false);
+      }
+      targetRun.finish('succeeded');
+      return;
+    }
+    if (history.status.status_str === 'error') {
+      targetRun.finish('failed', fallbackErrorMsg);
+      return;
+    }
+    targetRun.finish(targetRun.cancelRequested ? 'cancelled' : 'failed', fallbackErrorMsg);
+  }
+
+  /**
+   * R1-10 P0: Reconciles an ambiguous backend run (e.g. `POST /prompt` response timeout/drop OR
+   * mid-run WebSocket disconnect) before EVER allowing `executeSingleJob` to release the serial slot!
+   * Only releases the slot after `/queue` + `/history/{promptId}` prove `promptId` is no longer active
+   * OR after `processManager.forceKillAndRestart()` completes a clean backend recovery.
+   */
+  private reconcileBackendRunUntilTerminal(
+    targetRun: ActiveRunControl,
+    fallbackErrorMsg: string,
+  ): Promise<void> {
+    if (targetRun.reconcilePromise) {
+      return targetRun.reconcilePromise;
+    }
+
+    const runReconcile = async (): Promise<void> => {
+      if (targetRun.submitPromise) {
+        await targetRun.submitPromise.catch(() => {});
+      }
+      if (targetRun.settled || targetRun.deadlockOwned) return;
+
+      if (targetRun.submitPhase === 'not_submitted') {
+        targetRun.finish(targetRun.cancelRequested ? 'cancelled' : 'failed', fallbackErrorMsg);
+        return;
+      }
+
+      const deadline = this.now() + this.cancelConfirmTimeoutMs;
+      const promptId = targetRun.promptId;
+
+      while (!targetRun.settled && !targetRun.deadlockOwned && !this.disposed) {
+        const remaining = deadline - this.now();
+        if (remaining <= 0) {
+          break;
+        }
+
+        if (targetRun.cancelRequested && typeof this.comfyClient.interrupt === 'function') {
+          await this.comfyClient.interrupt({ promptId }).catch(() => {});
+        }
+
+        if (typeof this.comfyClient.getQueue === 'function') {
+          try {
+            const queueInfo = await this.comfyClient.getQueue();
+            if (targetRun.settled || targetRun.deadlockOwned) return;
+
+            if (this.isPromptInQueue(queueInfo, promptId)) {
+              targetRun.submitPhase = 'accepted';
+              this.watchdog.recordHeartbeat({ source: 'ws_executing' });
+            } else {
+              // Query history AFTER confirming `promptId` is absent from both running & pending queues!
+              const history =
+                typeof this.comfyClient.getHistory === 'function'
+                  ? await this.comfyClient.getHistory(promptId)
+                  : null;
+              if (targetRun.settled || targetRun.deadlockOwned) return;
+
+              if (history) {
+                this.settleFromCompletedHistory(targetRun, history, fallbackErrorMsg);
+                return;
+              }
+
+              // Both `/queue` (HTTP 200) and `/history/{promptId}` (HTTP 200) succeeded and confirmed
+              // `promptId` is neither running/queued nor recorded -> backend is idle for `promptId`!
+              targetRun.finish(
+                targetRun.cancelRequested ? 'cancelled' : 'failed',
+                fallbackErrorMsg,
+              );
+              return;
+            }
+          } catch {
+            // Backend HTTP unreachable or errored -> NEVER assume idle; retry until deadline!
+          }
+        }
+
+        const waitSlice = Math.max(5, Math.min(this.cancelPollIntervalMs, deadline - this.now()));
+        if (waitSlice <= 0) break;
+        await Promise.race([
+          targetRun.donePromise,
+          new Promise<void>((resolve) => setTimeout(resolve, waitSlice)),
+        ]);
+      }
+
+      if (targetRun.settled || targetRun.deadlockOwned) return;
+      if (this.disposed) {
+        targetRun.finish('cancelled');
+        return;
+      }
+
+      // Reconciliation timed out while backend is unreachable or `promptId` is still wedged in `/queue`:
+      // Complete managed hard-kill & restart BEFORE releasing the serial slot to Job B!
+      try {
+        await this.processManager.forceKillAndRestart();
+        this.modelsPotentiallyLoaded = false;
+        this.clearUncertainBackendBarrier();
+        targetRun.finish(
+          'failed',
+          `${fallbackErrorMsg}（后端终态未知超时，已完成受管重启恢复后再释放串行槽位）`,
+        );
+      } catch (restartErr) {
+        // Managed restart unavailable/failed -> hold `uncertainBackendBarrier` so Job B NEVER starts!
+        this.engageUncertainBackendBarrier();
+        const lockReason = `${fallbackErrorMsg}；后端终态未知且无法自动受管重启（${restartErr instanceof Error ? restartErr.message : String(restartErr)}），已保持串行队列锁定防止并发重叠。`;
+        this.updateJobRecord(targetRun.entry, { errorMessage: lockReason });
+        if (this.uncertainBackendBarrier) {
+          await this.uncertainBackendBarrier;
+        }
+        if (!targetRun.settled) {
+          targetRun.finish(this.disposed ? 'cancelled' : 'failed', lockReason);
+        }
+      }
+    };
+
+    const p = runReconcile();
+    targetRun.reconcilePromise = p;
+    return p;
   }
 
   private async waitForBackendCancelConfirmation(targetRun: ActiveRunControl): Promise<void> {
@@ -810,40 +1139,32 @@ export class QueueScheduler {
         return;
       }
 
-      // R1-10: Never interpret an empty `/queue` as cancelled unless backend submission was confirmed accepted!
-      if (targetRun.submitPhase !== 'accepted') {
+      if (targetRun.submitPhase === 'submitting') {
         continue;
       }
 
-      // Fallback check via GET /queue in case WS missed execution_interrupted after /interrupt succeeded
-      const queueInfo = await this.comfyClient.getQueue().catch(() => null);
-      if (targetRun.settled || targetRun.deadlockOwned) {
-        return;
-      }
-      if (queueInfo) {
-        const isStillQueued = (items: readonly unknown[]): boolean =>
-          items.some((item) => Array.isArray(item) && item[1] === promptId);
-        if (!isStillQueued(queueInfo.queueRunning) && !isStillQueued(queueInfo.queuePending)) {
-          const history = await this.comfyClient.getHistory(promptId).catch(() => null);
-          if (targetRun.settled || targetRun.deadlockOwned) {
-            return;
-          }
-          if (history && history.status.completed && history.status.status_str === 'success') {
-            const urls: string[] = [];
-            for (const outVal of Object.values(history.outputs)) {
-              for (const img of outVal.images ?? []) {
-                urls.push(this.mediaUrlBuilder(img));
-              }
-            }
-            if (urls.length > 0) {
-              this.updateJobRecord(targetRun.entry, { outputImageUrls: urls }, false);
-            }
-            targetRun.finish('succeeded');
-          } else {
-            targetRun.finish('cancelled');
-          }
+      try {
+        const queueInfo = await this.comfyClient.getQueue();
+        if (targetRun.settled || targetRun.deadlockOwned) {
           return;
         }
+        if (this.isPromptInQueue(queueInfo, promptId)) {
+          targetRun.submitPhase = 'accepted';
+          await this.comfyClient.interrupt({ promptId }).catch(() => {});
+          continue;
+        }
+        const history = await this.comfyClient.getHistory(promptId);
+        if (targetRun.settled || targetRun.deadlockOwned) {
+          return;
+        }
+        if (history) {
+          this.settleFromCompletedHistory(targetRun, history, '任务在取消过程中执行异常');
+        } else {
+          targetRun.finish('cancelled');
+        }
+        return;
+      } catch {
+        // Backend `/queue` or `/history` unreachable -> DO NOT settle cancelled; keep polling until timeout!
       }
     }
   }
@@ -987,6 +1308,8 @@ export class QueueScheduler {
     this.stopIdlePollTimer();
     this.unsubscribeStepOutput();
     this.unsubscribeUnexpectedExit();
+    this.unsubscribeBackendState();
+    this.clearUncertainBackendBarrier();
     if (this.activeRun) {
       this.activeRun.wsSession?.close();
       this.activeRun.finish('cancelled');
@@ -1085,8 +1408,13 @@ export class QueueScheduler {
     this.pumpInFlight = true;
     try {
       while (!this.disposed && !this.activeRun) {
-        if (this.deadlockRecoveryBarrier) {
-          await this.deadlockRecoveryBarrier;
+        while (this.deadlockRecoveryBarrier || this.uncertainBackendBarrier) {
+          if (this.deadlockRecoveryBarrier) {
+            await this.deadlockRecoveryBarrier;
+          }
+          if (this.uncertainBackendBarrier) {
+            await this.uncertainBackendBarrier;
+          }
           if (this.disposed) return;
         }
 
@@ -1133,9 +1461,11 @@ export class QueueScheduler {
       promptId,
       donePromise,
       wsSession: null,
+      wsClosedBeforeSubmit: false,
       lastStepTimestampMs: this.now(),
       submitPhase: 'not_submitted',
       submitPromise: null,
+      reconcilePromise: null,
       cancelOperationPromise: null,
       cancelRequested: false,
       deadlockOwned: false,
@@ -1213,6 +1543,12 @@ export class QueueScheduler {
         return;
       }
 
+      const loraTamperErr = await this.verifyPinnedLoraShaAsync(entry.workspaceSnapshot);
+      if (loraTamperErr) {
+        runControl.finish('failed', loraTamperErr);
+        return;
+      }
+
       const preSubmitMask = await this.resolveMaskMetricsForWorkspaceAsync(entry.workspaceSnapshot);
       if (preSubmitMask.measuredMasks) {
         const recompiled = compileWorkspaceAst(preSubmitMask.workspace, {
@@ -1224,7 +1560,34 @@ export class QueueScheduler {
           runControl.finish('failed', recompiled.summaryZh);
           return;
         }
-        // R1-07: Bind `entry.comfyPrompt` directly to the recompiled prompt referencing immutable `_frozen_masks/<sha256>.png`!
+        // R1-07: If connected to an external unmanaged ComfyUI whose `--input-directory` was not mounted
+        // to our private `frozen_inputs`, upload the verified immutable snapshots via `POST /upload/image`!
+        if (
+          this.processManager.isExternalUnmanagedInstance &&
+          typeof this.comfyClient.uploadInputImage === 'function'
+        ) {
+          for (const info of Object.values(preSubmitMask.measuredMasks)) {
+            if (info.frozenMaskAbsPath && info.frozenRelPath) {
+              const maskBytes = await readFile(info.frozenMaskAbsPath);
+              await this.comfyClient.uploadInputImage({
+                filename: path.posix.basename(info.frozenRelPath),
+                subfolder: path.posix.dirname(info.frozenRelPath),
+                bytes: maskBytes,
+                mimeType: 'image/png',
+                overwrite: false,
+              });
+            }
+            if (info.frozenImageAbsPath && info.frozenImageRelPath) {
+              const imgBytes = await readFile(info.frozenImageAbsPath);
+              await this.comfyClient.uploadInputImage({
+                filename: path.posix.basename(info.frozenImageRelPath),
+                subfolder: path.posix.dirname(info.frozenImageRelPath),
+                bytes: imgBytes,
+                overwrite: false,
+              });
+            }
+          }
+        }
         entry.comfyPrompt = recompiled.comfyPrompt;
       }
 
@@ -1244,7 +1607,6 @@ export class QueueScheduler {
             if (ev.nodeId !== null) {
               this.watchdog.recordHeartbeat({ source: 'ws_executing', nodeId: ev.nodeId });
             } else if (ev.promptId === promptId) {
-              // ComfyUI signals end of prompt graph execution via executing: { node: null }
               void this.finalizeSuccessWithHistoryFallback(
                 entry,
                 promptId,
@@ -1334,9 +1696,17 @@ export class QueueScheduler {
         clientId,
         onEvent: handleWsEvent,
         onClose: () => {
-          if (!runControl.settled && !runControl.deadlockOwned) {
-            runControl.finish('failed', 'ComfyUI WebSocket 连接在任务运行期间意外断开');
+          if (runControl.settled || runControl.deadlockOwned) return;
+          if (runControl.submitPhase === 'not_submitted') {
+            runControl.wsClosedBeforeSubmit = true;
+            return;
           }
+          // R1-10 P0: NEVER settle `failed` or release the serial slot immediately on WS disconnect!
+          // Reconcile `/queue` + `/history/{promptId}` (or force-restart on timeout) before freeing slot!
+          void this.reconcileBackendRunUntilTerminal(
+            runControl,
+            'ComfyUI WebSocket 连接在任务运行期间意外断开',
+          );
         },
       });
       runControl.wsSession = wsSession;
@@ -1345,6 +1715,10 @@ export class QueueScheduler {
         if (!runControl.settled) {
           runControl.finish('cancelled');
         }
+        return;
+      }
+      if (runControl.wsClosedBeforeSubmit) {
+        runControl.finish('failed', 'ComfyUI WebSocket 连接在提交任务前意外断开');
         return;
       }
 
@@ -1369,9 +1743,14 @@ export class QueueScheduler {
         () => {
           runControl.submitPhase = 'accepted';
         },
-        () => {
+        (submitErr: unknown) => {
           if (runControl.submitPhase === 'submitting') {
-            runControl.submitPhase = 'not_submitted';
+            // R1-10 P0: ONLY reset to `not_submitted` when ComfyUI explicitly rejected prompt validation;
+            // transport/timeout/5xx errors transition to `unknown_submitted` so we reconcile before freeing slot!
+            runControl.submitPhase =
+              submitErr instanceof ComfyPromptRejectedError
+                ? 'not_submitted'
+                : 'unknown_submitted';
           }
         },
       );
@@ -1390,18 +1769,27 @@ export class QueueScheduler {
       await donePromise;
     } catch (err) {
       if (!runControl.deadlockOwned) {
-        if (runControl.cancelRequested && runControl.submitPhase !== 'accepted') {
-          runControl.finish('cancelled');
+        const errMsg = err instanceof Error ? err.message : '提交或执行 ComfyUI 任务失败';
+        if (runControl.settled) {
+          await donePromise;
+        } else if (runControl.submitPhase === 'not_submitted') {
+          if (runControl.cancelRequested) {
+            runControl.finish('cancelled');
+          } else {
+            runControl.finish('failed', errMsg);
+          }
         } else {
-          runControl.finish(
-            'failed',
-            err instanceof Error ? err.message : '提交或执行 ComfyUI 任务失败',
-          );
+          // R1-10 P0: `submitPhase` is `unknown_submitted` or `accepted` — reconcile backend terminal state
+          // (or complete managed recovery) BEFORE releasing the `concurrency = 1` serial slot!
+          await this.reconcileBackendRunUntilTerminal(runControl, errMsg);
         }
       } else {
         await donePromise;
       }
     } finally {
+      if (runControl.reconcilePromise) {
+        await runControl.reconcilePromise.catch(() => {});
+      }
       // R1-10: Cancel fence — NEVER release the serial slot to Job B while A's `/interrupt` or cancel confirmation is still in flight!
       if (runControl.cancelOperationPromise) {
         await runControl.cancelOperationPromise.catch(() => {});

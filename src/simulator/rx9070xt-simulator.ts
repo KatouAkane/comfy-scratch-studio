@@ -688,6 +688,28 @@ export class Rx9070XtSimulator {
         return;
       }
 
+      if (method === 'POST' && pathname === '/upload/image') {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        for await (const chunk of req) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          total += buf.length;
+          if (total > 32 * 1024 * 1024) {
+            sendJson(res, 413, { error: 'Upload exceeds 32MB limit' });
+            return;
+          }
+          chunks.push(buf);
+        }
+        const raw = Buffer.concat(chunks);
+        const headStr = raw.subarray(0, Math.min(raw.length, 2048)).toString('latin1');
+        const nameMatch = /filename="([^"]+)"/.exec(headStr);
+        const subMatch = /name="subfolder"\r\n\r\n([^\r\n]*)/.exec(headStr);
+        const filename = path.basename(nameMatch?.[1] ?? `upload_${randomUUID()}.png`);
+        const subfolder = (subMatch?.[1] ?? '').replace(/\.\./g, '');
+        sendJson(res, 200, { name: filename, subfolder, type: 'input' });
+        return;
+      }
+
       if (method === 'POST' && pathname === '/prompt') {
         const body = await readJsonBody(req);
         const prompt = body.prompt as ComfyPromptGraph | undefined;

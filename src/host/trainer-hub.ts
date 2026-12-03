@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { buildPresetWorkspaceAst, compileWorkspaceAst } from '../compiler/index.js';
@@ -32,14 +33,17 @@ import {
   DEFAULT_MAX_MODEL_DOWNLOAD_BYTES,
   DownloadSizeLimitError,
   DownloadTimeoutError,
+  getCommittedWeightRecord,
   OutboundAddressBlockedError,
   PathBoundaryViolationError,
   performSafeHttpRequest,
   readFileWithinRealRoot,
   readSafeStreamToBuffer,
+  recordCommittedWeightFile,
   resolveRealPathWithinRoot,
   sniffSafeRasterImage,
   streamDownloadToPartFile,
+  subscribeCommittedWeights,
   type AtomicReplaceFsOps,
   type DnsLookupFn,
   type OutboundPolicy,
@@ -234,6 +238,8 @@ interface InternalTrainingSession {
   clientJobKey: string | null;
   jobSubmitEntered: boolean;
   jobCreateInFlight: boolean;
+  /** R1-15 P1: True when `POST /ai-toolkit/jobs` suffered an ambiguous response drop/5xx/timeout, keeping by-key polling & cancellation active! */
+  jobOutcomeUncertain: boolean;
   /** R1-12: Monotonic lock generation incremented on approval lock so pre-existing async imports cannot overwrite locked/running sessions. */
   lockGeneration: number;
   cancelRequested: boolean;
@@ -248,6 +254,7 @@ interface InternalTrainingSession {
   origin: 'ui' | 'agent_tool';
   updatedAt: string;
   collectCounter: number;
+  nextImageOrdinal: number;
 }
 
 interface CloudProviderRateSpec {
@@ -691,6 +698,8 @@ export function buildVerificationCanvasWorkspace(params: {
   readonly triggerWord: string;
   readonly gateMode: ExecutionGateMode;
   readonly strengthModel?: number;
+  readonly expectedLoraSha256?: string;
+  readonly sourceTrainingSessionId?: string;
 }): {
   readonly workspace: ScratchWorkspaceAst;
   readonly compiled: CompileOutput;
@@ -715,6 +724,10 @@ export function buildVerificationCanvasWorkspace(params: {
     strengthModel: params.strengthModel ?? 0.8,
     strengthClip: params.strengthModel ?? 0.8,
     autoInjectTriggers: true,
+    ...(params.expectedLoraSha256 ? { expectedLoraSha256: params.expectedLoraSha256 } : {}),
+    ...(params.sourceTrainingSessionId
+      ? { sourceTrainingSessionId: params.sourceTrainingSessionId }
+      : {}),
   });
 
   if (!mounted.mounted) {
@@ -845,6 +858,7 @@ export class TrainerHub {
   private sessionSeq = 0;
   private imageSeq = 0;
   private disposed = false;
+  private readonly unsubscribeWeightRegistry: () => void;
 
   constructor(options: TrainerHubOptions) {
     this.settings = options.settings;
@@ -902,6 +916,37 @@ export class TrainerHub {
     this.ticketTtlMs = Math.max(5_000, options.ticketTtlMs ?? DEFAULT_TRAINING_TICKET_TTL_MS);
     this.now = options.now ?? (() => Date.now());
     if (options.onSessionUpdated) this.onSessionUpdated = options.onSessionUpdated;
+
+    // R1-17 P1: Listen to ALL `.safetensors` installations across the process (including `LoraHub`)
+    // so overwriting a weight path immediately invalidates any older training session claiming that path!
+    this.unsubscribeWeightRegistry = subscribeCommittedWeights((record) => {
+      this.installedSha256ByPath.set(record.normalizedPath, {
+        sessionId: record.ownerId,
+        sha256: record.sha256,
+      });
+      for (const sess of this.sessions.values()) {
+        if (!sess.artifact) continue;
+        if (this.normalizeArtifactPathKey(sess.artifact.absolutePath) !== record.normalizedPath) {
+          continue;
+        }
+        if (sess.sessionId === record.ownerId && sess.artifact.sha256 === record.sha256) {
+          continue;
+        }
+        if (sess.artifact.sha256 === record.sha256 && !sess.artifact.superseded) {
+          continue;
+        }
+        sess.artifact = {
+          ...sess.artifact,
+          superseded: true,
+          supersededBySessionId: record.ownerId,
+          supersededAt: record.committedAt,
+        };
+        sess.logTail.push(
+          `[WARN] 同名权重路径 ${sess.artifact.relativeLoraPath} 已被 ${record.ownerId}（sha256=${record.sha256.slice(0, 12)}…）替换，本会话旧摘要产物已标记为 superseded。`,
+        );
+        this.emitSession(sess);
+      }
+    });
   }
 
   private async resolveSharedDir(): Promise<string> {
@@ -1317,6 +1362,7 @@ export class TrainerHub {
       clientJobKey: null,
       jobSubmitEntered: false,
       jobCreateInFlight: false,
+      jobOutcomeUncertain: false,
       lockGeneration: 0,
       cancelRequested: false,
       activeUploadAbort: null,
@@ -1330,6 +1376,7 @@ export class TrainerHub {
       origin: input.origin ?? 'ui',
       updatedAt: new Date(this.now()).toISOString(),
       collectCounter: 0,
+      nextImageOrdinal: 0,
     };
 
     this.sessions.set(sessionId, session);
@@ -1541,13 +1588,18 @@ export class TrainerHub {
 
     const stagingDir = await this.resolveDatasetStagingDir(params.session.sessionId);
     this.imageSeq += 1;
-    const imageId = `img_${this.now().toString(36)}_${this.imageSeq}`;
+    const seqNum = this.imageSeq;
+    params.session.nextImageOrdinal += 1;
+    const imageOrdinal = params.session.nextImageOrdinal;
+    const imageId = `img_${this.now().toString(36)}_${seqNum}`;
     const safeStem =
       path
         .basename(params.originalFilename, path.extname(params.originalFilename))
         .replace(/[^a-zA-Z0-9_-]/g, '_')
         .slice(0, 40) || imageId;
-    const filename = `${String(params.session.images.length + 1).padStart(2, '0')}_${safeStem}${parsed.ext}`;
+    // R1-12 P1: Use monotonic per-session `imageOrdinal` (`01_`, `02_`, ...) instead of un-updated
+    // `session.images.length` so duplicate filenames within the same import batch NEVER collide on disk!
+    const filename = `${String(imageOrdinal).padStart(2, '0')}_${safeStem}${parsed.ext}`;
     const diskPath = path.join(stagingDir, filename);
     const captionPath = path.join(stagingDir, `${path.basename(filename, parsed.ext)}.txt`);
 
@@ -1772,6 +1824,7 @@ export class TrainerHub {
             }),
             timeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
             allowCrossOriginBodyRedirect: false,
+            allowCrossOriginRedirect: false,
             ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
             policy: this.buildOutboundPolicy(),
           });
@@ -1826,15 +1879,31 @@ export class TrainerHub {
         }
       }
 
-      // Final lock-generation check right before committing newly staged images to session!
-      await cleanupStagedOrThrowIfLocked();
+      const removeStagedFilesWithCaptions = async (items: readonly InternalDatasetImage[]) => {
+        for (const item of items) {
+          await rm(item.diskPath, { force: true }).catch(() => {});
+          const txtPath = path.join(
+            path.dirname(item.diskPath),
+            `${path.basename(item.diskPath, path.extname(item.diskPath))}.txt`,
+          );
+          await rm(txtPath, { force: true }).catch(() => {});
+        }
+      };
+
+      // R1-12 P1: Execute final lockGeneration + capacity check & session mutation inside ONE
+      // synchronous critical section (ZERO `await` between check and commit), cleaning up overflow AFTER!
+      if (session.lockGeneration !== entryLockGen || this.isSessionRunning(session.status)) {
+        await removeStagedFilesWithCaptions(newlyStaged);
+        throw new TrainerHubError(
+          'TRAINING_ALREADY_RUNNING',
+          '训练已获批锁定或正在运行中，过期的异步图集导入已自动拒绝以保护冻结图集。',
+          409,
+        );
+      }
 
       const commitCapacity = Math.max(0, MAX_SESSION_DATASET_IMAGES - session.images.length);
       const toCommit = newlyStaged.slice(0, commitCapacity);
       const overflow = newlyStaged.slice(commitCapacity);
-      for (const extra of overflow) {
-        await rm(extra.diskPath, { force: true }).catch(() => {});
-      }
 
       if (toCommit.length > 0) {
         session.images.push(...toCommit);
@@ -1843,11 +1912,20 @@ export class TrainerHub {
         session.status = 'draft_curation';
       }
       const snapshot = this.emitSession(session);
+
+      if (overflow.length > 0) {
+        await removeStagedFilesWithCaptions(overflow);
+      }
       return { session: snapshot, addedCount: toCommit.length };
     } catch (err) {
       if (!(err instanceof TrainerHubError && err.code === 'TRAINING_ALREADY_RUNNING')) {
         for (const item of newlyStaged) {
           await rm(item.diskPath, { force: true }).catch(() => {});
+          const txtPath = path.join(
+            path.dirname(item.diskPath),
+            `${path.basename(item.diskPath, path.extname(item.diskPath))}.txt`,
+          );
+          await rm(txtPath, { force: true }).catch(() => {});
         }
       }
       throw err;
@@ -1875,6 +1953,7 @@ export class TrainerHub {
     };
 
     if (request.action === 'include_all') {
+      assertStillEditable();
       const targetIncluded = request.included !== false;
       session.images = session.images.map((img) => ({
         ...img,
@@ -1914,16 +1993,19 @@ export class TrainerHub {
       const target = session.images[idx]!;
 
       if (request.action === 'remove_image') {
+        assertStillEditable();
         session.images.splice(idx, 1);
+        this.invalidateGridApproval(session);
+        const snapshot = this.emitSession(session);
         await rm(target.diskPath, { force: true }).catch(() => {});
         const captionPath = path.join(
           path.dirname(target.diskPath),
           `${path.basename(target.diskPath, path.extname(target.diskPath))}.txt`,
         );
         await rm(captionPath, { force: true }).catch(() => {});
-        assertStillEditable();
-        this.invalidateGridApproval(session);
+        return snapshot;
       } else if (request.action === 'toggle_include') {
+        assertStillEditable();
         const nextIncluded =
           typeof request.included === 'boolean' ? request.included : !target.included;
         session.images[idx] = { ...target, included: nextIncluded };
@@ -2124,6 +2206,7 @@ export class TrainerHub {
     session.clientJobKey = null;
     session.jobSubmitEntered = false;
     session.jobCreateInFlight = false;
+    session.jobOutcomeUncertain = false;
     session.cancelRequested = false;
     session.progressStep = 0;
     session.totalSteps = session.steps;
@@ -2312,7 +2395,7 @@ export class TrainerHub {
 
       const uploadRequestTimeoutMs = Math.max(DEFAULT_TRAINER_REQUEST_TIMEOUT_MS, this.downloadTimeoutMs);
 
-      // Step 1a: Initialize remote chunked dataset upload session (R1-14: zero cross-origin redirect with body!)
+      // Step 1a: Initialize remote chunked dataset upload session (R1-14: strict origin lock across ALL hops!)
       const initResp = await performSafeHttpRequest({
         url: `${endpoint}/ai-toolkit/datasets/init`,
         method: 'POST',
@@ -2327,6 +2410,7 @@ export class TrainerHub {
         }),
         timeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
         allowCrossOriginBodyRedirect: false,
+        allowCrossOriginRedirect: false,
         signal: uploadAbort.signal,
         ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
         policy: this.buildOutboundPolicy(),
@@ -2358,7 +2442,9 @@ export class TrainerHub {
         );
       }
 
-      // Step 1b: Upload each image as raw binary chunks (`<= datasetUploadChunkBytes`), zero giant Base64 JSON!
+      // Step 1b: R1-14 P1 — Upload each image as raw binary chunks (`<= datasetUploadChunkBytes`)
+      // with ZERO caption/digest metadata in HTTP headers (all captions & SHA-256 stay strictly inside
+      // the origin-locked `finalize` JSON body, eliminating both header-size overflow and redirect header leaks)!
       const chunkBytes = this.datasetUploadChunkBytes;
       for (const fileMeta of exportedFiles) {
         if (session.cancelRequested) {
@@ -2373,7 +2459,6 @@ export class TrainerHub {
           );
         }
         const totalChunks = Math.max(1, Math.ceil(fileRead.bytes.length / chunkBytes));
-        const captionB64 = Buffer.from(fileMeta.caption, 'utf8').toString('base64');
 
         for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
           if (session.cancelRequested) {
@@ -2389,15 +2474,12 @@ export class TrainerHub {
             method: 'PUT',
             resolveHeaders: (hopUrl) =>
               this.buildSafeHeadersForHop(hopUrl, {
-                'content-type': fileMeta.mimeType,
-                'x-dataset-sha256': fileMeta.sha256,
-                'x-dataset-width': String(fileMeta.width),
-                'x-dataset-height': String(fileMeta.height),
-                'x-dataset-caption-base64': captionB64,
+                'content-type': 'application/octet-stream',
               }),
             body: sliceBuf,
             timeoutMs: uploadRequestTimeoutMs,
             allowCrossOriginBodyRedirect: false,
+            allowCrossOriginRedirect: false,
             signal: uploadAbort.signal,
             ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
             policy: this.buildOutboundPolicy(),
@@ -2419,7 +2501,7 @@ export class TrainerHub {
         }
       }
 
-      // Step 1c: Finalize dataset manifest & bundle SHA-256 on worker
+      // Step 1c: Finalize dataset manifest & bundle SHA-256 on worker (strict origin lock)
       const finalizeResp = await performSafeHttpRequest({
         url: `${endpoint}/ai-toolkit/datasets/${encodeURIComponent(pendingDatasetId)}/finalize`,
         method: 'POST',
@@ -2433,6 +2515,7 @@ export class TrainerHub {
         }),
         timeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
         allowCrossOriginBodyRedirect: false,
+        allowCrossOriginRedirect: false,
         signal: uploadAbort.signal,
         ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
         policy: this.buildOutboundPolicy(),
@@ -2484,15 +2567,15 @@ export class TrainerHub {
       await writeFile(path.join(bundleDir, 'train_config.yaml'), remoteYamlContent, 'utf8');
 
       // Step 2: R1-15 — Pre-allocate idempotent `clientJobKey` & enter job creation phase!
-      // Once entered, DO NOT abort creation with uploadAbort and NEVER fake `cancelled` before
-      // remote confirms terminal state by `remoteJobId` or `clientJobKey`!
       const clientJobKey = `cjk_${frozen.sessionId}_${frozen.ticketId}_${randomBytes(6).toString('hex')}`;
       session.clientJobKey = clientJobKey;
       session.jobSubmitEntered = true;
       session.jobCreateInFlight = true;
+      session.jobOutcomeUncertain = false;
       session.activeUploadAbort = null;
 
       let submitResp;
+      let submitHttpStatus = 0;
       let submitted: Record<string, unknown>;
       try {
         submitResp = await performSafeHttpRequest({
@@ -2526,9 +2609,11 @@ export class TrainerHub {
           }),
           timeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
           allowCrossOriginBodyRedirect: false,
+          allowCrossOriginRedirect: false,
           ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
           policy: this.buildOutboundPolicy(),
         });
+        submitHttpStatus = submitResp.status;
         if (submitResp.status < 200 || submitResp.status >= 300) {
           const errBody = (
             await readSafeStreamToBuffer(submitResp, 64 * 1024).catch(() => Buffer.alloc(0))
@@ -2543,6 +2628,13 @@ export class TrainerHub {
           totalTimeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
         });
         submitted = asRecord(JSON.parse(submitBuf.toString('utf8')) as unknown);
+      } catch (submitPhaseErr) {
+        // Store HTTP status on error object if definitive 4xx validation rejection
+        if (submitPhaseErr instanceof Error && submitHttpStatus > 0) {
+          (submitPhaseErr as Error & { _submitHttpStatus?: number })._submitHttpStatus =
+            submitHttpStatus;
+        }
+        throw submitPhaseErr;
       } finally {
         session.jobCreateInFlight = false;
       }
@@ -2550,6 +2642,7 @@ export class TrainerHub {
       const submittedStatus =
         typeof submitted.status === 'string' ? submitted.status.trim().toLowerCase() : '';
       if (submittedStatus === 'cancelled') {
+        session.jobOutcomeUncertain = false;
         session.status = 'cancelled';
         session.etaSeconds = 0;
         session.errorZh = null;
@@ -2572,6 +2665,7 @@ export class TrainerHub {
       }
 
       session.remoteJobId = remoteJobId;
+      session.jobOutcomeUncertain = false;
       if (session.cancelRequested) {
         session.status = 'cancelling';
         session.logTail.push(
@@ -2594,6 +2688,7 @@ export class TrainerHub {
 
       // R1-15: ONLY safe to report `cancelled` when cancellation happened BEFORE entering `POST /ai-toolkit/jobs`!
       if (session.cancelRequested && !session.jobSubmitEntered && !session.remoteJobId) {
+        session.jobOutcomeUncertain = false;
         session.status = 'cancelled';
         session.etaSeconds = 0;
         session.errorZh = null;
@@ -2602,9 +2697,9 @@ export class TrainerHub {
       }
 
       // If cancellation happened AFTER entering job creation, NEVER fake cancelled!
-      // Keep `cancelling` + billing-risk alert and continue polling by `clientJobKey` until remote confirms terminal state!
       if (session.cancelRequested && session.jobSubmitEntered) {
         const msg = err instanceof Error ? err.message : String(err);
+        session.jobOutcomeUncertain = true;
         session.status = 'cancelling';
         session.errorZh = `任务创建阶段收到取消请求且创建响应未明确完成（${msg}），远端 GPU 可能已创建并开始计费！系统将继续按幂等键（${session.clientJobKey ?? 'unknown'}）轮询确认远端终态，请勿假定已停止计费。`;
         session.logTail.push(`[WARN] ${session.errorZh}`);
@@ -2612,6 +2707,23 @@ export class TrainerHub {
         return this.emitSession(session);
       }
 
+      const observedSubmitHttp =
+        err instanceof Error && typeof (err as Error & { _submitHttpStatus?: number })._submitHttpStatus === 'number'
+          ? (err as Error & { _submitHttpStatus?: number })._submitHttpStatus!
+          : 0;
+      const definitiveNotCreated =
+        !session.jobSubmitEntered ||
+        err instanceof OutboundAddressBlockedError ||
+        err instanceof PathBoundaryViolationError ||
+        (observedSubmitHttp >= 400 &&
+          observedSubmitHttp < 500 &&
+          observedSubmitHttp !== 408 &&
+          observedSubmitHttp !== 429);
+
+      // R1-15 P1: When `POST /ai-toolkit/jobs` response was lost/timed out/5xx BEFORE user clicked cancel,
+      // the remote worker MAY have already started billing! Preserve `jobOutcomeUncertain = true`, keep
+      // background `by-key` polling active, AND allow subsequent `cancelTraining()` to cancel via `clientJobKey`!
+      session.jobOutcomeUncertain = !definitiveNotCreated;
       session.status = 'failed';
       const mapped =
         err instanceof OutboundAddressBlockedError
@@ -2619,10 +2731,16 @@ export class TrainerHub {
           : err instanceof PathBoundaryViolationError
             ? new TrainerHubError('PATH_TRAVERSAL', err.message, 403)
             : err;
-      session.errorZh =
+      const baseErrMsg =
         mapped instanceof Error ? mapped.message : '提交云端 ai-toolkit 训练任务失败';
+      session.errorZh = session.jobOutcomeUncertain
+        ? `${baseErrMsg}（创建请求响应不确定，远端作业可能已创建；后台将继续按幂等键 ${session.clientJobKey ?? 'unknown'} 追踪状态，您也可点击取消中止远端计费）`
+        : baseErrMsg;
       session.logTail.push(`[ERROR] ${session.errorZh}`);
       this.emitSession(session);
+      if (session.jobOutcomeUncertain) {
+        this.schedulePoll(session.sessionId);
+      }
       throw mapped;
     }
   }
@@ -2644,14 +2762,16 @@ export class TrainerHub {
     const session = this.sessions.get(sessionId);
     if (
       !session ||
-      (session.status !== 'training_running' && session.status !== 'cancelling') ||
+      (session.status !== 'training_running' &&
+        session.status !== 'cancelling' &&
+        !session.jobOutcomeUncertain) ||
       !session.remoteWorkerBaseUrl ||
       (!session.remoteJobId && !session.clientJobKey)
     ) {
       return;
     }
 
-    const wasCancelling = session.status === 'cancelling';
+    const wasCancelling = session.status === 'cancelling' || session.cancelRequested;
 
     try {
       const pollUrl = session.remoteJobId
@@ -2663,6 +2783,7 @@ export class TrainerHub {
         method: 'GET',
         resolveHeaders: (hopUrl) => this.buildSafeHeadersForHop(hopUrl),
         timeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+        allowCrossOriginRedirect: false,
         ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
         policy: this.buildOutboundPolicy(),
       });
@@ -2676,7 +2797,27 @@ export class TrainerHub {
           this.schedulePoll(sessionId);
           return;
         }
-        await this.cancelByClientJobKey(session);
+        if (wasCancelling) {
+          await this.cancelByClientJobKey(session);
+          return;
+        }
+        // Uncertain failed submit confirmed absent on worker -> plant tombstone so late arrival cannot bill!
+        await performSafeHttpRequest({
+          url: `${session.remoteWorkerBaseUrl}/ai-toolkit/jobs/by-key/${encodeURIComponent(session.clientJobKey)}/cancel`,
+          method: 'POST',
+          resolveHeaders: (hopUrl) => this.buildSafeHeadersForHop(hopUrl),
+          timeoutMs: this.cancelTimeoutMs,
+          allowCrossOriginRedirect: false,
+          ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+          policy: this.buildOutboundPolicy(),
+        })
+          .then((r) => {
+            r.bodyStream.destroy();
+            r.dispose();
+          })
+          .catch(() => {});
+        session.jobOutcomeUncertain = false;
+        this.emitSession(session);
         return;
       }
 
@@ -2696,6 +2837,7 @@ export class TrainerHub {
       ) {
         session.remoteJobId = data.remoteJobId.trim();
       }
+      session.jobOutcomeUncertain = false;
       const remoteStatus = typeof data.status === 'string' ? data.status : 'running';
       if (typeof data.progressStep === 'number' && Number.isFinite(data.progressStep)) {
         session.progressStep = data.progressStep;
@@ -2755,7 +2897,15 @@ export class TrainerHub {
         return;
       }
 
-      // If cancelling and we just discovered the remote job is still running, issue a remote cancel!
+      // Recovered a live running job after uncertain create response!
+      if (session.status === 'failed' && !wasCancelling) {
+        session.status = 'training_running';
+        session.errorZh = null;
+        session.logTail.push(
+          `[trainer-hub] 已按幂等键（${session.clientJobKey ?? ''}）恢复远端运行态作业跟踪（remoteJobId=${session.remoteJobId ?? 'pending'}）。`,
+        );
+      }
+
       if (wasCancelling && (remoteStatus === 'running' || remoteStatus === 'queued') && session.remoteJobId) {
         void this.cancelTraining(session.sessionId).catch(() => {});
         return;
@@ -2764,12 +2914,13 @@ export class TrainerHub {
       this.emitSession(session);
       this.schedulePoll(sessionId);
     } catch (err) {
-      if (session.status === 'cancelling') {
-        // R1-15: While awaiting remote cancel confirmation, NEVER drop polling or fake cancelled!
+      if (session.status === 'cancelling' || session.jobOutcomeUncertain) {
         const msg = err instanceof Error ? err.message : '远端状态轮询异常';
-        session.errorZh = `取消待确认期间轮询异常（${msg}），远端可能仍在计费，正在持续重试轮询…`;
-        session.logTail.push(`[WARN] ${session.errorZh}`);
-        this.emitSession(session);
+        if (session.status === 'cancelling') {
+          session.errorZh = `取消待确认期间轮询异常（${msg}），远端可能仍在计费，正在持续重试轮询…`;
+          session.logTail.push(`[WARN] ${session.errorZh}`);
+          this.emitSession(session);
+        }
         this.schedulePoll(sessionId);
         return;
       }
@@ -2927,7 +3078,10 @@ export class TrainerHub {
 
       await atomicReplaceFileWithBackup(partPath, safeFinalPath, {
         ...(this.fileOps ?? {}),
-        onCommitted: () => {
+        onCommitted: async () => {
+          if (this.fileOps?.onCommitted) {
+            await this.fileOps.onCommitted();
+          }
           this.installedSha256ByPath.set(normPathKey, {
             sessionId: session.sessionId,
             sha256: actualSha256,
@@ -2945,6 +3099,14 @@ export class TrainerHub {
             verificationCanvasBuilt: false,
             superseded: false,
           };
+          // R1-17 P1: Broadcast to the process-wide shared weight registry (informing all TrainerHub/QueueScheduler instances!)
+          recordCommittedWeightFile({
+            absolutePath: safeFinalPath,
+            sha256: actualSha256,
+            ownerId: session.sessionId,
+            source: 'trainer_hub',
+            committedAt: installedAt,
+          });
 
           // Mark every other session that previously claimed this exact disk path as `superseded`!
           for (const other of this.sessions.values()) {
@@ -3020,6 +3182,7 @@ export class TrainerHub {
         method: 'POST',
         resolveHeaders: (hopUrl) => this.buildSafeHeadersForHop(hopUrl),
         timeoutMs: this.cancelTimeoutMs,
+        allowCrossOriginRedirect: false,
         ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
         policy: this.buildOutboundPolicy(),
       });
@@ -3027,7 +3190,7 @@ export class TrainerHub {
         totalTimeoutMs: this.cancelTimeoutMs,
       }).catch(() => Buffer.alloc(0));
 
-      if (this.isSessionTerminal(session)) {
+      if (this.isDefinitivelyTerminal(session)) {
         return this.buildSnapshot(session);
       }
 
@@ -3061,6 +3224,7 @@ export class TrainerHub {
           clearTimeout(timer);
           this.pollTimers.delete(session.sessionId);
         }
+        session.jobOutcomeUncertain = false;
         session.status = 'cancelled';
         session.etaSeconds = 0;
         session.errorZh = null;
@@ -3069,6 +3233,7 @@ export class TrainerHub {
       }
 
       if (remoteStatus === 'completed') {
+        session.jobOutcomeUncertain = false;
         session.errorZh = null;
         this.emitSession(session);
         await this.pollCloudJobOnce(session.sessionId);
@@ -3076,6 +3241,7 @@ export class TrainerHub {
       }
 
       if (remoteStatus === 'failed') {
+        session.jobOutcomeUncertain = false;
         session.status = 'failed';
         session.errorZh = '远端任务已处于失败终态。';
         return this.emitSession(session);
@@ -3085,7 +3251,7 @@ export class TrainerHub {
       this.schedulePoll(session.sessionId);
       return this.emitSession(session);
     } catch (err) {
-      if (this.isSessionTerminal(session)) {
+      if (this.isDefinitivelyTerminal(session)) {
         return this.buildSnapshot(session);
       }
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -3097,20 +3263,28 @@ export class TrainerHub {
     }
   }
 
+  private isDefinitivelyTerminal(session: InternalTrainingSession): boolean {
+    return (
+      session.status === 'completed' ||
+      session.status === 'cancelled' ||
+      (session.status === 'failed' && !session.jobOutcomeUncertain)
+    );
+  }
+
   /**
    * R1-15: Honest remote cancellation — NEVER fakes `cancelled` on HTTP 500/timeout/network failure
-   * OR while `POST /ai-toolkit/jobs` creation is in flight/ambiguous.
-   * Transitions to `cancelling`, keeps polling by `remoteJobId` or `clientJobKey` until remote confirms
-   * terminal state (`cancelled` / `completed` / `failed`), and surfaces clear billing-risk alert on error.
+   * OR while `POST /ai-toolkit/jobs` creation is in flight/ambiguous (`jobOutcomeUncertain`).
    */
   async cancelTraining(sessionId?: string): Promise<TrainingSessionSnapshot> {
     const session = this.ensureSession(sessionId);
 
-    // Already terminal -> never overwrite actual final outcome (e.g. completed)!
+    // R1-15 P1: ONLY treat `failed` as terminal when `jobOutcomeUncertain === false`!
+    // If `POST /ai-toolkit/jobs` lost its response before user cancelled (`jobOutcomeUncertain === true`),
+    // `cancelTraining` MUST still query/cancel via `clientJobKey` so an orphaned remote GPU stops billing!
     if (
       session.status === 'completed' ||
-      session.status === 'failed' ||
-      session.status === 'cancelled'
+      session.status === 'cancelled' ||
+      (session.status === 'failed' && !session.jobOutcomeUncertain)
     ) {
       return this.buildSnapshot(session);
     }
@@ -3125,9 +3299,13 @@ export class TrainerHub {
       return this.emitSession(session);
     }
 
-    // R1-15: Entered `POST /ai-toolkit/jobs` creation phase before `remoteJobId` returned!
-    // NEVER fake `cancelled` — keep `cancelling` and query/cancel remote via idempotent `clientJobKey`!
-    if (session.jobSubmitEntered && !session.remoteJobId && session.clientJobKey && session.remoteWorkerBaseUrl) {
+    // R1-15: Entered `POST /ai-toolkit/jobs` creation phase (or uncertain create response) before `remoteJobId` returned!
+    if (
+      (session.jobSubmitEntered || session.jobOutcomeUncertain) &&
+      !session.remoteJobId &&
+      session.clientJobKey &&
+      session.remoteWorkerBaseUrl
+    ) {
       return await this.cancelByClientJobKey(session);
     }
 
@@ -3138,6 +3316,7 @@ export class TrainerHub {
         clearTimeout(timer);
         this.pollTimers.delete(session.sessionId);
       }
+      session.jobOutcomeUncertain = false;
       session.status = 'cancelled';
       session.etaSeconds = 0;
       session.errorZh = null;
@@ -3158,6 +3337,7 @@ export class TrainerHub {
         method: 'POST',
         resolveHeaders: (hopUrl) => this.buildSafeHeadersForHop(hopUrl),
         timeoutMs: this.cancelTimeoutMs,
+        allowCrossOriginRedirect: false,
         ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
         policy: this.buildOutboundPolicy(),
       });
@@ -3274,22 +3454,35 @@ export class TrainerHub {
     }
 
     const normPathKey = this.normalizeArtifactPathKey(session.artifact.absolutePath);
-    const activeOwner = this.installedSha256ByPath.get(normPathKey);
-    const isStaleSha = Boolean(activeOwner && activeOwner.sha256 !== session.artifact.sha256);
+    const localOwner = this.installedSha256ByPath.get(normPathKey);
+    const sharedOwner = getCommittedWeightRecord(session.artifact.absolutePath);
+    const activeSha = sharedOwner?.sha256 ?? localOwner?.sha256;
+    const activeOwnerId = sharedOwner?.ownerId ?? localOwner?.sessionId;
+    let diskShaMismatch = false;
+    try {
+      const liveBytes = readFileSync(session.artifact.absolutePath);
+      const liveSha = createHash('sha256').update(liveBytes).digest('hex');
+      if (liveSha !== session.artifact.sha256) {
+        diskShaMismatch = true;
+      }
+    } catch {
+      diskShaMismatch = true;
+    }
+    const isStaleSha = Boolean((activeSha && activeSha !== session.artifact.sha256) || diskShaMismatch);
 
     if (session.artifact.superseded === true || isStaleSha) {
       if (!session.artifact.superseded) {
         session.artifact = {
           ...session.artifact,
           superseded: true,
-          ...(activeOwner?.sessionId ? { supersededBySessionId: activeOwner.sessionId } : {}),
+          ...(activeOwnerId ? { supersededBySessionId: activeOwnerId } : {}),
           supersededAt: new Date(this.now()).toISOString(),
         };
         this.emitSession(session);
       }
       throw new TrainerHubError(
         'ARTIFACT_SUPERSEDED',
-        `该会话产物（sha256=${session.artifact.sha256.slice(0, 12)}…）已被同名新会话产物覆盖替换（superseded），禁止错挂旧摘要验收画布；请改用最新会话产物。`,
+        `该会话产物（sha256=${session.artifact.sha256.slice(0, 12)}…）已被同名新权重覆盖替换（superseded），禁止错挂旧摘要验收画布；请改用最新权重产物。`,
         409,
       );
     }
@@ -3299,6 +3492,8 @@ export class TrainerHub {
       relativeLoraPath: session.artifact.relativeLoraPath,
       triggerWord: session.artifact.triggerWord,
       gateMode: params.currentGateMode,
+      expectedLoraSha256: session.artifact.sha256,
+      sourceTrainingSessionId: session.sessionId,
       ...(params.strengthModel !== undefined ? { strengthModel: params.strengthModel } : {}),
     });
 
@@ -3364,6 +3559,7 @@ export class TrainerHub {
 
   dispose(): void {
     this.disposed = true;
+    this.unsubscribeWeightRegistry();
     for (const timer of this.pollTimers.values()) {
       clearTimeout(timer);
     }

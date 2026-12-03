@@ -196,7 +196,9 @@ describe('Host ProcessManager, ComfyClient shared model scanner & 10-min Watchdo
     }
     expect(firstSpec.args).toContain('--extra-model-paths-config');
     expect(firstSpec.outputDir).toBe(path.join(sharedDir, 'output'));
-    expect(firstSpec.inputDir).toBe(path.join(sharedDir, 'input'));
+    expect(firstSpec.userInputDir).toBe(path.join(sharedDir, 'input'));
+    expect(firstSpec.inputDir).toBe(path.join(runtimeTempDir, 'frozen_inputs'));
+    expect(firstSpec.inputDir.startsWith(sharedDir)).toBe(false);
     expect(firstSpec.extraModelPathsFile.startsWith(runtimeTempDir)).toBe(true);
 
     const yamlContent = await readFile(firstSpec.extraModelPathsFile, 'utf8');

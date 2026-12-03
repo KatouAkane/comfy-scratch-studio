@@ -15,7 +15,10 @@ export interface ComfyLaunchSpec {
   readonly cwd: string;
   readonly extraModelPathsFile: string;
   readonly outputDir: string;
+  /** R1-07: Write-isolated host-private `--input-directory` under `runtimeTempDir/frozen_inputs` (outside `ComfyUI-Shared/input`). */
   readonly inputDir: string;
+  /** User-facing source input drop directory (`ComfyUI-Shared/input`). */
+  readonly userInputDir: string;
   readonly listenHost: string;
   readonly listenPort: number;
 }
@@ -134,12 +137,16 @@ export async function prepareComfyLaunchSpec(params: {
   const listenHost = parsedUrl.hostname || '127.0.0.1';
   const listenPort = parsedUrl.port ? Number(parsedUrl.port) : 8188;
 
-  await mkdir(params.runtimeTempDir, { recursive: true });
+  await mkdir(params.runtimeTempDir, { recursive: true, mode: 0o700 });
   const extraModelPathsFile = path.join(params.runtimeTempDir, 'extra_model_paths.yaml');
   await writeFile(extraModelPathsFile, formatExtraModelPathsYaml(params.comfySharedDir), 'utf8');
 
   const outputDir = path.join(params.comfySharedDir, 'output');
-  const inputDir = path.join(params.comfySharedDir, 'input');
+  const userInputDir = path.join(params.comfySharedDir, 'input');
+  // R1-07 P0: Mount ComfyUI `--input-directory` onto a host-private write-isolated directory
+  // (`runtimeTempDir/frozen_inputs`) rather than shared `ComfyUI-Shared/input`!
+  const inputDir = path.join(params.runtimeTempDir, 'frozen_inputs');
+  await mkdir(inputDir, { recursive: true, mode: 0o700 });
 
   const pythonCommand = (params.resolvePythonExecutable ?? resolveDefaultPythonExecutable)(
     params.comfyInstallDir,
@@ -167,6 +174,7 @@ export async function prepareComfyLaunchSpec(params: {
     extraModelPathsFile,
     outputDir,
     inputDir,
+    userInputDir,
     listenHost,
     listenPort,
   };
@@ -346,6 +354,7 @@ export class ProcessManager {
   private totalRestarts = 0;
   private isBelowNormalApplied = false;
   private intentionalKillInFlight = false;
+  private spawnInProgress = false;
   private transitionPromise: Promise<string> | null = null;
 
   constructor(options: ProcessManagerOptions) {
@@ -399,6 +408,11 @@ export class ProcessManager {
 
   get activeInputDir(): string {
     return path.join(this.settings.comfySharedDir, 'input');
+  }
+
+  /** R1-07: Host-private write-isolated directory where immutable `_frozen_masks/` snapshots reside. */
+  get activeFrozenInputDir(): string {
+    return path.join(this.runtimeTempDir, 'frozen_inputs');
   }
 
   get isExternalUnmanagedInstance(): boolean {
@@ -498,21 +512,27 @@ export class ProcessManager {
 
   /**
    * Ensures ComfyUI (or Rx9070XtSimulator twin) is started on demand and responsive on `/system_stats`.
+   * R1-11 P0: Serializes BOTH health probing AND cold-start inside a single `transitionPromise`
+   * critical section so concurrent `ensureReady()` calls when an external backend drops can NEVER
+   * race past `probeReadyFn` to spawn duplicate processes!
    */
   async ensureReady(): Promise<string> {
     if (this.transitionPromise) {
       return this.transitionPromise;
     }
 
-    if (
-      (this.currentState === 'ready_idle' || this.currentState === 'executing') &&
-      (await this.probeReadyFn(1_200))
-    ) {
-      await this.syncPriorityPolicy();
-      return this.activeBaseUrl;
-    }
+    const runEnsureFlow = async (): Promise<string> => {
+      if (
+        (this.currentState === 'ready_idle' || this.currentState === 'executing') &&
+        (await this.probeReadyFn(1_200))
+      ) {
+        await this.syncPriorityPolicy();
+        return this.activeBaseUrl;
+      }
+      return await this.performColdStart();
+    };
 
-    const work = this.performColdStart();
+    const work = runEnsureFlow();
     this.transitionPromise = work;
     try {
       return await work;
@@ -530,6 +550,10 @@ export class ProcessManager {
    * 3. Cold-starts fresh backend with verified ROCm args and polls `/system_stats` until ready
    */
   async forceKillAndRestart(): Promise<ProcessRestartResult> {
+    while (this.transitionPromise) {
+      await this.transitionPromise.catch(() => {});
+    }
+
     const startedAt = this.now();
     this.setState('restarting');
 
@@ -573,18 +597,13 @@ export class ProcessManager {
       };
     };
 
-    if (this.transitionPromise) {
-      await this.transitionPromise.catch(() => {});
-    }
-
     const restartPromise = runRestart().catch((err) => {
       this.setState('error');
       throw err;
     });
     const baseUrlGuard = restartPromise.then((res) => res.baseUrl);
     baseUrlGuard.catch(() => {
-      // Prevent Node unhandledRejection when no concurrent ensureReady() awaits transitionPromise;
-      // callers awaiting transitionPromise still observe the rejection from baseUrlGuard.
+      // Prevent Node unhandledRejection when no concurrent ensureReady() awaits transitionPromise
     });
     this.transitionPromise = baseUrlGuard;
     try {
@@ -705,26 +724,37 @@ export class ProcessManager {
   }
 
   private async spawnManagedComfyProcess(readyTimeoutMs: number): Promise<void> {
-    // R1-11: Hard single-instance invariant right before spawn
+    // R1-11 P0: Synchronous re-entrancy latch + live-process check BOTH before async spec preparation
+    // AND synchronously on the exact line prior to `spawner(spec)`!
+    if (this.spawnInProgress) {
+      throw new Error('ComfyUI 受管子进程正在启动准备中，拒绝并发重复拉起第二个实例。');
+    }
     this.assertNoLiveManagedProcess();
+    this.spawnInProgress = true;
 
-    const spec = await prepareComfyLaunchSpec({
-      comfyBaseUrl: this.settings.comfyBaseUrl,
-      comfyInstallDir: this.settings.comfyInstallDir,
-      comfySharedDir: this.settings.comfySharedDir,
-      runtimeTempDir: this.runtimeTempDir,
-      ...(this.resolvePythonExecutable
-        ? { resolvePythonExecutable: this.resolvePythonExecutable }
-        : {}),
-    });
-    this.lastLaunchSpec = spec;
-    this.resolvedBaseUrl = `http://${spec.listenHost}:${spec.listenPort}`;
-    this.managedExternalInstance = false;
+    let child: ManagedChildProcessHandle;
+    try {
+      const spec = await prepareComfyLaunchSpec({
+        comfyBaseUrl: this.settings.comfyBaseUrl,
+        comfyInstallDir: this.settings.comfyInstallDir,
+        comfySharedDir: this.settings.comfySharedDir,
+        runtimeTempDir: this.runtimeTempDir,
+        ...(this.resolvePythonExecutable
+          ? { resolvePythonExecutable: this.resolvePythonExecutable }
+          : {}),
+      });
+      this.assertNoLiveManagedProcess();
+      this.lastLaunchSpec = spec;
+      this.resolvedBaseUrl = `http://${spec.listenHost}:${spec.listenPort}`;
+      this.managedExternalInstance = false;
 
-    const child = this.spawner(spec);
-    this.childProcess = child;
-    this.lastManagedPid = typeof child.pid === 'number' ? child.pid : null;
-    this.childExited = false;
+      child = this.spawner(spec);
+      this.childProcess = child;
+      this.lastManagedPid = typeof child.pid === 'number' ? child.pid : null;
+      this.childExited = false;
+    } finally {
+      this.spawnInProgress = false;
+    }
     let resolveChildExit!: () => void;
     const exitPromise = new Promise<void>((resolve) => {
       resolveChildExit = resolve;

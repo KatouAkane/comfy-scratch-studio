@@ -1,17 +1,21 @@
 import { createHash, randomBytes } from 'node:crypto';
 import dns from 'node:dns/promises';
-import { createWriteStream, type WriteStream } from 'node:fs';
-import { access, open, realpath, rename, rm, stat, unlink } from 'node:fs/promises';
+import { constants as fsConstants, createWriteStream, type Stats, type BigIntStats, type WriteStream } from 'node:fs';
+import { access, lstat, open, realpath, rename, rm, stat, unlink } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import tls from 'node:tls';
+import { inflateSync } from 'node:zlib';
 
 export const DEFAULT_MAX_MODEL_DOWNLOAD_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB
 export const DEFAULT_DOWNLOAD_IDLE_READ_TIMEOUT_MS = 30_000;
 export const DEFAULT_MAX_REDIRECTS = 5;
+export const MAX_RASTER_DIMENSION = 16_384;
+export const MAX_RASTER_PIXELS = 67_108_864; // 64 MP decode resource ceiling (R1-04)
+export const MAX_PNG_INFLATED_BYTES = 128 * 1024 * 1024;
 
 export const SAFE_IMAGE_RESPONSE_HEADERS: Readonly<Record<string, string>> = {
   'x-content-type-options': 'nosniff',
@@ -25,6 +29,8 @@ export interface OutboundPolicy {
   readonly allowedOrigins?: ReadonlySet<string>;
   /** Custom DNS resolver hook for deterministic unit testing; defaults to `dns.lookup(..., { all: true })`. */
   readonly dnsLookup?: DnsLookupFn;
+  /** Optional custom CA bundle (PEM) for testing real TLS verification (`rejectUnauthorized: true`) against local test servers. */
+  readonly tlsCaCert?: string | Buffer;
 }
 
 export class OutboundAddressBlockedError extends Error {
@@ -685,6 +691,7 @@ async function nodeDirectSingleRequest(params: {
   readonly body?: string | Buffer;
   readonly deadlineMs: number;
   readonly signal?: AbortSignal;
+  readonly tlsCaCert?: string | Buffer;
 }): Promise<SafeHttpResponse> {
   throwIfAborted(params.signal);
   const remainingMs = params.deadlineMs - Date.now();
@@ -786,6 +793,8 @@ async function nodeDirectSingleRequest(params: {
           headers: reqHeaders,
           lookup: pinnedLookup,
           ...(sniServername ? { servername: sniServername } : {}),
+          ...(params.tlsCaCert ? { ca: params.tlsCaCert } : {}),
+          rejectUnauthorized: true,
           agent: false,
         },
         (res) => finishOk(res),
@@ -813,6 +822,27 @@ async function nodeDirectSingleRequest(params: {
   });
 }
 
+/**
+ * One-shot `https.Agent` that forces Node's `_http_client` to consume the exact pre-verified
+ * `CONNECT` `tls.TLSSocket` rather than creating a fresh `https.Agent` (`agent: false`) that
+ * dials a separate direct TCP/DNS connection (R1-03 P0).
+ */
+class PinnedTunnelHttpsAgent extends https.Agent {
+  private consumed = false;
+
+  constructor(private readonly tunnelSocket: tls.TLSSocket) {
+    super({ keepAlive: false, maxSockets: 1 });
+  }
+
+  override createConnection(): tls.TLSSocket {
+    if (this.consumed) {
+      throw new Error('Pinned CONNECT TLS tunnel socket already consumed; refusing extra dial.');
+    }
+    this.consumed = true;
+    return this.tunnelSocket;
+  }
+}
+
 async function nodeProxySingleRequest(params: {
   readonly target: ResolvedOutboundTarget;
   readonly method: string;
@@ -821,6 +851,7 @@ async function nodeProxySingleRequest(params: {
   readonly proxyUrl: string;
   readonly deadlineMs: number;
   readonly signal?: AbortSignal;
+  readonly tlsCaCert?: string | Buffer;
 }): Promise<SafeHttpResponse> {
   throwIfAborted(params.signal);
   const remainingMs = params.deadlineMs - Date.now();
@@ -840,7 +871,10 @@ async function nodeProxySingleRequest(params: {
     throw new Error(`Unsupported proxy protocol: ${proxy.protocol}`);
   }
 
-  const proxyPort = proxy.port ? Number(proxy.port) : proxy.protocol === 'https:' ? 443 : 80;
+  const isHttpsProxy = proxy.protocol === 'https:';
+  const proxyTransport = isHttpsProxy ? https : http;
+  const proxyPort = proxy.port ? Number(proxy.port) : isHttpsProxy ? 443 : 80;
+  const proxySni = !isHttpsProxy || isIpLiteralHostname(proxy.hostname) ? undefined : proxy.hostname;
   const proxyAuth =
     proxy.username || proxy.password
       ? `Basic ${Buffer.from(
@@ -852,11 +886,13 @@ async function nodeProxySingleRequest(params: {
     let settled = false;
     let activeReq: http.ClientRequest | null = null;
     let activeTunnelReq: http.ClientRequest | null = null;
+    let activeTlsSocket: tls.TLSSocket | null = null;
     let activeBodyStream: Readable | null = null;
 
     const lifetime = createLifetimeTimeoutController(remainingMs, params.signal, () => {
       const timeoutErr = new DownloadTimeoutError('代理请求超过总时限（超时中止）');
       activeTunnelReq?.destroy(timeoutErr);
+      activeTlsSocket?.destroy(timeoutErr);
       activeReq?.destroy(timeoutErr);
       activeBodyStream?.destroy(timeoutErr);
     });
@@ -867,6 +903,7 @@ async function nodeProxySingleRequest(params: {
           ? lifetime.signal.reason
           : createAbortError(lifetime.signal);
       activeTunnelReq?.destroy(err);
+      activeTlsSocket?.destroy(err);
       activeReq?.destroy(err);
       activeBodyStream?.destroy(err);
       if (!settled) {
@@ -882,6 +919,7 @@ async function nodeProxySingleRequest(params: {
       settled = true;
       lifetime.signal.removeEventListener('abort', onLifetimeAbort);
       lifetime.dispose();
+      activeTlsSocket?.destroy();
       reject(err instanceof Error ? err : new Error(String(err)));
     };
 
@@ -907,7 +945,8 @@ async function nodeProxySingleRequest(params: {
     };
 
     if (targetUrl.protocol === 'http:') {
-      // R1-03: Bind proxy request-URI to the validated IP literal while preserving original Host header!
+      // R1-03: Bind proxy request-URI to the validated IP literal while preserving original Host header,
+      // and use TLS transport (`https.request`) whenever the proxy itself is `https://`!
       const pinnedPortSuffix = targetUrl.port ? `:${targetUrl.port}` : '';
       const pinnedAbsoluteTarget = `http://${pinnedHost}${pinnedPortSuffix}${targetUrl.pathname}${targetUrl.search}`;
       const reqHeaders: Record<string, string> = {
@@ -915,13 +954,20 @@ async function nodeProxySingleRequest(params: {
         host: targetUrl.host,
         ...(proxyAuth ? { 'proxy-authorization': proxyAuth } : {}),
       };
-      activeReq = http.request(
+      activeReq = proxyTransport.request(
         {
-          host: proxy.hostname,
+          hostname: proxy.hostname,
           port: proxyPort,
           method: params.method,
           path: pinnedAbsoluteTarget,
           headers: reqHeaders,
+          ...(isHttpsProxy
+            ? {
+                ...(proxySni ? { servername: proxySni } : {}),
+                ...(params.tlsCaCert ? { ca: params.tlsCaCert } : {}),
+                rejectUnauthorized: true,
+              }
+            : {}),
           agent: false,
         },
         (res) => finishOk(res),
@@ -932,12 +978,15 @@ async function nodeProxySingleRequest(params: {
       return;
     }
 
-    // R1-03: HTTPS over HTTP CONNECT tunnel — CONNECT authority binds to validated IP literal,
-    // while inner TLS preserves original hostname SNI and inner HTTP preserves original Host header!
+    // R1-03: HTTPS over HTTP/HTTPS CONNECT tunnel —
+    // 1. Outer proxy connection uses `https.request` for `https:` proxies (never leaking Proxy-Authorization in plaintext);
+    // 2. `CONNECT` authority binds strictly to `<validated-ip>:<port>`;
+    // 3. Inner `https.request` uses `PinnedTunnelHttpsAgent(tlsSocket)` + forbidden-lookup guard so Node's `_http_client`
+    //    is 100% bound to the established `tlsSocket` and can NEVER dial a fresh socket or re-resolve DNS!
     const targetPort = targetUrl.port ? Number(targetUrl.port) : 443;
     const pinnedAuthority = `${pinnedHost}:${targetPort}`;
-    activeTunnelReq = http.request({
-      host: proxy.hostname,
+    activeTunnelReq = proxyTransport.request({
+      hostname: proxy.hostname,
       port: proxyPort,
       method: 'CONNECT',
       path: pinnedAuthority,
@@ -945,14 +994,24 @@ async function nodeProxySingleRequest(params: {
         host: pinnedAuthority,
         ...(proxyAuth ? { 'proxy-authorization': proxyAuth } : {}),
       },
+      ...(isHttpsProxy
+        ? {
+            ...(proxySni ? { servername: proxySni } : {}),
+            ...(params.tlsCaCert ? { ca: params.tlsCaCert } : {}),
+            rejectUnauthorized: true,
+          }
+        : {}),
       agent: false,
     });
     activeTunnelReq.on('error', finishErr);
-    activeTunnelReq.on('connect', (connectRes, socket) => {
+    activeTunnelReq.on('connect', (connectRes, socket, head) => {
       if ((connectRes.statusCode ?? 0) !== 200) {
         socket.destroy();
         finishErr(new Error(`Proxy CONNECT failed with HTTP ${connectRes.statusCode ?? 0}`));
         return;
+      }
+      if (head && head.length > 0) {
+        socket.unshift(head);
       }
       const sniServername = isIpLiteralHostname(targetUrl.hostname)
         ? undefined
@@ -960,7 +1019,10 @@ async function nodeProxySingleRequest(params: {
       const tlsSocket = tls.connect({
         socket,
         ...(sniServername ? { servername: sniServername } : {}),
+        ...(params.tlsCaCert ? { ca: params.tlsCaCert } : {}),
+        rejectUnauthorized: true,
       });
+      activeTlsSocket = tlsSocket;
       tlsSocket.on('error', finishErr);
 
       const innerHeaders: Record<string, string> = { ...params.headers };
@@ -968,6 +1030,7 @@ async function nodeProxySingleRequest(params: {
         innerHeaders.host = targetUrl.host;
       }
 
+      const pinnedAgent = new PinnedTunnelHttpsAgent(tlsSocket);
       activeReq = https.request(
         {
           hostname: targetUrl.hostname,
@@ -975,8 +1038,10 @@ async function nodeProxySingleRequest(params: {
           path: `${targetUrl.pathname}${targetUrl.search}`,
           method: params.method,
           headers: innerHeaders,
-          createConnection: () => tlsSocket,
-          agent: false,
+          agent: pinnedAgent,
+          lookup: (() => {
+            throw new Error('R1-03 invariant violation: unexpected DNS lookup inside pinned CONNECT tunnel');
+          }) as unknown as NonNullable<http.RequestOptions['lookup']>,
         },
         (res) => finishOk(res),
       );
@@ -1012,6 +1077,11 @@ export interface PerformSafeHttpRequestParams {
    * cross-origin 3xx redirects so sensitive payloads/datasets cannot be silently diverted.
    */
   readonly allowCrossOriginBodyRedirect?: boolean;
+  /**
+   * R1-14: When explicitly set to false, ANY cross-origin 3xx redirect (even GET or after 301/302/303
+   * method conversion) is rejected, pinning the entire request chain strictly to the initial origin.
+   */
+  readonly allowCrossOriginRedirect?: boolean;
   /** Optional observability hook for verifying the exact resolved IP bound on each hop. */
   readonly onHopResolved?: (target: ResolvedOutboundTarget, hopIndex: number) => void;
 }
@@ -1078,6 +1148,7 @@ export async function performSafeHttpRequest(
         proxyUrl: params.proxyUrl!.trim(),
         deadlineMs,
         ...(params.signal ? { signal: params.signal } : {}),
+        ...(params.policy?.tlsCaCert ? { tlsCaCert: params.policy.tlsCaCert } : {}),
       });
     } else if (params.fetchImpl) {
       // Explicit unit-test fetch injection path
@@ -1129,6 +1200,7 @@ export async function performSafeHttpRequest(
         ...(currentBody !== undefined ? { body: currentBody } : {}),
         deadlineMs,
         ...(params.signal ? { signal: params.signal } : {}),
+        ...(params.policy?.tlsCaCert ? { tlsCaCert: params.policy.tlsCaCert } : {}),
       });
     }
 
@@ -1147,16 +1219,16 @@ export async function performSafeHttpRequest(
       }
       const nextUrlObj = new URL(location, hopUrl);
 
-      // R1-14: Never allow requests carrying a payload body (e.g. training dataset uploads / job submissions)
-      // to be redirected cross-origin to an unapproved recipient!
+      // R1-14: Strict origin pinning across the entire redirect chain when `allowCrossOriginRedirect === false`
+      // (blocks even 301/302/303->GET->302 multi-hop cross-origin diversion) OR when carrying a body!
       if (
-        currentBody !== undefined &&
         nextUrlObj.origin !== hopUrl.origin &&
-        params.allowCrossOriginBodyRedirect !== true
+        (params.allowCrossOriginRedirect === false ||
+          (currentBody !== undefined && params.allowCrossOriginBodyRedirect !== true))
       ) {
         throw new OutboundAddressBlockedError(
           nextUrlObj.href,
-          `安全拦截：禁止将携带请求体的 ${currentMethod} 请求跨源重定向至未批准目标（${hopUrl.origin} -> ${nextUrlObj.origin}）。`,
+          `安全拦截：禁止将 ${currentMethod} 请求跨源重定向至未批准目标（${hopUrl.origin} -> ${nextUrlObj.origin}）。`,
         );
       }
 
@@ -1414,6 +1486,19 @@ export async function streamDownloadToPartFile(params: {
   let receivedBytes = 0;
   let lastEmitBytes = 0;
   let outStream: WriteStream | null = null;
+  let stickyWriteError: Error | null = null;
+  let detachWriteErrorListener: (() => void) | null = null;
+  const combinedAbort = new AbortController();
+  const forwardExternalAbort = () => {
+    combinedAbort.abort(createAbortError(params.signal));
+  };
+  if (params.signal) {
+    if (params.signal.aborted) {
+      combinedAbort.abort(createAbortError(params.signal));
+    } else {
+      params.signal.addEventListener('abort', forwardExternalAbort, { once: true });
+    }
+  }
 
   try {
     throwIfAborted(params.signal);
@@ -1425,20 +1510,51 @@ export async function streamDownloadToPartFile(params: {
       ? params.createWriteStreamFn(params.partPath)
       : createWriteStream(params.partPath, { flags: 'wx' });
 
+    // R1-16 P1: Attach a persistent stream-lifetime `'error'` listener BEFORE any `await` so
+    // background libuv disk errors occurring while awaiting the next network chunk NEVER escape
+    // as uncaught `'error'` events, and immediately abort the pending network read!
+    const attachedStream = outStream;
+    const onStreamLifetimeError = (err: unknown) => {
+      const normalized = err instanceof Error ? err : new Error(String(err));
+      if (!stickyWriteError) {
+        stickyWriteError = normalized;
+      }
+      combinedAbort.abort(normalized);
+    };
+    attachedStream.on('error', onStreamLifetimeError);
+    detachWriteErrorListener = () => {
+      attachedStream.removeListener('error', onStreamLifetimeError);
+    };
+
+    const rethrowStickyWriteErrorIfAny = () => {
+      if (stickyWriteError) {
+        throw stickyWriteError;
+      }
+    };
+
     await waitForWriteStreamStep(
       outStream,
       'open',
       totalDeadlineMs,
       idleReadTimeoutMs,
-      params.signal,
+      combinedAbort.signal,
       '打开临时下载文件超时，已中止传输并清理部分文件。',
     );
+    rethrowStickyWriteErrorIfAny();
 
     const iterator = params.response.bodyStream[Symbol.asyncIterator]();
     while (true) {
+      rethrowStickyWriteErrorIfAny();
       throwIfAborted(params.signal);
       const waitBudget = computeChunkTimeoutMs(idleReadTimeoutMs, totalDeadlineMs);
-      const next = await readNextChunkWithTimeout(iterator, waitBudget, params.signal);
+      let next: IteratorResult<unknown>;
+      try {
+        next = await readNextChunkWithTimeout(iterator, waitBudget, combinedAbort.signal);
+      } catch (readErr) {
+        rethrowStickyWriteErrorIfAny();
+        throw readErr;
+      }
+      rethrowStickyWriteErrorIfAny();
       if (next.done) break;
       const buf = Buffer.isBuffer(next.value)
         ? next.value
@@ -1452,15 +1568,18 @@ export async function streamDownloadToPartFile(params: {
       hash.update(buf);
       receivedBytes += buf.length;
 
-      if (!outStream.write(buf)) {
+      const wroteImmediately = outStream.write(buf);
+      rethrowStickyWriteErrorIfAny();
+      if (!wroteImmediately) {
         await waitForWriteStreamStep(
           outStream,
           'drain',
           totalDeadlineMs,
           idleReadTimeoutMs,
-          params.signal,
+          combinedAbort.signal,
           '写入磁盘背压 drain 等待超时，已销毁双端流并清理部分文件。',
         );
+        rethrowStickyWriteErrorIfAny();
       }
 
       if (
@@ -1473,17 +1592,21 @@ export async function streamDownloadToPartFile(params: {
       }
     }
 
+    rethrowStickyWriteErrorIfAny();
     await waitForWriteStreamStep(
       outStream,
       'close',
       totalDeadlineMs,
       idleReadTimeoutMs,
-      params.signal,
+      combinedAbort.signal,
       '刷新关闭临时下载文件超时，已销毁流并清理部分文件。',
       () => {
         outStream!.end();
       },
     );
+    rethrowStickyWriteErrorIfAny();
+    detachWriteErrorListener?.();
+    detachWriteErrorListener = null;
     outStream = null;
 
     return {
@@ -1491,6 +1614,7 @@ export async function streamDownloadToPartFile(params: {
       sha256: hash.digest('hex').toLowerCase(),
     };
   } catch (err) {
+    const effectiveErr = stickyWriteError ?? err;
     params.response.bodyStream.destroy();
     if (outStream) {
       const closing = outStream;
@@ -1510,9 +1634,12 @@ export async function streamDownloadToPartFile(params: {
         closing.destroy();
       });
     }
+    detachWriteErrorListener?.();
+    detachWriteErrorListener = null;
     await rm(params.partPath, { force: true }).catch(() => {});
-    throw err;
+    throw effectiveErr;
   } finally {
+    params.signal?.removeEventListener('abort', forwardExternalAbort);
     params.response.dispose();
   }
 }
@@ -1534,16 +1661,252 @@ export interface SniffedRasterImage {
   readonly height?: number;
 }
 
+function isValidBoundedDimensions(width: number, height: number): boolean {
+  return (
+    Number.isInteger(width) &&
+    Number.isInteger(height) &&
+    width > 0 &&
+    height > 0 &&
+    width <= MAX_RASTER_DIMENSION &&
+    height <= MAX_RASTER_DIMENSION &&
+    width * height <= MAX_RASTER_PIXELS
+  );
+}
+
+function readLeb128Unsigned(
+  buf: Buffer,
+  startOffset: number,
+): { readonly value: number; readonly bytesRead: number } | null {
+  let value = 0;
+  for (let i = 0; i < 8; i += 1) {
+    if (startOffset + i >= buf.length) return null;
+    const byte = buf[startOffset + i]!;
+    const low = byte & 0x7f;
+    if (i === 4 && low > 0x0f) return null;
+    if (i > 4 && low !== 0) return null;
+    value = (value + low * 2 ** (7 * i)) >>> 0;
+    if ((byte & 0x80) === 0) {
+      return { value, bytesRead: i + 1 };
+    }
+  }
+  return null;
+}
+
+function validateAv1ObuStream(mdatPayload: Buffer): boolean {
+  if (mdatPayload.length < 4) return false;
+  let pos = 0;
+  let sawSequenceHeader = false;
+  let sawCodedFramePayload = false;
+  let obusVisited = 0;
+
+  while (pos < mdatPayload.length && obusVisited < 64) {
+    obusVisited += 1;
+    const header = mdatPayload[pos]!;
+    // AV1 spec §5.3.2: obu_forbidden_bit MUST be 0
+    if ((header & 0x80) !== 0) return false;
+    const obuType = (header >>> 3) & 0x0f;
+    const extensionFlag = (header >>> 2) & 0x01;
+    const hasSizeField = (header >>> 1) & 0x01;
+    const reserved1Bit = header & 0x01;
+    if (reserved1Bit !== 0) return false;
+    if (obuType === 0 || (obuType > 8 && obuType !== 15)) return false;
+    pos += 1;
+
+    if (extensionFlag === 1) {
+      if (pos >= mdatPayload.length) return false;
+      pos += 1;
+    }
+
+    let payloadSize = mdatPayload.length - pos;
+    if (hasSizeField === 1) {
+      const leb = readLeb128Unsigned(mdatPayload, pos);
+      if (!leb) return false;
+      pos += leb.bytesRead;
+      payloadSize = leb.value;
+      if (pos + payloadSize > mdatPayload.length) return false;
+    }
+
+    if (obuType === 1 && payloadSize >= 3) {
+      sawSequenceHeader = true;
+    } else if (
+      (obuType === 3 || obuType === 4 || obuType === 6 || obuType === 7) &&
+      payloadSize >= 1
+    ) {
+      sawCodedFramePayload = true;
+    }
+
+    pos += payloadSize;
+    if (sawSequenceHeader && sawCodedFramePayload) {
+      return true;
+    }
+  }
+
+  return sawSequenceHeader && sawCodedFramePayload;
+}
+
+function parseIsoBmffBoxHeader(
+  bytes: Buffer,
+  offset: number,
+  endOffset: number,
+): { readonly boxType: string; readonly headerSize: number; readonly boxSize: number } | null {
+  if (offset + 8 > endOffset) return null;
+  const size32 = bytes.readUInt32BE(offset);
+  const boxType = bytes.subarray(offset + 4, offset + 8).toString('ascii');
+  let headerSize = 8;
+  let boxSize = size32;
+
+  if (size32 === 1) {
+    if (offset + 16 > endOffset) return null;
+    const size64 = bytes.readBigUInt64BE(offset + 8);
+    if (size64 < 16n || size64 > BigInt(endOffset - offset)) return null;
+    boxSize = Number(size64);
+    headerSize = 16;
+  } else if (size32 === 0) {
+    boxSize = endOffset - offset;
+  }
+
+  if (boxSize < headerSize || offset + boxSize > endOffset) {
+    return null;
+  }
+  return { boxType, headerSize, boxSize };
+}
+
+function parseAvifMetaBox(
+  bytes: Buffer,
+  metaPayloadStart: number,
+  metaEnd: number,
+): { readonly width: number; readonly height: number } | null {
+  if (metaPayloadStart + 4 > metaEnd) return null;
+  if (bytes[metaPayloadStart] !== 0) return null;
+
+  let offset = metaPayloadStart + 4;
+  let hasPictHandler = false;
+  let hasPitm = false;
+  let hasIloc = false;
+  let hasAv01Infe = false;
+  let hasAv1C = false;
+  let width = 0;
+  let height = 0;
+  let childrenVisited = 0;
+
+  while (offset < metaEnd && childrenVisited < 256) {
+    childrenVisited += 1;
+    const hdr = parseIsoBmffBoxHeader(bytes, offset, metaEnd);
+    if (!hdr) return null;
+    const childPayload = offset + hdr.headerSize;
+    const childEnd = offset + hdr.boxSize;
+
+    if (hdr.boxType === 'hdlr') {
+      if (childPayload + 12 > childEnd) return null;
+      const handlerType = bytes.subarray(childPayload + 8, childPayload + 12).toString('ascii');
+      if (handlerType === 'pict') {
+        hasPictHandler = true;
+      }
+    } else if (hdr.boxType === 'pitm') {
+      const ver = childPayload < childEnd ? bytes[childPayload]! : 255;
+      const minBytes = ver === 0 ? 6 : 8;
+      if (childPayload + minBytes > childEnd) return null;
+      hasPitm = true;
+    } else if (hdr.boxType === 'iloc') {
+      if (childPayload + 8 > childEnd) return null;
+      hasIloc = true;
+    } else if (hdr.boxType === 'iinf') {
+      if (childPayload + 6 > childEnd) return null;
+      const iinfVer = bytes[childPayload]!;
+      const countSize = iinfVer === 0 ? 2 : 4;
+      if (childPayload + 4 + countSize > childEnd) return null;
+      let infePos = childPayload + 4 + countSize;
+      let infeVisited = 0;
+      while (infePos < childEnd && infeVisited < 128) {
+        infeVisited += 1;
+        const infeHdr = parseIsoBmffBoxHeader(bytes, infePos, childEnd);
+        if (!infeHdr) return null;
+        const infePayload = infePos + infeHdr.headerSize;
+        const infeEnd = infePos + infeHdr.boxSize;
+        if (infeHdr.boxType === 'infe' && infePayload + 12 <= infeEnd) {
+          const infeVer = bytes[infePayload]!;
+          if (infeVer >= 2) {
+            const idBytes = infeVer === 2 ? 2 : 4;
+            const typeOffset = infePayload + 4 + idBytes + 2;
+            if (typeOffset + 4 <= infeEnd) {
+              const itemType = bytes.subarray(typeOffset, typeOffset + 4).toString('ascii');
+              if (itemType === 'av01') {
+                hasAv01Infe = true;
+              }
+            }
+          }
+        }
+        infePos = infeEnd;
+      }
+    } else if (hdr.boxType === 'iprp') {
+      let iprpPos = childPayload;
+      let iprpVisited = 0;
+      while (iprpPos < childEnd && iprpVisited < 64) {
+        iprpVisited += 1;
+        const subHdr = parseIsoBmffBoxHeader(bytes, iprpPos, childEnd);
+        if (!subHdr) return null;
+        const subPayload = iprpPos + subHdr.headerSize;
+        const subEnd = iprpPos + subHdr.boxSize;
+        if (subHdr.boxType === 'ipco') {
+          let propPos = subPayload;
+          let propVisited = 0;
+          while (propPos < subEnd && propVisited < 128) {
+            propVisited += 1;
+            const propHdr = parseIsoBmffBoxHeader(bytes, propPos, subEnd);
+            if (!propHdr) return null;
+            const propPayload = propPos + propHdr.headerSize;
+            const propEnd = propPos + propHdr.boxSize;
+            if (propHdr.boxType === 'ispe') {
+              if (propPayload + 12 > propEnd) return null;
+              const candW = bytes.readUInt32BE(propPayload + 4);
+              const candH = bytes.readUInt32BE(propPayload + 8);
+              if (!isValidBoundedDimensions(candW, candH)) return null;
+              if (width === 0) {
+                width = candW;
+                height = candH;
+              }
+            } else if (propHdr.boxType === 'av1C') {
+              if (propPayload + 4 > propEnd) return null;
+              if (bytes[propPayload] === 0x81) {
+                hasAv1C = true;
+              }
+            }
+            propPos = propEnd;
+          }
+        }
+        iprpPos = subEnd;
+      }
+    }
+
+    offset = childEnd;
+  }
+
+  if (
+    offset === metaEnd &&
+    hasPictHandler &&
+    hasPitm &&
+    hasIloc &&
+    hasAv01Infe &&
+    hasAv1C &&
+    isValidBoundedDimensions(width, height)
+  ) {
+    return { width, height };
+  }
+  return null;
+}
+
 /**
- * Strictly validates raster image binary magic bytes, structural headers, AND complete
- * container/tail integrity (PNG `IHDR+IDAT+IEND`, JPEG `SOF+SOS+EOI`, WebP `RIFF` size
- * & image chunk, GIF image descriptor & `0x3B` trailer, AVIF complete boxes with `ftyp+meta+mdat`).
- * Rejects SVG, XML, HTML, scripts, disguised active docs, and truncated images (R1-04).
+ * Strictly validates raster image binary magic bytes, structural headers, resource ceilings
+ * (`<= 16384x16384` & `<= 64 MP`), AND decodable payload/container integrity:
+ * - PNG: `IHDR + IDAT + IEND` + bounded zlib inflate & scanline filter verification
+ * - JPEG: `SOI + DQT + SOF + SOS + entropy scan + EOI`
+ * - WebP: `RIFF` size + `VP8 ` (`9D 01 2A` keyframe) / `VP8L` (`0x2F`) / `VP8X`
+ * - GIF: color table + image descriptor + LZW code size (`2..8`) & non-empty sub-blocks + `0x3B`
+ * - AVIF: complete ISO BMFF boxes with valid `meta` (`hdlr=pict`, `pitm`, `iloc`, `infe=av01`, `ispe`, `av1C`) + `mdat` AV1 OBU sequence & frame headers (R1-04)
  */
 export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
   if (bytes.length < 12) return null;
 
-  // Reject explicit text/markup prefixes upfront
   const headAscii = bytes
     .subarray(0, Math.min(bytes.length, 64))
     .toString('utf8')
@@ -1559,7 +1922,7 @@ export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
     return null;
   }
 
-  // 1. PNG: 89 50 4E 47 0D 0A 1A 0A + complete chunks (IHDR -> >=1 non-empty IDAT -> IEND)
+  // 1. PNG: 89 50 4E 47 0D 0A 1A 0A + complete chunks (IHDR -> >=1 IDAT -> IEND) + bounded inflate verify
   if (
     bytes.length >= 33 &&
     bytes[0] === 0x89 &&
@@ -1574,10 +1937,14 @@ export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
     let offset = 8;
     let width = 0;
     let height = 0;
+    let bitDepth = 0;
+    let colorType = 0;
+    let interlace = 0;
     let seenIhdr = false;
-    let idatBytes = 0;
     let seenIend = false;
     let chunksVisited = 0;
+    const idatSlices: Buffer[] = [];
+    let idatBytes = 0;
 
     while (offset + 12 <= bytes.length && chunksVisited < 8192) {
       chunksVisited += 1;
@@ -1585,15 +1952,28 @@ export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
       const chunkType = bytes.subarray(offset + 4, offset + 8).toString('ascii');
       const chunkEnd = offset + 12 + chunkLen;
       if (chunkEnd > bytes.length) {
-        return null; // Truncated chunk
+        return null;
       }
       if (!seenIhdr) {
         if (chunkType !== 'IHDR' || chunkLen !== 13) return null;
         width = bytes.readUInt32BE(offset + 8);
         height = bytes.readUInt32BE(offset + 12);
-        if (width <= 0 || height <= 0 || width > 32768 || height > 32768) return null;
+        bitDepth = bytes[offset + 16]!;
+        colorType = bytes[offset + 17]!;
+        const compression = bytes[offset + 18]!;
+        const filterMethod = bytes[offset + 19]!;
+        interlace = bytes[offset + 20]!;
+        if (
+          !isValidBoundedDimensions(width, height) ||
+          compression !== 0 ||
+          filterMethod !== 0 ||
+          (interlace !== 0 && interlace !== 1)
+        ) {
+          return null;
+        }
         seenIhdr = true;
-      } else if (chunkType === 'IDAT') {
+      } else if (chunkType === 'IDAT' && chunkLen > 0) {
+        idatSlices.push(bytes.subarray(offset + 8, offset + 8 + chunkLen));
         idatBytes += chunkLen;
       } else if (chunkType === 'IEND') {
         if (chunkLen !== 0) return null;
@@ -1603,20 +1983,50 @@ export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
       offset = chunkEnd;
     }
 
-    if (seenIhdr && idatBytes > 0 && seenIend) {
-      return { mime: 'image/png', width, height };
+    if (!seenIhdr || idatBytes <= 0 || !seenIend) {
+      return null;
     }
-    return null;
+
+    const channels =
+      colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 3 ? 1 : colorType === 4 ? 2 : colorType === 6 ? 4 : 0;
+    if (channels === 0 || ![1, 2, 4, 8, 16].includes(bitDepth)) {
+      return null;
+    }
+    const expectedMinBytes =
+      interlace === 0
+        ? (1 + Math.ceil((width * channels * bitDepth) / 8)) * height
+        : Math.max(1, height);
+    if (expectedMinBytes > MAX_PNG_INFLATED_BYTES) {
+      return null;
+    }
+    try {
+      const inflated = inflateSync(Buffer.concat(idatSlices), {
+        maxOutputLength: Math.min(MAX_PNG_INFLATED_BYTES, expectedMinBytes * 2 + 4096),
+      });
+      if (inflated.length < expectedMinBytes) return null;
+      if (interlace === 0) {
+        const rowBytes = 1 + Math.ceil((width * channels * bitDepth) / 8);
+        for (let r = 0; r < height; r += 1) {
+          const filterByte = inflated[r * rowBytes]!;
+          if (filterByte > 4) return null;
+        }
+      }
+    } catch {
+      return null;
+    }
+    return { mime: 'image/png', width, height };
   }
 
-  // 2. JPEG: FF D8 FF ... valid SOF segment + SOS + terminating EOI (FF D9)
+  // 2. JPEG: FF D8 FF ... valid DQT + SOF + SOS + non-empty entropy scan + terminating EOI (FF D9)
   if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
     let offset = 2;
     let width = 0;
     let height = 0;
+    let foundDqt = false;
     let foundSof = false;
     let foundSos = false;
     let foundEoi = false;
+    let entropyBytes = 0;
 
     while (offset + 2 <= bytes.length) {
       if (bytes[offset] !== 0xff) return null;
@@ -1638,7 +2048,9 @@ export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
       const segLen = bytes.readUInt16BE(offset);
       if (segLen < 2 || offset + segLen > bytes.length) return null;
 
-      if (
+      if (marker === 0xdb && segLen >= 67) {
+        foundDqt = true;
+      } else if (
         (marker >= 0xc0 && marker <= 0xc3) ||
         (marker >= 0xc5 && marker <= 0xc7) ||
         (marker >= 0xc9 && marker <= 0xcb) ||
@@ -1647,15 +2059,15 @@ export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
         if (segLen < 7) return null;
         height = bytes.readUInt16BE(offset + 3);
         width = bytes.readUInt16BE(offset + 5);
-        if (width <= 0 || height <= 0 || width > 32768 || height > 32768) return null;
+        if (!isValidBoundedDimensions(width, height)) return null;
         foundSof = true;
       }
 
       offset += segLen;
 
       if (marker === 0xda) {
-        // Start of Scan: scan entropy-coded data until non-stuffed marker (skipping FF 00 & RST0..7)
         foundSos = true;
+        const scanStart = offset;
         let scanDone = false;
         while (offset + 1 < bytes.length) {
           if (bytes[offset] !== 0xff) {
@@ -1672,13 +2084,13 @@ export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
             offset = nextIdx + 1;
             continue;
           }
+          entropyBytes += offset - scanStart;
           if (nextByte === 0xd9) {
             foundEoi = true;
             scanDone = true;
             offset = nextIdx + 1;
             break;
           }
-          // Another marker (e.g. progressive JPEG next scan) -> rewind to 0xFF
           offset = nextIdx - 1;
           scanDone = true;
           break;
@@ -1688,13 +2100,13 @@ export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
       }
     }
 
-    if (foundSof && foundSos && foundEoi) {
+    if (foundDqt && foundSof && foundSos && entropyBytes > 0 && foundEoi) {
       return { mime: 'image/jpeg', width, height };
     }
     return null;
   }
 
-  // 3. WebP: RIFF<size>WEBP with complete container (`bytes.length >= 8 + riffSize`) & complete payload chunks
+  // 3. WebP: RIFF<size>WEBP with complete container & verified VP8 / VP8L / ANMF image bitstream header
   if (
     bytes.length >= 21 &&
     bytes.subarray(0, 4).toString('ascii') === 'RIFF' &&
@@ -1703,7 +2115,7 @@ export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
     const riffSize = bytes.readUInt32LE(4);
     const totalExpected = 8 + riffSize;
     if (riffSize < 12 || bytes.length < totalExpected) {
-      return null; // Truncated RIFF container
+      return null;
     }
 
     let width = 0;
@@ -1719,49 +2131,59 @@ export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
       const dataStart = offset + 8;
       const paddedEnd = dataStart + chunkLen + (chunkLen % 2);
       if (dataStart + chunkLen > totalExpected) {
-        return null; // Truncated sub-chunk
+        return null;
       }
 
       if (fourcc === 'VP8X' && chunkLen >= 10 && width === 0) {
         width = 1 + (bytes[dataStart + 4]! | (bytes[dataStart + 5]! << 8) | (bytes[dataStart + 6]! << 16));
         height = 1 + (bytes[dataStart + 7]! | (bytes[dataStart + 8]! << 8) | (bytes[dataStart + 9]! << 16));
-      } else if (fourcc === 'VP8 ' && chunkLen >= 10) {
+      } else if (
+        fourcc === 'VP8 ' &&
+        chunkLen >= 10 &&
+        (bytes[dataStart]! & 0x01) === 0 &&
+        bytes[dataStart + 3] === 0x9d &&
+        bytes[dataStart + 4] === 0x01 &&
+        bytes[dataStart + 5] === 0x2a
+      ) {
         if (width === 0) {
           width = bytes.readUInt16LE(dataStart + 6) & 0x3fff;
           height = bytes.readUInt16LE(dataStart + 8) & 0x3fff;
         }
         hasImagePayload = true;
-      } else if (fourcc === 'VP8L' && chunkLen >= 5 && bytes[dataStart] === 0x2f) {
+      } else if (fourcc === 'VP8L' && chunkLen >= 6 && bytes[dataStart] === 0x2f) {
+        const bits = bytes.readUInt32LE(dataStart + 1);
+        const version = (bits >>> 29) & 0x07;
+        if (version !== 0) return null;
         if (width === 0) {
-          const bits = bytes.readUInt32LE(dataStart + 1);
           width = (bits & 0x3fff) + 1;
           height = ((bits >>> 14) & 0x3fff) + 1;
         }
         hasImagePayload = true;
-      } else if (fourcc === 'ANMF' && chunkLen >= 16) {
+      } else if (fourcc === 'ANMF' && chunkLen >= 24) {
         hasImagePayload = true;
       }
 
       offset = paddedEnd;
     }
 
-    if (offset >= totalExpected && hasImagePayload && width > 0 && height > 0 && width <= 32768 && height <= 32768) {
+    if (offset >= totalExpected && hasImagePayload && isValidBoundedDimensions(width, height)) {
       return { mime: 'image/webp', width, height };
     }
     return null;
   }
 
-  // 4. GIF: GIF87a / GIF89a + complete block stream (>=1 image descriptor + 0x3B trailer)
+  // 4. GIF: GIF87a / GIF89a + color table + image descriptor + valid LZW sub-blocks + 0x3B trailer
   if (bytes.length >= 14) {
     const sig = bytes.subarray(0, 6).toString('ascii');
     if (sig === 'GIF87a' || sig === 'GIF89a') {
       const width = bytes.readUInt16LE(6);
       const height = bytes.readUInt16LE(8);
-      if (width <= 0 || height <= 0 || width > 32768 || height > 32768) return null;
+      if (!isValidBoundedDimensions(width, height)) return null;
 
       const packed = bytes[10]!;
+      const hasGct = (packed & 0x80) !== 0;
       let offset = 13;
-      if ((packed & 0x80) !== 0) {
+      if (hasGct) {
         const gctSize = 3 * (1 << ((packed & 0x07) + 1));
         offset += gctSize;
       }
@@ -1771,15 +2193,17 @@ export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
       let seenTrailer = false;
       let blocksVisited = 0;
 
-      const skipSubBlocks = (): boolean => {
+      const consumeSubBlocks = (): { readonly ok: boolean; readonly totalBytes: number } => {
+        let totalBytes = 0;
         while (offset < bytes.length) {
           const subLen = bytes[offset]!;
           offset += 1;
-          if (subLen === 0) return true;
-          if (offset + subLen > bytes.length) return false;
+          if (subLen === 0) return { ok: true, totalBytes };
+          if (offset + subLen > bytes.length) return { ok: false, totalBytes: 0 };
+          totalBytes += subLen;
           offset += subLen;
         }
-        return false;
+        return { ok: false, totalBytes: 0 };
       };
 
       while (offset < bytes.length && blocksVisited < 8192) {
@@ -1791,25 +2215,27 @@ export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
           break;
         }
         if (intro === 0x21) {
-          // Extension block: label + sub-blocks
           if (offset >= bytes.length) return null;
           offset += 1;
-          if (!skipSubBlocks()) return null;
+          if (!consumeSubBlocks().ok) return null;
         } else if (intro === 0x2c) {
-          // Image Descriptor (9 bytes) + optional LCT + LZW min code size + sub-blocks
           if (offset + 9 > bytes.length) return null;
           const imgW = bytes.readUInt16LE(offset + 4);
           const imgH = bytes.readUInt16LE(offset + 6);
           const imgPacked = bytes[offset + 8]!;
-          if (imgW <= 0 || imgH <= 0) return null;
+          const hasLct = (imgPacked & 0x80) !== 0;
+          if (!isValidBoundedDimensions(imgW, imgH) || (!hasGct && !hasLct)) return null;
           offset += 9;
-          if ((imgPacked & 0x80) !== 0) {
+          if (hasLct) {
             const lctSize = 3 * (1 << ((imgPacked & 0x07) + 1));
             offset += lctSize;
           }
           if (offset >= bytes.length) return null;
-          offset += 1; // LZW minimum code size
-          if (!skipSubBlocks()) return null;
+          const lzwMinCodeSize = bytes[offset]!;
+          if (lzwMinCodeSize < 2 || lzwMinCodeSize > 11) return null;
+          offset += 1;
+          const lzwData = consumeSubBlocks();
+          if (!lzwData.ok || lzwData.totalBytes <= 0) return null;
           seenImage = true;
         } else {
           return null;
@@ -1823,42 +2249,26 @@ export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
     }
   }
 
-  // 5. AVIF: ISO BMFF box stream — every top-level box complete, ftyp(avif/avis) + meta + non-empty mdat
+  // 5. AVIF: complete ISO BMFF boxes + valid `meta` (`hdlr=pict`, `pitm`, `iloc`, `infe=av01`, `ispe`, `av1C`) + AV1 OBU `mdat`
   if (bytes.length >= 24 && bytes.subarray(4, 8).toString('ascii') === 'ftyp') {
     let offset = 0;
     let hasAvifFtyp = false;
-    let hasMeta = false;
-    let hasNonEmptyMdat = false;
+    let parsedMeta: { readonly width: number; readonly height: number } | null = null;
+    let hasValidAv1Mdat = false;
     let boxesVisited = 0;
 
-    while (offset + 8 <= bytes.length && boxesVisited < 1024) {
+    while (offset < bytes.length && boxesVisited < 1024) {
       boxesVisited += 1;
-      const size32 = bytes.readUInt32BE(offset);
-      const boxType = bytes.subarray(offset + 4, offset + 8).toString('ascii');
-      let headerSize = 8;
-      let boxSize = size32;
+      const hdr = parseIsoBmffBoxHeader(bytes, offset, bytes.length);
+      if (!hdr) return null;
 
-      if (size32 === 1) {
-        if (offset + 16 > bytes.length) return null;
-        const size64 = bytes.readBigUInt64BE(offset + 8);
-        if (size64 < 16n || size64 > BigInt(bytes.length - offset)) return null;
-        boxSize = Number(size64);
-        headerSize = 16;
-      } else if (size32 === 0) {
-        boxSize = bytes.length - offset;
-      }
-
-      if (boxSize < headerSize || offset + boxSize > bytes.length) {
-        return null; // Truncated ISO BMFF box
-      }
-
-      if (offset === 0 && boxType === 'ftyp') {
-        if (boxSize < 16 || boxSize > 4096) return null;
+      if (offset === 0) {
+        if (hdr.boxType !== 'ftyp' || hdr.boxSize < 16 || hdr.boxSize > 4096) return null;
         const majorBrand = bytes.subarray(8, 12).toString('ascii');
         if (majorBrand === 'avif' || majorBrand === 'avis') {
           hasAvifFtyp = true;
         } else {
-          for (let pos = 16; pos + 4 <= boxSize; pos += 4) {
+          for (let pos = 16; pos + 4 <= hdr.boxSize; pos += 4) {
             const brand = bytes.subarray(pos, pos + 4).toString('ascii');
             if (brand === 'avif' || brand === 'avis') {
               hasAvifFtyp = true;
@@ -1867,17 +2277,21 @@ export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
           }
         }
         if (!hasAvifFtyp) return null;
-      } else if (boxType === 'meta' && boxSize >= headerSize + 4) {
-        hasMeta = true;
-      } else if (boxType === 'mdat' && boxSize > headerSize) {
-        hasNonEmptyMdat = true;
+      } else if (hdr.boxType === 'meta') {
+        parsedMeta = parseAvifMetaBox(bytes, offset + hdr.headerSize, offset + hdr.boxSize);
+        if (!parsedMeta) return null;
+      } else if (hdr.boxType === 'mdat' && hdr.boxSize > hdr.headerSize) {
+        const mdatPayload = bytes.subarray(offset + hdr.headerSize, offset + hdr.boxSize);
+        if (validateAv1ObuStream(mdatPayload)) {
+          hasValidAv1Mdat = true;
+        }
       }
 
-      offset += boxSize;
+      offset += hdr.boxSize;
     }
 
-    if (offset === bytes.length && hasAvifFtyp && hasMeta && hasNonEmptyMdat) {
-      return { mime: 'image/avif' };
+    if (offset === bytes.length && hasAvifFtyp && parsedMeta && hasValidAv1Mdat) {
+      return { mime: 'image/avif', width: parsedMeta.width, height: parsedMeta.height };
     }
   }
 
@@ -1960,18 +2374,87 @@ export async function resolveRealPathWithinRoot(
   return realTarget;
 }
 
+interface NonFollowingNodeStamp {
+  readonly path: string;
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly ctimeNs: bigint;
+  readonly mtimeNs: bigint;
+}
+
+async function captureNonFollowingChainStamps(
+  realRoot: string,
+  relSegments: readonly string[],
+): Promise<{ readonly dirStamps: readonly NonFollowingNodeStamp[]; readonly leafStat: BigIntStats }> {
+  const dirStamps: NonFollowingNodeStamp[] = [];
+
+  const checkDir = async (dirPath: string): Promise<void> => {
+    let st: BigIntStats;
+    try {
+      st = await lstat(dirPath, { bigint: true });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        throw new PathBoundaryViolationError('文件读取期间目录结构发生并发移除或替换，已拒绝读取。');
+      }
+      throw err;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new PathBoundaryViolationError(
+        '检测到路径组件包含符号链接或目录联接（Junction），已拒绝读取。',
+      );
+    }
+    dirStamps.push({
+      path: dirPath,
+      dev: st.dev,
+      ino: st.ino,
+      ctimeNs: st.ctimeNs,
+      mtimeNs: st.mtimeNs,
+    });
+  };
+
+  await checkDir(realRoot);
+  let curPath = realRoot;
+  for (let i = 0; i < relSegments.length - 1; i += 1) {
+    curPath = path.join(curPath, relSegments[i]!);
+    await checkDir(curPath);
+  }
+
+  const leafPath = path.join(curPath, relSegments[relSegments.length - 1]!);
+  let leafStat: BigIntStats;
+  try {
+    leafStat = await lstat(leafPath, { bigint: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      throw new PathBoundaryViolationError('文件读取期间目标路径被移除或替换，已拒绝读取。');
+    }
+    throw err;
+  }
+  if (leafStat.isSymbolicLink() || !leafStat.isFile()) {
+    throw new PathBoundaryViolationError(
+      '目标文件为符号链接、重解析点或非常规文件，已拒绝读取。',
+    );
+  }
+
+  return { dirStamps, leafStat };
+}
+
 /**
- * R1-05: Opens the target via a single `FileHandle`, validates canonical `realpath` boundary
- * AND verifies `(dev, ino)` identity on that exact open handle against the canonical path
- * inside `realRoot`, then reads bytes directly from the SAME `FileHandle` (eliminating
- * path-check-to-open TOCTOU races).
+ * R1-05: Opens the target via a single `FileHandle` (with `O_NOFOLLOW` where supported),
+ * verifies canonical membership directly from the open descriptor (`/proc/self/fd/<fd>` on Linux)
+ * AND enforces a two-pass non-following `lstat` directory-chain `(dev, ino, ctimeNs, mtimeNs)`
+ * stability sandwich pinned to `(handleStat.dev, handleStat.ino)` while the handle remains open
+ * (defeating both leaf swaps AND parent-directory junction flip-flop races on Windows/POSIX).
  */
 export async function readFileWithinRealRoot(
   rootDir: string,
   candidatePath: string,
   options?: {
-    /** Optional deterministic test hook invoked immediately after `open()` before `(dev, ino)` verification. */
+    /** Optional deterministic test hook invoked immediately after `open()` before verification. */
     readonly onAfterOpen?: () => Promise<void>;
+    /** Optional deterministic test hook invoked between Pass A and Pass B of non-following chain verification. */
+    readonly onBetweenVerifyPasses?: () => Promise<void>;
   },
 ): Promise<{ readonly bytes: Buffer; readonly realPath: string } | null> {
   if (candidatePath.includes('\0') || rootDir.includes('\0')) {
@@ -1993,27 +2476,61 @@ export async function readFileWithinRealRoot(
     throw err;
   }
 
-  let initialRealTarget: string;
-  try {
-    initialRealTarget = await realpath(resolvedCandidate);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
-    throw err;
+  // Enforce non-reparse relative traversal from `realRoot` (rejecting any symlink/junction along `candidatePath`!)
+  const relFromCandidateRoot = path.relative(resolvedRoot, resolvedCandidate);
+  const relSegments = relFromCandidateRoot.split(path.sep).filter((seg) => seg.length > 0);
+  if (
+    relSegments.length === 0 ||
+    relSegments.some((seg) => seg === '.' || seg === '..')
+  ) {
+    throw new PathBoundaryViolationError('目标相对路径非法，已拒绝访问。');
   }
 
-  if (!isPathInsideRoot(realRoot, initialRealTarget, { allowEqual: false })) {
-    throw new PathBoundaryViolationError(
-      '检测到符号链接或目录联接（Junction）逃逸出受控目录边界，已拒绝读取。',
-    );
+  // Pre-open non-following check: reject symlinks/junctions on any segment of `resolvedCandidate`
+  let walkCheck = resolvedRoot;
+  for (let i = 0; i < relSegments.length; i += 1) {
+    walkCheck = path.join(walkCheck, relSegments[i]!);
+    let st: Stats;
+    try {
+      st = await lstat(walkCheck);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new PathBoundaryViolationError(
+        '检测到符号链接或目录联接（Junction）逃逸出受控目录边界，已拒绝读取。',
+      );
+    }
+    if (i < relSegments.length - 1 && !st.isDirectory()) {
+      return null;
+    }
+    if (i === relSegments.length - 1 && !st.isFile()) {
+      throw new PathBoundaryViolationError('目标不是普通文件，已拒绝读取。');
+    }
   }
+
+  const expectedCanonicalTarget = path.join(realRoot, ...relSegments);
+  if (!isPathInsideRoot(realRoot, expectedCanonicalTarget, { allowEqual: false })) {
+    throw new PathBoundaryViolationError('目标路径超出允许根目录边界，已拒绝访问。');
+  }
+
+  const openFlags =
+    fsConstants.O_RDONLY |
+    (typeof (fsConstants as Record<string, number>).O_NOFOLLOW === 'number'
+      ? (fsConstants as Record<string, number>).O_NOFOLLOW!
+      : 0);
 
   let handle: Awaited<ReturnType<typeof open>>;
   try {
-    handle = await open(initialRealTarget, 'r');
+    handle = await open(expectedCanonicalTarget, openFlags);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    if (code === 'ELOOP' || code === 'EMLINK') {
+      throw new PathBoundaryViolationError('检测到符号链接打开拦截（O_NOFOLLOW），已拒绝读取。');
+    }
     throw err;
   }
 
@@ -2027,37 +2544,69 @@ export async function readFileWithinRealRoot(
       throw new PathBoundaryViolationError('目标不是普通文件，已拒绝读取。');
     }
 
-    // Re-verify canonical path & root AFTER handle is pinned, and confirm (dev, ino) match!
-    const currentRealRoot = await realpath(resolvedRoot);
-    let currentRealTarget: string;
-    try {
-      currentRealTarget = await realpath(resolvedCandidate);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'ENOENT' || code === 'ENOTDIR') {
-        throw new PathBoundaryViolationError('文件读取期间目标路径被移除或替换，已拒绝读取。');
+    // 1. Direct kernel fd-to-realpath check where `/proc/self/fd/<fd>` exists (Linux)
+    if (process.platform === 'linux') {
+      const fdCanonicalPath = await realpath(`/proc/self/fd/${handle.fd}`);
+      if (!isPathInsideRoot(realRoot, fdCanonicalPath, { allowEqual: false })) {
+        throw new PathBoundaryViolationError(
+          '句柄内核最终路径超出受控根目录边界，已拒绝读取。',
+        );
       }
-      throw err;
     }
 
-    if (
-      !isPathInsideRoot(realRoot, currentRealTarget, { allowEqual: false }) ||
-      !isPathInsideRoot(currentRealRoot, currentRealTarget, { allowEqual: false })
-    ) {
-      throw new PathBoundaryViolationError(
-        '检测到文件打开期间并发链接替换逃逸出受控根目录边界，已拒绝读取。',
-      );
-    }
-
-    const pathStat = await stat(currentRealTarget, { bigint: true });
-    if (handleStat.dev !== pathStat.dev || handleStat.ino !== pathStat.ino) {
+    // 2. Pass A: Non-following `lstat` walk from `realRoot` down to leaf + `(dev, ino)` match with open `handle`
+    const passA = await captureNonFollowingChainStamps(realRoot, relSegments);
+    if (passA.leafStat.dev !== handleStat.dev || passA.leafStat.ino !== handleStat.ino) {
       throw new PathBoundaryViolationError(
         '检测到文件打开期间目标对象发生并发替换（dev/ino 不一致），已拒绝读取。',
       );
     }
 
+    if (options?.onBetweenVerifyPasses) {
+      await options.onBetweenVerifyPasses();
+    }
+
+    // 3. Pass B: Re-verify `resolvedRoot` realpath AND every directory's unforgeable `(dev, ino, ctimeNs, mtimeNs)`
+    // + leaf `(dev, ino)` while `handle` remains pinned open (defeating parent-directory flip-flop races)!
+    const currentRealRoot = await realpath(resolvedRoot);
+    if (
+      (process.platform === 'win32'
+        ? currentRealRoot.toLowerCase() !== realRoot.toLowerCase()
+        : currentRealRoot !== realRoot) ||
+      !isPathInsideRoot(currentRealRoot, expectedCanonicalTarget, { allowEqual: false })
+    ) {
+      throw new PathBoundaryViolationError(
+        '检测到文件打开期间受控根目录发生并发重绑定，已拒绝读取。',
+      );
+    }
+
+    const passB = await captureNonFollowingChainStamps(realRoot, relSegments);
+    if (
+      passB.leafStat.dev !== handleStat.dev ||
+      passB.leafStat.ino !== handleStat.ino ||
+      passB.dirStamps.length !== passA.dirStamps.length
+    ) {
+      throw new PathBoundaryViolationError(
+        '检测到文件核验期间目标对象发生并发替换（dev/ino 不一致），已拒绝读取。',
+      );
+    }
+    for (let i = 0; i < passA.dirStamps.length; i += 1) {
+      const a = passA.dirStamps[i]!;
+      const b = passB.dirStamps[i]!;
+      if (
+        a.dev !== b.dev ||
+        a.ino !== b.ino ||
+        a.ctimeNs !== b.ctimeNs ||
+        a.mtimeNs !== b.mtimeNs
+      ) {
+        throw new PathBoundaryViolationError(
+          '检测到文件核验期间父级目录发生并发重命名或联接切换，已拒绝读取。',
+        );
+      }
+    }
+
     const bytes = await handle.readFile();
-    return { bytes, realPath: currentRealTarget };
+    return { bytes, realPath: expectedCanonicalTarget };
   } finally {
     await handle.close().catch(() => {});
   }
@@ -2161,4 +2710,64 @@ export async function atomicReplaceFileWithBackup(
     // Step 3: replacement succeeded; clean up .bak backup
     await unlinkFn(backupPath).catch(() => {});
   });
+}
+
+/* -------------------------------------------------------------------------- */
+/* R1-17 P1: Shared Installed Weight Registry Across All Install Entrypoints  */
+/* -------------------------------------------------------------------------- */
+
+export interface CommittedWeightRecord {
+  readonly normalizedPath: string;
+  readonly absolutePath: string;
+  readonly sha256: string;
+  readonly ownerId: string;
+  readonly source: 'trainer_hub' | 'lora_hub';
+  readonly committedAt: string;
+}
+
+export type WeightCommittedListener = (record: CommittedWeightRecord) => void;
+
+const sharedCommittedWeights = new Map<string, CommittedWeightRecord>();
+const weightCommittedListeners = new Set<WeightCommittedListener>();
+
+export function normalizeWeightPathKey(filePath: string): string {
+  return normalizeLockKey(filePath);
+}
+
+export function recordCommittedWeightFile(params: {
+  readonly absolutePath: string;
+  readonly sha256: string;
+  readonly ownerId: string;
+  readonly source: 'trainer_hub' | 'lora_hub';
+  readonly committedAt?: string;
+}): CommittedWeightRecord {
+  const normalizedPath = normalizeWeightPathKey(params.absolutePath);
+  const record: CommittedWeightRecord = {
+    normalizedPath,
+    absolutePath: path.resolve(params.absolutePath),
+    sha256: params.sha256.trim().toLowerCase(),
+    ownerId: params.ownerId,
+    source: params.source,
+    committedAt: params.committedAt ?? new Date().toISOString(),
+  };
+  sharedCommittedWeights.set(normalizedPath, record);
+  for (const listener of weightCommittedListeners) {
+    try {
+      listener(record);
+    } catch {
+      // ignore listener errors
+    }
+  }
+  return record;
+}
+
+export function getCommittedWeightRecord(filePath: string): CommittedWeightRecord | undefined {
+  return sharedCommittedWeights.get(normalizeWeightPathKey(filePath));
+}
+
+export function subscribeCommittedWeights(listener: WeightCommittedListener): () => void {
+  weightCommittedListeners.add(listener);
+  return () => {
+    weightCommittedListeners.delete(listener);
+  };
 }

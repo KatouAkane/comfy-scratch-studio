@@ -393,16 +393,23 @@ export function compileWorkspaceAst(
         ? activeInpaintBlock.params.imageFrozenPath.trim()
         : '';
 
-    // R1-07: Bind compiled LoadImage / LoadImageMask nodes directly to immutable `_frozen_masks/<sha256>.png`
-    // snapshots so backend execution consumes 100% the exact bytes verified by the guardrail!
+    // R1-07: Bind compiled LoadImage / LoadImageMask nodes strictly to write-isolated `_frozen_masks/<sha256>`
+    // snapshots; when `requireHostMaskMeasurement === true`, NEVER fall back to mutable `rawImagePath`!
     const effectiveFrozenMaskPath = measuredInfo?.frozenRelPath || hydratedFrozenMask;
     const effectiveFrozenImagePath = measuredInfo?.frozenImageRelPath || hydratedFrozenImage;
+    const strictFrozen = options?.requireHostMaskMeasurement === true;
+    const sameMaskAndImage = rawMaskPath.length > 0 && rawMaskPath === rawImagePath;
 
     const compiledImagePath =
       rawMaskPath.length > 0
-        ? effectiveFrozenImagePath || rawImagePath
-        : effectiveFrozenMaskPath || rawImagePath;
-    const compiledMaskPath = rawMaskPath.length > 0 ? effectiveFrozenMaskPath || rawMaskPath : '';
+        ? sameMaskAndImage
+          ? effectiveFrozenMaskPath || (strictFrozen ? '' : rawImagePath)
+          : effectiveFrozenImagePath || (strictFrozen ? '' : rawImagePath)
+        : effectiveFrozenMaskPath || (strictFrozen ? '' : rawImagePath);
+    const compiledMaskPath =
+      rawMaskPath.length > 0
+        ? effectiveFrozenMaskPath || (strictFrozen ? '' : rawMaskPath)
+        : '';
 
     const loadImgId = emitNode('LoadImage', {
       image: compiledImagePath,

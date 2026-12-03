@@ -2,9 +2,11 @@ import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import https from 'node:https';
+import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 import { deflateSync } from 'node:zlib';
 import type { Context } from '@deepseek-ai/cordis';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -17,6 +19,7 @@ import {
   isPrivateOrRestrictedIp,
   LoraHub,
   LoraHubError,
+  isPathInsideRoot,
   measureWorkspaceInpaintMasks,
   OutboundAddressBlockedError,
   PathBoundaryViolationError,
@@ -807,6 +810,169 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
     ).rejects.toThrow(/Proxy CONNECT failed/);
     expect(connectDnsCalls).toBe(1);
     expect(observedConnectAuthorities).toEqual(['93.184.216.34:8443']);
+
+    // 9. R1-03 P0 & P1: Full 200 Connection Established HTTPS tunnel over BOTH `http://` AND `https://` proxies!
+    //    Verifies inner request strictly rides the tunnel socket (zero direct dial / zero second DNS lookup),
+    //    preserves SNI + Host, and encrypts outer `https://` proxy connection + Proxy-Authorization over TLS!
+    const TEST_TLS_CERT = [
+      '-----BEGIN CERTIFICATE-----',
+      'MIIBwDCCAWagAwIBAgIURS/m39ywzfU5qyIu+9pgbD7tjKQwCgYIKoZIzj0EAwIw',
+      'GjEYMBYGA1UEAwwPdGxzLXBpbi5leGFtcGxlMB4XDTI2MTIwMzEyNDYwMVoXDTM2',
+      'MTEzMDEyNDYwMVowGjEYMBYGA1UEAwwPdGxzLXBpbi5leGFtcGxlMFkwEwYHKoZI',
+      'zj0CAQYIKoZIzj0DAQcDQgAE6+u7b1x0BOTv7iOubXbxE5Ee2qqI/PF2c/DW3jMJ',
+      'urGL/7WJ/8HYms2BfZApSGRRUINtS+Kh0Gj0WMtjbtM4h6OBiTCBhjAdBgNVHQ4E',
+      'FgQU0mhYpBT5Tja2u1zN0mF+k5v16ZgwHwYDVR0jBBgwFoAU0mhYpBT5Tja2u1zN',
+      '0mF+k5v16ZgwDwYDVR0TAQH/BAUwAwEB/zAzBgNVHREELDAqgg90bHMtcGluLmV4',
+      'YW1wbGWCEXByb3h5LXRscy5leGFtcGxlhwR/AAABMAoGCCqGSM49BAMCA0gAMEUC',
+      'IQCTj4J3dGl6VUSbm5PHkojspQvoVtfnks9ResuWilUQhgIgP2EDOKMnUQTvhAdU',
+      'g73ZpZFdaO27oJwNL/D18kz8L00=',
+      '-----END CERTIFICATE-----',
+    ].join('\n');
+    const TEST_TLS_KEY = [
+      '-----BEGIN PRIVATE KEY-----',
+      'MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgq5KTxXcAqKqVfkNN',
+      '877/8dDhS0k+mky6p0nn2tchWKyhRANCAATr67tvXHQE5O/uI65tdvETkR7aqoj8',
+      '8XZz8NbeMwm6sYv/tYn/wdiazYF9kClIZFFQg21L4qHQaPRYy2Nu0ziH',
+      '-----END PRIVATE KEY-----',
+    ].join('\n');
+
+    const originObserved: Array<{
+      sni: string | null;
+      host: string | undefined;
+      remotePort: number | undefined;
+      path: string;
+    }> = [];
+    const originHttps = https.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (req, res) => {
+      const tlsSock = req.socket as tls.TLSSocket;
+      originObserved.push({
+        sni: (tlsSock as tls.TLSSocket & { servername?: string }).servername ?? null,
+        host: req.headers.host,
+        remotePort: req.socket.remotePort,
+        path: String(req.url ?? ''),
+      });
+      res.statusCode = 200;
+      res.setHeader('content-type', 'text/plain');
+      res.end('tunnel-200-ok');
+    });
+    await new Promise<void>((r) => originHttps.listen(0, '127.0.0.1', () => r()));
+    cleanupTasks.push(() => new Promise<void>((r) => originHttps.close(() => r())));
+    const originTlsPort = (originHttps.address() as AddressInfo).port;
+    const pinnedTargetOrigin = `https://tls-pin.example:${originTlsPort}`;
+
+    // 9a. HTTP CONNECT proxy -> 200 Connection Established -> inner TLS over tunnel socket
+    const httpTunnelSockets: number[] = [];
+    const realHttpProxy = http.createServer((_req, res) => {
+      res.statusCode = 405;
+      res.end();
+    });
+    realHttpProxy.on('connect', (req, clientSocket, head) => {
+      expect(req.url).toBe(`127.0.0.1:${originTlsPort}`);
+      const upstream = net.connect(originTlsPort, '127.0.0.1', () => {
+        httpTunnelSockets.push(upstream.localPort ?? 0);
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (head.length > 0) upstream.write(head);
+        upstream.pipe(clientSocket);
+        clientSocket.pipe(upstream);
+      });
+      upstream.on('error', () => clientSocket.destroy());
+      clientSocket.on('error', () => upstream.destroy());
+    });
+    await new Promise<void>((r) => realHttpProxy.listen(0, '127.0.0.1', () => r()));
+    cleanupTasks.push(() => new Promise<void>((r) => realHttpProxy.close(() => r())));
+    const realHttpProxyUrl = `http://127.0.0.1:${(realHttpProxy.address() as AddressInfo).port}`;
+
+    let tunnelDnsCalls = 0;
+    const tunnelResp = await performSafeHttpRequest({
+      url: `${pinnedTargetOrigin}/weights.safetensors`,
+      proxyUrl: realHttpProxyUrl,
+      timeoutMs: 3_000,
+      policy: {
+        allowedOrigins: new Set([pinnedTargetOrigin]),
+        tlsCaCert: TEST_TLS_CERT,
+        dnsLookup: async () => {
+          tunnelDnsCalls += 1;
+          return tunnelDnsCalls === 1 ? ['127.0.0.1'] : ['169.254.169.254'];
+        },
+      },
+    });
+    expect((await readSafeStreamToBuffer(tunnelResp, 4096)).toString('utf8')).toBe('tunnel-200-ok');
+    expect(tunnelDnsCalls).toBe(1);
+    expect(httpTunnelSockets).toHaveLength(1);
+    expect(originObserved).toEqual([
+      {
+        sni: 'tls-pin.example',
+        host: `tls-pin.example:${originTlsPort}`,
+        remotePort: httpTunnelSockets[0], // Proves inner HTTPS rode the exact proxy tunnel socket!
+        path: '/weights.safetensors',
+      },
+    ]);
+
+    // 9b. HTTPS proxy (`https://user:pass@127.0.0.1:<port>`) -> outer connection MUST be TLS-encrypted!
+    const httpsProxyObserved: Array<{
+      encrypted: boolean;
+      proxyAuth: string | undefined;
+      authority: string;
+      upstreamLocalPort: number;
+    }> = [];
+    const realHttpsProxy = https.createServer(
+      { key: TEST_TLS_KEY, cert: TEST_TLS_CERT },
+      (_req, res) => {
+        res.statusCode = 405;
+        res.end();
+      },
+    );
+    realHttpsProxy.on('connect', (req, clientSocket, head) => {
+      const encrypted = Boolean((req.socket as tls.TLSSocket).encrypted);
+      const upstream = net.connect(originTlsPort, '127.0.0.1', () => {
+        httpsProxyObserved.push({
+          encrypted,
+          proxyAuth: req.headers['proxy-authorization'],
+          authority: String(req.url ?? ''),
+          upstreamLocalPort: upstream.localPort ?? 0,
+        });
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (head.length > 0) upstream.write(head);
+        upstream.pipe(clientSocket);
+        clientSocket.pipe(upstream);
+      });
+      upstream.on('error', () => clientSocket.destroy());
+      clientSocket.on('error', () => upstream.destroy());
+    });
+    await new Promise<void>((r) => realHttpsProxy.listen(0, '127.0.0.1', () => r()));
+    cleanupTasks.push(() => new Promise<void>((r) => realHttpsProxy.close(() => r())));
+    const httpsProxyPort = (realHttpsProxy.address() as AddressInfo).port;
+    const realHttpsProxyUrl = `https://proxyuser:proxypass@127.0.0.1:${httpsProxyPort}`;
+
+    let httpsProxyDnsCalls = 0;
+    const httpsTunnelResp = await performSafeHttpRequest({
+      url: `${pinnedTargetOrigin}/via-tls-proxy`,
+      proxyUrl: realHttpsProxyUrl,
+      timeoutMs: 3_000,
+      policy: {
+        allowedOrigins: new Set([pinnedTargetOrigin]),
+        tlsCaCert: TEST_TLS_CERT,
+        dnsLookup: async () => {
+          httpsProxyDnsCalls += 1;
+          return httpsProxyDnsCalls === 1 ? ['127.0.0.1'] : ['169.254.169.254'];
+        },
+      },
+    });
+    expect((await readSafeStreamToBuffer(httpsTunnelResp, 4096)).toString('utf8')).toBe('tunnel-200-ok');
+    expect(httpsProxyDnsCalls).toBe(1);
+    expect(httpsProxyObserved).toEqual([
+      {
+        encrypted: true,
+        proxyAuth: `Basic ${Buffer.from('proxyuser:proxypass').toString('base64')}`,
+        authority: `127.0.0.1:${originTlsPort}`,
+        upstreamLocalPort: httpsProxyObserved[0]!.upstreamLocalPort,
+      },
+    ]);
+    expect(originObserved.at(-1)).toEqual({
+      sni: 'tls-pin.example',
+      host: `tls-pin.example:${originTlsPort}`,
+      remotePort: httpsProxyObserved[0]!.upstreamLocalPort,
+      path: '/via-tls-proxy',
+    });
   });
 
   it('R1-04: rejects SVG & disguised active cover responses (415) and enforces nosniff + sandbox CSP on valid raster covers', async () => {
@@ -936,50 +1102,44 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
     expect(okRes.getHeader('content-security-policy')).toBe("default-src 'none'; sandbox");
     expect(okRes.buffer().equals(realPng)).toBe(true);
 
-    // 4. R1-04 Tail & container truncation checks across ALL 5 raster formats (PNG/JPEG/WebP/GIF/AVIF)
-    // PNG: full PNG passes; truncated PNG missing IEND fails!
-    expect(sniffSafeRasterImage(realPng)?.mime).toBe('image/png');
+    // 4. R1-04 Real decodable samples + tail/payload/resource-ceiling checks across ALL 5 raster formats (PNG/JPEG/WebP/GIF/AVIF)
+    expect(sniffSafeRasterImage(realPng)).toEqual({ mime: 'image/png', width: 32, height: 32 });
     expect(sniffSafeRasterImage(realPng.subarray(0, realPng.length - 6))).toBeNull();
-    expect(sniffSafeRasterImage(realPng.subarray(0, 33))).toBeNull(); // header-only without IDAT/IEND
+    expect(sniffSafeRasterImage(realPng.subarray(0, 33))).toBeNull();
 
-    // JPEG: SOI + SOF0(16x16) + SOS + entropy + EOI(FF D9) passes; missing EOI fails!
-    const validJpeg = Buffer.from([
-      0xff, 0xd8, // SOI
-      0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00, // SOF0 16x16
-      0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, // SOS
-      0x12, 0x34, 0xff, 0x00, 0x56, // stuffed scan data
-      0xff, 0xd9, // EOI
-    ]);
+    // Real libjpeg 16x16 sample (with DQT + SOF0 + DHT + SOS + scan + EOI) passes; missing EOI fails!
+    const validJpeg = Buffer.from(
+      '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwCsSSSSck9SaSiivtUraI+Pbvqz/9k=',
+      'base64',
+    );
     expect(sniffSafeRasterImage(validJpeg)).toEqual({ mime: 'image/jpeg', width: 16, height: 16 });
-    expect(sniffSafeRasterImage(validJpeg.subarray(0, validJpeg.length - 2))).toBeNull(); // missing EOI
+    expect(sniffSafeRasterImage(validJpeg.subarray(0, validJpeg.length - 2))).toBeNull();
 
-    // WebP: RIFF<size>WEBP + VP8L passes; truncated RIFF fails!
-    const vp8lChunk = Buffer.alloc(16);
-    vp8lChunk.write('VP8L', 0, 'ascii');
-    vp8lChunk.writeUInt32LE(8, 4); // payload length = 8
-    vp8lChunk[8] = 0x2f; // VP8L signature
-    const dimsBits = ((15 & 0x3fff) | ((15 & 0x3fff) << 14)) >>> 0; // 16x16
-    vp8lChunk.writeUInt32LE(dimsBits, 9);
-    const validWebp = Buffer.alloc(12 + vp8lChunk.length);
-    validWebp.write('RIFF', 0, 'ascii');
-    validWebp.writeUInt32LE(4 + vp8lChunk.length, 4);
-    validWebp.write('WEBP', 8, 'ascii');
-    vp8lChunk.copy(validWebp, 12);
+    // Real libwebp 16x16 sample passes; truncated RIFF fails!
+    const validWebp = Buffer.from(
+      'UklGRkgAAABXRUJQVlA4IDwAAAAwAgCdASoQABAAAUAmJbACdLoB+AH4AARoAAD+4MLO9vPv4X/1d2DdP71d6ggPzYP/o3esUqUngP20AAA=',
+      'base64',
+    );
     expect(sniffSafeRasterImage(validWebp)).toEqual({ mime: 'image/webp', width: 16, height: 16 });
     expect(sniffSafeRasterImage(validWebp.subarray(0, validWebp.length - 2))).toBeNull();
 
-    // GIF: GIF89a + 1x1 image descriptor + LZW sub-block + 0x3B trailer passes; missing 0x3B fails!
-    const validGif = Buffer.from([
-      0x47, 0x49, 0x46, 0x38, 0x39, 0x61, // GIF89a
-      0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, // 1x1 logical screen, no GCT
-      0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, // image descriptor 1x1
-      0x02, 0x02, 0x4c, 0x01, 0x00, // LZW min code size + 2-byte sub-block + terminator
-      0x3b, // trailer
-    ]);
-    expect(sniffSafeRasterImage(validGif)).toEqual({ mime: 'image/gif', width: 1, height: 1 });
-    expect(sniffSafeRasterImage(validGif.subarray(0, validGif.length - 1))).toBeNull(); // missing 0x3B
+    // Real giflib 16x16 sample with GCT + LZW bitstream + 0x3B trailer passes; missing 0x3B fails!
+    const validGif = Buffer.from(
+      'R0lGODdhEAAQAIEAAP+AACqI4AAAAAAAACwAAAAAEAAQAEAIHgABBBhIsKDBgwgTKlzIsKHDhxAjSpxIsaLFiwMDAgA7',
+      'base64',
+    );
+    expect(sniffSafeRasterImage(validGif)).toEqual({ mime: 'image/gif', width: 16, height: 16 });
+    expect(sniffSafeRasterImage(validGif.subarray(0, validGif.length - 1))).toBeNull();
 
-    // AVIF: complete ftyp(avif) + meta + non-empty mdat passes; ftyp-only or truncated mdat fails!
+    // Real libavif 16x16 sample (`ftyp + meta(hdlr=pict, pitm, iloc, infe=av01, ispe=16x16, av1C) + mdat(AV1 OBUs)`) passes;
+    // synthetic zero-meta AVIF, ftyp-only, oversized ispe (>64MP), and truncated mdat ALL fail!
+    const validAvif = Buffer.from(
+      'AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAADrbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAAAAAAAOcGl0bQAAAAAAAQAAAB5pbG9jAAAAAEQAAAEAAQAAAAEAAAETAAAALAAAAChpaW5mAAAAAAABAAAAGmluZmUCAAAAAAEAAGF2MDFDb2xvcgAAAABqaXBycAAAAEtpcGNvAAAAFGlzcGUAAAAAAAAAEAAAABAAAAAQcGl4aQAAAAADCAgIAAAADGF2MUOBAAwAAAAAE2NvbHJuY2x4AAEADQAGgAAAABdpcG1hAAAAAAAAAAEAAQQBAoMEAAAANG1kYXQSAAoJGAz/2iAhoNCAMh1FMeHhmUCCCCeUAAAAjhOmwhaKPXxcfpSWPA4sYA==',
+      'base64',
+    );
+    expect(sniffSafeRasterImage(validAvif)).toEqual({ mime: 'image/avif', width: 16, height: 16 });
+    expect(sniffSafeRasterImage(validAvif.subarray(0, validAvif.length - 3))).toBeNull();
+
     const makeBox = (type: string, payload: Buffer): Buffer => {
       const b = Buffer.alloc(8 + payload.length);
       b.writeUInt32BE(b.length, 0);
@@ -988,12 +1148,21 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
       return b;
     };
     const ftypBox = makeBox('ftyp', Buffer.from('avif\0\0\0\0mif1avif', 'ascii'));
-    const metaBox = makeBox('meta', Buffer.alloc(12, 0));
-    const mdatBox = makeBox('mdat', Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]));
-    const validAvif = Buffer.concat([ftypBox, metaBox, mdatBox]);
-    expect(sniffSafeRasterImage(validAvif)).toEqual({ mime: 'image/avif' });
-    expect(sniffSafeRasterImage(ftypBox)).toBeNull(); // brand-only without meta+mdat
-    expect(sniffSafeRasterImage(validAvif.subarray(0, validAvif.length - 3))).toBeNull(); // truncated mdat
+    const zeroMetaAvif = Buffer.concat([
+      ftypBox,
+      makeBox('meta', Buffer.alloc(12, 0)),
+      makeBox('mdat', Buffer.from([1, 2, 3, 4, 5, 6, 7, 8])),
+    ]);
+    expect(sniffSafeRasterImage(ftypBox)).toBeNull();
+    expect(sniffSafeRasterImage(zeroMetaAvif)).toBeNull(); // R1-04 P2: zeroed meta without valid image item MUST reject!
+
+    // Oversized AVIF `ispe` (16384 x 8192 = 134 MP > 64 MP ceiling) MUST reject!
+    const oversizedAvif = Buffer.from(validAvif);
+    const ispeIdx = oversizedAvif.indexOf(Buffer.from('ispe', 'ascii'));
+    expect(ispeIdx).toBeGreaterThan(0);
+    oversizedAvif.writeUInt32BE(16384, ispeIdx + 8);
+    oversizedAvif.writeUInt32BE(8192, ispeIdx + 12);
+    expect(sniffSafeRasterImage(oversizedAvif)).toBeNull();
   });
 
   it('R1-05: enforces canonical realpath boundary against Windows junctions/symlinks for /api/media/view and training image reads', async () => {
@@ -1099,6 +1268,22 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
         },
       }),
     ).rejects.toBeInstanceOf(PathBoundaryViolationError);
+
+    // 6. R1-05 P1: Parent directory mutation / junction flip-flop between verification passes MUST reject!
+    const subDir = path.join(outputDir, 'mutable_sub');
+    await mkdir(subDir, { recursive: true });
+    const nestedFile = path.join(subDir, 'nested_safe.png');
+    await writeFile(nestedFile, normalPng);
+    await expect(
+      readFileWithinRealRoot(outputDir, nestedFile, {
+        onBetweenVerifyPasses: async () => {
+          // Mutate parent directory `subDir` (e.g. create/unlink sibling inside `subDir`, altering unforgeable dir ctimeNs/mtimeNs)
+          const probe = path.join(subDir, 'flip_probe.tmp');
+          await writeFile(probe, 'x');
+          await rm(probe, { force: true });
+        },
+      }),
+    ).rejects.toBeInstanceOf(PathBoundaryViolationError);
   });
 
   it('R1-06: rejects missing, array, comma-joined, same-site, and cross-site Sec-Fetch-Site headers on all write methods (POST/PUT/DELETE) with 403', async () => {
@@ -1190,6 +1375,7 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
     const largeMaskPng = encodeTestRgbaMaskPng(20, 20, 0.4); // 40% real alpha mask (>= 25% Redline 3!)
     const rgbNoAlphaPng = encodeDeterministicPng({ width: 20, height: 20, step: 4, totalSteps: 4, seed: 2, arch: 'krea2' });
 
+    await writeFile(path.join(inputDir, 'subject.png'), rgbNoAlphaPng);
     await writeFile(path.join(inputDir, 'small_mask.png'), smallMaskPng);
     await writeFile(path.join(inputDir, 'large_mask.png'), largeMaskPng);
     await writeFile(path.join(inputDir, 'no_alpha.png'), rgbNoAlphaPng);
@@ -1316,12 +1502,57 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
       expect(badRes.json<{ compiled: { ok: boolean } }>().compiled.ok).toBe(false);
     }
 
-    // 7. R1-07 Immutable `_frozen_masks/<sha256>.png` snapshot binding across concurrent disk overwrite!
+    // 7. R1-07 P0: Missing or path-escaped separate reference image (`imagePath`) MUST fail closed (ZERO fallback to rawImagePath)!
+    const missingRefWs: ScratchWorkspaceAst = {
+      ...smallWs,
+      blocks: {
+        ...smallWs.blocks,
+        inpaint_1: {
+          ...smallWs.blocks.inpaint_1!,
+          params: {
+            ...smallWs.blocks.inpaint_1!.params,
+            imagePath: 'missing_subject_ref.png',
+            maskPath: 'live_mask_check.png',
+          },
+        },
+      },
+    };
+    await writeFile(path.join(inputDir, 'live_mask_check.png'), smallMaskPng);
+    const missingRefRes = await harness.request('POST', '/comfy-scratch/api/workspace/compile', {
+      workspace: missingRefWs,
+    });
+    expect(missingRefRes.json<{ compiled: { ok: boolean } }>().compiled.ok).toBe(false);
+
+    const escapedRefWs: ScratchWorkspaceAst = {
+      ...smallWs,
+      blocks: {
+        ...smallWs.blocks,
+        inpaint_1: {
+          ...smallWs.blocks.inpaint_1!,
+          params: {
+            ...smallWs.blocks.inpaint_1!.params,
+            imagePath: '../outside_ref.png',
+            maskPath: 'live_mask_check.png',
+          },
+        },
+      },
+    };
+    await writeFile(path.join(tmpRoot, 'outside_ref.png'), rgbNoAlphaPng);
+    const escapedRefRes = await harness.request('POST', '/comfy-scratch/api/workspace/compile', {
+      workspace: escapedRefWs,
+    });
+    expect(escapedRefRes.json<{ compiled: { ok: boolean } }>().compiled.ok).toBe(false);
+
+    // 8. R1-07 P0: Write-isolated snapshot directory OUTSIDE `ComfyUI-Shared/input` + read-only snapshots + external `/upload/image`!
+    const isolatedFrozenDir = path.join(tmpRoot, 'private-frozen-inputs');
     await writeFile(path.join(inputDir, 'live_mask.png'), smallMaskPng);
     const smallShaHex = createHash('sha256').update(smallMaskPng).digest('hex');
+    const subjectShaHex = createHash('sha256').update(rgbNoAlphaPng).digest('hex');
     const expectedFrozenRel = `_frozen_masks/${smallShaHex}.png`;
+    const expectedFrozenSubjectRel = `_frozen_masks/${subjectShaHex}.png`;
 
     const capturedSubmission: { prompt: ComfyPromptGraph | null } = { prompt: null };
+    const uploadedExternalImages: string[] = [];
     let resolveSubmitted!: () => void;
     const submittedDone = new Promise<void>((r) => {
       resolveSubmitted = r;
@@ -1331,10 +1562,15 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
       async probeReady() {
         return true;
       },
+      async uploadInputImage(params: { filename: string; subfolder?: string }) {
+        uploadedExternalImages.push(`${params.subfolder ?? ''}/${params.filename}`);
+        return { name: params.filename, subfolder: params.subfolder ?? '', type: 'input' };
+      },
       async connectWs(params: { clientId: string; onEvent: (ev: ComfyWsMessageEvent) => void }) {
-        // Concurrent attacker/editor overwrites mutable `live_mask.png` with 40% largeMaskPng AFTER
-        // pre-submit verification & freeze, right before POST /prompt!
+        // Concurrent attacker/editor overwrites mutable `live_mask.png` AND `subject.png` in `ComfyUI-Shared/input`,
+        // and cannot find `_frozen_masks` inside `ComfyUI-Shared/input`!
         await writeFile(path.join(inputDir, 'live_mask.png'), largeMaskPng);
+        await writeFile(path.join(inputDir, 'subject.png'), largeMaskPng);
         setTimeout(() => {
           params.onEvent({ kind: 'execution_success', promptId: lastPromptId });
         }, 5);
@@ -1365,7 +1601,8 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
     });
     const pm = new ProcessManager({
       settings: schedSettings,
-      probeReady: async () => true,
+      probeReady: async () => true, // Attaches as external instance -> also exercises `uploadInputImage`!
+      runtimeTempDir: path.join(tmpRoot, 'pm-runtime-temp'),
     });
     const watchdog = new SilentDeadlockWatchdog({
       getSilentThresholdMs: () => 600_000,
@@ -1377,6 +1614,7 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
       processManager: pm,
       watchdog,
       getActiveInputDir: () => inputDir,
+      getActiveFrozenInputDir: () => isolatedFrozenDir,
     });
     cleanupTasks.push(async () => {
       watchdog.dispose();
@@ -1388,14 +1626,22 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
     expect(enq.accepted).toBe(true);
     await submittedDone;
 
-    // Backend prompt MUST reference the immutable `_frozen_masks/<sha256>.png` snapshot, NOT mutable `live_mask.png`!
+    // Both `LoadImageMask` AND `LoadImage` MUST bind to isolated `_frozen_masks/<sha256>.png` snapshots!
     const maskNode = Object.values(capturedSubmission.prompt ?? {}).find(
       (n) => n.class_type === 'LoadImageMask',
     );
+    const imgNode = Object.values(capturedSubmission.prompt ?? {}).find(
+      (n) => n.class_type === 'LoadImage',
+    );
     expect(maskNode?.inputs.image).toBe(expectedFrozenRel);
+    expect(imgNode?.inputs.image).toBe(expectedFrozenSubjectRel);
 
-    // And the bytes stored at `_frozen_masks/<sha256>.png` MUST remain 100% identical to verified `smallMaskPng`!
-    const frozenOnDisk = await readFile(path.join(inputDir, '_frozen_masks', `${smallShaHex}.png`));
+    // Snapshots live strictly OUTSIDE `ComfyUI-Shared/input` inside `isolatedFrozenDir` and are read-only!
+    const frozenMaskAbs = path.join(isolatedFrozenDir, '_frozen_masks', `${smallShaHex}.png`);
+    expect(isPathInsideRoot(inputDir, frozenMaskAbs)).toBe(false);
+    const frozenOnDisk = await readFile(frozenMaskAbs);
     expect(frozenOnDisk.equals(smallMaskPng)).toBe(true);
+    await expect(writeFile(frozenMaskAbs, largeMaskPng)).rejects.toThrow();
+    expect(uploadedExternalImages).toEqual([expectedFrozenRel, expectedFrozenSubjectRel]);
   });
 });

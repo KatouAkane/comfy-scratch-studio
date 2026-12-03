@@ -805,6 +805,57 @@ export function validateAstGuardrails(
     }
   }
 
+  // R1-07: When host mask measurement/snapshot isolation is required, EVERY active inpaint block
+  // MUST have immutable frozen snapshots for ALL required inputs (both mask and separate reference image);
+  // never allow falling back to mutable `rawImagePath` / `rawMaskPath`!
+  if (options?.requireHostMaskMeasurement === true) {
+    for (const inpaintBlock of topology.inpaintBlocks) {
+      const measuredInfo = options.measuredMasks?.[inpaintBlock.id];
+      const rawImagePath =
+        typeof inpaintBlock.params.imagePath === 'string' &&
+        inpaintBlock.params.imagePath.trim().length > 0
+          ? inpaintBlock.params.imagePath.trim()
+          : 'inpaint_reference.png';
+      const rawMaskPath =
+        typeof inpaintBlock.params.maskPath === 'string'
+          ? inpaintBlock.params.maskPath.trim()
+          : '';
+
+      const hydratedFrozenMask =
+        typeof inpaintBlock.params.maskFrozenPath === 'string' &&
+        inpaintBlock.params.maskFrozenPath.trim().length > 0 &&
+        inpaintBlock.params.maskMeasuredSource === (rawMaskPath || rawImagePath)
+          ? inpaintBlock.params.maskFrozenPath.trim()
+          : '';
+      const hydratedFrozenImage =
+        typeof inpaintBlock.params.imageFrozenPath === 'string' &&
+        inpaintBlock.params.imageFrozenPath.trim().length > 0
+          ? inpaintBlock.params.imageFrozenPath.trim()
+          : '';
+
+      const effectiveFrozenMask = measuredInfo?.frozenRelPath || hydratedFrozenMask;
+      const effectiveFrozenImage = measuredInfo?.frozenImageRelPath || hydratedFrozenImage;
+      const needsSeparateImage = rawMaskPath.length > 0 && rawMaskPath !== rawImagePath;
+
+      if (
+        !measuredInfo?.maskAreaKnown ||
+        !effectiveFrozenMask ||
+        (needsSeparateImage && !effectiveFrozenImage)
+      ) {
+        diagnostics.push({
+          code: 'E_INPAINT_INPUT_UNFROZEN',
+          severity: 'BLOCK',
+          blockId: inpaintBlock.id,
+          messageZh:
+            measuredInfo?.reasonZh ??
+            `局部重绘输入（遮罩「${rawMaskPath || rawImagePath}」${needsSeparateImage ? `或底图「${rawImagePath}」` : ''}）尚未完成安全隔离快照固化，严禁回退使用原可变路径提交。`,
+          remediationZh:
+            '请确认遮罩 PNG（含 Alpha 通道）与局部重绘底图均存放于 ComfyUI-Shared/input 目录且格式合法。',
+        });
+      }
+    }
+  }
+
   const deduped = deduplicateDiagnostics(diagnostics);
   return {
     topology,

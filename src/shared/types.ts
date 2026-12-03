@@ -108,6 +108,8 @@ export type GuardrailRuleCode =
   | 'W_KREA2_CFG_SPEED_HALVED'          // [WARN]  Krea 2 纯文生图手动超驰 cfg > 1.0（速度减半告警）
   | 'E_ARCH_SLOT_MISMATCH'              // [BLOCK] Krea 2 与 Illustrious 模型/LoRA/VAE 跨架构混插
   | 'E_SLOT_TYPE_MISMATCH'              // [BLOCK] 槽口几何类型不匹配（如非 VAE 接入翡翠绿六角槽）
+  | 'E_INPAINT_INPUT_UNFROZEN'          // [BLOCK] R1-07：局部重绘遮罩或独立参考图未完成安全隔离快照固化，禁止回退原路径
+  | 'E_LORA_ARTIFACT_SUPERSEDED'        // [BLOCK] R1-17：验收画布绑定的 LoRA 权重文件摘要已被替换失效，禁止错挂提交
   | 'W_KREA2_NEGATIVE_IGNORED';         // [INFO]  Krea 2 cfg=1.0 下负向提示词不生效提示
 
 export interface CompileDiagnostic {
@@ -131,10 +133,14 @@ export interface MeasuredInpaintMaskInfo {
   readonly maskAreaKnown: boolean;
   readonly maskAreaRatio?: number;
   readonly reasonZh?: string;
-  /** R1-07: Immutable SHA-256 content-addressed snapshot path relative to `ComfyUI-Shared/input` (e.g. `_frozen_masks/<sha256>.png`). */
+  /** R1-07: Immutable SHA-256 content-addressed snapshot path relative to isolated `--input-directory` (e.g. `_frozen_masks/<sha256>.png`). */
   readonly frozenRelPath?: string;
   /** Optional immutable snapshot path for `imagePath` when `maskPath` is supplied separately. */
   readonly frozenImageRelPath?: string;
+  /** Absolute path to the isolated read-only frozen mask snapshot on host disk. */
+  readonly frozenMaskAbsPath?: string;
+  /** Absolute path to the isolated read-only frozen reference image snapshot on host disk. */
+  readonly frozenImageAbsPath?: string;
 }
 
 export interface CompileOutput {

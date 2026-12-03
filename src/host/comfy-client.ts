@@ -17,6 +17,23 @@ export interface ComfyPromptHistoryEntry {
   readonly outputs: Readonly<Record<string, { readonly images?: readonly ComfyOutputImageRef[] }>>;
 }
 
+/**
+ * Thrown ONLY when ComfyUI HTTP `/prompt` explicitly parsed and rejected the prompt
+ * (HTTP 400..499 or non-empty `node_errors`), proving the backend did NOT enqueue `promptId` (R1-10 P0).
+ * Transport timeouts, socket resets, and HTTP 5xx errors do NOT use this class because the backend
+ * may have already accepted and started executing `promptId`.
+ */
+export class ComfyPromptRejectedError extends Error {
+  readonly code = 'E_COMFY_PROMPT_REJECTED' as const;
+  readonly httpStatus: number;
+
+  constructor(message: string, httpStatus = 400) {
+    super(message);
+    this.name = 'ComfyPromptRejectedError';
+    this.httpStatus = httpStatus;
+  }
+}
+
 export interface ComfyBinaryPreviewEvent {
   readonly eventType: number;
   readonly imageFormat: 'png' | 'jpeg';
@@ -497,6 +514,9 @@ export class ComfyClient {
           typeof parsed.error === 'string'
             ? parsed.error
             : `POST /prompt failed with HTTP ${resp.status}`;
+        if (resp.status >= 400 && resp.status < 500 && resp.status !== 408 && resp.status !== 429) {
+          throw new ComfyPromptRejectedError(msg, resp.status);
+        }
         throw new Error(msg);
       }
 
@@ -505,7 +525,10 @@ export class ComfyClient {
           ? (parsed.node_errors as Record<string, unknown>)
           : {};
       if (Object.keys(nodeErrors).length > 0) {
-        throw new Error(`ComfyUI rejected prompt with node_errors: ${JSON.stringify(nodeErrors)}`);
+        throw new ComfyPromptRejectedError(
+          `ComfyUI rejected prompt with node_errors: ${JSON.stringify(nodeErrors)}`,
+          400,
+        );
       }
       const promptId = typeof parsed.prompt_id === 'string' ? parsed.prompt_id : '';
       if (!promptId) {
@@ -557,7 +580,9 @@ export class ComfyClient {
           signal: merged,
         },
       );
-      if (!resp.ok) return null;
+      if (!resp.ok) {
+        throw new Error(`GET /history failed with HTTP ${resp.status}`);
+      }
       const map = (await resp.json()) as Record<string, unknown>;
       const rawEntry = map[promptId];
       if (!rawEntry || typeof rawEntry !== 'object') return null;
@@ -615,6 +640,69 @@ export class ComfyClient {
       return {
         bytes,
         contentType: resp.headers.get('content-type') ?? 'image/png',
+      };
+    } finally {
+      cleanup();
+    }
+  }
+
+  /**
+   * R1-07: Uploads an immutable verified input image/mask directly to ComfyUI `POST /upload/image`
+   * (`overwrite: 'false'`) when targeting an external unmanaged ComfyUI instance.
+   */
+  async uploadInputImage(params: {
+    readonly filename: string;
+    readonly subfolder?: string;
+    readonly bytes: Buffer;
+    readonly mimeType?: string;
+    readonly overwrite?: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<{ readonly name: string; readonly subfolder: string; readonly type: string }> {
+    const { signal: merged, cleanup } = createTimeoutSignal(this.defaultTimeoutMs, params.signal);
+    try {
+      const boundary = `----DshComfyScratchBoundary${Math.random().toString(16).slice(2)}`;
+      const subfolder = params.subfolder ?? '';
+      const overwriteStr = params.overwrite === true ? 'true' : 'false';
+      const mime = params.mimeType ?? 'image/png';
+      const safeName = params.filename.replace(/["\r\n]/g, '_');
+
+      const parts: Buffer[] = [
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="type"\r\n\r\ninput\r\n`,
+          'utf8',
+        ),
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="subfolder"\r\n\r\n${subfolder}\r\n`,
+          'utf8',
+        ),
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\n${overwriteStr}\r\n`,
+          'utf8',
+        ),
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="image"; filename="${safeName}"\r\nContent-Type: ${mime}\r\n\r\n`,
+          'utf8',
+        ),
+        params.bytes,
+        Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'),
+      ];
+
+      const resp = await this.fetchFn(`${this.baseUrl}/upload/image`, {
+        method: 'POST',
+        headers: {
+          'content-type': `multipart/form-data; boundary=${boundary}`,
+        },
+        body: new Uint8Array(Buffer.concat(parts)),
+        signal: merged,
+      });
+      if (!resp.ok) {
+        throw new Error(`POST /upload/image failed with HTTP ${resp.status}`);
+      }
+      const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+      return {
+        name: typeof data.name === 'string' && data.name ? data.name : safeName,
+        subfolder: typeof data.subfolder === 'string' ? data.subfolder : subfolder,
+        type: typeof data.type === 'string' && data.type ? data.type : 'input',
       };
     } finally {
       cleanup();

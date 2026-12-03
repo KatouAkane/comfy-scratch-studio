@@ -356,11 +356,32 @@ export function createHostRuntime(
     },
   });
 
+  const resolveEffectiveSharedDir = async (): Promise<string> => {
+    const configured = settings.comfySharedDir.trim();
+    if (settings.simulatorMode !== 'rx9070xt_twin') {
+      return configured;
+    }
+    const isDefaultWindowsPath =
+      configured.toLowerCase() === 'e:\\comfy-desktop\\comfyui-shared';
+    if (!isDefaultWindowsPath) {
+      return configured;
+    }
+    try {
+      await access(configured);
+      return configured;
+    } catch {
+      return deps.runtimeTempDir
+        ? path.join(deps.runtimeTempDir, 'ComfyUI-Shared-Twin')
+        : path.join(os.tmpdir(), 'dsh-comfy-scratch-shared-twin');
+    }
+  };
+
   const queueScheduler = new QueueScheduler({
     settings,
     comfyClient,
     processManager,
     watchdog,
+    resolveSharedDir: resolveEffectiveSharedDir,
     ...(deps.getCurrentGateMode ? { getCurrentGateMode: deps.getCurrentGateMode } : {}),
     ...(deps.cancelConfirmTimeoutMs !== undefined
       ? { cancelConfirmTimeoutMs: deps.cancelConfirmTimeoutMs }
@@ -396,28 +417,6 @@ export function createHostRuntime(
   let ownedLoraSimulator: LoraHubSimulator | null = null;
   let loraSimulatorStartPromise: Promise<LoraSourceEndpoints> | null = null;
   const injectedLoraSim = deps.loraSimulator;
-
-  const resolveEffectiveSharedDir = async (): Promise<string> => {
-    const configured = settings.comfySharedDir.trim();
-    if (settings.simulatorMode !== 'rx9070xt_twin') {
-      return configured;
-    }
-    // In rx9070xt_twin simulator mode, honor custom test dirs directly; only fall back to OS tmpdir
-    // if the default E:\Comfy-Desktop\ComfyUI-Shared path does not exist on this dev machine.
-    const isDefaultWindowsPath =
-      configured.toLowerCase() === 'e:\\comfy-desktop\\comfyui-shared';
-    if (!isDefaultWindowsPath) {
-      return configured;
-    }
-    try {
-      await access(configured);
-      return configured;
-    } catch {
-      return deps.runtimeTempDir
-        ? path.join(deps.runtimeTempDir, 'ComfyUI-Shared-Twin')
-        : path.join(os.tmpdir(), 'dsh-comfy-scratch-shared-twin');
-    }
-  };
 
   const resolveLoraEndpoints =
     deps.loraEndpoints || deps.loraFetchImpl
@@ -790,9 +789,11 @@ export function apply(
       };
     }
     const inputDir = runtime.processManager.activeInputDir;
+    const frozenStagingDir = runtime.processManager.activeFrozenInputDir;
     const { measuredMasks, hydratedWorkspace } = await measureWorkspaceInpaintMasks(
       workspace,
       inputDir,
+      frozenStagingDir,
     );
     const compiled = compileWorkspaceAst(hydratedWorkspace, {
       ...options,
