@@ -259,6 +259,9 @@ describe('Rx9070XtSimulator high-fidelity ComfyUI v0.42.1 twin', () => {
       });
 
       await waitForCondition(() => sim!.getTelemetrySnapshot().deadlocked === true);
+      await waitForCondition(
+        () => wsClient.jsonMessages.filter((m) => m.type === 'progress').length === 6,
+      );
 
       const progressBeforeInterrupt = wsClient.jsonMessages.filter((m) => m.type === 'progress').length;
       expect(progressBeforeInterrupt).toBe(6);

@@ -1,0 +1,1101 @@
+import {
+  ARCH_LABEL_ZH_MAP,
+  BLOCK_CATALOG,
+  checkPortCompatibility,
+  SLOT_LABEL_ZH_MAP,
+  validateWorkspaceSlotConnections,
+  type CompileDiagnostic,
+  type ComfyNodeSpec,
+  type ComfyPromptGraph,
+  type HardwareTierId,
+  type ModelArch,
+  type ScratchBlockNode,
+  type ScratchWorkspaceAst,
+} from '../shared/index.js';
+import {
+  KREA2_LARGE_MASK_RATIO_THRESHOLD,
+  KREA2_LOCKED_CFG,
+  resolveHardwareTierId,
+  RX9070XT_LOCKED_VAE_OVERLAP,
+  RX9070XT_LOCKED_VAE_TEMPORAL_OVERLAP,
+  RX9070XT_LOCKED_VAE_TEMPORAL_SIZE,
+  RX9070XT_LOCKED_VAE_TILE_SIZE,
+} from './presets.js';
+
+const FLOAT_EPSILON = 1e-6;
+
+export interface ActiveWorkflowTopology {
+  readonly rootHat?: ScratchBlockNode;
+  readonly arch: ModelArch;
+  readonly tier: HardwareTierId;
+  readonly stackBlocks: readonly ScratchBlockNode[];
+  readonly activeBlocks: readonly ScratchBlockNode[];
+  readonly activeBlockIds: ReadonlySet<string>;
+  readonly hasStackCycle: boolean;
+  readonly stackCycleBlockId?: string;
+  readonly hasInputCycle: boolean;
+  readonly inputCycleBlockId?: string;
+  readonly modelLoaders: readonly ScratchBlockNode[];
+  readonly loraBlocks: readonly ScratchBlockNode[];
+  readonly positivePrompts: readonly ScratchBlockNode[];
+  readonly negativePrompts: readonly ScratchBlockNode[];
+  readonly latentBlocks: readonly ScratchBlockNode[];
+  readonly inpaintBlocks: readonly ScratchBlockNode[];
+  readonly singleSamplers: readonly ScratchBlockNode[];
+  readonly expertSecondSamplers: readonly ScratchBlockNode[];
+  readonly vaeBlocks: readonly ScratchBlockNode[];
+  readonly upscaleBlocks: readonly ScratchBlockNode[];
+  readonly outputBlocks: readonly ScratchBlockNode[];
+}
+
+export interface AstGuardrailResult {
+  readonly topology: ActiveWorkflowTopology;
+  readonly diagnostics: readonly CompileDiagnostic[];
+  readonly hasBlockError: boolean;
+}
+
+export interface ComfyPromptGuardrailContext {
+  readonly arch?: ModelArch;
+  readonly tier?: HardwareTierId;
+  readonly allowExpertSecondSampler?: boolean;
+  readonly cfgExpertUnlocked?: boolean;
+  readonly hasInpaintMask?: boolean;
+  readonly maskAreaKnown?: boolean;
+  readonly maskAreaRatio?: number;
+}
+
+function isSamplerNodeClass(classType: string): boolean {
+  return (
+    classType === 'KSampler' ||
+    classType === 'KSamplerAdvanced' ||
+    classType.startsWith('SamplerCustom')
+  );
+}
+
+function isLatentUpscaleNodeClass(classType: string): boolean {
+  return (
+    classType === 'LatentUpscale' ||
+    classType === 'LatentUpscaleBy' ||
+    classType === 'NNLatentUpscale'
+  );
+}
+
+function isInpaintNodeClass(classType: string): boolean {
+  return (
+    classType === 'VAEEncodeForInpaint' ||
+    classType === 'SetLatentNoiseMask' ||
+    classType === 'InpaintModelConditioning' ||
+    classType === 'LoadImageMask'
+  );
+}
+
+export function deduplicateDiagnostics(
+  diagnostics: readonly CompileDiagnostic[],
+): CompileDiagnostic[] {
+  const result: CompileDiagnostic[] = [];
+  const seen = new Set<string>();
+  for (const diag of diagnostics) {
+    const key = `${diag.code}::${diag.severity}::${diag.blockId ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(diag);
+  }
+  return result;
+}
+
+/**
+ * Collects the active workflow topology starting from `ast.rootHatId` across both
+ * vertical Scratch stacking (`nextId`) and embedded port sockets (`inputs`).
+ * Detached draft blocks in `detachedRootIds` not connected to `rootHatId` are ignored.
+ */
+export function collectActiveWorkflowTopology(ast: ScratchWorkspaceAst): ActiveWorkflowTopology {
+  const rootHat = ast.blocks[ast.rootHatId];
+  const tier = resolveHardwareTierId(rootHat?.params.tier, 'balanced_864p');
+
+  const stackBlocks: ScratchBlockNode[] = [];
+  const stackVisited = new Set<string>();
+  let hasStackCycle = false;
+  let stackCycleBlockId: string | undefined;
+
+  let cursorId: string | undefined = ast.rootHatId;
+  while (cursorId) {
+    if (stackVisited.has(cursorId)) {
+      hasStackCycle = true;
+      stackCycleBlockId = cursorId;
+      break;
+    }
+    stackVisited.add(cursorId);
+    const node: ScratchBlockNode | undefined = ast.blocks[cursorId];
+    if (!node) break;
+    if (!node.disabled) {
+      stackBlocks.push(node);
+    }
+    cursorId = node.nextId;
+  }
+
+  // Also collect active embedded input sub-blocks recursively and detect input cycles
+  const activeBlocks: ScratchBlockNode[] = [];
+  const activeBlockIds = new Set<string>();
+  const inputVisiting = new Set<string>();
+  let hasInputCycle = false;
+  let inputCycleBlockId: string | undefined;
+
+  const registerActiveWithInputs = (node: ScratchBlockNode): void => {
+    if (node.disabled) return;
+    if (inputVisiting.has(node.id)) {
+      hasInputCycle = true;
+      inputCycleBlockId ??= node.id;
+      return;
+    }
+    inputVisiting.add(node.id);
+    for (const sourceId of Object.values(node.inputs)) {
+      if (!sourceId) continue;
+      const sourceNode = ast.blocks[sourceId];
+      if (sourceNode && !sourceNode.disabled) {
+        registerActiveWithInputs(sourceNode);
+      }
+    }
+    inputVisiting.delete(node.id);
+
+    if (!activeBlockIds.has(node.id)) {
+      activeBlockIds.add(node.id);
+      activeBlocks.push(node);
+    }
+  };
+
+  for (const stackNode of stackBlocks) {
+    registerActiveWithInputs(stackNode);
+  }
+
+  const modelLoaders = activeBlocks.filter(
+    (b) => b.kind === 'model_krea2_loader' || b.kind === 'model_illustrious_loader',
+  );
+  const loraBlocks = activeBlocks.filter((b) => b.kind === 'lora_stack_item');
+  const positivePrompts = activeBlocks.filter((b) => b.kind === 'prompt_positive');
+  const negativePrompts = activeBlocks.filter((b) => b.kind === 'prompt_negative');
+  const latentBlocks = activeBlocks.filter((b) => b.kind === 'latent_canvas_size');
+  const inpaintBlocks = activeBlocks.filter((b) => b.kind === 'image_load_inpaint_mask');
+  const singleSamplers = activeBlocks.filter((b) => b.kind === 'sampler_single_pass');
+  const expertSecondSamplers = activeBlocks.filter((b) => b.kind === 'sampler_second_pass_expert');
+  const vaeBlocks = activeBlocks.filter((b) => b.kind === 'vae_unified_codec');
+  const upscaleBlocks = activeBlocks.filter((b) => b.kind === 'image_pixel_upscale');
+  const outputBlocks = activeBlocks.filter((b) => b.kind === 'image_output_stage');
+
+  let arch: ModelArch = 'universal';
+  const firstLoader = modelLoaders[0];
+  if (firstLoader?.kind === 'model_krea2_loader') {
+    arch = 'krea2';
+  } else if (firstLoader?.kind === 'model_illustrious_loader') {
+    arch = 'illustrious';
+  } else if (rootHat && rootHat.arch !== 'universal') {
+    arch = rootHat.arch;
+  }
+
+  return {
+    ...(rootHat ? { rootHat } : {}),
+    arch,
+    tier,
+    stackBlocks,
+    activeBlocks,
+    activeBlockIds,
+    hasStackCycle,
+    ...(stackCycleBlockId !== undefined ? { stackCycleBlockId } : {}),
+    hasInputCycle,
+    ...(inputCycleBlockId !== undefined ? { inputCycleBlockId } : {}),
+    modelLoaders,
+    loraBlocks,
+    positivePrompts,
+    negativePrompts,
+    latentBlocks,
+    inpaintBlocks,
+    singleSamplers,
+    expertSecondSamplers,
+    vaeBlocks,
+    upscaleBlocks,
+    outputBlocks,
+  };
+}
+
+function hasNonEmptyNegativePrompt(block: ScratchBlockNode): boolean {
+  const text = typeof block.params.text === 'string' ? block.params.text.trim() : '';
+  if (text.length > 0) return true;
+  if (Array.isArray(block.params.tags)) {
+    return block.params.tags.some((t) => typeof t === 'string' && t.trim().length > 0);
+  }
+  return false;
+}
+
+function isInpaintMaskLargeOrUnknown(inpaintBlocks: readonly ScratchBlockNode[]): boolean {
+  return inpaintBlocks.some((block) => {
+    if (block.params.maskAreaKnown === false) return true;
+    const ratio = block.params.maskAreaRatio;
+    if (typeof ratio !== 'number' || !Number.isFinite(ratio)) return true;
+    if (ratio < 0 || ratio > 1) return true;
+    return ratio >= KREA2_LARGE_MASK_RATIO_THRESHOLD;
+  });
+}
+
+function validateEmbeddedBlockPorts(
+  ast: ScratchWorkspaceAst,
+  topology: ActiveWorkflowTopology,
+): CompileDiagnostic[] {
+  const diagnostics: CompileDiagnostic[] = [];
+  const chainArch = topology.arch;
+
+  for (const node of topology.activeBlocks) {
+    const nodeSpec = BLOCK_CATALOG[node.kind];
+
+    if (chainArch !== 'universal' && node.arch !== 'universal' && node.arch !== chainArch) {
+      diagnostics.push({
+        code: 'E_ARCH_SLOT_MISMATCH',
+        severity: 'BLOCK',
+        blockId: node.id,
+        messageZh: `架构隔离：积木「${nodeSpec.titleZh}」(${ARCH_LABEL_ZH_MAP[node.arch]}) 与当前主底座 ${ARCH_LABEL_ZH_MAP[chainArch]} 冲突。`,
+        remediationZh: `请替换为匹配 ${ARCH_LABEL_ZH_MAP[chainArch]} 的积木，或切换工作流主底座。`,
+      });
+    }
+
+    for (const [portId, sourceBlockId] of Object.entries(node.inputs)) {
+      if (!sourceBlockId) continue;
+      const targetPort = nodeSpec.ports.find((p) => p.direction === 'input' && p.portId === portId);
+      const sourceNode = ast.blocks[sourceBlockId];
+
+      if (!targetPort) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: node.id,
+          messageZh: `未知槽口绑定：积木「${nodeSpec.titleZh}」不存在输入槽口「${portId}」。`,
+          remediationZh: '请移除无效槽口连线并重新磁吸吸附。',
+        });
+        continue;
+      }
+
+      if (!sourceNode) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: node.id,
+          messageZh: `悬空槽口引用：输入槽口「${targetPort.labelZh}」指向不存在的积木 ID「${sourceBlockId}」。`,
+          remediationZh: '请将有效积木重新吸附至该槽口。',
+        });
+        continue;
+      }
+
+      if (sourceNode.disabled) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: node.id,
+          messageZh: `输入积木已禁用：槽口「${targetPort.labelZh}」连接的积木「${sourceNode.id}」处于禁用状态。`,
+          remediationZh: '请启用该输入积木或更换为有效积木。',
+        });
+        continue;
+      }
+
+      const sourceSpec = BLOCK_CATALOG[sourceNode.kind];
+      const matchingOutputPort =
+        sourceSpec.ports.find((p) => p.direction === 'output' && p.slotType === targetPort.slotType) ??
+        sourceSpec.ports.find((p) => p.direction === 'output');
+
+      if (!matchingOutputPort) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: node.id,
+          messageZh: `槽口类型不匹配：积木「${sourceSpec.titleZh}」没有可连接到「${SLOT_LABEL_ZH_MAP[targetPort.slotType]}」的输出槽口。`,
+          remediationZh: `请拖入输出为「${SLOT_LABEL_ZH_MAP[targetPort.slotType]}」的兼容积木。`,
+        });
+        continue;
+      }
+
+      const compat = checkPortCompatibility(matchingOutputPort, sourceNode.arch, targetPort, chainArch);
+      if (!compat.compatible && compat.ruleCode) {
+        diagnostics.push({
+          code: compat.ruleCode,
+          severity: 'BLOCK',
+          blockId: node.id,
+          messageZh: compat.reasonZh ?? '槽口连接不兼容。',
+          remediationZh:
+            compat.ruleCode === 'E_ARCH_SLOT_MISMATCH'
+              ? `请仅连接与 ${ARCH_LABEL_ZH_MAP[chainArch]} 兼容的底座、LoRA 与 VAE 积木。`
+              : `请仅将「${SLOT_LABEL_ZH_MAP[targetPort.slotType]}」类型输出接入该槽口。`,
+        });
+      }
+    }
+  }
+
+  return diagnostics;
+}
+
+/**
+ * Stage 1 (AST Pre-Check): Validates structural completeness, unified slot/arch isolation,
+ * `.safetensors` safety rules, and all 3 RX 9070 XT 16G crash redlines on the workspace AST.
+ */
+export function validateAstGuardrails(ast: ScratchWorkspaceAst): AstGuardrailResult {
+  const topology = collectActiveWorkflowTopology(ast);
+  const diagnostics: CompileDiagnostic[] = [];
+
+  if (!topology.rootHat || topology.rootHat.disabled || topology.rootHat.kind !== 'hat_workflow_entry') {
+    diagnostics.push({
+      code: 'E_SLOT_TYPE_MISMATCH',
+      severity: 'BLOCK',
+      blockId: ast.rootHatId,
+      messageZh: '工作流缺少有效的橙色顶帽入口积木（工作流总控帽）。',
+      remediationZh: '请在画布顶部放置并启用「工作流总控帽」积木作为唯一执行起点。',
+    });
+  }
+
+  if (topology.hasStackCycle) {
+    diagnostics.push({
+      code: 'E_SLOT_TYPE_MISMATCH',
+      severity: 'BLOCK',
+      ...(topology.stackCycleBlockId ? { blockId: topology.stackCycleBlockId } : {}),
+      messageZh: '检测到纵向积木链存在循环拼接引用（nextId 环路）。',
+      remediationZh: '请断开循环拼接，保持从顶帽积木到舞台输出积木的单向纵向链。',
+    });
+  }
+
+  if (topology.hasInputCycle) {
+    diagnostics.push({
+      code: 'E_SLOT_TYPE_MISMATCH',
+      severity: 'BLOCK',
+      ...(topology.inputCycleBlockId ? { blockId: topology.inputCycleBlockId } : {}),
+      messageZh: '检测到内嵌参数槽口存在循环依赖（inputs 环路）。',
+      remediationZh: '请移除自引用或互相嵌套的槽口绑定。',
+    });
+  }
+
+  // Slot & architecture matrix validation across both stack and embedded sockets
+  diagnostics.push(...validateWorkspaceSlotConnections(ast));
+  diagnostics.push(...validateEmbeddedBlockPorts(ast, topology));
+
+  // Model loader presence & dual-architecture isolation
+  if (topology.modelLoaders.length === 0) {
+    diagnostics.push({
+      code: 'E_SLOT_TYPE_MISMATCH',
+      severity: 'BLOCK',
+      ...(topology.rootHat ? { blockId: topology.rootHat.id } : {}),
+      messageZh: '工作流未挂载任何模型底座积木（Krea 2 Turbo 或 Illustrious）。',
+      remediationZh: '请拖入「Krea 2 Turbo 三件套底座」或「Illustrious (SDXL) 底座加载器」。',
+    });
+  } else if (topology.modelLoaders.length > 1) {
+    const distinctArchs = new Set(topology.modelLoaders.map((m) => m.kind));
+    const offending = topology.modelLoaders[1]!;
+    if (distinctArchs.size > 1) {
+      diagnostics.push({
+        code: 'E_ARCH_SLOT_MISMATCH',
+        severity: 'BLOCK',
+        blockId: offending.id,
+        messageZh: '架构隔离：同一条工作流严禁同时混挂 Krea 2 Turbo 与 Illustrious 两个模型底座。',
+        remediationZh: '请仅保留一个目标底座加载器，将另一底座移出当前工作流。',
+      });
+    } else {
+      diagnostics.push({
+        code: 'E_SLOT_TYPE_MISMATCH',
+        severity: 'BLOCK',
+        blockId: offending.id,
+        messageZh: '同一条工作流包含重复的模型底座加载器，会导致 RX 9070 XT 16G 显存无谓双倍占用。',
+        remediationZh: '请移除多余的模型底座加载积木，保持单底座单流线。',
+      });
+    }
+  }
+
+  // Cross-architecture asset filename checks (VAE & LoRA + .safetensors whitelist)
+  for (const loader of topology.modelLoaders) {
+    if (loader.kind === 'model_krea2_loader') {
+      const vaeName = String(loader.params.vaeName ?? '').toLowerCase();
+      if (vaeName.includes('sdxl') || vaeName.includes('illustrious')) {
+        diagnostics.push({
+          code: 'E_ARCH_SLOT_MISMATCH',
+          severity: 'BLOCK',
+          blockId: loader.id,
+          messageZh: `架构隔离：Krea 2 Turbo 底座不可混入 SDXL/Illustrious VAE（${String(loader.params.vaeName)}）。`,
+          remediationZh: '请恢复使用 qwen_image_vae.safetensors。',
+        });
+      }
+    } else if (loader.kind === 'model_illustrious_loader') {
+      const extVae = String(loader.params.externalVaeName ?? '').toLowerCase();
+      if (extVae.includes('qwen') || extVae.includes('krea2')) {
+        diagnostics.push({
+          code: 'E_ARCH_SLOT_MISMATCH',
+          severity: 'BLOCK',
+          blockId: loader.id,
+          messageZh: `架构隔离：Illustrious (SDXL) 底座不可混入 Qwen/Krea 2 VAE（${String(loader.params.externalVaeName)}）。`,
+          remediationZh: '请留空以使用 Checkpoint 内置 VAE，或选择 sdxl_vae_fp16_fix.safetensors。',
+        });
+      }
+    }
+  }
+
+  for (const lora of topology.loraBlocks) {
+    const rawLoraName = typeof lora.params.loraName === 'string' ? lora.params.loraName.trim() : '';
+    if (rawLoraName.length === 0) continue;
+
+    if (!rawLoraName.toLowerCase().endsWith('.safetensors')) {
+      diagnostics.push({
+        code: 'E_SLOT_TYPE_MISMATCH',
+        severity: 'BLOCK',
+        blockId: lora.id,
+        messageZh: `安全格式拦截：LoRA「${rawLoraName}」不是受信任的 .safetensors 格式（严禁 .ckpt/.pt/.pickle）。`,
+        remediationZh: '请更换为 .safetensors 格式的 LoRA 权重文件。',
+      });
+    }
+
+    const lowerLora = rawLoraName.toLowerCase().replace(/\\/g, '/');
+    if (topology.arch === 'krea2' && (lowerLora.startsWith('illustrious/') || lowerLora.includes('/illustrious/'))) {
+      diagnostics.push({
+        code: 'E_ARCH_SLOT_MISMATCH',
+        severity: 'BLOCK',
+        blockId: lora.id,
+        messageZh: `架构隔离：Illustrious 专属目录 LoRA「${rawLoraName}」不可挂载到 Krea 2 Turbo 工作流。`,
+        remediationZh: '请更换为 Krea 2 兼容 LoRA 或移除该 LoRA 积木。',
+      });
+    } else if (
+      topology.arch === 'illustrious' &&
+      (lowerLora.startsWith('krea2/') || lowerLora.includes('/krea2/'))
+    ) {
+      diagnostics.push({
+        code: 'E_ARCH_SLOT_MISMATCH',
+        severity: 'BLOCK',
+        blockId: lora.id,
+        messageZh: `架构隔离：Krea 2 专属目录 LoRA「${rawLoraName}」不可挂载到 Illustrious (SDXL) 工作流。`,
+        remediationZh: '请更换为 Illustrious (SDXL) 兼容 LoRA 或移除该 LoRA 积木。',
+      });
+    }
+  }
+
+  // Required pipeline stage checks
+  if (topology.positivePrompts.length === 0) {
+    diagnostics.push({
+      code: 'E_SLOT_TYPE_MISMATCH',
+      severity: 'BLOCK',
+      ...(topology.rootHat ? { blockId: topology.rootHat.id } : {}),
+      messageZh: '工作流缺少「正向提示词」积木。',
+      remediationZh: '请拖入琥珀金「正向提示词」积木描述画面内容。',
+    });
+  }
+
+  if (topology.latentBlocks.length === 0 && topology.inpaintBlocks.length === 0) {
+    diagnostics.push({
+      code: 'E_SLOT_TYPE_MISMATCH',
+      severity: 'BLOCK',
+      ...(topology.rootHat ? { blockId: topology.rootHat.id } : {}),
+      messageZh: '工作流缺少潜空间输入源（需「潜空间画幅尺寸」或「参考图与局部重绘遮罩」）。',
+      remediationZh: '请拖入洋红「潜空间画幅尺寸」积木设定生成画幅。',
+    });
+  }
+
+  if (topology.singleSamplers.length === 0) {
+    diagnostics.push({
+      code: 'E_SLOT_TYPE_MISMATCH',
+      severity: 'BLOCK',
+      ...(topology.rootHat ? { blockId: topology.rootHat.id } : {}),
+      messageZh: '工作流缺少主采样器积木「单遍主采样器 (KSampler)」。',
+      remediationZh: '请拖入洋红「单遍主采样器 (KSampler)」积木连接模型与潜空间。',
+    });
+  }
+
+  if (topology.vaeBlocks.length === 0) {
+    diagnostics.push({
+      code: 'E_RX9070_VAE_TILE_UNSAFE',
+      severity: 'BLOCK',
+      ...(topology.rootHat ? { blockId: topology.rootHat.id } : {}),
+      messageZh: 'RX 9070 XT 红线 1 阻断：工作流缺少翡翠绿「统一 VAE 编解码 (Tiled 512/64 🔒)」积木。',
+      remediationZh: '请挂载「统一 VAE 编解码 (Tiled 512/64 🔒)」积木以保障分块安全解码。',
+    });
+  }
+
+  if (topology.outputBlocks.length === 0) {
+    diagnostics.push({
+      code: 'E_SLOT_TYPE_MISMATCH',
+      severity: 'BLOCK',
+      ...(topology.rootHat ? { blockId: topology.rootHat.id } : {}),
+      messageZh: '工作流缺少终端输出积木「保存与预览舞台输出」。',
+      remediationZh: '请在工作流末尾拼接青蓝「保存与预览舞台输出」积木。',
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // RX 9070 XT Redline 1 (AST): VAEDecodeTiled hard-locked to tile=512, overlap=64
+  // ---------------------------------------------------------------------------
+  for (const vaeBlock of topology.vaeBlocks) {
+    const mode = vaeBlock.params.mode ?? 'decode_tiled';
+    const lockedFlag = vaeBlock.params.locked512x64;
+    const tileSize = vaeBlock.params.tileSize ?? RX9070XT_LOCKED_VAE_TILE_SIZE;
+    const overlap = vaeBlock.params.overlap ?? RX9070XT_LOCKED_VAE_OVERLAP;
+    const temporalSize = vaeBlock.params.temporalSize ?? RX9070XT_LOCKED_VAE_TEMPORAL_SIZE;
+    const temporalOverlap =
+      vaeBlock.params.temporalOverlap ?? RX9070XT_LOCKED_VAE_TEMPORAL_OVERLAP;
+
+    const tileValid =
+      typeof tileSize === 'number' &&
+      Number.isInteger(tileSize) &&
+      tileSize === RX9070XT_LOCKED_VAE_TILE_SIZE;
+    const overlapValid =
+      typeof overlap === 'number' &&
+      Number.isInteger(overlap) &&
+      overlap === RX9070XT_LOCKED_VAE_OVERLAP;
+    const temporalValid =
+      typeof temporalSize === 'number' &&
+      Number.isInteger(temporalSize) &&
+      temporalSize === RX9070XT_LOCKED_VAE_TEMPORAL_SIZE &&
+      typeof temporalOverlap === 'number' &&
+      Number.isInteger(temporalOverlap) &&
+      temporalOverlap === RX9070XT_LOCKED_VAE_TEMPORAL_OVERLAP;
+
+    if (mode !== 'decode_tiled' || lockedFlag === false || !tileValid || !overlapValid || !temporalValid) {
+      diagnostics.push({
+        code: 'E_RX9070_VAE_TILE_UNSAFE',
+        severity: 'BLOCK',
+        blockId: vaeBlock.id,
+        messageZh: `RX 9070 XT 红线 1 阻断：VAE 解码参数不安全（mode=${String(mode)}, tile_size=${String(tileSize)}, overlap=${String(overlap)}）。下调至 256/48 或裸 VAEDecode 在 gfx1201 ROCm 下必发 HIP 静默死锁且 /interrupt 无效。`,
+        remediationZh: '请恢复翡翠绿统一 VAE 积木锁定配置：VAEDecodeTiled tile_size = 512, overlap = 64。',
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // RX 9070 XT Redline 2 (AST): No implicit 2nd KSampler; warn on high_1080p expert 2nd pass
+  // ---------------------------------------------------------------------------
+  for (const upBlock of topology.upscaleBlocks) {
+    const mode = upBlock.params.mode ?? 'scale_by';
+    const sneakySecondSampler = upBlock.params.useSecondSampler === true;
+    if ((mode !== 'scale_by' && mode !== 'upscale_model') || sneakySecondSampler) {
+      diagnostics.push({
+        code: 'E_RX9070_IMPLICIT_SECOND_SAMPLER',
+        severity: 'BLOCK',
+        blockId: upBlock.id,
+        messageZh: `RX 9070 XT 红线 2 阻断：高清放大积木「${upBlock.id}」试图启用非纯像素放大模式（${String(mode)}）或隐式插入第二 KSampler。`,
+        remediationZh: '请改用纯像素插值（scale_by / lanczos）或纯超分模型（upscale_model / 4x-UltraSharp），严禁隐式 Latent 二遍采样。',
+      });
+    }
+  }
+
+  const totalSamplers = topology.singleSamplers.length + topology.expertSecondSamplers.length;
+  if (topology.tier === 'safe_720p' || topology.tier === 'balanced_864p') {
+    if (totalSamplers > 1 || topology.expertSecondSamplers.length > 0) {
+      const offendingSampler =
+        topology.expertSecondSamplers[0] ?? topology.singleSamplers[1] ?? topology.singleSamplers[0];
+      diagnostics.push({
+        code: 'E_RX9070_IMPLICIT_SECOND_SAMPLER',
+        severity: 'BLOCK',
+        ...(offendingSampler ? { blockId: offendingSampler.id } : {}),
+        messageZh: `RX 9070 XT 红线 2 阻断：当前硬件档位（${topology.tier === 'safe_720p' ? '保底档 720p' : '中档 864p'}）强制单遍采样，严禁挂载第二个 KSampler（当前共 ${totalSamplers} 个）。`,
+        remediationZh: '请移除第二个采样器并改用青蓝「后期纯像素高清放大」积木；若确需专家二遍精修请切换至「高档 1080p」。',
+      });
+    }
+  } else {
+    // high_1080p
+    if (totalSamplers > 2 || topology.singleSamplers.length > 1) {
+      const offendingSampler =
+        topology.singleSamplers[1] ?? topology.expertSecondSamplers[1] ?? topology.expertSecondSamplers[0];
+      diagnostics.push({
+        code: 'E_RX9070_IMPLICIT_SECOND_SAMPLER',
+        severity: 'BLOCK',
+        ...(offendingSampler ? { blockId: offendingSampler.id } : {}),
+        messageZh: `RX 9070 XT 红线 2 阻断：高档最多仅允许 1 个主采样器 + 1 个显式专家二遍采样块（当前检测到 ${totalSamplers} 个采样器或重复主采样器）。`,
+        remediationZh: '请移除多余采样器，保持单遍主采样或单遍 + 单个「第二遍精细采样（专家块）」。',
+      });
+    } else if (topology.singleSamplers.length === 1 && topology.expertSecondSamplers.length === 1) {
+      const expertBlock = topology.expertSecondSamplers[0]!;
+      diagnostics.push({
+        code: 'W_RX9070_SECOND_KSAMPLER_SLOW',
+        severity: 'WARN',
+        blockId: expertBlock.id,
+        messageZh:
+          'RX 9070 XT 红线 2 标黄告警：已挂载第二个 KSampler，Krea 2 / SDXL 组件换出将导致二遍采样掉速至 25~32 s/it，并伴随偶发 ROCm 死锁风险。',
+        remediationZh: '建议优先使用单遍采样 + 青蓝「后期纯像素高清放大」积木，或将任务放入「离开电脑 · 闲时队列」执行。',
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // RX 9070 XT Redline 3 (AST): Krea 2 cfg=1.0 lock + large/unknown mask inpaint block
+  // ---------------------------------------------------------------------------
+  const allSamplers = [...topology.singleSamplers, ...topology.expertSecondSamplers];
+  if (topology.arch === 'krea2') {
+    const hasInpaint = topology.inpaintBlocks.length > 0;
+    const largeOrUnknownMask = hasInpaint && isInpaintMaskLargeOrUnknown(topology.inpaintBlocks);
+    let allSamplersLockedAtOne = true;
+
+    for (const sampler of allSamplers) {
+      const rawCfg = sampler.params.cfg ?? KREA2_LOCKED_CFG;
+      const unlocked = sampler.params.cfgExpertUnlocked === true;
+
+      if (typeof rawCfg !== 'number' || !Number.isFinite(rawCfg) || rawCfg <= 0) {
+        allSamplersLockedAtOne = false;
+        diagnostics.push({
+          code: 'E_KREA2_CFG_LOCKED',
+          severity: 'BLOCK',
+          blockId: sampler.id,
+          messageZh: `RX 9070 XT 红线 3 阻断：Krea 2 Turbo 采样器传入了非法 CFG 参数（${String(rawCfg)}）。`,
+          remediationZh: '请将 Krea 2 Turbo 的 CFG 恢复为锁定值 1.0。',
+        });
+        continue;
+      }
+
+      if (Math.abs(rawCfg - KREA2_LOCKED_CFG) > FLOAT_EPSILON) {
+        allSamplersLockedAtOne = false;
+
+        if (hasInpaint && rawCfg > KREA2_LOCKED_CFG + FLOAT_EPSILON && largeOrUnknownMask) {
+          diagnostics.push({
+            code: 'E_KREA2_CFG_LARGE_MASK_DEADLOCK',
+            severity: 'BLOCK',
+            blockId: sampler.id,
+            messageZh: `RX 9070 XT 红线 3 阻断：检测到 Krea 2 Turbo 开启局部重绘且遮罩面积 >= 25%（或面积未知）时设置 cfg = ${rawCfg} (> 1.0)，实测在 16GB 显存 + 8.7GB 页文件下必发死锁或崩溃。`,
+            remediationZh: '请立即将 Krea 2 Turbo 的 cfg 锁回 1.0，或缩小局部重绘遮罩占比至 25% 以下。',
+          });
+        } else if (!unlocked || rawCfg < KREA2_LOCKED_CFG - FLOAT_EPSILON) {
+          diagnostics.push({
+            code: 'E_KREA2_CFG_LOCKED',
+            severity: 'BLOCK',
+            blockId: sampler.id,
+            messageZh: `RX 9070 XT 红线 3 阻断：Krea 2 Turbo 默认锁死 cfg = 1.0，未显式开启专家超驰开关禁止传入 cfg = ${rawCfg}。`,
+            remediationZh: '请将 cfg 恢复为 1.0（推荐极速稳态），或在纯文生图下显式开启 cfgExpertUnlocked。',
+          });
+        } else {
+          diagnostics.push({
+            code: 'W_KREA2_CFG_SPEED_HALVED',
+            severity: 'WARN',
+            blockId: sampler.id,
+            messageZh: `Krea 2 性能告警：已手动解锁 cfg = ${rawCfg} (> 1.0)，双路正负条件推理会使 RX 9070 XT 单步耗时翻倍（速度减半）并增加显存换出压力。`,
+            remediationZh: '若无特殊引导需求，建议锁回 cfg = 1.0 获得约 1.9 s/it 最佳速率。',
+          });
+        }
+      }
+    }
+
+    if (allSamplersLockedAtOne && allSamplers.length > 0) {
+      const nonEmptyNeg = topology.negativePrompts.find(hasNonEmptyNegativePrompt);
+      if (nonEmptyNeg) {
+        diagnostics.push({
+          code: 'W_KREA2_NEGATIVE_IGNORED',
+          severity: 'INFO',
+          blockId: nonEmptyNeg.id,
+          messageZh:
+            'Krea 2 Turbo 在标准 cfg = 1.0 下不执行负向条件引导，编译器已自动切换为 ConditioningZeroOut 零化节点以节省 RX 9070 XT 显存与算力。',
+          remediationZh: '无需修改即可安全运行；若不想看到此提示可移除或禁用负向提示词积木。',
+        });
+      }
+    }
+  } else if (topology.arch === 'illustrious') {
+    for (const sampler of allSamplers) {
+      const rawCfg = sampler.params.cfg;
+      if (rawCfg !== undefined && (typeof rawCfg !== 'number' || !Number.isFinite(rawCfg) || rawCfg <= 0 || rawCfg > 30)) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: sampler.id,
+          messageZh: `采样器 CFG 参数超出安全范围（${String(rawCfg)}，须为 (0, 30] 内有限数值）。`,
+          remediationZh: '请将 Illustrious 采样器的 CFG 恢复为推荐值 5.5。',
+        });
+      }
+    }
+  }
+
+  // Basic numeric sanity checks for steps and canvas dimensions
+  for (const sampler of allSamplers) {
+    const rawSteps = sampler.params.steps;
+    if (
+      rawSteps !== undefined &&
+      (typeof rawSteps !== 'number' || !Number.isFinite(rawSteps) || rawSteps < 1 || rawSteps > 100)
+    ) {
+      diagnostics.push({
+        code: 'E_SLOT_TYPE_MISMATCH',
+        severity: 'BLOCK',
+        blockId: sampler.id,
+        messageZh: `采样步数参数无效（${String(rawSteps)}，须为 1~100 之间的整数）。`,
+        remediationZh: '请恢复默认采样步数（Krea 2 为 12 步，Illustrious 为 24 步）。',
+      });
+    }
+  }
+
+  for (const latent of topology.latentBlocks) {
+    if (latent.params.followHardwareTier === false) {
+      const w = latent.params.width;
+      const h = latent.params.height;
+      if (
+        typeof w !== 'number' ||
+        !Number.isFinite(w) ||
+        w < 64 ||
+        w > 4096 ||
+        typeof h !== 'number' ||
+        !Number.isFinite(h) ||
+        h < 64 ||
+        h > 4096
+      ) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: latent.id,
+          messageZh: `自定义潜空间画幅尺寸无效（${String(w)}×${String(h)}，须在 64~4096 像素范围内）。`,
+          remediationZh: '请开启「跟随硬件安全档位」或输入合法分辨率。',
+        });
+      }
+    }
+  }
+
+  const deduped = deduplicateDiagnostics(diagnostics);
+  return {
+    topology,
+    diagnostics: deduped,
+    hasBlockError: deduped.some((d) => d.severity === 'BLOCK'),
+  };
+}
+
+function inferComfyPromptArch(
+  prompt: ComfyPromptGraph,
+  explicitArch?: ModelArch,
+): {
+  readonly arch: ModelArch;
+  readonly hasKrea2Loader: boolean;
+  readonly hasIllustriousLoader: boolean;
+} {
+  let hasKrea2Loader = false;
+  let hasIllustriousLoader = false;
+
+  for (const node of Object.values(prompt)) {
+    if (node.class_type === 'UNETLoader') {
+      hasKrea2Loader = true;
+    } else if (node.class_type === 'CLIPLoader' && node.inputs.type === 'qwen_image') {
+      hasKrea2Loader = true;
+    } else if (node.class_type === 'CheckpointLoaderSimple') {
+      hasIllustriousLoader = true;
+    }
+  }
+
+  if (explicitArch && explicitArch !== 'universal') {
+    return { arch: explicitArch, hasKrea2Loader, hasIllustriousLoader };
+  }
+  if (hasKrea2Loader && !hasIllustriousLoader) {
+    return { arch: 'krea2', hasKrea2Loader, hasIllustriousLoader };
+  }
+  if (hasIllustriousLoader && !hasKrea2Loader) {
+    return { arch: 'illustrious', hasKrea2Loader, hasIllustriousLoader };
+  }
+  return { arch: explicitArch ?? 'universal', hasKrea2Loader, hasIllustriousLoader };
+}
+
+function detectPromptGraphProblems(prompt: ComfyPromptGraph): {
+  readonly danglingFromNodeId?: string;
+  readonly cycleNodeId?: string;
+} {
+  const visited = new Set<string>();
+  const visiting = new Set<string>();
+  let danglingFromNodeId: string | undefined;
+  let cycleNodeId: string | undefined;
+
+  const visit = (nodeId: string): void => {
+    if (visited.has(nodeId)) return;
+    if (visiting.has(nodeId)) {
+      cycleNodeId ??= nodeId;
+      return;
+    }
+    const node = prompt[nodeId];
+    if (!node) return;
+    visiting.add(nodeId);
+    for (const val of Object.values(node.inputs)) {
+      if (Array.isArray(val) && val.length === 2 && typeof val[0] === 'string' && typeof val[1] === 'number') {
+        const refId = val[0];
+        if (!prompt[refId]) {
+          danglingFromNodeId ??= nodeId;
+        } else {
+          visit(refId);
+        }
+      }
+    }
+    visiting.delete(nodeId);
+    visited.add(nodeId);
+  };
+
+  for (const id of Object.keys(prompt)) {
+    visit(id);
+  }
+
+  return {
+    ...(danglingFromNodeId !== undefined ? { danglingFromNodeId } : {}),
+    ...(cycleNodeId !== undefined ? { cycleNodeId } : {}),
+  };
+}
+
+/**
+ * Stage 2 (`comfyPrompt` Post-Check): Zero-trust static invariant scanner over a raw ComfyUI API
+ * prompt graph. Enforces all 3 RX 9070 XT 16G crash redlines, `.safetensors` LoRA whitelist,
+ * DAG acyclicity, and Krea 2 / Illustrious architecture isolation before anything can reach `POST /prompt`.
+ */
+export function validateComfyPromptGuardrails(
+  prompt: ComfyPromptGraph,
+  context: ComfyPromptGuardrailContext = {},
+): CompileDiagnostic[] {
+  const diagnostics: CompileDiagnostic[] = [];
+  const entries = Object.entries(prompt);
+
+  if (entries.length === 0) {
+    diagnostics.push({
+      code: 'E_SLOT_TYPE_MISMATCH',
+      severity: 'BLOCK',
+      messageZh: 'ComfyUI 后置校验阻断：生成的节点图为空。',
+      remediationZh: '请检查工作流积木链是否完整包含底座、采样器、翡翠绿 VAE 与输出块。',
+    });
+    return diagnostics;
+  }
+
+  const graphProblems = detectPromptGraphProblems(prompt);
+  if (graphProblems.danglingFromNodeId) {
+    diagnostics.push({
+      code: 'E_SLOT_TYPE_MISMATCH',
+      severity: 'BLOCK',
+      blockId: graphProblems.danglingFromNodeId,
+      messageZh: `ComfyUI 后置校验阻断：节点 #${graphProblems.danglingFromNodeId} 引用了不存在的上游节点。`,
+      remediationZh: '请重新连接悬空槽口后重试编译。',
+    });
+  }
+  if (graphProblems.cycleNodeId) {
+    diagnostics.push({
+      code: 'E_SLOT_TYPE_MISMATCH',
+      severity: 'BLOCK',
+      blockId: graphProblems.cycleNodeId,
+      messageZh: `ComfyUI 后置校验阻断：节点图存在有向环路（节点 #${graphProblems.cycleNodeId}）。`,
+      remediationZh: '请解除节点循环依赖。',
+    });
+  }
+
+  const { arch, hasKrea2Loader, hasIllustriousLoader } = inferComfyPromptArch(prompt, context.arch);
+  const tier: HardwareTierId = context.tier ?? 'balanced_864p';
+
+  if (hasKrea2Loader && hasIllustriousLoader) {
+    diagnostics.push({
+      code: 'E_ARCH_SLOT_MISMATCH',
+      severity: 'BLOCK',
+      messageZh: 'ComfyUI 后置校验阻断：节点图同时混入了 Krea 2 (UNETLoader/Qwen) 与 Illustrious (CheckpointLoaderSimple) 底座。',
+      remediationZh: '请保持单架构纯净节点图，禁止跨底座混联。',
+    });
+  }
+
+  const samplerEntries: Array<[string, ComfyNodeSpec]> = [];
+  const tiledVaeEntries: Array<[string, ComfyNodeSpec]> = [];
+  const untiledVaeEntries: Array<[string, ComfyNodeSpec]> = [];
+  const latentUpscaleEntries: Array<[string, ComfyNodeSpec]> = [];
+  let hasGraphInpaintNode = false;
+
+  for (const [nodeId, node] of entries) {
+    if (isSamplerNodeClass(node.class_type)) {
+      samplerEntries.push([nodeId, node]);
+    } else if (node.class_type === 'VAEDecodeTiled') {
+      tiledVaeEntries.push([nodeId, node]);
+    } else if (node.class_type === 'VAEDecode') {
+      untiledVaeEntries.push([nodeId, node]);
+    } else if (isLatentUpscaleNodeClass(node.class_type)) {
+      latentUpscaleEntries.push([nodeId, node]);
+    }
+
+    if (isInpaintNodeClass(node.class_type)) {
+      hasGraphInpaintNode = true;
+    }
+
+    if (node.class_type === 'LoraLoader') {
+      const loraName = String(node.inputs.lora_name ?? '').trim();
+      if (!loraName.toLowerCase().endsWith('.safetensors')) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: nodeId,
+          messageZh: `ComfyUI 后置校验阻断：LoraLoader 节点 #${nodeId} 引用了非 .safetensors 文件（${loraName}）。`,
+          remediationZh: '仅允许加载 .safetensors 格式权重。',
+        });
+      }
+      const lowerLora = loraName.toLowerCase().replace(/\\/g, '/');
+      if (arch === 'krea2' && (lowerLora.startsWith('illustrious/') || lowerLora.includes('/illustrious/'))) {
+        diagnostics.push({
+          code: 'E_ARCH_SLOT_MISMATCH',
+          severity: 'BLOCK',
+          blockId: nodeId,
+          messageZh: `ComfyUI 后置校验阻断：Krea 2 节点图混入了 Illustrious LoRA（${loraName}）。`,
+          remediationZh: '请移除跨架构 LoRA 节点。',
+        });
+      } else if (
+        arch === 'illustrious' &&
+        (lowerLora.startsWith('krea2/') || lowerLora.includes('/krea2/'))
+      ) {
+        diagnostics.push({
+          code: 'E_ARCH_SLOT_MISMATCH',
+          severity: 'BLOCK',
+          blockId: nodeId,
+          messageZh: `ComfyUI 后置校验阻断：Illustrious 节点图混入了 Krea 2 LoRA（${loraName}）。`,
+          remediationZh: '请移除跨架构 LoRA 节点。',
+        });
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Post-Check Redline 1: Untiled VAEDecode forbidden; VAEDecodeTiled MUST be 512/64
+  // ---------------------------------------------------------------------------
+  for (const [nodeId] of untiledVaeEntries) {
+    diagnostics.push({
+      code: 'E_RX9070_VAE_TILE_UNSAFE',
+      severity: 'BLOCK',
+      blockId: nodeId,
+      messageZh: `ComfyUI 后置红线 1 阻断：检测到裸 VAEDecode 节点（#${nodeId}），在 RX 9070 XT 16G 上会引发显存/页文件峰值溢出或 HIP 静默死锁。`,
+      remediationZh: '必须替换为 VAEDecodeTiled 且锁死 tile_size = 512, overlap = 64。',
+    });
+  }
+
+  if (tiledVaeEntries.length === 0 && untiledVaeEntries.length === 0) {
+    diagnostics.push({
+      code: 'E_RX9070_VAE_TILE_UNSAFE',
+      severity: 'BLOCK',
+      messageZh: 'ComfyUI 后置红线 1 阻断：节点图缺少必需的 VAEDecodeTiled (512/64) 解码节点。',
+      remediationZh: '请确保工作流包含翡翠绿 VAEDecodeTiled 512/64 节点。',
+    });
+  }
+
+  for (const [nodeId, node] of tiledVaeEntries) {
+    const tileSize = node.inputs.tile_size;
+    const overlap = node.inputs.overlap;
+    const temporalSize = node.inputs.temporal_size;
+    const temporalOverlap = node.inputs.temporal_overlap;
+
+    const tileOk =
+      typeof tileSize === 'number' &&
+      Number.isInteger(tileSize) &&
+      tileSize === RX9070XT_LOCKED_VAE_TILE_SIZE &&
+      typeof overlap === 'number' &&
+      Number.isInteger(overlap) &&
+      overlap === RX9070XT_LOCKED_VAE_OVERLAP;
+
+    const temporalOk =
+      (temporalSize === undefined && temporalOverlap === undefined && arch !== 'krea2') ||
+      (typeof temporalSize === 'number' &&
+        Number.isInteger(temporalSize) &&
+        temporalSize === RX9070XT_LOCKED_VAE_TEMPORAL_SIZE &&
+        typeof temporalOverlap === 'number' &&
+        Number.isInteger(temporalOverlap) &&
+        temporalOverlap === RX9070XT_LOCKED_VAE_TEMPORAL_OVERLAP);
+
+    if (!tileOk || !temporalOk) {
+      diagnostics.push({
+        code: 'E_RX9070_VAE_TILE_UNSAFE',
+        severity: 'BLOCK',
+        blockId: nodeId,
+        messageZh: `ComfyUI 后置红线 1 阻断：VAEDecodeTiled 节点 #${nodeId} 参数违法（tile_size=${String(tileSize)}, overlap=${String(overlap)}），不等于锁死值 512/64。`,
+        remediationZh: '必须硬锁 tile_size = 512, overlap = 64, temporal_size = 64, temporal_overlap = 8。',
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Post-Check Redline 2: Sampler count & forbidden implicit Latent Hires.fix
+  // ---------------------------------------------------------------------------
+  const samplerCount = samplerEntries.length;
+  if (samplerCount === 0) {
+    diagnostics.push({
+      code: 'E_SLOT_TYPE_MISMATCH',
+      severity: 'BLOCK',
+      messageZh: 'ComfyUI 后置校验阻断：节点图缺少 KSampler 采样器节点。',
+      remediationZh: '请添加单遍主采样器积木。',
+    });
+  } else if (tier === 'safe_720p' || tier === 'balanced_864p') {
+    if (samplerCount > 1 || latentUpscaleEntries.length > 0) {
+      const offendingId = samplerEntries[1]?.[0] ?? latentUpscaleEntries[0]?.[0] ?? samplerEntries[0]![0];
+      diagnostics.push({
+        code: 'E_RX9070_IMPLICIT_SECOND_SAMPLER',
+        severity: 'BLOCK',
+        blockId: offendingId,
+        messageZh: `ComfyUI 后置红线 2 阻断：${tier === 'safe_720p' ? '保底档' : '中档'}节点图检测到 ${samplerCount} 个采样器或潜空间放大节点，违反单遍采样铁律。`,
+        remediationZh: '请移除第二采样器与 LatentUpscale，仅使用 ImageScaleBy / ImageUpscaleWithModel 纯像素放大。',
+      });
+    }
+  } else {
+    // high_1080p
+    if (samplerCount > 2) {
+      diagnostics.push({
+        code: 'E_RX9070_IMPLICIT_SECOND_SAMPLER',
+        severity: 'BLOCK',
+        blockId: samplerEntries[2]![0],
+        messageZh: `ComfyUI 后置红线 2 阻断：高档节点图包含 ${samplerCount} 个采样器（上限 2 个），禁止提交。`,
+        remediationZh: '请删减多余采样器节点。',
+      });
+    } else if (samplerCount === 2) {
+      const secondId = samplerEntries[1]![0];
+      if (!context.allowExpertSecondSampler || latentUpscaleEntries.length > 0) {
+        diagnostics.push({
+          code: 'E_RX9070_IMPLICIT_SECOND_SAMPLER',
+          severity: 'BLOCK',
+          blockId: secondId,
+          messageZh: 'ComfyUI 后置红线 2 阻断：检测到未经显式专家授权的隐式第二个 KSampler（或隐式 Latent Hires.fix）。',
+          remediationZh: '请移除隐式第二采样器，或仅在高档显式使用「第二遍精细采样（专家块）」。',
+        });
+      } else {
+        diagnostics.push({
+          code: 'W_RX9070_SECOND_KSAMPLER_SLOW',
+          severity: 'WARN',
+          blockId: secondId,
+          messageZh:
+            'RX 9070 XT 红线 2 标黄告警：已挂载第二个 KSampler，二遍采样将掉速至 25~32 s/it 并存在偶发死锁风险。',
+          remediationZh: '建议改用单遍采样 + 纯像素放大，或放入闲时队列执行。',
+        });
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Post-Check Redline 3: Krea 2 cfg = 1.0 lock & large/unknown inpaint mask deadlock
+  // ---------------------------------------------------------------------------
+  if (arch === 'krea2') {
+    const hasInpaint = Boolean(context.hasInpaintMask || hasGraphInpaintNode);
+    const maskLargeOrUnknown =
+      hasInpaint &&
+      (context.maskAreaKnown !== true ||
+        typeof context.maskAreaRatio !== 'number' ||
+        !Number.isFinite(context.maskAreaRatio) ||
+        context.maskAreaRatio < 0 ||
+        context.maskAreaRatio > 1 ||
+        context.maskAreaRatio >= KREA2_LARGE_MASK_RATIO_THRESHOLD);
+
+    for (const [nodeId, samplerNode] of samplerEntries) {
+      const cfg = samplerNode.inputs.cfg;
+      if (typeof cfg !== 'number' || !Number.isFinite(cfg) || cfg <= 0) {
+        diagnostics.push({
+          code: 'E_KREA2_CFG_LOCKED',
+          severity: 'BLOCK',
+          blockId: nodeId,
+          messageZh: `ComfyUI 后置红线 3 阻断：Krea 2 采样器节点 #${nodeId} 的 cfg 参数非法（${String(cfg)}）。`,
+          remediationZh: '必须锁定 Krea 2 Turbo cfg = 1.0。',
+        });
+        continue;
+      }
+
+      if (Math.abs(cfg - KREA2_LOCKED_CFG) > FLOAT_EPSILON) {
+        if (hasInpaint && cfg > KREA2_LOCKED_CFG + FLOAT_EPSILON && maskLargeOrUnknown) {
+          diagnostics.push({
+            code: 'E_KREA2_CFG_LARGE_MASK_DEADLOCK',
+            severity: 'BLOCK',
+            blockId: nodeId,
+            messageZh: `ComfyUI 后置红线 3 阻断：Krea 2 局部重绘大遮罩/未知面积下检测到 cfg = ${cfg} (> 1.0)，必发显存死锁。`,
+            remediationZh: '请将 cfg 锁回 1.0 或将重绘遮罩面积降至 25% 以下。',
+          });
+        } else if (!context.cfgExpertUnlocked || cfg < KREA2_LOCKED_CFG - FLOAT_EPSILON) {
+          diagnostics.push({
+            code: 'E_KREA2_CFG_LOCKED',
+            severity: 'BLOCK',
+            blockId: nodeId,
+            messageZh: `ComfyUI 后置红线 3 阻断：Krea 2 采样器节点 #${nodeId} 未经解锁出现 cfg = ${cfg} (!= 1.0)。`,
+            remediationZh: '请恢复 cfg = 1.0 锁定状态。',
+          });
+        } else {
+          diagnostics.push({
+            code: 'W_KREA2_CFG_SPEED_HALVED',
+            severity: 'WARN',
+            blockId: nodeId,
+            messageZh: `Krea 2 性能告警：采样器节点 #${nodeId} 设置 cfg = ${cfg} (> 1.0)，推理速度将减半。`,
+            remediationZh: '建议恢复 cfg = 1.0。',
+          });
+        }
+      }
+    }
+  }
+
+  return deduplicateDiagnostics(diagnostics);
+}
