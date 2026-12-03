@@ -1,0 +1,399 @@
+import React, { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { resolveHardwareTierId } from '../../compiler/index.js';
+import {
+  BLOCK_CATALOG,
+  HARDWARE_TIER_PRESETS,
+  QUICK_STYLE_PRESETS,
+  inferWorkspaceChainArch,
+  type BackendProcessState,
+  type HardwareTierId,
+  type QuickStylePresetId,
+} from '../../shared/index.js';
+import {
+  getActiveChainIds,
+  getSharedStudioStore,
+  type StudioStore,
+} from '../store/index.js';
+import { BlockPalette, type PaletteTileSpec } from './BlockPalette.js';
+import {
+  ScratchCanvas,
+  createBlockDragSession,
+  createPaletteDragSession,
+  type DragSessionState,
+} from './ScratchCanvas.js';
+
+export interface ComfyScratchWorkbenchProps {
+  readonly mode: 'right-dock' | 'main-wide';
+  readonly store?: StudioStore;
+  readonly onFloatWindow?: () => void;
+  readonly onPopoutWindow?: () => void;
+  readonly onToggleFullscreen?: () => void;
+}
+
+const HARDWARE_TIER_ORDER: readonly HardwareTierId[] = [
+  'safe_720p',
+  'balanced_864p',
+  'high_1080p',
+];
+
+const QUICK_PRESET_ORDER: readonly QuickStylePresetId[] = [
+  'break_dimension_cinema_lighting',
+  'delicate_brush_anime_wallpaper',
+];
+
+function formatBackendStateZh(state: BackendProcessState): string {
+  switch (state) {
+    case 'cold_stopped':
+      return 'ComfyUI 未启动 (0MB)';
+    case 'starting':
+      return '按需冷启中…';
+    case 'ready_idle':
+      return '后端就绪 · 空闲';
+    case 'executing':
+      return '正在生成中';
+    case 'deadlocked':
+      return '检测到静默卡死';
+    case 'restarting':
+      return '8s 重启恢复中…';
+    case 'error':
+      return '后端异常';
+  }
+}
+
+export function ComfyScratchWorkbench({
+  mode,
+  store: injectedStore,
+  onFloatWindow,
+  onPopoutWindow,
+  onToggleFullscreen,
+}: ComfyScratchWorkbenchProps): React.ReactElement {
+  const store = injectedStore ?? getSharedStudioStore();
+  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  const [dragSession, setDragSession] = useState<DragSessionState | null>(null);
+  const [paletteOpenInCompact, setPaletteOpenInCompact] = useState(false);
+
+  // Connect reference-counted Host SSE stream while mounted
+  useEffect(() => {
+    return store.connect();
+  }, [store]);
+
+  // Global keyboard shortcuts for Undo (Ctrl+Z) & Redo (Ctrl+Y / Ctrl+Shift+Z)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const isTextInput =
+        activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.isContentEditable);
+      if (isTextInput) return;
+
+      const lower = e.key.toLowerCase();
+      if (lower === 'z' && !e.shiftKey) {
+        if (store.undo()) {
+          e.preventDefault();
+        }
+      } else if (lower === 'y' || (lower === 'z' && e.shiftKey)) {
+        if (store.redo()) {
+          e.preventDefault();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [store]);
+
+  const { workspace, compiled, health, idleState } = snapshot;
+  const activeTier = useMemo(
+    () => resolveHardwareTierId(workspace.blocks[workspace.rootHatId]?.params.tier),
+    [workspace],
+  );
+  const activeChainArch = useMemo(() => inferWorkspaceChainArch(workspace), [workspace]);
+  const blockErrorCount = useMemo(
+    () => compiled.diagnostics.filter((d) => d.severity === 'BLOCK').length,
+    [compiled.diagnostics],
+  );
+  const warnCount = useMemo(
+    () => compiled.diagnostics.filter((d) => d.severity === 'WARN').length,
+    [compiled.diagnostics],
+  );
+
+  const handleQuickInsertTile = (tile: PaletteTileSpec): void => {
+    const chainIds = getActiveChainIds(workspace);
+    const selectedId = snapshot.selectedBlockId;
+    let insertAfterId: string = workspace.rootHatId;
+
+    if (selectedId && chainIds.includes(selectedId)) {
+      const selNode = workspace.blocks[selectedId];
+      if (selNode && BLOCK_CATALOG[selNode.kind].hasBottomTab) {
+        insertAfterId = selectedId;
+      } else {
+        const idx = chainIds.indexOf(selectedId);
+        insertAfterId = idx > 0 ? (chainIds[idx - 1] ?? workspace.rootHatId) : workspace.rootHatId;
+      }
+    } else {
+      const lastNonTerminal = [...chainIds]
+        .reverse()
+        .find((id) => {
+          const n = workspace.blocks[id];
+          return n && BLOCK_CATALOG[n.kind].hasBottomTab;
+        });
+      insertAfterId = lastNonTerminal ?? workspace.rootHatId;
+    }
+
+    store.addBlockAfter(tile.kind, insertAfterId, {
+      arch: tile.arch,
+      ...(tile.params ? { params: tile.params } : {}),
+    });
+  };
+
+  return (
+    <div
+      className={`cs-studio-root cs-studio-root--${mode}`}
+      data-cs-mode={mode}
+      data-cs-arch={activeChainArch}
+      data-cs-tier={activeTier}
+    >
+      {/* 1. Global 44px Control Bar (DESIGN_TOKENS.md §4.1) */}
+      <header className="cs-header-bar">
+        <div className="cs-header-left">
+          {/* Execution Gate Segmented Control */}
+          <div
+            className="cs-segmented"
+            role="radiogroup"
+            aria-label="运行门禁模式"
+            title="下载线上 LoRA 与启动炼丹始终强制人工确认，不受自动模式豁免"
+          >
+            <button
+              type="button"
+              role="radio"
+              aria-checked={workspace.gateMode === 'review_first'}
+              data-gate-mode="review_first"
+              className={`cs-seg-btn ${workspace.gateMode === 'review_first' ? 'cs-seg-btn--active' : ''}`}
+              onClick={() => store.setGateMode('review_first')}
+            >
+              🔍 先审积木再跑
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={workspace.gateMode === 'auto_run'}
+              data-gate-mode="auto_run"
+              className={`cs-seg-btn ${workspace.gateMode === 'auto_run' ? 'cs-seg-btn--active' : ''}`}
+              onClick={() => store.setGateMode('auto_run')}
+            >
+              ⚡ 自动直出 <span className="cs-lock-mini" title="下载 LoRA 与炼丹始终强制人工确认">🔒</span>
+            </button>
+          </div>
+
+          {/* RX 9070 XT 16G 3-Tier Safety Preset Switcher */}
+          <div className="cs-tier-switcher" role="group" aria-label="RX 9070 XT 硬件安全三档">
+            {HARDWARE_TIER_ORDER.map((tierId) => {
+              const info = HARDWARE_TIER_PRESETS[tierId];
+              const selected = activeTier === tierId;
+              return (
+                <button
+                  key={tierId}
+                  type="button"
+                  data-tier-btn={tierId}
+                  aria-pressed={selected}
+                  className={`cs-tier-btn ${selected ? 'cs-tier-btn--active' : ''}`}
+                  title={info.estimatedHintZh}
+                  onClick={() => store.setHardwareTier(tierId)}
+                >
+                  {tierId === 'safe_720p'
+                    ? '🛡 保底 720p'
+                    : tierId === 'balanced_864p'
+                      ? '⚖ 中档 864p'
+                      : '🎬 高档 1080p'}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="cs-header-right">
+          {/* PC-Liberation Status Pill + Quick Purge / Idle Queue */}
+          <div className="cs-liberation-group">
+            <span className="cs-pill cs-pill--status" title="按需冷启：拼积木零显存占用">
+              <span
+                className={`cs-dot cs-dot--${health.backendState}`}
+                aria-hidden="true"
+              />
+              <span>{formatBackendStateZh(health.backendState)}</span>
+            </span>
+            <span className="cs-vae-badge" title="RX 9070 XT 红线 1：全局锁死 VAEDecodeTiled 512/64">
+              ⬡ VAE 512/64 🔒
+            </span>
+            <button
+              type="button"
+              className="cs-pill cs-pill--action"
+              title="发送 POST /free 卸载模型并释放显存/页文件"
+              onClick={() => void store.purgeVramNow()}
+            >
+              🧹 释放显存
+            </button>
+            <button
+              type="button"
+              className={`cs-pill cs-pill--action ${idleState.awayModeEnabled ? 'cs-pill--idle-on' : ''}`}
+              title="离开电脑 · 闲时队列开关（适合错峰跑高档 1080p）"
+              onClick={() => void store.toggleAwayIdleQueue()}
+            >
+              🌙 闲时队列 ({health.idleQueueDepth})
+            </button>
+          </div>
+
+          {/* Primary Generate / Guardrail Fix Action */}
+          <div className="cs-run-group">
+            {!compiled.ok ? (
+              <button
+                type="button"
+                data-action="fix-guardrails"
+                className="cs-run-btn cs-run-btn--blocked"
+                onClick={() => store.fixGuardrails()}
+              >
+                ⛔ 存在 {blockErrorCount} 项硬件红线阻断 · 点击一键修复
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  data-action="run-generate"
+                  disabled={snapshot.isSubmitting}
+                  className={`cs-run-btn ${warnCount > 0 ? 'cs-run-btn--warn' : 'cs-run-btn--ready'}`}
+                  onClick={() => void store.submitGenerate('normal')}
+                >
+                  {snapshot.isSubmitting
+                    ? '提交中…'
+                    : warnCount > 0
+                      ? `⚠ 生成 (含 ${warnCount} 告警)`
+                      : '▶ 生成'}
+                </button>
+                <button
+                  type="button"
+                  className="cs-icon-head-btn"
+                  title="加入离开电脑 · 闲时队列"
+                  onClick={() => void store.submitGenerate('idle')}
+                >
+                  🌙
+                </button>
+              </>
+            )}
+          </div>
+
+          {/* Window / Stage Controls */}
+          <div className="cs-window-actions">
+            {mode === 'right-dock' && (
+              <button
+                type="button"
+                className="cs-icon-head-btn"
+                title={paletteOpenInCompact ? '收起积木箱' : '展开七色积木箱'}
+                onClick={() => setPaletteOpenInCompact((v) => !v)}
+              >
+                🧱
+              </button>
+            )}
+            {onFloatWindow && (
+              <button
+                type="button"
+                className="cs-icon-head-btn"
+                title="浮窗 (Float)"
+                onClick={onFloatWindow}
+              >
+                ⧉
+              </button>
+            )}
+            {onPopoutWindow && (
+              <button
+                type="button"
+                className="cs-icon-head-btn"
+                title="独立窗口 (Pop-out)"
+                onClick={onPopoutWindow}
+              >
+                ↗
+              </button>
+            )}
+            {onToggleFullscreen && (
+              <button
+                type="button"
+                className="cs-icon-head-btn"
+                title="全屏切换"
+                onClick={onToggleFullscreen}
+              >
+                ⛶
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* 2. Dual Quick Style Preset Capsule Strip (DESIGN_TOKENS.md §4.2) */}
+      <section className="cs-preset-strip" aria-label="双快捷风格预设">
+        {QUICK_PRESET_ORDER.map((presetId) => {
+          const preset = QUICK_STYLE_PRESETS[presetId];
+          const selected = snapshot.activePresetId === presetId;
+          const isKrea = preset.arch === 'krea2';
+          return (
+            <button
+              key={presetId}
+              type="button"
+              data-preset-card={presetId}
+              aria-pressed={selected}
+              className={[
+                'cs-preset-card',
+                isKrea ? 'cs-preset-card--krea2' : 'cs-preset-card--illustrious',
+                selected ? 'cs-preset-card--active' : '',
+              ]
+                .filter(Boolean)
+                .join(' ')}
+              onClick={() => store.applyQuickPreset(presetId)}
+            >
+              <div className="cs-preset-card-top">
+                <strong className="cs-preset-card-title">{preset.labelZh}</strong>
+                <span className={`cs-arch-pill cs-arch-pill--${preset.arch}`}>
+                  {isKrea ? 'KREA 2 · 自然语言' : 'ILLUSTRIOUS · TAGS'}
+                </span>
+              </div>
+              <div className="cs-preset-card-desc">{preset.summaryZh}</div>
+            </button>
+          );
+        })}
+      </section>
+
+      {/* 3. Adaptive Workbench Body (Left 7-Color Palette + Right Dot-Grid Scratch SVG Canvas) */}
+      <div className="cs-workbench-body">
+        <div
+          className={`cs-palette-host ${
+            mode === 'right-dock' && !paletteOpenInCompact ? 'cs-palette-host--collapsed-narrow' : ''
+          }`}
+        >
+          <BlockPalette
+            activeCategory={snapshot.paletteCategory}
+            activeChainArch={activeChainArch}
+            compact={mode === 'right-dock'}
+            onSelectCategory={(cat) => store.setPaletteCategory(cat)}
+            onStartDragTile={(tile, e) =>
+              setDragSession(createPaletteDragSession(tile, workspace, e))
+            }
+            onQuickInsertTile={handleQuickInsertTile}
+            onAddDraftTile={(tile) =>
+              store.addDetachedBlock(tile.kind, {
+                arch: tile.arch,
+                ...(tile.params ? { params: tile.params } : {}),
+              })
+            }
+          />
+        </div>
+
+        <ScratchCanvas
+          store={store}
+          snapshot={snapshot}
+          externalDrag={dragSession}
+          onUpdateExternalDrag={setDragSession}
+          onStartBlockDrag={(block, e) => setDragSession(createBlockDragSession(block, e))}
+        />
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,669 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BLOCK_CATALOG,
+  SCRATCH_SVG_GEOMETRY,
+  inferWorkspaceChainArch,
+  type BlockModuleCategory,
+  type CompileDiagnostic,
+  type HardwareTierId,
+  type ScratchBlockNode,
+} from '../../shared/index.js';
+import {
+  createBlockFromCatalog,
+  getActiveChainIds,
+  validatePortBind,
+  validateStackInsert,
+  type StudioStore,
+  type StudioStoreSnapshot,
+} from '../store/index.js';
+import type { PaletteTileSpec } from './BlockPalette.js';
+import { ScratchBlockCard, type SocketHoverFeedback } from './ScratchBlockCard.js';
+import { SlotGlyphIcon, categoryToGlyphType } from './SlotGlyphIcon.js';
+
+export type ActiveDragPayload =
+  | {
+      readonly source: 'palette';
+      readonly tile: PaletteTileSpec;
+      readonly virtualBlock: ScratchBlockNode;
+    }
+  | {
+      readonly source: 'block';
+      readonly block: ScratchBlockNode;
+    };
+
+export interface DragSessionState {
+  readonly payload: ActiveDragPayload;
+  readonly startX: number;
+  readonly startY: number;
+  readonly pointerX: number;
+  readonly pointerY: number;
+  readonly active: boolean;
+}
+
+export type HoverDropTarget =
+  | {
+      readonly kind: 'stack';
+      readonly afterBlockId: string;
+      readonly compatible: boolean;
+      readonly ruleCode?: 'E_SLOT_TYPE_MISMATCH' | 'E_ARCH_SLOT_MISMATCH';
+      readonly reasonZh?: string;
+    }
+  | {
+      readonly kind: 'socket';
+      readonly targetBlockId: string;
+      readonly targetPortId: string;
+      readonly compatible: boolean;
+      readonly ruleCode?: 'E_SLOT_TYPE_MISMATCH' | 'E_ARCH_SLOT_MISMATCH';
+      readonly reasonZh?: string;
+    };
+
+export interface ScratchCanvasProps {
+  readonly store: StudioStore;
+  readonly snapshot: StudioStoreSnapshot;
+  readonly externalDrag: DragSessionState | null;
+  readonly onUpdateExternalDrag: (next: DragSessionState | null) => void;
+  readonly onStartBlockDrag: (block: ScratchBlockNode, event: React.PointerEvent) => void;
+}
+
+function rectDistance(rect: DOMRect, x: number, y: number): number {
+  const dx = x < rect.left ? rect.left - x : x > rect.right ? x - rect.right : 0;
+  const dy = y < rect.top ? rect.top - y : y > rect.bottom ? y - rect.bottom : 0;
+  return Math.hypot(dx, dy);
+}
+
+function getCategorySwatch(category: BlockModuleCategory): string {
+  switch (category) {
+    case 'preset_hat':
+      return 'var(--cs-mod-hat-fill)';
+    case 'model':
+      return 'var(--cs-mod-model-fill)';
+    case 'lora':
+      return 'var(--cs-mod-lora-fill)';
+    case 'conditioning':
+      return 'var(--cs-mod-cond-fill)';
+    case 'sampler':
+      return 'var(--cs-mod-sampler-fill)';
+    case 'vae':
+      return 'var(--cs-mod-vae-fill)';
+    case 'image_io':
+      return 'var(--cs-mod-image-fill)';
+  }
+}
+
+export function ScratchCanvas({
+  store,
+  snapshot,
+  externalDrag,
+  onUpdateExternalDrag,
+  onStartBlockDrag,
+}: ScratchCanvasProps): React.ReactElement {
+  const canvasSurfaceRef = useRef<HTMLDivElement | null>(null);
+  const [hoverTarget, setHoverTarget] = useState<HoverDropTarget | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+
+  const { workspace, compiled, rejectedFeedback, zoom } = snapshot;
+  const chainIds = useMemo(() => getActiveChainIds(workspace), [workspace]);
+  const chainArch = useMemo(() => inferWorkspaceChainArch(workspace), [workspace]);
+
+  const diagnosticsByBlock = useMemo(() => {
+    const map = new Map<string, CompileDiagnostic[]>();
+    for (const diag of compiled.diagnostics) {
+      const targetKey = diag.blockId ?? workspace.rootHatId;
+      const list = map.get(targetKey) ?? [];
+      list.push(diag);
+      map.set(targetKey, list);
+    }
+    return map;
+  }, [compiled.diagnostics, workspace.rootHatId]);
+
+  // Global pointer tracking for magnetic snap proximity (<= 24px) & drop resolution
+  useEffect(() => {
+    if (!externalDrag) {
+      setHoverTarget(null);
+      return undefined;
+    }
+
+    const movingBlock =
+      externalDrag.payload.source === 'block'
+        ? externalDrag.payload.block
+        : externalDrag.payload.virtualBlock;
+
+    const findNearestTarget = (x: number, y: number): HoverDropTarget | null => {
+      const container = canvasSurfaceRef.current;
+      if (!container) return null;
+
+      // 1. Prioritize typed input sockets within snapDistancePx (24px)
+      const socketEls = container.querySelectorAll<HTMLElement>('[data-drop-zone="socket"]');
+      let bestSocket: { el: HTMLElement; dist: number } | null = null;
+      for (const el of socketEls) {
+        const dist = rectDistance(el.getBoundingClientRect(), x, y);
+        if (dist <= SCRATCH_SVG_GEOMETRY.snapDistancePx && (!bestSocket || dist < bestSocket.dist)) {
+          bestSocket = { el, dist };
+        }
+      }
+      if (bestSocket) {
+        const targetBlockId = bestSocket.el.dataset.targetBlockId ?? '';
+        const targetPortId = bestSocket.el.dataset.targetPortId ?? '';
+        if (targetBlockId && targetPortId) {
+          const check = validatePortBind(workspace, movingBlock, targetBlockId, targetPortId);
+          return {
+            kind: 'socket',
+            targetBlockId,
+            targetPortId,
+            compatible: check.compatible,
+            ...(check.ruleCode ? { ruleCode: check.ruleCode } : {}),
+            ...(check.reasonZh ? { reasonZh: check.reasonZh } : {}),
+          };
+        }
+      }
+
+      // 2. Otherwise inspect vertical stack notch drop zones within snapDistancePx (24px)
+      const stackEls = container.querySelectorAll<HTMLElement>('[data-drop-zone="stack"]');
+      let bestStack: { el: HTMLElement; dist: number } | null = null;
+      for (const el of stackEls) {
+        const dist = rectDistance(el.getBoundingClientRect(), x, y);
+        if (dist <= SCRATCH_SVG_GEOMETRY.snapDistancePx && (!bestStack || dist < bestStack.dist)) {
+          bestStack = { el, dist };
+        }
+      }
+      if (bestStack) {
+        const afterBlockId = bestStack.el.dataset.afterBlockId ?? '';
+        if (afterBlockId) {
+          const check = validateStackInsert(workspace, movingBlock, afterBlockId);
+          return {
+            kind: 'stack',
+            afterBlockId,
+            compatible: check.compatible,
+            ...(check.ruleCode ? { ruleCode: check.ruleCode } : {}),
+            ...(check.reasonZh ? { reasonZh: check.reasonZh } : {}),
+          };
+        }
+      }
+
+      return null;
+    };
+
+    const handleMove = (e: PointerEvent) => {
+      const movedEnough =
+        externalDrag.active || Math.hypot(e.clientX - externalDrag.startX, e.clientY - externalDrag.startY) >= 5;
+      if (movedEnough) {
+        onUpdateExternalDrag({
+          ...externalDrag,
+          pointerX: e.clientX,
+          pointerY: e.clientY,
+          active: true,
+        });
+        setHoverTarget(findNearestTarget(e.clientX, e.clientY));
+      }
+    };
+
+    const handleUp = (e: PointerEvent) => {
+      if (externalDrag.active) {
+        const target = findNearestTarget(e.clientX, e.clientY);
+        if (target) {
+          if (target.kind === 'socket') {
+            if (!target.compatible) {
+              store.triggerRejectFeedback({
+                targetBlockId: target.targetBlockId,
+                targetPortId: target.targetPortId,
+                ...(externalDrag.payload.source === 'block'
+                  ? { shakingBlockId: externalDrag.payload.block.id }
+                  : {}),
+                check: {
+                  compatible: false,
+                  ...(target.ruleCode ? { ruleCode: target.ruleCode } : {}),
+                  ...(target.reasonZh ? { reasonZh: target.reasonZh } : {}),
+                },
+              });
+            } else if (externalDrag.payload.source === 'block') {
+              store.bindPort(
+                externalDrag.payload.block.id,
+                target.targetBlockId,
+                target.targetPortId,
+              );
+            } else {
+              // Materialize palette block into detached bench and wire into socket
+              const { tile } = externalDrag.payload;
+              const newId = store.addDetachedBlock(tile.kind, {
+                arch: tile.arch,
+                ...(tile.params ? { params: tile.params } : {}),
+              });
+              store.bindPort(newId, target.targetBlockId, target.targetPortId);
+            }
+          } else {
+            // Stack drop
+            if (!target.compatible) {
+              store.triggerRejectFeedback({
+                targetBlockId: target.afterBlockId,
+                ...(externalDrag.payload.source === 'block'
+                  ? { shakingBlockId: externalDrag.payload.block.id }
+                  : {}),
+                check: {
+                  compatible: false,
+                  ...(target.ruleCode ? { ruleCode: target.ruleCode } : {}),
+                  ...(target.reasonZh ? { reasonZh: target.reasonZh } : {}),
+                },
+              });
+            } else if (externalDrag.payload.source === 'block') {
+              store.moveBlockAfter(externalDrag.payload.block.id, target.afterBlockId);
+            } else {
+              const { tile } = externalDrag.payload;
+              store.addBlockAfter(tile.kind, target.afterBlockId, {
+                arch: tile.arch,
+                ...(tile.params ? { params: tile.params } : {}),
+              });
+            }
+          }
+        }
+      }
+      setHoverTarget(null);
+      onUpdateExternalDrag(null);
+    };
+
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
+    return () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
+    };
+  }, [externalDrag, onUpdateExternalDrag, store, workspace]);
+
+  const socketHover: SocketHoverFeedback | null =
+    hoverTarget?.kind === 'socket'
+      ? {
+          targetBlockId: hoverTarget.targetBlockId,
+          targetPortId: hoverTarget.targetPortId,
+          compatible: hoverTarget.compatible,
+          ...(hoverTarget.reasonZh ? { reasonZh: hoverTarget.reasonZh } : {}),
+        }
+      : null;
+
+  const blockDiagnosticsCount = compiled.diagnostics.filter((d) => d.severity === 'BLOCK').length;
+  const warnDiagnosticsCount = compiled.diagnostics.filter((d) => d.severity === 'WARN').length;
+  const compiledNodeCount = compiled.comfyPrompt ? Object.keys(compiled.comfyPrompt).length : 0;
+
+  const handleQuickSnapDetached = (blockId: string) => {
+    // Snap before terminal output_stage if possible, else at end of stack
+    const lastNonTerminalId =
+      [...chainIds]
+        .reverse()
+        .find((id) => {
+          const n = workspace.blocks[id];
+          return n && BLOCK_CATALOG[n.kind].hasBottomTab;
+        }) ?? workspace.rootHatId;
+    store.moveBlockAfter(blockId, lastNonTerminalId);
+  };
+
+  return (
+    <div className="cs-canvas-shell">
+      {/* Canvas Sub-Header: Zoom, Chain Stats & Undo/Redo Quick Bar */}
+      <div className="cs-canvas-toolbar">
+        <div className="cs-canvas-meta">
+          <span className="cs-canvas-stat">主链 {chainIds.length} 块积木</span>
+          <span className="cs-canvas-sep">·</span>
+          <span className="cs-canvas-stat">
+            {compiled.ok ? `已编译 ${compiledNodeCount} 节点` : `${blockDiagnosticsCount} 项红线阻断`}
+          </span>
+          {warnDiagnosticsCount > 0 && (
+            <>
+              <span className="cs-canvas-sep">·</span>
+              <span className="cs-canvas-stat cs-canvas-stat--warn">
+                ⚠ {warnDiagnosticsCount} 项告警
+              </span>
+            </>
+          )}
+        </div>
+
+        <div className="cs-canvas-controls">
+          <button
+            type="button"
+            className="cs-toolbar-btn"
+            disabled={snapshot.pastCount === 0}
+            title={snapshot.lastUndoLabelZh ? `撤销：${snapshot.lastUndoLabelZh} (Ctrl+Z)` : '暂无可撤销操作'}
+            onClick={() => store.undo()}
+          >
+            ↶ 撤销{snapshot.pastCount > 0 ? ` (${snapshot.pastCount})` : ''}
+          </button>
+          <button
+            type="button"
+            className="cs-toolbar-btn"
+            disabled={snapshot.futureCount === 0}
+            title={snapshot.lastRedoLabelZh ? `重做：${snapshot.lastRedoLabelZh} (Ctrl+Y)` : '暂无可重做操作'}
+            onClick={() => store.redo()}
+          >
+            ↷ 重做
+          </button>
+          <div className="cs-zoom-group" aria-label="画布缩放">
+            <button
+              type="button"
+              className="cs-zoom-btn"
+              title="缩小画布"
+              disabled={zoom <= SCRATCH_SVG_GEOMETRY.minScale}
+              onClick={() => store.setZoom(zoom - 0.1)}
+            >
+              −
+            </button>
+            <button
+              type="button"
+              className="cs-zoom-val cs-mono"
+              title="重置 100%"
+              onClick={() => store.setZoom(1)}
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              className="cs-zoom-btn"
+              title="放大画布"
+              disabled={zoom >= SCRATCH_SVG_GEOMETRY.maxScale}
+              onClick={() => store.setZoom(zoom + 0.1)}
+            >
+              +
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Dot-Grid Interactive Workspace Surface */}
+      <div
+        ref={canvasSurfaceRef}
+        className={`cs-canvas-surface ${externalDrag?.active ? 'cs-canvas-surface--dragging' : ''}`}
+      >
+        <div
+          className="cs-canvas-zoom-stage"
+          style={{
+            transform: `scale(${zoom})`,
+            transformOrigin: 'top left',
+            width: `${(100 / zoom).toFixed(2)}%`,
+          }}
+        >
+          {/* Active Interlocking Scratch Stack */}
+          <div className="cs-stack-column" role="region" aria-label="主积木执行链">
+            {chainIds.map((blockId, index) => {
+              const block = workspace.blocks[blockId];
+              if (!block) return null;
+              const isRootHat = blockId === workspace.rootHatId;
+              const blockDiags = diagnosticsByBlock.get(blockId) ?? [];
+              const isBeingDragged =
+                externalDrag?.active &&
+                externalDrag.payload.source === 'block' &&
+                externalDrag.payload.block.id === blockId;
+
+              const stackHover =
+                hoverTarget?.kind === 'stack' && hoverTarget.afterBlockId === blockId
+                  ? hoverTarget
+                  : null;
+
+              const isRejectedAfterThis =
+                rejectedFeedback?.targetBlockId === blockId && !rejectedFeedback.targetPortId;
+
+              return (
+                <div
+                  key={blockId}
+                  className={`cs-stack-slot ${index > 0 ? 'cs-stack-slot--interlock' : ''}`}
+                  style={{ zIndex: chainIds.length - index + 2 }}
+                >
+                  <ScratchBlockCard
+                    block={block}
+                    workspace={workspace}
+                    chainArch={chainArch}
+                    isRootHat={isRootHat}
+                    isSelected={snapshot.selectedBlockId === blockId}
+                    isHighlighted={snapshot.highlightedBlockIds.includes(blockId)}
+                    isDragging={Boolean(isBeingDragged)}
+                    diagnostics={blockDiags}
+                    socketHover={socketHover}
+                    rejectedFeedback={rejectedFeedback}
+                    shouldFocusPrompt={snapshot.focusPromptBlockId === blockId}
+                    onPromptFocused={() => store.clearFocusPrompt()}
+                    onSelect={(id) => store.selectBlock(id)}
+                    onStartDrag={onStartBlockDrag}
+                    onUpdateParam={(id, key, val) => store.updateBlockParam(id, key, val)}
+                    onSwitchTier={(tier: HardwareTierId) => store.setHardwareTier(tier)}
+                    onToggleCollapsed={(id) => store.toggleBlockCollapsed(id)}
+                    onToggleDisabled={(id) => store.toggleBlockDisabled(id)}
+                    onDetach={(id) => store.detachBlock(id)}
+                    onRemove={(id) => store.removeBlock(id)}
+                  />
+
+                  {/* Magnetic Stack Drop Zone below each block */}
+                  <div
+                    data-drop-zone="stack"
+                    data-after-block-id={blockId}
+                    className={[
+                      'cs-stack-dropzone',
+                      externalDrag?.active ? 'cs-stack-dropzone--armed' : '',
+                      stackHover?.compatible ? 'cs-stack-dropzone--snap-ok' : '',
+                      (stackHover && !stackHover.compatible) || isRejectedAfterThis
+                        ? 'cs-stack-dropzone--snap-reject'
+                        : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' ')}
+                  >
+                    {stackHover?.compatible && (
+                      <div className="cs-snap-ghost">🧲 松手磁吸拼接于此</div>
+                    )}
+                    {stackHover && !stackHover.compatible && (
+                      <div className="cs-snap-reject-bar">
+                        ⛔ {stackHover.reasonZh ?? '架构或槽口不兼容，拒绝吸附'}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Detached Draft Tray (游离草稿积木区，不参与编译) */}
+          <section className="cs-detached-tray" aria-label="游离草稿积木区">
+            <div className="cs-detached-head">
+              <span className="cs-detached-title">
+                游离草稿区（不参与编译 · {workspace.detachedRootIds.length}）
+              </span>
+              <span className="cs-detached-hint">
+                可拖拽草稿积木至上方主链槽口或翡翠绿 ⬡ VAE 槽口验证磁吸校验
+              </span>
+            </div>
+            {workspace.detachedRootIds.length > 0 ? (
+              <div className="cs-detached-grid">
+                {workspace.detachedRootIds.map((detachedId) => {
+                  const block = workspace.blocks[detachedId];
+                  if (!block) return null;
+                  const isBeingDragged =
+                    externalDrag?.active &&
+                    externalDrag.payload.source === 'block' &&
+                    externalDrag.payload.block.id === detachedId;
+                  return (
+                    <ScratchBlockCard
+                      key={detachedId}
+                      block={block}
+                      workspace={workspace}
+                      chainArch={chainArch}
+                      isRootHat={false}
+                      isDetached
+                      isSelected={snapshot.selectedBlockId === detachedId}
+                      isHighlighted={snapshot.highlightedBlockIds.includes(detachedId)}
+                      isDragging={Boolean(isBeingDragged)}
+                      diagnostics={[]}
+                      socketHover={socketHover}
+                      rejectedFeedback={rejectedFeedback}
+                      shouldFocusPrompt={false}
+                      onPromptFocused={() => {}}
+                      onSelect={(id) => store.selectBlock(id)}
+                      onStartDrag={onStartBlockDrag}
+                      onUpdateParam={(id, key, val) => store.updateBlockParam(id, key, val)}
+                      onSwitchTier={(tier: HardwareTierId) => store.setHardwareTier(tier)}
+                      onToggleCollapsed={(id) => store.toggleBlockCollapsed(id)}
+                      onToggleDisabled={(id) => store.toggleBlockDisabled(id)}
+                      onDetach={(id) => store.detachBlock(id)}
+                      onRemove={(id) => store.removeBlock(id)}
+                      onQuickSnapDetached={handleQuickSnapDetached}
+                    />
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="cs-detached-empty">
+                点击左侧积木箱「草稿」或块头「⤴」可将积木暂存于此，拖拽即可测试磁吸与防呆拦截
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* Non-Intrusive 5s Preset Undo Toast (DESIGN_TOKENS.md §4.2) */}
+        {snapshot.undoToast && (
+          <div className="cs-undo-toast" role="status">
+            <span>{snapshot.undoToast.messageZh}</span>
+            {snapshot.undoToast.canUndo && (
+              <button
+                type="button"
+                className="cs-undo-toast-btn"
+                onClick={() => store.undo()}
+              >
+                撤销 (Ctrl+Z)
+              </button>
+            )}
+            <button
+              type="button"
+              className="cs-undo-toast-close"
+              aria-label="关闭提示"
+              onClick={() => store.dismissUndoToast()}
+            >
+              ×
+            </button>
+          </div>
+        )}
+
+        {/* Transient Status Banner */}
+        {!snapshot.undoToast && snapshot.statusMessageZh && (
+          <div className="cs-status-toast" role="status">
+            {snapshot.statusMessageZh}
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Compiler & RX 9070 XT Guardrail Diagnostics Bar */}
+      <footer className="cs-inspector-bar">
+        <div className="cs-inspector-head">
+          <button
+            type="button"
+            className="cs-inspector-toggle"
+            onClick={() => setInspectorOpen((v) => !v)}
+          >
+            <span>{inspectorOpen ? '▾' : '▸'}</span>
+            <span className={compiled.ok ? 'cs-compile-ok' : 'cs-compile-block'}>
+              {compiled.ok ? '✓ 编译通过' : `⛔ 硬件红线阻断 (${blockDiagnosticsCount})`}
+            </span>
+            <span className="cs-inspector-summary">{compiled.summaryZh}</span>
+          </button>
+
+          {!compiled.ok && (
+            <button
+              type="button"
+              className="cs-fix-btn"
+              onClick={() => store.fixGuardrails()}
+            >
+              🛠 一键修复阻断
+            </button>
+          )}
+        </div>
+
+        {inspectorOpen && compiled.diagnostics.length > 0 && (
+          <div className="cs-inspector-list">
+            {compiled.diagnostics.map((diag, idx) => (
+              <button
+                key={`${diag.code}-${idx}`}
+                type="button"
+                className={`cs-inspector-row cs-inspector-row--${diag.severity.toLowerCase()}`}
+                onClick={() => {
+                  if (diag.blockId) store.selectBlock(diag.blockId);
+                }}
+              >
+                <span className="cs-inspector-code cs-mono">{diag.code}</span>
+                <span className="cs-inspector-msg">{diag.messageZh}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </footer>
+
+      {/* Floating Pointer Drag Ghost */}
+      {externalDrag?.active && (
+        <div
+          className={`cs-drag-ghost ${
+            hoverTarget
+              ? hoverTarget.compatible
+                ? 'cs-drag-ghost--ok'
+                : 'cs-drag-ghost--reject'
+              : ''
+          }`}
+          style={{
+            left: externalDrag.pointerX + 14,
+            top: externalDrag.pointerY + 12,
+            ['--cs-ghost-accent' as string]: getCategorySwatch(
+              externalDrag.payload.source === 'block'
+                ? externalDrag.payload.block.category
+                : externalDrag.payload.tile.category,
+            ),
+          }}
+        >
+          <SlotGlyphIcon
+            slotType={categoryToGlyphType(
+              externalDrag.payload.source === 'block'
+                ? externalDrag.payload.block.category
+                : externalDrag.payload.tile.category,
+            )}
+            size={14}
+          />
+          <span>
+            {externalDrag.payload.source === 'block'
+              ? BLOCK_CATALOG[externalDrag.payload.block.kind].titleZh
+              : externalDrag.payload.tile.titleZh}
+          </span>
+          {hoverTarget && (
+            <span className="cs-drag-ghost-tag">
+              {hoverTarget.compatible ? '🧲 可磁吸' : '⛔ 拒绝吸附'}
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function createPaletteDragSession(
+  tile: PaletteTileSpec,
+  workspace: StudioStoreSnapshot['workspace'],
+  event: React.PointerEvent,
+): DragSessionState {
+  const virtualBlock = createBlockFromCatalog(workspace, tile.kind, {
+    id: `__drag_${tile.tileId}`,
+    arch: tile.arch,
+    ...(tile.params ? { params: tile.params } : {}),
+  });
+  return {
+    payload: { source: 'palette', tile, virtualBlock },
+    startX: event.clientX,
+    startY: event.clientY,
+    pointerX: event.clientX,
+    pointerY: event.clientY,
+    active: false,
+  };
+}
+
+export function createBlockDragSession(
+  block: ScratchBlockNode,
+  event: React.PointerEvent,
+): DragSessionState {
+  return {
+    payload: { source: 'block', block },
+    startX: event.clientX,
+    startY: event.clientY,
+    pointerX: event.clientX,
+    pointerY: event.clientY,
+    active: false,
+  };
+}

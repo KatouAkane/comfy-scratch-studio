@@ -1,0 +1,1026 @@
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+import {
+  BLOCK_CATALOG,
+  HARDWARE_TIER_PRESETS,
+  MODULE_THEME_PALETTE,
+  RX9070XT_LOCKED_VAE_OVERLAP,
+  RX9070XT_LOCKED_VAE_TILE_SIZE,
+  SLOT_CATEGORY_MAP,
+  type BlockParamValue,
+  type BlockPortSpec,
+  type CompileDiagnostic,
+  type HardwareTierId,
+  type ModelArch,
+  type ScratchBlockNode,
+  type ScratchWorkspaceAst,
+} from '../../shared/index.js';
+import { getArchBadgeText, type RejectedSnapFeedback } from '../store/index.js';
+import { DanbooruTagEditor } from './DanbooruTagEditor.js';
+import { SlotGlyphIcon, categoryToGlyphType } from './SlotGlyphIcon.js';
+import {
+  buildScratchBlockPath,
+  buildTopSpecularPath,
+  getBlockInteriorInsets,
+  getBlockShapeVariant,
+} from './svg-geometry.js';
+
+export interface SocketHoverFeedback {
+  readonly targetBlockId: string;
+  readonly targetPortId: string;
+  readonly compatible: boolean;
+  readonly reasonZh?: string;
+}
+
+export interface ScratchBlockCardProps {
+  readonly block: ScratchBlockNode;
+  readonly workspace: ScratchWorkspaceAst;
+  readonly chainArch: ModelArch;
+  readonly isRootHat: boolean;
+  readonly isDetached?: boolean;
+  readonly isSelected: boolean;
+  readonly isHighlighted: boolean;
+  readonly isDragging?: boolean;
+  readonly diagnostics: readonly CompileDiagnostic[];
+  readonly socketHover: SocketHoverFeedback | null;
+  readonly rejectedFeedback: RejectedSnapFeedback | null;
+  readonly shouldFocusPrompt: boolean;
+  readonly onPromptFocused: () => void;
+  readonly onSelect: (blockId: string) => void;
+  readonly onStartDrag: (block: ScratchBlockNode, event: React.PointerEvent) => void;
+  readonly onUpdateParam: (blockId: string, key: string, value: BlockParamValue) => void;
+  readonly onSwitchTier: (tier: HardwareTierId) => void;
+  readonly onToggleCollapsed: (blockId: string) => void;
+  readonly onToggleDisabled: (blockId: string) => void;
+  readonly onDetach: (blockId: string) => void;
+  readonly onRemove: (blockId: string) => void;
+  readonly onQuickSnapDetached?: (blockId: string) => void;
+}
+
+const SAMPLE_LORA_SUGGESTIONS: Readonly<Record<ModelArch, readonly string[]>> = {
+  krea2: [
+    'krea2_cinema_anamorphic_v1.safetensors',
+    'krea2_kodak_skin_detail_v2.safetensors',
+    'krea2_twilight_volumetric.safetensors',
+  ],
+  illustrious: [
+    'illustrious_delicate_brush_v2.safetensors',
+    'illustrious_painterly_sky_v1.safetensors',
+    'illustrious_soft_rimlight.safetensors',
+  ],
+  universal: [
+    'krea2_cinema_anamorphic_v1.safetensors',
+    'illustrious_delicate_brush_v2.safetensors',
+  ],
+};
+
+function getCategoryCssVars(category: ScratchBlockNode['category']): {
+  readonly fillVar: string;
+  readonly borderVar: string;
+} {
+  switch (category) {
+    case 'preset_hat':
+      return { fillVar: 'var(--cs-mod-hat-fill)', borderVar: 'var(--cs-mod-hat-border)' };
+    case 'model':
+      return { fillVar: 'var(--cs-mod-model-fill)', borderVar: 'var(--cs-mod-model-border)' };
+    case 'lora':
+      return { fillVar: 'var(--cs-mod-lora-fill)', borderVar: 'var(--cs-mod-lora-border)' };
+    case 'conditioning':
+      return { fillVar: 'var(--cs-mod-cond-fill)', borderVar: 'var(--cs-mod-cond-border)' };
+    case 'sampler':
+      return { fillVar: 'var(--cs-mod-sampler-fill)', borderVar: 'var(--cs-mod-sampler-border)' };
+    case 'vae':
+      return { fillVar: 'var(--cs-mod-vae-fill)', borderVar: 'var(--cs-mod-vae-border)' };
+    case 'image_io':
+      return { fillVar: 'var(--cs-mod-image-fill)', borderVar: 'var(--cs-mod-image-border)' };
+  }
+}
+
+function getSlotAccentVar(slotType: BlockPortSpec['slotType']): string {
+  const cat = SLOT_CATEGORY_MAP[slotType];
+  return getCategoryCssVars(cat).fillVar;
+}
+
+export function ScratchBlockCard({
+  block,
+  workspace,
+  chainArch,
+  isRootHat,
+  isDetached = false,
+  isSelected,
+  isHighlighted,
+  isDragging = false,
+  diagnostics,
+  socketHover,
+  rejectedFeedback,
+  shouldFocusPrompt,
+  onPromptFocused,
+  onSelect,
+  onStartDrag,
+  onUpdateParam,
+  onSwitchTier,
+  onToggleCollapsed,
+  onToggleDisabled,
+  onDetach,
+  onRemove,
+  onQuickSnapDetached,
+}: ScratchBlockCardProps): React.ReactElement {
+  const spec = BLOCK_CATALOG[block.kind];
+  const variant = getBlockShapeVariant(block.kind);
+  const insets = getBlockInteriorInsets(variant);
+  const { fillVar, borderVar } = getCategoryCssVars(block.category);
+
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const promptAreaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [boxSize, setBoxSize] = useState<{ width: number; height: number }>({
+    width: 440,
+    height: block.collapsed ? 64 : 118,
+  });
+
+  useIsomorphicLayoutEffect(() => {
+    const el = cardRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      const nextW = Math.max(180, Math.round(rect.width || el.offsetWidth || 440));
+      const nextH = Math.max(54, Math.round(rect.height || el.offsetHeight || 110));
+      setBoxSize((prev) => (prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }));
+    };
+    measure();
+    if (typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    return undefined;
+  }, [block.collapsed, block.params, diagnostics.length]);
+
+  useEffect(() => {
+    if (shouldFocusPrompt && promptAreaRef.current) {
+      promptAreaRef.current.focus();
+      const len = promptAreaRef.current.value.length;
+      promptAreaRef.current.setSelectionRange(len, len);
+      onPromptFocused();
+    }
+  }, [shouldFocusPrompt, onPromptFocused]);
+
+  const hasBlockError = diagnostics.some((d) => d.severity === 'BLOCK');
+  const hasWarn = !hasBlockError && diagnostics.some((d) => d.severity === 'WARN');
+  const isShaking = rejectedFeedback?.shakingBlockId === block.id;
+  const isBlockRejectedTarget =
+    rejectedFeedback?.targetBlockId === block.id && !rejectedFeedback.targetPortId;
+
+  const outlinePath = buildScratchBlockPath({
+    width: boxSize.width,
+    height: boxSize.height,
+    variant,
+  });
+  const specularPath = buildTopSpecularPath(boxSize.width, variant);
+
+  const inputPorts = spec.ports.filter((p) => p.direction === 'input');
+  const outputPorts = spec.ports.filter((p) => p.direction === 'output');
+
+  const effectiveArch: ModelArch =
+    block.arch !== 'universal' ? block.arch : chainArch !== 'universal' ? chainArch : 'universal';
+
+  const currentTier = (block.params.tier as HardwareTierId | undefined) ?? 'balanced_864p';
+
+  return (
+    <div
+      ref={cardRef}
+      data-block-id={block.id}
+      data-block-kind={block.kind}
+      data-block-category={block.category}
+      data-block-arch={block.arch}
+      data-block-variant={variant}
+      className={[
+        'cs-block-card',
+        `cs-block-card--${variant}`,
+        `cs-block-card--cat-${block.category}`,
+        isDetached ? 'cs-block-card--detached' : '',
+        isSelected ? 'cs-block-card--selected' : '',
+        isHighlighted ? 'cs-block-card--highlighted' : '',
+        isDragging ? 'cs-block-card--dragging' : '',
+        block.disabled ? 'cs-block-card--disabled' : '',
+        hasBlockError ? 'cs-block-card--error' : '',
+        hasWarn ? 'cs-block-card--warn' : '',
+        isShaking ? 'cs-anim-shake' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+      style={{
+        paddingTop: insets.paddingTop,
+        paddingBottom: insets.paddingBottom,
+      }}
+      onClick={() => onSelect(block.id)}
+    >
+      {/* Precision Scratch 3.0 Interlocking SVG Shell */}
+      <svg
+        className="cs-block-svg-frame"
+        width={boxSize.width}
+        height={boxSize.height}
+        viewBox={`0 0 ${boxSize.width} ${boxSize.height}`}
+        preserveAspectRatio="none"
+        aria-hidden="true"
+      >
+        <path
+          d={outlinePath}
+          fill={fillVar}
+          stroke={
+            hasBlockError
+              ? 'var(--cs-state-error)'
+              : hasWarn
+                ? 'var(--cs-state-warn)'
+                : isSelected
+                  ? '#FFFFFF'
+                  : borderVar
+          }
+          strokeWidth={hasBlockError || isSelected ? 2 : 1.35}
+          strokeLinejoin="round"
+        />
+        <path
+          d={specularPath}
+          fill="none"
+          stroke="rgba(255, 255, 255, 0.28)"
+          strokeWidth="1"
+          strokeLinecap="round"
+        />
+      </svg>
+
+      {/* Block Interior Controls */}
+      <div className="cs-block-inner">
+        {/* Header Bar */}
+        <div
+          className="cs-block-header"
+          onPointerDown={(e) => {
+            if (isRootHat) return;
+            const target = e.target as HTMLElement | null;
+            if (target?.closest('button, input, textarea, select')) return;
+            onStartDrag(block, e);
+          }}
+        >
+          <div className="cs-block-title-group">
+            {!isRootHat && (
+              <span
+                className="cs-block-grip"
+                title="按住拖拽调整积木顺序或拖入兼容槽口"
+                aria-hidden="true"
+              >
+                ⠿
+              </span>
+            )}
+            <span className="cs-block-glyph-badge" title={MODULE_THEME_PALETTE[block.category].labelZh}>
+              <SlotGlyphIcon slotType={categoryToGlyphType(block.category)} size={14} />
+            </span>
+            <span className="cs-block-title">{spec.titleZh}</span>
+          </div>
+
+          <div className="cs-block-header-right">
+            {block.kind === 'vae_unified_codec' && (
+              <span className="cs-block-badge cs-block-badge--vae-lock" title="RX 9070 XT 红线 1：严禁下调至 256/48">
+                ⬡ 🔒 {RX9070XT_LOCKED_VAE_TILE_SIZE}/{RX9070XT_LOCKED_VAE_OVERLAP}
+              </span>
+            )}
+            {block.kind === 'sampler_single_pass' && effectiveArch === 'krea2' && (
+              <span className="cs-block-badge cs-block-badge--cfg-lock" title="Krea 2 Turbo 红线 3：默认锁死 cfg = 1.0">
+                CFG {String(block.params.cfg ?? 1.0)} {block.params.cfgExpertUnlocked ? '⚠' : '🔒'}
+              </span>
+            )}
+            {block.kind === 'image_pixel_upscale' && (
+              <span className="cs-block-badge cs-block-badge--safe-tag">零第二 KSampler</span>
+            )}
+            {hasWarn && (
+              <span className="cs-block-badge cs-block-badge--warn">⚠ 25~32 s/it 慢速风险</span>
+            )}
+            {hasBlockError && (
+              <span className="cs-block-badge cs-block-badge--error">⛔ 红线阻断</span>
+            )}
+
+            <span className={`cs-arch-pill cs-arch-pill--${block.arch}`}>
+              {getArchBadgeText(block.arch)}
+            </span>
+
+            <div className="cs-block-actions" onPointerDown={(e) => e.stopPropagation()}>
+              {isDetached && onQuickSnapDetached && (
+                <button
+                  type="button"
+                  className="cs-icon-mini"
+                  title="尝试磁吸拼入主链"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onQuickSnapDetached(block.id);
+                  }}
+                >
+                  🧲
+                </button>
+              )}
+              <button
+                type="button"
+                className="cs-icon-mini"
+                title={block.collapsed ? '展开积木' : '折叠积木'}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleCollapsed(block.id);
+                }}
+              >
+                {block.collapsed ? '▸' : '▾'}
+              </button>
+              {!isRootHat && (
+                <>
+                  <button
+                    type="button"
+                    className="cs-icon-mini"
+                    title={block.disabled ? '重新启用积木' : '暂时旁路禁用'}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleDisabled(block.id);
+                    }}
+                  >
+                    {block.disabled ? '○' : '●'}
+                  </button>
+                  {!isDetached && (
+                    <button
+                      type="button"
+                      className="cs-icon-mini"
+                      title="移至游离草稿区"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDetach(block.id);
+                      }}
+                    >
+                      ⤴
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="cs-icon-mini"
+                    title="移除积木"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRemove(block.id);
+                    }}
+                  >
+                    ×
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Rejection Floating Bubble (for stack-level rejection targeting this block) */}
+        {isBlockRejectedTarget && rejectedFeedback && (
+          <div className="cs-reject-bubble" role="alert">
+            <span className="cs-reject-bubble-icon">⛔</span>
+            <span>{rejectedFeedback.reasonZh}</span>
+          </div>
+        )}
+
+        {/* Collapsible Interior Body */}
+        {!block.collapsed && (
+          <div className="cs-block-body" onPointerDown={(e) => e.stopPropagation()}>
+            {/* Typed Input Sockets */}
+            {inputPorts.length > 0 && (
+              <div className="cs-sockets-row">
+                {inputPorts.map((port) => {
+                  const boundId = block.inputs[port.portId];
+                  const boundNode = boundId ? workspace.blocks[boundId] : undefined;
+                  const isVaePort = port.slotType === 'VAE_UNIFIED';
+                  const isHovered =
+                    socketHover?.targetBlockId === block.id &&
+                    socketHover?.targetPortId === port.portId;
+                  const isRejectedPort =
+                    rejectedFeedback?.targetBlockId === block.id &&
+                    rejectedFeedback?.targetPortId === port.portId;
+
+                  return (
+                    <div
+                      key={port.portId}
+                      data-drop-zone="socket"
+                      data-target-block-id={block.id}
+                      data-target-port-id={port.portId}
+                      data-slot-type={port.slotType}
+                      className={[
+                        'cs-typed-socket',
+                        isVaePort ? 'cs-typed-socket--vae' : '',
+                        boundNode ? 'cs-typed-socket--bound' : 'cs-typed-socket--empty',
+                        isHovered && socketHover?.compatible ? 'cs-typed-socket--snap-ok' : '',
+                        (isHovered && !socketHover?.compatible) || isRejectedPort
+                          ? 'cs-typed-socket--snap-reject'
+                          : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' ')}
+                      style={{
+                        ['--cs-socket-accent' as string]: getSlotAccentVar(port.slotType),
+                      }}
+                    >
+                      <span
+                        className={`cs-socket-glyph ${isVaePort ? 'cs-socket-glyph--vae' : ''}`}
+                      >
+                        <SlotGlyphIcon slotType={port.slotType} size={14} />
+                      </span>
+                      <span className="cs-socket-label">{port.labelZh}</span>
+                      {boundNode ? (
+                        <span className="cs-socket-chip">
+                          ← {BLOCK_CATALOG[boundNode.kind].titleZh}
+                        </span>
+                      ) : (
+                        <span className="cs-socket-placeholder">
+                          {port.required ? '拖入兼容积木' : '可选槽口'}
+                        </span>
+                      )}
+                      {isRejectedPort && rejectedFeedback && (
+                        <div className="cs-reject-bubble cs-reject-bubble--socket" role="alert">
+                          <span>⛔ {rejectedFeedback.reasonZh}</span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Block-Specific Parameters Editor */}
+            {renderBlockControls({
+              block,
+              chainArch,
+              effectiveArch,
+              currentTier,
+              promptAreaRef,
+              shouldFocusPrompt,
+              onPromptFocused,
+              onUpdateParam,
+              onSwitchTier,
+            })}
+
+            {/* Typed Output Port Pills */}
+            {outputPorts.length > 0 && (
+              <div className="cs-outputs-row">
+                {outputPorts.map((port) => {
+                  const isVaePort = port.slotType === 'VAE_UNIFIED';
+                  return (
+                    <span
+                      key={port.portId}
+                      className={`cs-output-pill ${isVaePort ? 'cs-output-pill--vae' : ''}`}
+                      style={{
+                        ['--cs-socket-accent' as string]: getSlotAccentVar(port.slotType),
+                      }}
+                    >
+                      <SlotGlyphIcon slotType={port.slotType} size={12} />
+                      <span>{port.labelZh}</span>
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Inline Guardrail / Compiler Diagnostics */}
+        {diagnostics.length > 0 && (
+          <div className="cs-block-diagnostics" onPointerDown={(e) => e.stopPropagation()}>
+            {diagnostics.map((diag, i) => (
+              <div
+                key={`${diag.code}-${i}`}
+                className={`cs-diag-item cs-diag-item--${diag.severity.toLowerCase()}`}
+              >
+                <div className="cs-diag-msg">
+                  <strong>
+                    {diag.severity === 'BLOCK' ? '⛔' : diag.severity === 'WARN' ? '⚠' : 'ℹ'}{' '}
+                    {diag.code}
+                  </strong>{' '}
+                  {diag.messageZh}
+                </div>
+                <div className="cs-diag-fix">建议：{diag.remediationZh}</div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+interface RenderControlsArgs {
+  readonly block: ScratchBlockNode;
+  readonly chainArch: ModelArch;
+  readonly effectiveArch: ModelArch;
+  readonly currentTier: HardwareTierId;
+  readonly promptAreaRef: React.RefObject<HTMLTextAreaElement>;
+  readonly shouldFocusPrompt: boolean;
+  readonly onPromptFocused: () => void;
+  readonly onUpdateParam: (blockId: string, key: string, value: BlockParamValue) => void;
+  readonly onSwitchTier: (tier: HardwareTierId) => void;
+}
+
+function renderBlockControls({
+  block,
+  chainArch,
+  effectiveArch,
+  currentTier,
+  promptAreaRef,
+  shouldFocusPrompt,
+  onPromptFocused,
+  onUpdateParam,
+  onSwitchTier,
+}: RenderControlsArgs): React.ReactElement | null {
+  switch (block.kind) {
+    case 'hat_workflow_entry': {
+      const seedVal = Number(block.params.seed ?? 849201442);
+      const tierOrder: readonly HardwareTierId[] = ['safe_720p', 'balanced_864p', 'high_1080p'];
+      return (
+        <div className="cs-ctrl-grid">
+          <div className="cs-tier-inline-group">
+            {tierOrder.map((tierId) => {
+              const info = HARDWARE_TIER_PRESETS[tierId];
+              return (
+                <button
+                  key={tierId}
+                  type="button"
+                  className={`cs-well-btn ${currentTier === tierId ? 'cs-well-btn--active' : ''}`}
+                  onClick={() => onSwitchTier(tierId)}
+                >
+                  {info.badgeZh}
+                </button>
+              );
+            })}
+          </div>
+          <div className="cs-ctrl-row">
+            <label className="cs-ctrl-label">
+              <span>随机种子 Seed</span>
+              <input
+                id={`cs-${block.id}-seed`}
+                name={`cs-${block.id}-seed`}
+                type="number"
+                className="cs-well-input cs-mono"
+                value={seedVal}
+                onChange={(e) => onUpdateParam(block.id, 'seed', Number(e.target.value) || 0)}
+              />
+            </label>
+            <button
+              type="button"
+              className="cs-well-btn"
+              onClick={() => {
+                const nextSeed = Math.floor(100_000_000 + Math.random() * 899_999_999);
+                onUpdateParam(block.id, 'seed', nextSeed);
+              }}
+            >
+              🎲 换新 Seed
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    case 'model_krea2_loader':
+      return (
+        <div className="cs-ctrl-stack">
+          <div className="cs-kv-line">
+            <span className="cs-kv-key">UNet FP8</span>
+            <code className="cs-kv-code">{String(block.params.unetName ?? '')}</code>
+          </div>
+          <div className="cs-kv-line">
+            <span className="cs-kv-key">Qwen3VL CLIP</span>
+            <code className="cs-kv-code">{String(block.params.clipName ?? '')}</code>
+          </div>
+          <div className="cs-kv-line">
+            <span className="cs-kv-key">⬡ Qwen VAE</span>
+            <code className="cs-kv-code cs-kv-code--vae">{String(block.params.vaeName ?? '')}</code>
+          </div>
+        </div>
+      );
+
+    case 'model_illustrious_loader':
+      return (
+        <div className="cs-ctrl-stack">
+          <label className="cs-ctrl-label cs-ctrl-label--full">
+            <span>SDXL Checkpoint (.safetensors)</span>
+            <input
+              id={`cs-${block.id}-ckptName`}
+              name={`cs-${block.id}-ckptName`}
+              type="text"
+              className="cs-well-input cs-mono"
+              value={String(block.params.ckptName ?? '')}
+              onChange={(e) => onUpdateParam(block.id, 'ckptName', e.target.value)}
+            />
+          </label>
+          <label className="cs-ctrl-label cs-ctrl-label--full">
+            <span>⬡ 外挂 VAE (留空沿用底座内置)</span>
+            <input
+              id={`cs-${block.id}-externalVaeName`}
+              name={`cs-${block.id}-externalVaeName`}
+              type="text"
+              className="cs-well-input cs-mono"
+              placeholder="sdxl_vae.safetensors (可选)"
+              value={String(block.params.externalVaeName ?? '')}
+              onChange={(e) => onUpdateParam(block.id, 'externalVaeName', e.target.value)}
+            />
+          </label>
+        </div>
+      );
+
+    case 'lora_stack_item': {
+      const loraName = String(block.params.loraName ?? '');
+      const strengthModel = Number(block.params.strengthModel ?? 0.75);
+      const autoInject = block.params.autoInjectTriggers !== false;
+      const suggestions = SAMPLE_LORA_SUGGESTIONS[block.arch];
+      return (
+        <div className="cs-ctrl-stack">
+          <div className="cs-ctrl-row">
+            <label className="cs-ctrl-label cs-ctrl-label--grow">
+              <span>LoRA 资产 (.safetensors)</span>
+              <input
+                id={`cs-${block.id}-loraName`}
+                name={`cs-${block.id}-loraName`}
+                type="text"
+                className="cs-well-input cs-mono"
+                list={`lora-list-${block.id}`}
+                placeholder="空置待选 · 可输入或从下方推荐选择"
+                value={loraName}
+                onChange={(e) => onUpdateParam(block.id, 'loraName', e.target.value)}
+              />
+              <datalist id={`lora-list-${block.id}`}>
+                {suggestions.map((item) => (
+                  <option key={item} value={item} />
+                ))}
+              </datalist>
+            </label>
+            <label className="cs-ctrl-label cs-ctrl-label--compact">
+              <span>权重 {strengthModel.toFixed(2)}</span>
+              <input
+                id={`cs-${block.id}-strengthModel`}
+                name={`cs-${block.id}-strengthModel`}
+                type="range"
+                min={0}
+                max={1.5}
+                step={0.05}
+                className="cs-well-range"
+                value={strengthModel}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  onUpdateParam(block.id, 'strengthModel', v);
+                  onUpdateParam(block.id, 'strengthClip', v);
+                }}
+              />
+            </label>
+          </div>
+          <label className="cs-well-check">
+            <input
+              id={`cs-${block.id}-autoInjectTriggers`}
+              name={`cs-${block.id}-autoInjectTriggers`}
+              type="checkbox"
+              checked={autoInject}
+              onChange={(e) => onUpdateParam(block.id, 'autoInjectTriggers', e.target.checked)}
+            />
+            <span>自动前置注入 LoRA 触发词</span>
+          </label>
+        </div>
+      );
+    }
+
+    case 'prompt_positive':
+    case 'prompt_negative': {
+      const isIllustriousMode = chainArch === 'illustrious' || block.arch === 'illustrious';
+      const textVal = String(block.params.text ?? '');
+      const rawTags = Array.isArray(block.params.tags)
+        ? block.params.tags.map((t) => String(t))
+        : textVal
+            .split(/[,，\n]+/)
+            .map((t) => t.trim())
+            .filter(Boolean);
+
+      if (isIllustriousMode) {
+        return (
+          <DanbooruTagEditor
+            inputId={`cs-${block.id}-tags`}
+            tags={rawTags}
+            autoFocus={shouldFocusPrompt}
+            onAutoFocused={onPromptFocused}
+            placeholder={
+              block.kind === 'prompt_positive'
+                ? '输入角色/场景 Danbooru 标签，逗号自动成签…'
+                : '输入负向防崩标签…'
+            }
+            onChange={(nextTags) => onUpdateParam(block.id, 'tags', nextTags)}
+          />
+        );
+      }
+
+      return (
+        <div className="cs-ctrl-stack">
+          <textarea
+            ref={promptAreaRef}
+            id={`cs-${block.id}-text`}
+            name={`cs-${block.id}-text`}
+            aria-label={block.kind === 'prompt_positive' ? '正向提示词' : '负向提示词'}
+            rows={block.kind === 'prompt_positive' ? 3 : 2}
+            className="cs-well-textarea"
+            placeholder={
+              block.kind === 'prompt_positive'
+                ? '使用电影级自然语言描述光影、镜头焦段、主体材质与氛围…'
+                : 'Krea 2 Turbo (cfg=1.0) 下负向词将通过 ConditioningZeroOut 零化'
+            }
+            value={textVal}
+            onChange={(e) => onUpdateParam(block.id, 'text', e.target.value)}
+          />
+          {block.kind === 'prompt_negative' && effectiveArch === 'krea2' && (
+            <div className="cs-inline-note">
+              ℹ Krea 2 Turbo 锁定 cfg=1.0 时自动跳过负向引导以节省显存与算力
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    case 'latent_canvas_size': {
+      const width = Number(block.params.width ?? 1536);
+      const height = Number(block.params.height ?? 864);
+      const followTier = block.params.followHardwareTier !== false;
+      return (
+        <div className="cs-ctrl-row cs-ctrl-row--wrap">
+          <label className="cs-ctrl-label cs-ctrl-label--compact">
+            <span>宽度 W</span>
+            <input
+              id={`cs-${block.id}-width`}
+              name={`cs-${block.id}-width`}
+              type="number"
+              step={64}
+              min={512}
+              max={2048}
+              disabled={followTier}
+              className="cs-well-input cs-mono"
+              value={width}
+              onChange={(e) => onUpdateParam(block.id, 'width', Number(e.target.value) || 1280)}
+            />
+          </label>
+          <span className="cs-times-x">×</span>
+          <label className="cs-ctrl-label cs-ctrl-label--compact">
+            <span>高度 H</span>
+            <input
+              id={`cs-${block.id}-height`}
+              name={`cs-${block.id}-height`}
+              type="number"
+              step={64}
+              min={512}
+              max={2048}
+              disabled={followTier}
+              className="cs-well-input cs-mono"
+              value={height}
+              onChange={(e) => onUpdateParam(block.id, 'height', Number(e.target.value) || 720)}
+            />
+          </label>
+          <label className="cs-well-check">
+            <input
+              id={`cs-${block.id}-followHardwareTier`}
+              name={`cs-${block.id}-followHardwareTier`}
+              type="checkbox"
+              checked={followTier}
+              onChange={(e) => onUpdateParam(block.id, 'followHardwareTier', e.target.checked)}
+            />
+            <span>锁定跟随橙色安全档位</span>
+          </label>
+        </div>
+      );
+    }
+
+    case 'sampler_single_pass': {
+      const steps = Number(block.params.steps ?? (effectiveArch === 'illustrious' ? 24 : 12));
+      const cfg = Number(block.params.cfg ?? (effectiveArch === 'illustrious' ? 5.5 : 1.0));
+      const cfgUnlocked = block.params.cfgExpertUnlocked === true;
+      const samplerName = String(block.params.samplerName ?? 'euler');
+      const scheduler = String(block.params.scheduler ?? 'simple');
+      const isKrea2 = effectiveArch === 'krea2';
+      return (
+        <div className="cs-ctrl-stack">
+          <div className="cs-ctrl-row cs-ctrl-row--wrap">
+            <label className="cs-ctrl-label cs-ctrl-label--compact">
+              <span>步数 Steps</span>
+              <input
+                id={`cs-${block.id}-steps`}
+                name={`cs-${block.id}-steps`}
+                type="number"
+                min={4}
+                max={60}
+                className="cs-well-input cs-mono"
+                value={steps}
+                onChange={(e) => onUpdateParam(block.id, 'steps', Number(e.target.value) || 12)}
+              />
+            </label>
+            <label className="cs-ctrl-label cs-ctrl-label--compact">
+              <span>CFG {isKrea2 && !cfgUnlocked ? '🔒' : ''}</span>
+              <input
+                id={`cs-${block.id}-cfg`}
+                name={`cs-${block.id}-cfg`}
+                type="number"
+                step={0.5}
+                min={1}
+                max={12}
+                disabled={isKrea2 && !cfgUnlocked}
+                className="cs-well-input cs-mono"
+                value={cfg}
+                onChange={(e) => onUpdateParam(block.id, 'cfg', Number(e.target.value) || 1.0)}
+              />
+            </label>
+            <label className="cs-ctrl-label cs-ctrl-label--compact">
+              <span>采样器</span>
+              <select
+                id={`cs-${block.id}-samplerName`}
+                name={`cs-${block.id}-samplerName`}
+                className="cs-well-select cs-mono"
+                value={samplerName}
+                onChange={(e) => onUpdateParam(block.id, 'samplerName', e.target.value)}
+              >
+                <option value="euler">euler</option>
+                <option value="euler_ancestral">euler_ancestral</option>
+                <option value="dpmpp_2m">dpmpp_2m</option>
+                <option value="dpmpp_sde">dpmpp_sde</option>
+              </select>
+            </label>
+            <label className="cs-ctrl-label cs-ctrl-label--compact">
+              <span>调度器</span>
+              <select
+                id={`cs-${block.id}-scheduler`}
+                name={`cs-${block.id}-scheduler`}
+                className="cs-well-select cs-mono"
+                value={scheduler}
+                onChange={(e) => onUpdateParam(block.id, 'scheduler', e.target.value)}
+              >
+                <option value="simple">simple</option>
+                <option value="karras">karras</option>
+                <option value="normal">normal</option>
+                <option value="beta">beta</option>
+              </select>
+            </label>
+          </div>
+          {isKrea2 && (
+            <label className="cs-well-check">
+              <input
+                id={`cs-${block.id}-cfgExpertUnlocked`}
+                name={`cs-${block.id}-cfgExpertUnlocked`}
+                type="checkbox"
+                checked={cfgUnlocked}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  onUpdateParam(block.id, 'cfgExpertUnlocked', checked);
+                  if (!checked) {
+                    onUpdateParam(block.id, 'cfg', 1.0);
+                  }
+                }}
+              />
+              <span>专家超驰解锁 CFG（速度减半；大遮罩局部重绘时仍将静态阻断）</span>
+            </label>
+          )}
+        </div>
+      );
+    }
+
+    case 'sampler_second_pass_expert': {
+      const steps = Number(block.params.steps ?? 8);
+      const denoise = Number(block.params.denoise ?? 0.42);
+      return (
+        <div className="cs-ctrl-row cs-ctrl-row--wrap">
+          <label className="cs-ctrl-label cs-ctrl-label--compact">
+            <span>二遍步数</span>
+            <input
+              id={`cs-${block.id}-steps`}
+              name={`cs-${block.id}-steps`}
+              type="number"
+              min={2}
+              max={30}
+              className="cs-well-input cs-mono"
+              value={steps}
+              onChange={(e) => onUpdateParam(block.id, 'steps', Number(e.target.value) || 8)}
+            />
+          </label>
+          <label className="cs-ctrl-label cs-ctrl-label--compact">
+            <span>重绘幅度 {denoise.toFixed(2)}</span>
+            <input
+              id={`cs-${block.id}-denoise`}
+              name={`cs-${block.id}-denoise`}
+              type="range"
+              min={0.1}
+              max={0.85}
+              step={0.02}
+              className="cs-well-range"
+              value={denoise}
+              onChange={(e) => onUpdateParam(block.id, 'denoise', Number(e.target.value))}
+            />
+          </label>
+        </div>
+      );
+    }
+
+    case 'vae_unified_codec':
+      return (
+        <div className="cs-vae-lock-strip">
+          <span className="cs-vae-metric">
+            <strong>VAEDecodeTiled</strong>
+          </span>
+          <span className="cs-vae-metric cs-mono">tile_size = {RX9070XT_LOCKED_VAE_TILE_SIZE} 🔒</span>
+          <span className="cs-vae-metric cs-mono">overlap = {RX9070XT_LOCKED_VAE_OVERLAP} 🔒</span>
+          <span className="cs-vae-note">RX 9070 XT 16G 实测防 HIP 死锁硬锁定</span>
+        </div>
+      );
+
+    case 'image_load_inpaint_mask': {
+      const ratio = Number(block.params.maskAreaRatio ?? 0.15);
+      const pct = Math.round(ratio * 100);
+      return (
+        <div className="cs-ctrl-stack">
+          <div className="cs-ctrl-row">
+            <label className="cs-ctrl-label cs-ctrl-label--grow">
+              <span>遮罩面积占比 {pct}% {ratio >= 0.25 ? '⚠ 大遮罩' : ''}</span>
+              <input
+                id={`cs-${block.id}-maskAreaRatio`}
+                name={`cs-${block.id}-maskAreaRatio`}
+                type="range"
+                min={0.05}
+                max={0.85}
+                step={0.05}
+                className="cs-well-range"
+                value={ratio}
+                onChange={(e) => onUpdateParam(block.id, 'maskAreaRatio', Number(e.target.value))}
+              />
+            </label>
+          </div>
+          <div className="cs-inline-note">
+            {ratio >= 0.25
+              ? '⚠ 遮罩 >= 25%：Krea 2 Turbo 下若 CFG > 1.0 将触发红线 3 静态阻断'
+              : '安全小遮罩区间，支持标准局部重绘'}
+          </div>
+        </div>
+      );
+    }
+
+    case 'image_pixel_upscale': {
+      const mode = String(block.params.mode ?? 'scale_by');
+      const scaleBy = Number(block.params.scaleBy ?? 1.5);
+      return (
+        <div className="cs-ctrl-row cs-ctrl-row--wrap">
+          <label className="cs-ctrl-label cs-ctrl-label--grow">
+            <span>放大方式</span>
+            <select
+              id={`cs-${block.id}-mode`}
+              name={`cs-${block.id}-mode`}
+              className="cs-well-select"
+              value={mode}
+              onChange={(e) => onUpdateParam(block.id, 'mode', e.target.value)}
+            >
+              <option value="scale_by">纯像素插值 (ImageScaleBy)</option>
+              <option value="esrgan_model">纯超分模型 (ESRGAN)</option>
+            </select>
+          </label>
+          <label className="cs-ctrl-label cs-ctrl-label--compact">
+            <span>倍率</span>
+            <select
+              id={`cs-${block.id}-scaleBy`}
+              name={`cs-${block.id}-scaleBy`}
+              className="cs-well-select cs-mono"
+              value={String(scaleBy)}
+              onChange={(e) => onUpdateParam(block.id, 'scaleBy', Number(e.target.value))}
+            >
+              <option value="1.25">1.25x</option>
+              <option value="1.5">1.5x</option>
+              <option value="2">2.0x</option>
+            </select>
+          </label>
+        </div>
+      );
+    }
+
+    case 'image_output_stage': {
+      const prefix = String(block.params.filenamePrefix ?? 'ComfyScratch');
+      const autoPurge = block.params.autoPurgeAfterSave !== false;
+      return (
+        <div className="cs-ctrl-row cs-ctrl-row--wrap">
+          <label className="cs-ctrl-label cs-ctrl-label--grow">
+            <span>输出文件前缀 (ComfyUI-Shared/output)</span>
+            <input
+              id={`cs-${block.id}-filenamePrefix`}
+              name={`cs-${block.id}-filenamePrefix`}
+              type="text"
+              className="cs-well-input cs-mono"
+              value={prefix}
+              onChange={(e) => onUpdateParam(block.id, 'filenamePrefix', e.target.value)}
+            />
+          </label>
+          <label className="cs-well-check">
+            <input
+              id={`cs-${block.id}-autoPurgeAfterSave`}
+              name={`cs-${block.id}-autoPurgeAfterSave`}
+              type="checkbox"
+              checked={autoPurge}
+              onChange={(e) => onUpdateParam(block.id, 'autoPurgeAfterSave', e.target.checked)}
+            />
+            <span>完成后自动释放显存</span>
+          </label>
+        </div>
+      );
+    }
+
+    default:
+      return null;
+  }
+}
