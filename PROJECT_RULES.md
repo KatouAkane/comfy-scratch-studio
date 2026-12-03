@@ -84,4 +84,4 @@
 4. **Client 槽位、主题变量与独立预览窗硬约束**：
    - 同时注册右侧会话伴随栏（`ctx.sidebarRightTabs.register` + `sidebar.right.pane.tab` keyed slot，启用 `keepMounted: true`）与左侧宽屏面板（`sidebar.panellist` + `main` keyed slot），并对 `betterSidebar` 做可选软注入（`ctx.inject(['betterSidebar'], ...)`）。
    - 暗色模式唯一权威选择器为 **`body[data-ds-dark-theme]`**，颜色/圆角/阴影优先复用 `--dsw-alias-*` 与 `--dsw-elevation-*`；凡正圆或胶囊圆角（`999px` / `50%`）必须配对 `corner-shape: round` 以防全局 `superellipse(1.5)` 压扁变形。
-   - 因 Electron `setWindowOpenHandler` 会拦截普通 `window.open` 转交外部浏览器，独立预览舞台须同时提供「窗口内悬浮 Stage（`float` / 画中画）」与「带一次性 Loopback Ticket 的 OS 独立预览窗（Pop-out）」。
+   - 独立预览舞台采用**方案 B（零额外端口）**：桌面端优先复用 `dsh` 原生 `dockkit` 自由悬浮窗（`ctx.sidebarRight.float` / 窗口内画中画 Stage）+ 全屏切换；`dsh web` 模式或桌面端已开启宿主官方「浏览器访问」时，复用 `ctx.connection` 官方 `BrowserAuth` 鉴权打开 `/comfy-scratch/stage` 独立窗口，严禁插件私开旁路监听端口。

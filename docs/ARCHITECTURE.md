@@ -97,13 +97,13 @@
 2. **左侧全局宽屏工作台（沉浸模式：`@deepseek-ai/dsh-client-ui-sidebar` + `ui-layout`）+ `betterSidebar` 软兼容**：
    - 注册 `sidebar.panellist`（`id: 'comfy-scratch'`）与 `main` keyed slot（`key: 'comfy-scratch'`），提供双栏宽屏画布（左积木箱+拼装画布 / 右大尺寸预览舞台+LoRA与炼丹抽屉）。
    - 软注入 `ctx.inject(['betterSidebar'], ...)`，若用户日后安装 `dsh-better-sidebar` 自动额外挂载 Tab，未安装时静默跳过。
-3. **Pop-out 独立预览窗双模适配（针对 Electron `setWindowOpenHandler` 实测约束）**：
+3. **Pop-out 独立预览窗机制（已拍板方案 B：原生 `float` 优先 + 宿主官方鉴权通道，零额外端口）**：
    - 实读 `dsh-desktop-next/lib/main.js:6167` 确认：Electron 主窗口拦截 `window.open`，对 `http(s):` 调用系统浏览器 `shell.openExternal(url)` 并返回 `{ action: 'deny' }`，对 `dsh-app:` 直接丢弃；同时 `dsh-desktop-next/lib/webserver.js:44` 在关闭「允许浏览器访问」时拒绝外部浏览器直连主 WebServer。
-   - **统一双模方案**：
-     - **模式 A（窗口内悬浮画中画 Stage，零配置 100% 可用）**：一键将预览舞台切换为可自由拖拽缩放的置顶悬浮窗（或触发 `sidebarRight.float`）。
-     - **模式 B（跨显示器 OS 级独立预览窗 Pop-out）**：
-       - 在 `dsh web` 浏览器模式下：直接 `window.open('/comfy-scratch/stage', 'dsh-comfy-stage', 'popup=yes,width=960,height=640')` 打开同源独立窗口，经 SSE + `BroadcastChannel` 毫秒级同步；
-       - 在 `DSH NEXT` 桌面端下：由 Host 插件按需在 `127.0.0.1:0` 启动仅限本机 Loopback、带一次性随机 Capability Token（`?ticket=<256bit-hex>`，HttpOnly Cookie 交换后即焚、仅暴露只读预览舞台与「换新 Seed 降档重试」受控回调）的轻量 Stage 伴生端口，通过 `window.open('http://127.0.0.1:<stagePort>/stage?ticket=...')` 触发系统浏览器/Edge App 独立窗口，彻底绕开 Desktop `ordinaryBrowserEnabled=false` 限制且不暴露主 `dsh` WebServer！插件卸载时随 `ctx.effect` 自动关闭该伴生监听器。
+   - **冻结定案（零旁路端口、100% 复用宿主安全边界）**：
+     - **桌面端默认（单屏丝滑体验）**：优先复用 `dsh` 原生 `dockkit` 自由悬浮窗（`ctx.sidebarRight.float(tab.id)` / 窗口内可拖拽缩放画中画悬浮 Stage）+ 全屏切换，0ms 响应、不乱弹外部浏览器、亮暗色主题 100% 同步。
+     - **跨显示器 OS 级独立浏览器窗口（Pop-out）**：
+       - 在 `dsh web` 浏览器模式下：直接 `window.open('/comfy-scratch/stage', 'dsh-comfy-stage', 'popup=yes,width=960,height=640')` 打开同源独立小窗，经 SSE + `BroadcastChannel` 实时同步；
+       - 在 `DSH NEXT` 桌面端下：**绝不自建额外 HTTP 伴生端口**；若用户已在 DSH 设置开启官方「浏览器访问（Browser Access）」，则通过宿主官方 `ctx.connection.authenticatedUrl(...)` 打开受 `BrowserAuth` 保护的 `/comfy-scratch/stage` 独立窗；若未开启，则自动展开窗口内悬浮 Stage 并附一行无打扰引导提示。
 
 ---
 
@@ -137,7 +137,6 @@ projects/dsh-plugin-comfy-scratch/
 │   │   ├── comfy-client.ts          # ComfyUI HTTP/WS 客户端与共享目录模型扫描
 │   │   ├── lora-hub.ts              # 代理连通性探测、多源搜索、封面确认 + .safetensors 原子下载
 │   │   ├── trainer-hub.ts           # 图集筛选、页文件预检、云端 ai-toolkit 优先训练与自动落盘验收
-│   │   ├── stage-popout.ts          # Loopback 只读独立预览窗一次性 Ticket 服务
 │   │   └── tools.ts                 # 面向 DeepSeek 本体的 Agent Tools 注册
 │   ├── simulator/                   # 【物理隔离仿真器】无 ComfyUI 开发与故障注入孪生体
 │   │   ├── rx9070xt-simulator.ts    # 完整模拟 HTTP + WS 去噪帧 + 静默死锁/HIP 故障注入
