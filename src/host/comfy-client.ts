@@ -609,31 +609,46 @@ export class ComfyClient {
         throw new Error(`GET /history/${promptId} returned malformed entry`);
       }
       const rec = rawEntry as Record<string, unknown>;
-      const statusObj =
-        rec.status && typeof rec.status === 'object'
-          ? (rec.status as Record<string, unknown>)
-          : {};
-      const outputsObj =
-        rec.outputs && typeof rec.outputs === 'object'
-          ? (rec.outputs as Record<string, unknown>)
-          : {};
+      if (!rec.status || typeof rec.status !== 'object' || Array.isArray(rec.status)) {
+        throw new Error(`GET /history/${promptId} missing required status object`);
+      }
+      const statusObj = rec.status as Record<string, unknown>;
+      if (
+        typeof statusObj.status_str !== 'string' ||
+        statusObj.status_str.length === 0 ||
+        statusObj.status_str !== statusObj.status_str.trim() ||
+        typeof statusObj.completed !== 'boolean'
+      ) {
+        throw new Error(`GET /history/${promptId} contains incomplete or unverified status fields`);
+      }
+      if (!rec.outputs || typeof rec.outputs !== 'object' || Array.isArray(rec.outputs)) {
+        throw new Error(`GET /history/${promptId} missing required outputs object`);
+      }
+      const outputsObj = rec.outputs as Record<string, unknown>;
       const normalizedOutputs: Record<string, { readonly images?: readonly ComfyOutputImageRef[] }> =
         {};
       for (const [nodeId, outVal] of Object.entries(outputsObj)) {
-        if (outVal && typeof outVal === 'object') {
-          normalizedOutputs[nodeId] = {
-            images: normalizeImageList((outVal as Record<string, unknown>).images),
-          };
+        if (!outVal || typeof outVal !== 'object' || Array.isArray(outVal)) {
+          throw new Error(`GET /history/${promptId} contains malformed output node ${nodeId}`);
         }
+        normalizedOutputs[nodeId] = {
+          images: normalizeImageList((outVal as Record<string, unknown>).images),
+        };
       }
-      return {
+      const candidate: ComfyPromptHistoryEntry = {
         status: {
-          status_str: typeof statusObj.status_str === 'string' ? statusObj.status_str : 'unknown',
-          completed: Boolean(statusObj.completed),
+          status_str: statusObj.status_str,
+          completed: statusObj.completed,
           ...(Array.isArray(statusObj.messages) ? { messages: statusObj.messages } : {}),
         },
         outputs: normalizedOutputs,
       };
+      if (!isConfirmedTerminalHistoryEntry(candidate)) {
+        throw new Error(
+          `GET /history/${promptId} entry is not in a confirmed terminal state (status_str=${JSON.stringify(statusObj.status_str)}, completed=${String(statusObj.completed)})`,
+        );
+      }
+      return candidate;
     } finally {
       cleanup();
     }
@@ -938,24 +953,97 @@ export class ComfyClient {
   }
 }
 
+export function isConfirmedTerminalHistoryEntry(
+  entry: unknown,
+): entry is ComfyPromptHistoryEntry {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    return false;
+  }
+  const rec = entry as Record<string, unknown>;
+  if (
+    !rec.status ||
+    typeof rec.status !== 'object' ||
+    Array.isArray(rec.status) ||
+    !rec.outputs ||
+    typeof rec.outputs !== 'object' ||
+    Array.isArray(rec.outputs)
+  ) {
+    return false;
+  }
+  const status = rec.status as Record<string, unknown>;
+  if (
+    typeof status.status_str !== 'string' ||
+    status.status_str.length === 0 ||
+    status.status_str !== status.status_str.trim() ||
+    typeof status.completed !== 'boolean'
+  ) {
+    return false;
+  }
+  if (status.status_str === 'success') {
+    return status.completed === true;
+  }
+  return (
+    status.status_str === 'error' ||
+    status.status_str === 'interrupted' ||
+    status.status_str === 'cancelled'
+  );
+}
+
+const UPLOAD_RECEIPT_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const WIN32_FORBIDDEN_SEGMENT_CHAR_RE = /[<>:"/\\|?*]/;
+/**
+ * Complete Windows reserved DOS/Win32 device stems per Microsoft Naming Conventions:
+ * `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `CLOCK$`, plus `COM0`..`COM9`,
+ * `LPT0`..`LPT9`, and Latin-1 superscript digit variants `COM¹` (`\u00b9`), `COM²` (`\u00b2`),
+ * `COM³` (`\u00b3`), `LPT¹`, `LPT²`, `LPT³` (with or without extensions or trailing spaces/dots before `.`).
+ */
+const WINDOWS_RESERVED_DEVICE_STEM_RE =
+  /^(?:con|prn|aux|nul|conin\$|conout\$|clock\$|(?:com|lpt)[0-9\u00b2\u00b3\u00b9])$/iu;
+const COMFY_ANNOTATED_PATH_SUFFIX_RE = /\[(?:input|output|temp)\]\s*$/i;
+
 export function isValidComfyQueueEntry(entry: unknown): boolean {
   return (
     Array.isArray(entry) &&
     entry.length >= 2 &&
     typeof entry[1] === 'string' &&
-    entry[1].trim().length > 0
+    entry[1].length > 0 &&
+    entry[1] === entry[1].trim() &&
+    !UPLOAD_RECEIPT_CONTROL_CHAR_RE.test(entry[1])
   );
 }
 
-const UPLOAD_RECEIPT_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const WINDOWS_RESERVED_BASENAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
-const COMFY_ANNOTATED_PATH_SUFFIX_RE = /\[(?:input|output|temp)\]\s*$/i;
+function isValidRelativeUploadSegment(
+  seg: string,
+  options?: { readonly disallowDoubleDotSubstring?: boolean },
+): boolean {
+  if (
+    typeof seg !== 'string' ||
+    seg.length === 0 ||
+    seg !== seg.trim() ||
+    UPLOAD_RECEIPT_CONTROL_CHAR_RE.test(seg) ||
+    WIN32_FORBIDDEN_SEGMENT_CHAR_RE.test(seg) ||
+    seg === '.' ||
+    seg === '..' ||
+    seg.endsWith('.') ||
+    seg.endsWith(' ') ||
+    (options?.disallowDoubleDotSubstring === true && seg.includes('..')) ||
+    COMFY_ANNOTATED_PATH_SUFFIX_RE.test(seg)
+  ) {
+    return false;
+  }
+  const stemBeforeExt = (seg.split('.')[0] ?? '').replace(/[\s.]+$/u, '');
+  if (WINDOWS_RESERVED_DEVICE_STEM_RE.test(stemBeforeExt)) {
+    return false;
+  }
+  return true;
+}
 
 /**
  * R1-07 P0: Strictly validates the server receipt from `POST /upload/image` with ZERO fallback
  * to client-requested filenames/subfolders and ZERO lossy path rewriting (rejecting absolute paths,
  * Windows drive letters/ADS `:`, UNC/backslashes, leading/trailing slashes or whitespace, trailing dots,
- * reserved device names, and ComfyUI `[output]`/`[temp]` annotations BEFORE constructing node bindings).
+ * complete Windows reserved device names including superscript `¹²³` variants, and ComfyUI
+ * `[output]`/`[temp]` annotations BEFORE constructing node bindings).
  */
 export function validateUploadedInputImageReceipt(raw: unknown): {
   readonly name: string;
@@ -969,20 +1057,9 @@ export function validateUploadedInputImageReceipt(raw: unknown): {
   const data = raw as Record<string, unknown>;
   if (
     typeof data.name !== 'string' ||
-    data.name.length === 0 ||
-    data.name !== data.name.trim() ||
-    UPLOAD_RECEIPT_CONTROL_CHAR_RE.test(data.name) ||
-    data.name === '.' ||
-    data.name === '..' ||
-    data.name.endsWith('.') ||
-    data.name.includes('/') ||
-    data.name.includes('\\') ||
-    data.name.includes(':') ||
-    data.name.includes('..') ||
     path.posix.isAbsolute(data.name) ||
     path.win32.isAbsolute(data.name) ||
-    WINDOWS_RESERVED_BASENAME_RE.test(data.name) ||
-    COMFY_ANNOTATED_PATH_SUFFIX_RE.test(data.name)
+    !isValidRelativeUploadSegment(data.name, { disallowDoubleDotSubstring: true })
   ) {
     throw new Error(
       `POST /upload/image receipt missing valid unambiguous leaf 'name' (got ${JSON.stringify(data.name)})`,
@@ -1011,18 +1088,7 @@ export function validateUploadedInputImageReceipt(raw: unknown): {
       );
     }
     const segments = data.subfolder.split('/');
-    if (
-      segments.some(
-        (seg) =>
-          seg.length === 0 ||
-          seg === '.' ||
-          seg === '..' ||
-          seg !== seg.trim() ||
-          seg.endsWith('.') ||
-          WINDOWS_RESERVED_BASENAME_RE.test(seg) ||
-          COMFY_ANNOTATED_PATH_SUFFIX_RE.test(seg),
-      )
-    ) {
+    if (!segments.every((seg) => isValidRelativeUploadSegment(seg))) {
       throw new Error(
         `POST /upload/image receipt contains unsafe 'subfolder': ${JSON.stringify(data.subfolder)}`,
       );

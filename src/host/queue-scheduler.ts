@@ -24,6 +24,7 @@ import type {
 } from '../shared/index.js';
 import {
   ComfyPromptRejectedError,
+  isConfirmedTerminalHistoryEntry,
   isValidComfyQueueEntry,
   validateUploadedInputImageReceipt,
   type ComfyClient,
@@ -643,6 +644,16 @@ export class QueueScheduler {
     };
   }
 
+  private assertValidHistorySnapshot(raw: unknown): ComfyPromptHistoryEntry | null {
+    if (raw === null) {
+      return null;
+    }
+    if (!isConfirmedTerminalHistoryEntry(raw)) {
+      throw new Error('Invalid or non-terminal ComfyUI history entry');
+    }
+    return raw;
+  }
+
   private async probeUncertainBackendTerminalState(): Promise<void> {
     if (this.disposed || !this.uncertainBackendBarrier || !this.uncertainBackendContext) {
       return;
@@ -666,7 +677,9 @@ export class QueueScheduler {
         if (this.isPromptInQueue(queueInfo, ctx.promptId)) {
           ctx.wasAccepted = true;
         } else {
-          const history = await this.comfyClient.getHistory(ctx.promptId);
+          const history = this.assertValidHistorySnapshot(
+            await this.comfyClient.getHistory(ctx.promptId),
+          );
           if (
             this.disposed ||
             !this.uncertainBackendBarrier ||
@@ -681,7 +694,7 @@ export class QueueScheduler {
           }
         }
       } catch {
-        // Backend still unreachable, wedged, or returned incomplete queue payload -> keep uncertainBackendBarrier locked!
+        // Backend still unreachable, wedged, or returned incomplete queue/history payload -> keep uncertainBackendBarrier locked!
       }
     }
     if (!this.disposed && this.uncertainBackendBarrier !== null) {
@@ -839,70 +852,90 @@ export class QueueScheduler {
         };
       }
 
-      const stepOutcome = await runWithWeightCommitLock(candidatePath, async () => {
-        if (expectedSha) {
-          const committed = getCommittedWeightRecord(candidatePath);
-          if (committed && committed.sha256 !== expectedSha) {
-            return {
-              error: `提交后端前检测到验收画布绑定的 LoRA 权重「${loraName}」已被替换（期望 sha256=${expectedSha.slice(0, 12)}…，当前=${committed.sha256.slice(0, 12)}…），已终止提交。`,
-            };
-          }
-        }
-
-        const read = await readFileWithinRealRoot(lorasBase, candidatePath).catch((err) => {
-          if (err instanceof PathBoundaryViolationError) {
-            throw err;
-          }
-          return null;
-        });
-
-        if (!read) {
+      // R1-17 P1: Acquire `candidatePath` commit lock ONLY across source snapshot read & SHA check,
+      // releasing it BEFORE calling `materializeImmutablePinnedFileWithinRealRoot` (which locks the
+      // canonical `_pinned` target once), preventing nested-lock deadlocks when `candidatePath` is
+      // ALREADY an immutable `_pinned/<sha256>.safetensors` artifact!
+      const sourceOutcome = await runWithWeightCommitLock(
+        candidatePath,
+        async (): Promise<
+          | { readonly error: string }
+          | { readonly bytes: Buffer; readonly actualSha: string }
+          | { readonly skipUnpinnedMissing: true }
+        > => {
           if (expectedSha) {
+            const committed = getCommittedWeightRecord(candidatePath);
+            if (committed && committed.sha256 !== expectedSha) {
+              return {
+                error: `提交后端前检测到验收画布绑定的 LoRA 权重「${loraName}」已被替换（期望 sha256=${expectedSha.slice(0, 12)}…，当前=${committed.sha256.slice(0, 12)}…），已终止提交。`,
+              };
+            }
+          }
+
+          const read = await readFileWithinRealRoot(lorasBase, candidatePath).catch((err) => {
+            if (err instanceof PathBoundaryViolationError) {
+              throw err;
+            }
+            return null;
+          });
+
+          if (!read) {
+            if (expectedSha) {
+              return {
+                error: `提交后端前无法核验验收画布绑定的 LoRA 权重「${loraName}」，已终止提交。`,
+              };
+            }
+            return { skipUnpinnedMissing: true };
+          }
+
+          const actualSha = createHash('sha256').update(read.bytes).digest('hex');
+          if (expectedSha && actualSha !== expectedSha) {
             return {
-              error: `提交后端前无法核验验收画布绑定的 LoRA 权重「${loraName}」，已终止提交。`,
+              error: `提交后端前检测到磁盘 LoRA 权重「${loraName}」摘要变更（期望 sha256=${expectedSha.slice(0, 12)}…，实际=${actualSha.slice(0, 12)}…），禁止错挂旧摘要运行。`,
             };
           }
-          return { pinnedRelPath: null };
-        }
 
-        const actualSha = createHash('sha256').update(read.bytes).digest('hex');
-        if (expectedSha && actualSha !== expectedSha) {
-          return {
-            error: `提交后端前检测到磁盘 LoRA 权重「${loraName}」摘要变更（期望 sha256=${expectedSha.slice(0, 12)}…，实际=${actualSha.slice(0, 12)}…），禁止错挂旧摘要运行。`,
-          };
-        }
-
-        const normalizedRel = loraName.replace(/\\/g, '/').replace(/^\/+/, '');
-        const rawRelDir = path.posix.dirname(normalizedRel);
-        const cleanRelDir =
-          rawRelDir === '.' || rawRelDir === '_pinned'
-            ? ''
-            : rawRelDir.endsWith('/_pinned')
-              ? rawRelDir.slice(0, -'/_pinned'.length)
-              : rawRelDir;
-        const pinnedRelPath = cleanRelDir
-          ? `${cleanRelDir}/_pinned/${actualSha}.safetensors`
-          : `_pinned/${actualSha}.safetensors`;
-
-        await materializeImmutablePinnedFileWithinRealRoot({
-          rootDir: lorasBase,
-          pinnedRelPath,
-          expectedBytes: read.bytes,
-          expectedSha256: actualSha,
-          ...(this.pinFsOps ? { fsOps: this.pinFsOps } : {}),
-        });
-
-        return { pinnedRelPath };
-      }).catch((err: unknown) => ({
+          return { bytes: read.bytes, actualSha };
+        },
+      ).catch((err: unknown) => ({
         error: `核验并固化不可变 LoRA 权重「${loraName}」失败：${err instanceof Error ? err.message : String(err)}`,
       }));
 
-      if ('error' in stepOutcome && stepOutcome.error) {
-        return { error: stepOutcome.error, pinnedLoraPaths: {} };
+      if ('error' in sourceOutcome) {
+        return { error: sourceOutcome.error, pinnedLoraPaths: {} };
       }
-      if ('pinnedRelPath' in stepOutcome && stepOutcome.pinnedRelPath) {
-        pinnedLoraPaths[block.id] = stepOutcome.pinnedRelPath;
+      if ('skipUnpinnedMissing' in sourceOutcome) {
+        continue;
       }
+
+      const normalizedRel = loraName.replace(/\\/g, '/').replace(/^\/+/, '');
+      const rawRelDir = path.posix.dirname(normalizedRel);
+      const cleanRelDir =
+        rawRelDir === '.' || rawRelDir === '_pinned'
+          ? ''
+          : rawRelDir.endsWith('/_pinned')
+            ? rawRelDir.slice(0, -'/_pinned'.length)
+            : rawRelDir;
+      const pinnedRelPath = cleanRelDir
+        ? `${cleanRelDir}/_pinned/${sourceOutcome.actualSha}.safetensors`
+        : `_pinned/${sourceOutcome.actualSha}.safetensors`;
+
+      try {
+        await materializeImmutablePinnedFileWithinRealRoot({
+          rootDir: lorasBase,
+          pinnedRelPath,
+          expectedBytes: sourceOutcome.bytes,
+          expectedSha256: sourceOutcome.actualSha,
+          ...(this.pinFsOps ? { fsOps: this.pinFsOps } : {}),
+        });
+      } catch (err) {
+        return {
+          error: `核验并固化不可变 LoRA 权重「${loraName}」失败：${err instanceof Error ? err.message : String(err)}`,
+          pinnedLoraPaths: {},
+        };
+      }
+
+      pinnedLoraPaths[block.id] = pinnedRelPath;
     }
 
     return { error: null, pinnedLoraPaths };
@@ -1309,7 +1342,7 @@ export class QueueScheduler {
               // Query history AFTER confirming `promptId` is absent from both running & pending queues!
               const history =
                 typeof this.comfyClient.getHistory === 'function'
-                  ? await this.comfyClient.getHistory(promptId)
+                  ? this.assertValidHistorySnapshot(await this.comfyClient.getHistory(promptId))
                   : null;
               if (targetRun.settled || targetRun.deadlockOwned) return;
 
@@ -1332,7 +1365,7 @@ export class QueueScheduler {
               }
             }
           } catch {
-            // Backend HTTP unreachable, errored, or returned incomplete queue contract -> NEVER assume idle; retry until deadline!
+            // Backend HTTP unreachable, errored, or returned incomplete queue/history contract -> NEVER assume idle; retry until deadline!
           }
         }
 
@@ -1439,7 +1472,9 @@ export class QueueScheduler {
           await this.comfyClient.interrupt({ promptId }).catch(() => {});
           continue;
         }
-        const history = await this.comfyClient.getHistory(promptId);
+        const history = this.assertValidHistorySnapshot(
+          await this.comfyClient.getHistory(promptId),
+        );
         if (targetRun.settled || targetRun.deadlockOwned) {
           return;
         }
@@ -2182,7 +2217,7 @@ export class QueueScheduler {
     if (runControl.settled || runControl.deadlockOwned) return;
     if (collectedImages.length === 0) {
       const history = await this.comfyClient.getHistory(promptId).catch(() => null);
-      if (history) {
+      if (isConfirmedTerminalHistoryEntry(history)) {
         for (const outVal of Object.values(history.outputs)) {
           for (const img of outVal.images ?? []) {
             if (!collectedImages.some((existing) => existing.filename === img.filename)) {

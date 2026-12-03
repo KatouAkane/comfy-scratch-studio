@@ -252,6 +252,8 @@ interface InternalTrainingSession {
   jobOutcomeUncertain: boolean;
   /** R1-12: Monotonic lock generation incremented on approval lock so pre-existing async imports cannot overwrite locked/running sessions. */
   lockGeneration: number;
+  /** R1-12: Monotonic dataset mutation counter incremented before/after every dataset edit/delete/import commit to guard async `confirmDatasetGrid`. */
+  datasetMutationSeq: number;
   cancelRequested: boolean;
   activeUploadAbort: AbortController | null;
   progressStep: number;
@@ -1279,6 +1281,21 @@ export class TrainerHub {
     );
   }
 
+  /**
+   * R1-15 P1: Blocks session mutation, ticket re-issuance, and duplicate `approveAndStartTraining`
+   * whenever a remote job is running OR its creation/cancellation outcome is still unconfirmed
+   * (`jobCreateInFlight`, `jobOutcomeUncertain`, or `failed` with `cancelRequested`), preventing
+   * a second run on the same session from wiping `clientJobKey` / `remoteJobId` of an unsettled job!
+   */
+  private isSessionBusyOrUncertain(session: InternalTrainingSession): boolean {
+    return (
+      this.isSessionRunning(session.status) ||
+      session.jobCreateInFlight ||
+      session.jobOutcomeUncertain ||
+      (session.status === 'failed' && session.cancelRequested)
+    );
+  }
+
   private isSessionTerminal(session: InternalTrainingSession): boolean {
     return (
       session.status === 'completed' ||
@@ -1373,6 +1390,7 @@ export class TrainerHub {
       jobCreateInFlight: false,
       jobOutcomeUncertain: false,
       lockGeneration: 0,
+      datasetMutationSeq: 0,
       cancelRequested: false,
       activeUploadAbort: null,
       progressStep: 0,
@@ -1408,10 +1426,10 @@ export class TrainerHub {
     let session: InternalTrainingSession;
     if (input.sessionId && this.sessions.has(input.sessionId)) {
       session = this.sessions.get(input.sessionId)!;
-      if (this.isSessionRunning(session.status)) {
+      if (this.isSessionBusyOrUncertain(session)) {
         throw new TrainerHubError(
           'TRAINING_ALREADY_RUNNING',
-          '当前炼丹任务正在云端运行中，请等待完成或取消后再修改参数。',
+          '当前炼丹任务正在云端运行或远端终态尚待确认，请等待终态确认或完成取消后再修改参数。',
           409,
         );
       }
@@ -1513,7 +1531,7 @@ export class TrainerHub {
       this.activeSessionId = session.sessionId;
     } else if (!input.sessionId && this.activeSessionId && this.sessions.has(this.activeSessionId)) {
       const current = this.sessions.get(this.activeSessionId)!;
-      if (this.isSessionRunning(current.status) || current.status === 'completed') {
+      if (this.isSessionBusyOrUncertain(current) || current.status === 'completed') {
         session = this.createInternalSession(input);
       } else {
         return this.createOrUpdateSession({ ...input, sessionId: current.sessionId });
@@ -1691,10 +1709,10 @@ export class TrainerHub {
     readonly addedCount: number;
   }> {
     const session = this.ensureSession(request.sessionId);
-    if (this.isSessionRunning(session.status)) {
+    if (this.isSessionBusyOrUncertain(session)) {
       throw new TrainerHubError(
         'TRAINING_ALREADY_RUNNING',
-        '训练运行中不可修改图集，请等待完成或取消任务。',
+        '训练运行中或远端终态尚待确认，不可修改图集，请等待终态确认或取消任务。',
         409,
       );
     }
@@ -1715,7 +1733,7 @@ export class TrainerHub {
     const newlyStaged: InternalDatasetImage[] = [];
 
     const cleanupStagedOrThrowIfLocked = async (): Promise<void> => {
-      if (session.lockGeneration !== entryLockGen || this.isSessionRunning(session.status)) {
+      if (session.lockGeneration !== entryLockGen || this.isSessionBusyOrUncertain(session)) {
         for (const item of newlyStaged) {
           await rm(item.diskPath, { force: true }).catch(() => {});
           const txtPath = path.join(
@@ -1926,7 +1944,7 @@ export class TrainerHub {
 
       // R1-12 P1: Execute final lockGeneration + capacity check & session mutation inside ONE
       // synchronous critical section (ZERO `await` between check and commit), cleaning up overflow AFTER!
-      if (session.lockGeneration !== entryLockGen || this.isSessionRunning(session.status)) {
+      if (session.lockGeneration !== entryLockGen || this.isSessionBusyOrUncertain(session)) {
         await removeStagedFilesWithCaptions(newlyStaged);
         throw new TrainerHubError(
           'TRAINING_ALREADY_RUNNING',
@@ -1941,6 +1959,7 @@ export class TrainerHub {
 
       if (toCommit.length > 0) {
         session.images.push(...toCommit);
+        session.datasetMutationSeq += 1;
         session.errorZh = null;
         this.invalidateGridApproval(session);
         session.status = 'draft_curation';
@@ -1968,16 +1987,16 @@ export class TrainerHub {
 
   async curateDataset(request: DatasetCurateRequest): Promise<TrainingSessionSnapshot> {
     const session = this.ensureSession(request.sessionId);
-    if (this.isSessionRunning(session.status)) {
+    if (this.isSessionBusyOrUncertain(session)) {
       throw new TrainerHubError(
         'TRAINING_ALREADY_RUNNING',
-        '训练运行中不可更改筛选网格或打标内容。',
+        '训练运行中或远端终态尚待确认，不可更改筛选网格或打标内容。',
         409,
       );
     }
     const entryLockGen = session.lockGeneration;
     const assertStillEditable = () => {
-      if (session.lockGeneration !== entryLockGen || this.isSessionRunning(session.status)) {
+      if (session.lockGeneration !== entryLockGen || this.isSessionBusyOrUncertain(session)) {
         throw new TrainerHubError(
           'TRAINING_ALREADY_RUNNING',
           '训练已获批锁定或正在运行中，过期的图集编辑已自动拒绝。',
@@ -1992,10 +2011,14 @@ export class TrainerHub {
       session.images = session.images.map((img) =>
         img.pendingDelete ? { ...img, included: false } : { ...img, included: targetIncluded },
       );
+      session.datasetMutationSeq += 1;
       this.invalidateGridApproval(session);
     } else if (request.action === 'batch_sync_trigger') {
-      // R1-12 P1: Never replace `session.images` wholesale with a pre-await snapshot,
-      // AND never swallow sidecar `.txt` write failures as fake `captionVerified = true`!
+      // R1-12 P1: Revoke any existing grid approval & bump `datasetMutationSeq` SYNCHRONOUSLY before first I/O await,
+      // never replace `session.images` wholesale with a pre-await snapshot, and never swallow `.txt` write failures!
+      assertStillEditable();
+      session.datasetMutationSeq += 1;
+      this.invalidateGridApproval(session);
       const snapshotTargets = session.images
         .filter((img) => !img.pendingDelete)
         .map((img) => ({
@@ -2073,6 +2096,7 @@ export class TrainerHub {
           captionRevision: (cur.captionRevision ?? 0) + 1,
         };
       });
+      session.datasetMutationSeq += 1;
       this.invalidateGridApproval(session);
       if (writeFailures.length > 0) {
         this.emitSession(session);
@@ -2094,6 +2118,21 @@ export class TrainerHub {
       const target = session.images[idx]!;
 
       if (request.action === 'remove_image') {
+        // R1-12 P1: Synchronously mark `pendingDelete = true, included = false, captionVerified = false`,
+        // bump `datasetMutationSeq`, and revoke any approval ticket BEFORE the very first `await`
+        // (including `withImageIoLock` queue wait and disk unlink I/O) so `approveAndStartTraining` or
+        // an in-flight `confirmDatasetGrid` can NEVER approve or freeze a half-deleted image!
+        assertStillEditable();
+        session.images[idx] = {
+          ...target,
+          included: false,
+          captionVerified: false,
+          pendingDelete: true,
+          captionRevision: (target.captionRevision ?? 0) + 1,
+        };
+        session.datasetMutationSeq += 1;
+        this.invalidateGridApproval(session);
+
         return await this.withImageIoLock(session.sessionId, target.imageId, async () => {
           assertStillEditable();
           const curIdx = session.images.findIndex((img) => img.imageId === target.imageId);
@@ -2101,6 +2140,15 @@ export class TrainerHub {
             return this.buildSnapshot(session);
           }
           const liveTarget = session.images[curIdx]!;
+          session.images[curIdx] = {
+            ...liveTarget,
+            included: false,
+            captionVerified: false,
+            pendingDelete: true,
+          };
+          session.datasetMutationSeq += 1;
+          this.invalidateGridApproval(session);
+
           const captionPath = path.join(
             path.dirname(liveTarget.diskPath),
             `${path.basename(liveTarget.diskPath, path.extname(liveTarget.diskPath))}.txt`,
@@ -2111,7 +2159,6 @@ export class TrainerHub {
             this.removeDatasetFileStrict(captionPath),
           ]);
 
-          assertStillEditable();
           const postIdx = session.images.findIndex((img) => img.imageId === target.imageId);
           if (imgDel.status === 'rejected' || txtDel.status === 'rejected') {
             if (postIdx >= 0) {
@@ -2124,6 +2171,7 @@ export class TrainerHub {
                 captionRevision: (cur.captionRevision ?? 0) + 1,
               };
             }
+            session.datasetMutationSeq += 1;
             this.invalidateGridApproval(session);
             this.emitSession(session);
             const errs = [
@@ -2143,9 +2191,11 @@ export class TrainerHub {
             );
           }
 
+          assertStillEditable();
           if (postIdx >= 0) {
             session.images.splice(postIdx, 1);
           }
+          session.datasetMutationSeq += 1;
           this.invalidateGridApproval(session);
           return this.emitSession(session);
         });
@@ -2161,8 +2211,10 @@ export class TrainerHub {
         const nextIncluded =
           typeof request.included === 'boolean' ? request.included : !target.included;
         session.images[idx] = { ...target, included: nextIncluded };
+        session.datasetMutationSeq += 1;
         this.invalidateGridApproval(session);
       } else if (request.action === 'update_caption') {
+        assertStillEditable();
         if (target.pendingDelete) {
           throw new TrainerHubError(
             'DATASET_IO_FAILED',
@@ -2174,6 +2226,8 @@ export class TrainerHub {
           typeof request.caption === 'string'
             ? request.caption.replace(/\r\n/g, '\n').trim()
             : target.caption;
+        session.datasetMutationSeq += 1;
+        this.invalidateGridApproval(session);
         await this.withImageIoLock(session.sessionId, target.imageId, async () => {
           const preLive = session.images.find((cur) => cur.imageId === imageId);
           if (!preLive || preLive.pendingDelete) {
@@ -2194,6 +2248,7 @@ export class TrainerHub {
                 captionVerified: false,
               };
             }
+            session.datasetMutationSeq += 1;
             this.invalidateGridApproval(session);
             this.emitSession(session);
             throw new TrainerHubError(
@@ -2215,6 +2270,7 @@ export class TrainerHub {
           } else {
             await this.removeDatasetFileStrict(captionPath).catch(() => {});
           }
+          session.datasetMutationSeq += 1;
         });
         this.invalidateGridApproval(session);
       }
@@ -2261,10 +2317,10 @@ export class TrainerHub {
    */
   async confirmDatasetGrid(sessionId?: string): Promise<TrainingSessionSnapshot> {
     const session = this.ensureSession(sessionId);
-    if (this.isSessionRunning(session.status)) {
+    if (this.isSessionBusyOrUncertain(session)) {
       throw new TrainerHubError(
         'TRAINING_ALREADY_RUNNING',
-        '训练已在运行中，无需重复确认图集。',
+        '当前会话存在运行中或远端终态尚待确认的炼丹任务，请等待终态确认或完成取消后再确认图集。',
         409,
       );
     }
@@ -2286,8 +2342,48 @@ export class TrainerHub {
       );
     }
 
+    const entryLockGen = session.lockGeneration;
+    const entryMutationSeq = session.datasetMutationSeq;
+
     // Refresh hardware baseline if backend happens to be warm (never cold-starts ComfyUI!)
     const hw = await this.queryHardwareTelemetry();
+
+    // R1-12 & R1-15 P1: Re-verify session state, dataset version, and `pendingDelete` AFTER awaiting
+    // telemetry so concurrent deletions/edits or session locks during `queryHardwareTelemetry()` can
+    // NEVER be overwritten by a stale `confirmDatasetGrid` call!
+    if (session.lockGeneration !== entryLockGen || this.isSessionBusyOrUncertain(session)) {
+      throw new TrainerHubError(
+        'TRAINING_ALREADY_RUNNING',
+        '确认网格期间训练会话已进入运行或终态待确认锁定状态，请勿重复签发票据。',
+        409,
+      );
+    }
+    if (session.images.some((img) => img.pendingDelete)) {
+      this.invalidateGridApproval(session);
+      throw new TrainerHubError(
+        'DATASET_IO_FAILED',
+        '确认网格期间检测到图片删除未完成待清理，已拒绝签发审批票据，请先重试清理。',
+        409,
+      );
+    }
+    if (session.datasetMutationSeq !== entryMutationSeq) {
+      this.invalidateGridApproval(session);
+      throw new TrainerHubError(
+        'GRID_NOT_CONFIRMED',
+        '确认网格期间图集内容发生并发变更，请重新核对最新筛选网格后再确认。',
+        409,
+      );
+    }
+    const postIncluded = session.images.filter((img) => img.included && !img.pendingDelete);
+    if (postIncluded.length === 0) {
+      this.invalidateGridApproval(session);
+      throw new TrainerHubError(
+        'DATASET_EMPTY',
+        '筛选网格中至少需要保留 1 张有效图片（建议 20~40 张）后才可生成炼丹审批单。',
+        422,
+      );
+    }
+
     session.measuredVramTotalBytes = hw.vramTotalBytes;
     session.measuredPagefileTotalBytes = hw.pagefileTotalBytes;
 
@@ -2351,10 +2447,10 @@ export class TrainerHub {
   async approveAndStartTraining(request: ApproveTrainingRequest): Promise<TrainingSessionSnapshot> {
     const session = this.ensureSession(request.sessionId);
 
-    if (this.isSessionRunning(session.status)) {
+    if (this.isSessionBusyOrUncertain(session)) {
       throw new TrainerHubError(
         'TRAINING_ALREADY_RUNNING',
-        '当前会话的炼丹任务已在运行中，请勿重复提交。',
+        '当前会话存在运行中或远端终态尚待确认的炼丹任务，在远端终态确认前严禁重复提交覆盖追踪键。',
         409,
       );
     }

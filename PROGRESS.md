@@ -16,9 +16,10 @@
 - [x] **R1-V2** 增量复审收官清零（基线 `0b57768` → `16107dd`，18 项返工）
 - [x] **R1-V3** 终审残余缺陷彻底清零（基线 `16107dd` → `c798ba4`，12 项返工）
 - [x] **R1-V4** 终态复核残余 8 项彻底清零（基线 `c798ba4` → `9209236`，3 P0 + 4 P1 + 1 P2 全闭环）
-- [x] **R1-V5** 只读终审残余 7 项彻底清零（基线 `9209236`，3 P0 + 4 P1 一次性闭环：`getQueue` 前快照 `wasAcceptedBeforeQueueQuery` 阻断迟到 WS 入队帧误用入队前旧空快照释放槽位、强校验 `/queue` 双数组元组与 `/history` 对象契约保锁、`validateUploadedInputImageReceipt` 零改写拦截绝对/盘符/UNC/反斜杠/尾点与 `[output]` 注解路径、墓碑 `running` 置 `cancelling` 续挂轮询防断链与 `completed` 保持可轮询回收产物、`_pinned/<sha256>.safetensors` 非跟随 `lstat`/`realpath` 目录链 + `nlink=1` + 强制 `0o444` 只读发布与复用核验、图集标签写失败拒假核验且删除失败保留 `pendingDelete` 可重试记录；冷态删 `dist` 后 `npm run check` 14 套件 76 测试全绿）
+- [x] **R1-V5** 只读终审残余 7 项彻底清零（基线 `9209236` → `36463d0`，3 P0 + 4 P1 闭环）
+- [x] **R1-V6** 只读终审残余 9 项彻底清零（基线 `36463d0`，1 P0 + 7 P1 + 1 P2 一次性闭环：`getHistory` 与 `QueueScheduler` 仅对已确认终态历史结算并拒绝缺状态/非布尔 `completed`/进行中记录与含首尾空白的队列元组保锁、`validateUploadedInputImageReceipt` 补齐含上标 `¹²³` 串口/并口及 DOS 设备名全集、`remove_image` 首处 `await` 前撤销审批票据并置 `pendingDelete` 且 `confirmDatasetGrid` 跨遥测 `await` 复核图集版本、`isSessionBusyOrUncertain` 保护 `jobOutcomeUncertain` 远端追踪键不被重复审批覆盖、`_pinned` 读写拆分为单层锁并支持同上下文重入 + Windows 哨兵文件句柄内核锁目录 / Linux `procfs` 描述符绑定 `fchmod(0o444)` 与受控清理、`R1-09` 改由可控虚拟时钟驱动消除冷态抖动；连续两轮删 `dist` 冷态 `npm run check` 14 套件 76 测试全绿）
 
 ## 当前指针
 
-- **最新完成**：`R1-V5 只读终审全部 7 项残余问题清零`（3 P0 + 4 P1 全闭环 + 7 组确定性对抗单测补齐 + 冷态删 `dist` 后 `npm run check` 14 套件 76 测试一次全绿）
-- **下一单**：`R1-V6`（Codex 只读终态盖章核验 `9209236..<HEAD>`，确认全量 `R1-01`～`R1-21` 21/21 `CLOSED`）
+- **最新完成**：`R1-V6 只读终审全部 9 项残余问题清零`（1 P0 + 7 P1 + 1 P2 全闭环 + 确定性对抗单测补齐 + 连续两轮删 `dist` 冷态 `npm run check` 14 套件 76 测试一次全绿）
+- **下一单**：`R1-V7`（Codex 只读终态盖章核验 `36463d0..<HEAD>`，确认全量 `R1-01`～`R1-21` 21/21 `CLOSED`）

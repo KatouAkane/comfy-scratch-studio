@@ -105,13 +105,18 @@ async function startTempServer(
   return { baseUrl: `http://127.0.0.1:${addr.port}`, close };
 }
 
-async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs = 6_000): Promise<void> {
+async function waitUntil(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 6_000,
+  describeState?: () => string,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await predicate()) return;
     await new Promise((r) => setTimeout(r, 15));
   }
-  throw new Error(`waitUntil timed out after ${timeoutMs}ms`);
+  const detail = describeState ? ` (${describeState()})` : '';
+  throw new Error(`waitUntil timed out after ${timeoutMs}ms${detail}`);
 }
 
 function buildRawSafetensorsBuffer(headerObj: Record<string, unknown>, dataBytes: Buffer): Buffer {
@@ -258,10 +263,10 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
   });
 
   it('R1-09: blocks pre-queued same-Seed duplicates in both normal & idle queues after deadlock while executing subsequent different-Seed jobs', async () => {
-    const sim = new Rx9070XtSimulator({ stepIntervalMs: 12 });
+    const sim = new Rx9070XtSimulator({ stepIntervalMs: 8 });
     const settings = createHostSettingsReader({
       simulatorMode: 'rx9070xt_twin',
-      watchdogSilentMs: 110,
+      watchdogSilentMs: 600_000,
       autoPurgeIdleMs: 60_000,
     });
     let pmRef: ProcessManager | null = null;
@@ -286,11 +291,17 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     });
     pmRef = pm;
 
+    // R1-09 P2 (R1-V6): Drive Watchdog via controllable virtual clock + step-1 freeze event instead of a
+    // fragile 110ms real wall-clock timer so cold-start CPU contention can NEVER false-kill Job 4 (seed 88888)!
+    let virtualNowMs = 1_000_000;
+    const job1Step1FrozenBarrier = createDeferred<void>();
     const deadlockRecoveredBarrier = createDeferred<void>();
+    let job1Id = '';
     let schedulerRef: QueueScheduler | null = null;
     const watchdog = new SilentDeadlockWatchdog({
-      getSilentThresholdMs: () => 110,
-      checkIntervalMs: 25,
+      getSilentThresholdMs: () => 600_000,
+      checkIntervalMs: 60_000,
+      now: () => virtualNowMs,
       forceKillAndRestart: async () => {
         sim.clearFaultInjections();
         return pm.forceKillAndRestart();
@@ -306,6 +317,11 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       comfyClient,
       processManager: pm,
       watchdog,
+      onJobUpdated: (job) => {
+        if (job1Id && job.jobId === job1Id && job.progressStep >= 1) {
+          job1Step1FrozenBarrier.resolve();
+        }
+      },
     });
     schedulerRef = scheduler;
 
@@ -320,17 +336,23 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     sim.injectSilentDeadlock({ afterStep: 1 });
 
     // Pre-queue BEFORE Job 1 deadlocks:
-    // Job 1 (normal, seed 77777) -> will deadlock
+    // Job 1 (normal, seed 77777) -> will deadlock after step 1
     // Job 2 (normal, SAME seed 77777) -> MUST be rejected on dequeue!
     // Job 3 (idle, SAME seed 77777) -> MUST be rejected on dequeue when idle lane activates!
     // Job 4 (normal, DIFFERENT seed 88888) -> MUST execute and succeed!
     const j1 = scheduler.submitWorkspace({ workspace: ws, targetQueue: 'normal', seedOverride: 77777, userApproved: true });
+    job1Id = j1.accepted ? j1.job.jobId : '';
     const j2 = scheduler.submitWorkspace({ workspace: ws, targetQueue: 'normal', seedOverride: 77777, userApproved: true });
     const j3 = scheduler.submitWorkspace({ workspace: ws, targetQueue: 'idle', seedOverride: 77777, userApproved: true });
     const j4 = scheduler.submitWorkspace({ workspace: ws, targetQueue: 'normal', seedOverride: 88888, userApproved: true });
     expect(j1.accepted && j2.accepted && j3.accepted && j4.accepted).toBe(true);
 
+    await job1Step1FrozenBarrier.promise;
+    // Deterministically advance virtual clock past the 10-minute silent threshold and trigger Watchdog check:
+    virtualNowMs += 600_001;
+    await watchdog.checkNow();
     await deadlockRecoveredBarrier.promise;
+
     // Enable away mode so idle queue (Job 3) is also drained and verified!
     scheduler.updateIdlePolicy({ awayModeEnabled: true });
 
@@ -338,19 +360,36 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     const job3Id = j3.accepted ? j3.job.jobId : '';
     const job4Id = j4.accepted ? j4.job.jobId : '';
 
-    await waitUntil(() => {
-      const snap = scheduler.getJobsSnapshot();
-      const r2 = snap.find((j) => j.jobId === job2Id);
-      const r3 = snap.find((j) => j.jobId === job3Id);
-      const r4 = snap.find((j) => j.jobId === job4Id);
-      return (
-        r2?.status === 'failed' &&
-        r3?.status === 'failed' &&
-        r4?.status === 'succeeded'
-      );
-    });
+    await waitUntil(
+      () => {
+        const snap = scheduler.getJobsSnapshot();
+        const r2 = snap.find((j) => j.jobId === job2Id);
+        const r3 = snap.find((j) => j.jobId === job3Id);
+        const r4 = snap.find((j) => j.jobId === job4Id);
+        return (
+          r2?.status === 'failed' &&
+          r3?.status === 'failed' &&
+          r4?.status === 'succeeded'
+        );
+      },
+      6_000,
+      () => {
+        const snap = scheduler.getJobsSnapshot();
+        return JSON.stringify({
+          jobs: snap.map((j) => ({
+            jobId: j.jobId,
+            seed: j.seed,
+            status: j.status,
+            step: j.progressStep,
+            err: j.errorMessage,
+          })),
+          submittedSeeds,
+        });
+      },
+    );
 
     const snap = scheduler.getJobsSnapshot();
+    expect(snap.find((j) => j.jobId === job1Id)?.status).toBe('deadlocked_terminated');
     expect(snap.find((j) => j.jobId === job2Id)?.retryForbiddenSameSeed).toBe(true);
     expect(snap.find((j) => j.jobId === job3Id)?.retryForbiddenSameSeed).toBe(true);
     // ComfyUI POST /prompt received seed 77777 ONLY ONCE (Job 1), NEVER for Job 2 or Job 3, and DID receive 88888 (Job 4)!
@@ -1288,6 +1327,185 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       expect(await secondBarrierSubmitted.promise).toBeTruthy();
       expect(barrierSubmitted).toHaveLength(2);
     }
+
+    // --- Race 11 (R1-10 P0#1 & P1#1 R1-V6: History objects lacking confirmed terminal status AND
+    //     whitespace-padded queue tuple IDs MUST be rejected and NEVER release serial slot or Watchdog barrier!): ---
+    {
+      for (const unconfirmedHistPayload of [
+        { p1: {} },
+        { p1: { outputs: {} } },
+        { p1: { status: {}, outputs: {} } },
+        { p1: { status: { status_str: 'success' }, outputs: {} } },
+        { p1: { status: { status_str: 'success', completed: 'true' }, outputs: {} } },
+        { p1: { status: { status_str: 'success', completed: false }, outputs: {} } },
+        { p1: { status: { status_str: 'running', completed: false }, outputs: {} } },
+        { p1: { status: { status_str: 'unknown', completed: false }, outputs: {} } },
+        { p1: { status: { status_str: ' success ', completed: true }, outputs: {} } },
+        { p1: { status: { status_str: 'error', completed: false } } },
+      ]) {
+        const strictClient = new ComfyClient({
+          getBaseUrl: () => 'http://127.0.0.1:8188',
+          fetchImpl: (async () =>
+            new Response(JSON.stringify(unconfirmedHistPayload), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            })) as typeof fetch,
+        });
+        await expect(strictClient.getHistory('p1')).rejects.toThrow();
+      }
+
+      for (const paddedQueuePayload of [
+        { queue_running: [[0, ' p1 ']], queue_pending: [] },
+        { queue_running: [[0, 'p1\n']], queue_pending: [] },
+        { queue_running: [], queue_pending: [[0, '\tp1']] },
+        { queue_running: [[0, 'p1\x00']], queue_pending: [] },
+      ]) {
+        const strictQClient = new ComfyClient({
+          getBaseUrl: () => 'http://127.0.0.1:8188',
+          fetchImpl: (async () =>
+            new Response(JSON.stringify(paddedQueuePayload), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            })) as typeof fetch,
+        });
+        await expect(strictQClient.getQueue()).rejects.toThrow();
+      }
+
+      // 11a: Pre-enqueue empty `/queue` + HTTP 200 `/history/{promptA}` returning `{ [promptA]: {} }`
+      //      MUST NOT settle Job A or allow Job B to submit (both reconcile & Watchdog barrier paths)!
+      let historyPhase: 'empty_entry_object' | 'confirmed_success' = 'empty_entry_object';
+      let queuePhase: 'padded_id' | 'empty_valid' = 'empty_valid';
+      let histPolls = 0;
+      const threeEmptyEntryPolls = createDeferred<void>();
+      let paddedPolls = 0;
+      const threePaddedQueuePolls = createDeferred<void>();
+      const race11Submitted: string[] = [];
+      const race11SecondSubmitted = createDeferred<string>();
+      const race11SubmitEntered = createDeferred<string>();
+      let firstRace11Submit = true;
+
+      const race11Http = new ComfyClient({
+        getBaseUrl: () => 'http://127.0.0.1:8188',
+        fetchImpl: (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.endsWith('/queue')) {
+            if (queuePhase === 'padded_id' && race11Submitted[0]) {
+              paddedPolls += 1;
+              if (paddedPolls >= 3) threePaddedQueuePolls.resolve();
+              return new Response(
+                JSON.stringify({
+                  queue_running: [[0, ` ${race11Submitted[0]} `]],
+                  queue_pending: [],
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              );
+            }
+            return new Response(JSON.stringify({ queue_running: [], queue_pending: [] }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          if (url.includes('/history/')) {
+            const pid = decodeURIComponent(url.slice(url.lastIndexOf('/history/') + '/history/'.length));
+            if (historyPhase === 'empty_entry_object') {
+              histPolls += 1;
+              if (histPolls >= 3) threeEmptyEntryPolls.resolve();
+              return new Response(JSON.stringify({ [pid]: {} }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
+            return new Response(
+              JSON.stringify({
+                [pid]: {
+                  status: { status_str: 'success', completed: true },
+                  outputs: { '9': { images: [{ filename: 'r11_done.png', subfolder: '', type: 'output' }] } },
+                },
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          return new Response(JSON.stringify({}), { status: 200 });
+        }) as typeof fetch,
+      });
+
+      const r11Settings = createHostSettingsReader({
+        simulatorMode: 'disabled',
+        autoPurgeIdleMs: 60_000,
+      });
+      const r11Pm = new ProcessManager({
+        settings: r11Settings,
+        probeReady: async () => true,
+      });
+      const r11Wd = new SilentDeadlockWatchdog({
+        getSilentThresholdMs: () => 600_000,
+        forceKillAndRestart: () => r11Pm.forceKillAndRestart(),
+      });
+      let r11WsHandler = null as ((ev: ComfyWsMessageEvent) => void) | null;
+      const r11Client = {
+        async probeReady() {
+          return true;
+        },
+        async connectWs(params: { clientId: string; onEvent: (ev: ComfyWsMessageEvent) => void }) {
+          r11WsHandler = params.onEvent;
+          return { clientId: params.clientId, wsUrl: 'ws://mock', isOpen: true, close() {} };
+        },
+        async submitPrompt(params: { promptId?: string }) {
+          const pid = params.promptId ?? `r11-${race11Submitted.length + 1}`;
+          race11Submitted.push(pid);
+          if (firstRace11Submit) {
+            firstRace11Submit = false;
+            race11SubmitEntered.resolve(pid);
+            throw new Error('POST /prompt timeout prior to enqueue');
+          }
+          race11SecondSubmitted.resolve(pid);
+          setTimeout(() => r11WsHandler?.({ kind: 'execution_success', promptId: pid }), 5);
+          return { promptId: pid, number: 2, nodeErrors: {} };
+        },
+        getQueue: () => race11Http.getQueue(),
+        getHistory: (pid: string) => race11Http.getHistory(pid),
+        async freeMemory() {},
+      } as unknown as ComfyClient;
+
+      const r11Sched = new QueueScheduler({
+        settings: r11Settings,
+        comfyClient: r11Client,
+        processManager: r11Pm,
+        watchdog: r11Wd,
+        cancelConfirmTimeoutMs: 1_500,
+        cancelPollIntervalMs: 15,
+      });
+      cleanups.push(async () => {
+        r11Wd.dispose();
+        await r11Sched.dispose();
+      });
+
+      const jA = r11Sched.submitWorkspace({ workspace: ws, seedOverride: 971, userApproved: true });
+      const jB = r11Sched.submitWorkspace({ workspace: ws, seedOverride: 972, userApproved: true });
+      const jAId = jA.accepted ? jA.job.jobId : '';
+      const jBId = jB.accepted ? jB.job.jobId : '';
+
+      const pA = await race11SubmitEntered.promise;
+      await threeEmptyEntryPolls.promise;
+      // Despite >=3 HTTP 200 `{ [pA]: {} }` history responses after pre-enqueue empty `/queue`,
+      // Job A MUST NOT settle and Job B MUST remain queued!
+      expect(race11Submitted).toEqual([pA]);
+      expect(r11Sched.getJob(jBId)?.status).toBe('queued');
+
+      // 11b: Transition Job A to `accepted` via WS frame, then serve whitespace-padded `[[0, " <pA> "]]` in `/queue`!
+      queuePhase = 'padded_id';
+      r11WsHandler?.({ kind: 'execution_start', promptId: pA });
+      await threePaddedQueuePolls.promise;
+      expect(race11Submitted).toEqual([pA]);
+      expect(r11Sched.getJob(jBId)?.status).toBe('queued');
+
+      // Once `/queue` is valid empty AND `/history/{pA}` contains a confirmed terminal `success` entry, A settles & B runs:
+      queuePhase = 'empty_valid';
+      historyPhase = 'confirmed_success';
+      await waitUntil(() => r11Sched.getJob(jAId)?.status === 'succeeded');
+      expect(await race11SecondSubmitted.promise).toBeTruthy();
+      expect(race11Submitted).toHaveLength(2);
+    }
   });
 
   it('R1-11: verifies managed PID exit on Windows kill failures/timeouts and refuses to fake-restart unmanaged external ComfyUI instances', async () => {
@@ -1863,6 +2081,158 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       expect(afterRetryDel.images.map((i) => i.imageId)).toEqual([ioImg1!.imageId]);
       const ioDiskAfterRetry = await readdir(path.join(tmpRoot, 'datasets', ioSess.sessionId));
       expect(ioDiskAfterRetry.some((f) => f.includes(path.basename(ioImg2!.filename, '.png')))).toBe(false);
+    }
+
+    // R1-12 P1#3 & P1#4 (R1-V6):
+    // (4) `remove_image` MUST revoke approval ticket & mark `pendingDelete` BEFORE the first unlink `await`
+    //     so concurrent `approveAndStartTraining` can NEVER freeze a half-deleted image or skip `pendingDelete`!
+    // (5) `confirmDatasetGrid` MUST re-verify dataset mutation counter & `pendingDelete` AFTER `await queryHardwareTelemetry()`!
+    {
+      const delEntered = createDeferred<void>();
+      const releaseDel = createDeferred<void>();
+      let blockDeleteOnce = false;
+      let failTxtDelete = false;
+      let blockTelemetry = false;
+      const telemetryEntered = createDeferred<void>();
+      const releaseTelemetry = createDeferred<void>();
+
+      const raceIoHub = new TrainerHub({
+        settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+        cloudWorkerBaseUrl: simInfo.baseUrl,
+        isBackendWarm: () => blockTelemetry,
+        comfyClient: {
+          getSystemStats: async () => {
+            telemetryEntered.resolve();
+            await releaseTelemetry.promise;
+            return {
+              system: { os: 'win32', ram_total: 32e9, ram_free: 16e9, comfyui_version: '0.42.1', python_version: '3.13', pytorch_version: '2.12', embedded_python: true, argv: [] },
+              devices: [{ name: 'RX 9070 XT', type: 'cuda', index: 0, vram_total: 17_093_969_838, vram_free: 15e9, torch_vram_total: 0, torch_vram_free: 0 }],
+            };
+          },
+        } as unknown as ComfyClient,
+        datasetFsOps: {
+          removeFile: async (filePath) => {
+            if (blockDeleteOnce && filePath.endsWith('.txt')) {
+              blockDeleteOnce = false;
+              delEntered.resolve();
+              await releaseDel.promise;
+            }
+            if (failTxtDelete && filePath.endsWith('.txt')) {
+              throw Object.assign(new Error('EBUSY: sidecar locked mid-delete'), { code: 'EBUSY' });
+            }
+            await rm(filePath, { force: true });
+          },
+        },
+      });
+      cleanups.push(() => raceIoHub.dispose());
+
+      const rSess = raceIoHub.createOrUpdateSession({
+        baseArch: 'krea2',
+        triggerWord: 'del_approve_race',
+      });
+      const rImp = await raceIoHub.importDatasetImages({
+        sessionId: rSess.sessionId,
+        mode: 'local_drop',
+        files: [
+          { filename: 'keep.png', base64: png1.toString('base64'), caption: 'keep' },
+          { filename: 'victim.png', base64: png2.toString('base64'), caption: 'victim' },
+        ],
+      });
+      const [keepImg, victimImg] = rImp.session.images;
+      expect(keepImg && victimImg).toBeTruthy();
+
+      const preDelConfirmed = await raceIoHub.confirmDatasetGrid(rSess.sessionId);
+      expect(preDelConfirmed.ticket.confirmationToken).toBeTruthy();
+
+      // Start `remove_image(victimImg)` and pause mid-I/O (after `.png` unlinks, while `.txt` is awaiting `releaseDel`!)
+      blockDeleteOnce = true;
+      failTxtDelete = true;
+      const inFlightDelete = raceIoHub.curateDataset({
+        sessionId: rSess.sessionId,
+        action: 'remove_image',
+        imageId: victimImg!.imageId,
+      });
+      await delEntered.promise;
+
+      // Attempt `approveAndStartTraining` with the pre-existing ticket WHILE `remove_image` is mid-unlink -> MUST reject!
+      await expect(
+        raceIoHub.approveAndStartTraining({
+          sessionId: rSess.sessionId,
+          ticketId: preDelConfirmed.ticket.ticketId,
+          confirmationToken: preDelConfirmed.ticket.confirmationToken!,
+          userApproved: true,
+        }),
+      ).rejects.toMatchObject({ code: 'DATASET_IO_FAILED', status: 409 });
+
+      // Release blocked `.txt` unlink (which throws EBUSY) -> half-deleted record MUST remain retryable!
+      releaseDel.resolve();
+      await expect(inFlightDelete).rejects.toMatchObject({ code: 'DATASET_IO_FAILED', status: 500 });
+      const snapAfterHalfDel = raceIoHub.getSession(rSess.sessionId)!;
+      expect(snapAfterHalfDel.gridConfirmed).toBe(false);
+      expect(snapAfterHalfDel.images.find((i) => i.imageId === victimImg!.imageId)?.included).toBe(false);
+
+      // Clear EBUSY and complete retry delete of `victimImg`:
+      failTxtDelete = false;
+      await raceIoHub.curateDataset({
+        sessionId: rSess.sessionId,
+        action: 'remove_image',
+        imageId: victimImg!.imageId,
+      });
+      expect(raceIoHub.getSession(rSess.sessionId)?.images.map((i) => i.imageId)).toEqual([keepImg!.imageId]);
+
+      // Add a second image, pause `confirmDatasetGrid` inside `queryHardwareTelemetry()`, and inject a half-failed delete mid-await!
+      const rImp2 = await raceIoHub.importDatasetImages({
+        sessionId: rSess.sessionId,
+        mode: 'local_drop',
+        files: [{ filename: 'victim2.png', base64: png3.toString('base64'), caption: 'victim2' }],
+      });
+      const victim2 = rImp2.session.images.find((i) => i.filename.includes('victim2'))!;
+      blockTelemetry = true;
+      const staleConfirmPromise = raceIoHub.confirmDatasetGrid(rSess.sessionId);
+      await telemetryEntered.promise;
+
+      failTxtDelete = true;
+      await expect(
+        raceIoHub.curateDataset({
+          sessionId: rSess.sessionId,
+          action: 'remove_image',
+          imageId: victim2.imageId,
+        }),
+      ).rejects.toMatchObject({ code: 'DATASET_IO_FAILED' });
+
+      // Now let `queryHardwareTelemetry()` finish -> `confirmDatasetGrid` MUST NOT re-confirm stale state!
+      releaseTelemetry.resolve();
+      await expect(staleConfirmPromise).rejects.toMatchObject({ code: 'DATASET_IO_FAILED', status: 409 });
+      expect(raceIoHub.getSession(rSess.sessionId)?.gridConfirmed).toBe(false);
+      expect(raceIoHub.getSession(rSess.sessionId)?.ticket.confirmationToken).toBeUndefined();
+
+      // Clean up `victim2`, then verify concurrent benign `toggle_include` across telemetry await ALSO rejects `GRID_NOT_CONFIRMED`:
+      failTxtDelete = false;
+      await raceIoHub.curateDataset({
+        sessionId: rSess.sessionId,
+        action: 'remove_image',
+        imageId: victim2.imageId,
+      });
+      const telemetryEntered2 = createDeferred<void>();
+      const releaseTelemetry2 = createDeferred<void>();
+      (raceIoHub as unknown as { comfyClient: { getSystemStats: () => Promise<unknown> } }).comfyClient = {
+        getSystemStats: async () => {
+          telemetryEntered2.resolve();
+          await releaseTelemetry2.promise;
+          return { system: {}, devices: [] };
+        },
+      };
+      const staleConfirm2 = raceIoHub.confirmDatasetGrid(rSess.sessionId);
+      await telemetryEntered2.promise;
+      await raceIoHub.curateDataset({
+        sessionId: rSess.sessionId,
+        action: 'toggle_include',
+        imageId: keepImg!.imageId,
+        included: true,
+      });
+      releaseTelemetry2.resolve();
+      await expect(staleConfirm2).rejects.toMatchObject({ code: 'GRID_NOT_CONFIRMED', status: 409 });
+      expect(raceIoHub.getSession(rSess.sessionId)?.gridConfirmed).toBe(false);
     }
   });
 
@@ -2857,6 +3227,157 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       const installedBytes = await readFile(settledDone.artifact!.absolutePath);
       expect(createHash('sha256').update(installedBytes).digest('hex')).toBe(recoveredSha);
     }
+
+    // Case 9 (R1-15 P1#5 R1-V6): While initial job creation outcome is still uncertain (`status === 'failed'` +
+    // `jobOutcomeUncertain === true`), `confirmDatasetGrid`, `createOrUpdateSession(sessionId)`, and
+    // `approveAndStartTraining` MUST all reject with 409 so the original `clientJobKey` is NEVER overwritten!
+    {
+      let capturedOriginalKey = '';
+      let jobCreateCount = 0;
+      let workerPhase: 'transient_503' | 'running' | 'cancelled' = 'transient_503';
+      let cancelledViaOriginalKey = false;
+
+      const protectKeyWorker = await startTempServer(async (req, res) => {
+        const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        const bodyStr = Buffer.concat(chunks).toString('utf8');
+
+        if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/init') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ datasetId: 'ds_keep_key', stagingPath: '/workspace/ds_keep_key' }));
+          return;
+        }
+        if (req.method === 'PUT' && u.pathname.startsWith('/ai-toolkit/datasets/ds_keep_key/files/')) {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/ds_keep_key/finalize') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ datasetId: 'ds_keep_key', datasetPath: '/workspace/ds_keep_key', fileCount: 1 }));
+          return;
+        }
+        if (req.method === 'POST' && u.pathname === '/ai-toolkit/jobs') {
+          jobCreateCount += 1;
+          capturedOriginalKey = (JSON.parse(bodyStr) as { clientJobKey?: string }).clientJobKey ?? '';
+          req.socket.destroy();
+          return;
+        }
+        if (req.method === 'GET' && u.pathname === `/ai-toolkit/jobs/by-key/${capturedOriginalKey}`) {
+          if (workerPhase === 'transient_503') {
+            res.statusCode = 503;
+            res.end('gateway busy');
+            return;
+          }
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(
+            JSON.stringify({
+              ok: true,
+              remoteJobId: 'job_original_billing_1',
+              status: workerPhase,
+              progressStep: 2,
+              totalSteps: 20,
+            }),
+          );
+          return;
+        }
+        if (req.method === 'GET' && u.pathname === '/ai-toolkit/jobs/job_original_billing_1') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(
+            JSON.stringify({
+              ok: true,
+              remoteJobId: 'job_original_billing_1',
+              status: workerPhase,
+              progressStep: 2,
+              totalSteps: 20,
+            }),
+          );
+          return;
+        }
+        if (
+          req.method === 'POST' &&
+          (u.pathname === `/ai-toolkit/jobs/by-key/${capturedOriginalKey}/cancel` ||
+            u.pathname === '/ai-toolkit/jobs/job_original_billing_1/cancel')
+        ) {
+          cancelledViaOriginalKey = true;
+          workerPhase = 'cancelled';
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true, remoteJobId: 'job_original_billing_1', status: 'cancelled' }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+
+      const hub = new TrainerHub({
+        settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+        cloudWorkerBaseUrl: protectKeyWorker.baseUrl,
+        pollIntervalMs: 25,
+        cancelTimeoutMs: 250,
+      });
+      cleanups.push(() => hub.dispose());
+
+      const s = hub.createOrUpdateSession({ baseArch: 'krea2', triggerWord: 'keep_tracking_key' });
+      await hub.importDatasetImages({
+        sessionId: s.sessionId,
+        mode: 'local_drop',
+        files: [{ filename: 'a.png', base64: png.toString('base64') }],
+      });
+      const c1 = await hub.confirmDatasetGrid(s.sessionId);
+      await expect(
+        hub.approveAndStartTraining({
+          sessionId: s.sessionId,
+          ticketId: c1.ticket.ticketId,
+          confirmationToken: c1.ticket.confirmationToken!,
+          userApproved: true,
+        }),
+      ).rejects.toThrow();
+
+      expect(hub.getSession(s.sessionId)?.status).toBe('failed');
+      expect(capturedOriginalKey).toMatch(/^cjk_/);
+
+      // While `jobOutcomeUncertain === true`, ALL attempts to re-confirm, mutate, or re-approve `s.sessionId` MUST reject with 409!
+      await expect(hub.confirmDatasetGrid(s.sessionId)).rejects.toMatchObject({
+        code: 'TRAINING_ALREADY_RUNNING',
+        status: 409,
+      });
+      expect(() =>
+        hub.createOrUpdateSession({ sessionId: s.sessionId, triggerWord: 'clobber_attempt' }),
+      ).toThrowError(TrainerHubError);
+      await expect(
+        hub.approveAndStartTraining({
+          sessionId: s.sessionId,
+          ticketId: c1.ticket.ticketId,
+          confirmationToken: 'forged',
+          userApproved: true,
+        }),
+      ).rejects.toMatchObject({
+        code: 'TRAINING_ALREADY_RUNNING',
+        status: 409,
+      });
+      expect(jobCreateCount).toBe(1);
+
+      // Opening a fresh draft without `sessionId` allocates an isolated new session without touching `s.sessionId`!
+      const freshDraft = hub.createOrUpdateSession({ baseArch: 'krea2', triggerWord: 'separate_draft' });
+      expect(freshDraft.sessionId).not.toBe(s.sessionId);
+
+      // Now Worker recovers and exposes the original job via `capturedOriginalKey` -> `cancelTraining(s.sessionId)` stops billing!
+      workerPhase = 'running';
+      const cancelledSnap = await hub.cancelTraining(s.sessionId);
+      const settledCancel =
+        cancelledSnap.status === 'cancelled'
+          ? cancelledSnap
+          : await hub.waitForSessionSettlement(s.sessionId, 5_000);
+      expect(settledCancel.status).toBe('cancelled');
+      expect(cancelledViaOriginalKey).toBe(true);
+    }
   });
 
   it('R1-16: enforces streaming total byte limit (chunked unknown length & lying Content-Length) and body-stall timeout with .part cleanup on both LoRA & Trainer downloads', async () => {
@@ -3752,20 +4273,22 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       ): Promise<{ status: string; submitCalls: number }> => {
         let submitCalls = 0;
         let activePid = 'p_guard';
+        let wsOnEvent = null as ((ev: ComfyWsMessageEvent) => void) | null;
         const done = createDeferred<string>();
         const client = {
           async probeReady() {
             return true;
           },
           async connectWs(params: { clientId: string; onEvent: (ev: ComfyWsMessageEvent) => void }) {
-            setTimeout(() => {
-              params.onEvent({ kind: 'execution_success', promptId: activePid });
-            }, 5);
+            wsOnEvent = params.onEvent;
             return { clientId: params.clientId, wsUrl: 'ws://mock', isOpen: true, close() {} };
           },
           async submitPrompt(params: { promptId?: string }) {
             submitCalls += 1;
             activePid = params.promptId ?? 'p_guard';
+            setTimeout(() => {
+              wsOnEvent?.({ kind: 'execution_success', promptId: activePid });
+            }, 2);
             return { promptId: activePid, number: 1, nodeErrors: {} };
           },
           async getHistory() {
@@ -3857,6 +4380,145 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       await writeFile(mutableWeightAbs, Buffer.alloc(guardBuf.buffer.length, 0xff));
       const pinnedAfterSourceMutate = await readFile(pinnedTargetAbs);
       expect(createHash('sha256').update(pinnedAfterSourceMutate).digest('hex')).toBe(guardSha);
+
+      // (d) R1-17 P1#6 (R1-V6): Selecting an ALREADY-pinned LoRA (`krea2/_pinned/<sha256>.safetensors`)
+      //     MUST NOT self-deadlock on nested same-path commit locks and MUST reuse the verified `0o444` inode!
+      const alreadyPinnedWs: ScratchWorkspaceAst = {
+        ...guardWs,
+        blocks: {
+          ...guardWs.blocks,
+          lora_guard_item: {
+            ...guardWs.blocks.lora_guard_item!,
+            params: {
+              ...guardWs.blocks.lora_guard_item!.params,
+              loraName: `krea2/_pinned/${guardSha}.safetensors`,
+              expectedLoraSha256: guardSha,
+            },
+          },
+        },
+      };
+      let pinnedSelectSubmittedPath = '';
+      let pinnedActivePid = 'p_already_pinned';
+      let pinnedWsOnEvent = null as ((ev: ComfyWsMessageEvent) => void) | null;
+      const pinnedSelectDone = createDeferred<string>();
+      const pinnedSelectClient = {
+        async probeReady() {
+          return true;
+        },
+        async connectWs(params: { clientId: string; onEvent: (ev: ComfyWsMessageEvent) => void }) {
+          pinnedWsOnEvent = params.onEvent;
+          return { clientId: params.clientId, wsUrl: 'ws://mock', isOpen: true, close() {} };
+        },
+        async submitPrompt(params: {
+          promptId?: string;
+          prompt: Record<string, { class_type: string; inputs: Record<string, unknown> }>;
+        }) {
+          pinnedActivePid = params.promptId ?? 'p_already_pinned';
+          const loraNode = Object.values(params.prompt).find((n) => n.class_type === 'LoraLoader');
+          pinnedSelectSubmittedPath = String(loraNode?.inputs.lora_name ?? '');
+          setTimeout(() => pinnedWsOnEvent?.({ kind: 'execution_success', promptId: pinnedActivePid }), 2);
+          return { promptId: pinnedActivePid, number: 1, nodeErrors: {} };
+        },
+        async getHistory() {
+          return null;
+        },
+        async freeMemory() {},
+      } as unknown as ComfyClient;
+      const psSt = createHostSettingsReader({ comfySharedDir: guardRoot, simulatorMode: 'disabled' });
+      const psPm = new ProcessManager({ settings: psSt, probeReady: async () => true });
+      const psWd = new SilentDeadlockWatchdog({
+        getSilentThresholdMs: () => 600_000,
+        forceKillAndRestart: async () => ({ baseUrl: 'http://127.0.0.1:8188', recoveredInMs: 1, generation: 2 }),
+      });
+      const psSched = new QueueScheduler({
+        settings: psSt,
+        comfyClient: pinnedSelectClient,
+        processManager: psPm,
+        watchdog: psWd,
+        onJobUpdated: (job) => {
+          if (job.status === 'succeeded' || job.status === 'failed') {
+            pinnedSelectDone.resolve(job.status);
+          }
+        },
+      });
+      try {
+        const psEnq = psSched.submitWorkspace({ workspace: alreadyPinnedWs, userApproved: true });
+        expect(psEnq.accepted).toBe(true);
+        const psStatus = await Promise.race([
+          pinnedSelectDone.promise,
+          new Promise<string>((_, reject) =>
+            setTimeout(() => reject(new Error('Deadlocked selecting already-pinned LoRA!')), 2_500),
+          ),
+        ]);
+        expect(psStatus).toBe('succeeded');
+        expect(pinnedSelectSubmittedPath).toBe(`krea2/_pinned/${guardSha}.safetensors`);
+      } finally {
+        psWd.dispose();
+        await psSched.dispose();
+      }
+
+      // (e) R1-17 P1#7 (R1-V6): Directory identity binding BEFORE temp creation/write/chmod/rename & cleanup!
+      // Restore valid `mutableWeightAbs` bytes and remove existing pinned leaf so publish path is exercised:
+      await writeFile(mutableWeightAbs, guardBuf.buffer);
+      await chmod(pinnedTargetAbs, 0o600);
+      await rm(pinnedTargetAbs, { force: true });
+
+      // Place a bystander file in `outsideEscapeDir` to prove neither temp write NOR `cleanupPart` touches `outsideEscapeDir`!
+      const outsideVictimPath = path.join(outsideEscapeDir, 'victim_do_not_touch.txt');
+      await writeFile(outsideVictimPath, 'intact-victim', 'utf8');
+
+      // (e1) Concurrent parent swap right BEFORE temp file creation (`onBeforeTempCreate`) ->
+      //      MUST abort BEFORE opening/writing any file in `outsideEscapeDir` and leave `outsideEscapeDir` untouched!
+      const movedPinnedBackup = path.join(kreaLorasDir, '_pinned_real_bak');
+      const preCreateSwapRun = await runSingleGuardJob({
+        onBeforeTempCreate: async (pinnedDir) => {
+          await rename(pinnedDir, movedPinnedBackup);
+          await symlink(
+            outsideEscapeDir,
+            pinnedDir,
+            process.platform === 'win32' ? 'junction' : 'dir',
+          );
+        },
+      });
+      expect(preCreateSwapRun.status).toBe('failed');
+      expect(preCreateSwapRun.submitCalls).toBe(0);
+      expect(await readdir(outsideEscapeDir)).toEqual(['victim_do_not_touch.txt']);
+      expect(await readFile(outsideVictimPath, 'utf8')).toBe('intact-victim');
+      await rm(pinnedDirPath, { recursive: true, force: true });
+      await rename(movedPinnedBackup, pinnedDirPath);
+
+      // (e2) During `onBeforePublishRename`, verify Windows NTFS kernel `EPERM` blocks renaming `pinnedDirPath`
+      //      while directory-pin handle is held, AND simulated directory `(dev, ino)` drift aborts publish cleanly!
+      let winDirSwapCode = '';
+      let simulateDirInodeDrift = false;
+      const realLstat = (p: string, opts: { bigint: true }) => lstat(p, opts);
+      const midPublishSwapRun = await runSingleGuardJob({
+        lstat: async (targetPath, opts) => {
+          const st = await realLstat(targetPath, opts);
+          if (simulateDirInodeDrift && path.resolve(targetPath) === path.resolve(pinnedDirPath)) {
+            return Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
+              ino: st.ino + 999_999n,
+            });
+          }
+          return st;
+        },
+        onBeforePublishRename: async (pinnedDir) => {
+          if (process.platform === 'win32') {
+            try {
+              await rename(pinnedDir, `${pinnedDir}_attacker_swap`);
+              winDirSwapCode = 'UNEXPECTED_RENAME_SUCCESS';
+            } catch (err) {
+              winDirSwapCode = String((err as NodeJS.ErrnoException)?.code ?? 'ERR');
+            }
+          }
+          simulateDirInodeDrift = true;
+        },
+      });
+      if (process.platform === 'win32') {
+        expect(['EPERM', 'EBUSY', 'EACCES']).toContain(winDirSwapCode);
+      }
+      expect(midPublishSwapRun.status).toBe('failed');
+      expect(midPublishSwapRun.submitCalls).toBe(0);
     }
   });
 

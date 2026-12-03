@@ -1993,6 +1993,24 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
       { name: 'live_mask.png', subfolder: ' padded_bucket', type: 'input' },
       { name: 'trailing_dot.png.', subfolder: '', type: 'input' },
       { name: 'CON.png', subfolder: '', type: 'input' },
+      { name: 'CON .png', subfolder: '', type: 'input' },
+      { name: 'COM0.png', subfolder: '', type: 'input' },
+      { name: 'LPT0.png', subfolder: '', type: 'input' },
+      { name: 'COM\u00b9.png', subfolder: '', type: 'input' },
+      { name: 'com\u00b2.png', subfolder: '', type: 'input' },
+      { name: 'COM\u00b3.txt', subfolder: '', type: 'input' },
+      { name: 'LPT\u00b9', subfolder: '', type: 'input' },
+      { name: 'LPT\u00b2.png', subfolder: '', type: 'input' },
+      { name: 'lpt\u00b3.tar.gz', subfolder: '', type: 'input' },
+      { name: 'LPT\u00b9 .png', subfolder: '', type: 'input' },
+      { name: 'CONIN$.png', subfolder: '', type: 'input' },
+      { name: 'CONOUT$.png', subfolder: '', type: 'input' },
+      { name: 'CLOCK$.png', subfolder: '', type: 'input' },
+      { name: 'live_mask.png', subfolder: 'COM\u00b9/masks', type: 'input' },
+      { name: 'live_mask.png', subfolder: 'masks/LPT\u00b2', type: 'input' },
+      { name: 'live_mask.png', subfolder: 'masks/AUX.bucket', type: 'input' },
+      { name: 'mask?.png', subfolder: '', type: 'input' },
+      { name: 'mask*.png', subfolder: '', type: 'input' },
       { name: 'sneaky.png [output]', subfolder: '', type: 'input' },
       { name: 'live_mask.png', subfolder: '', type: ' input ' },
     ]) {
@@ -2004,6 +2022,8 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
     const rewrittenReceipts = [
       { name: 'live_mask.png', subfolder: '/existing_old_bucket', type: 'input' },
       { name: 'live_mask.png', subfolder: 'C:/existing_old_bucket', type: 'input' },
+      { name: 'COM\u00b9.png', subfolder: '', type: 'input' },
+      { name: 'live_mask.png', subfolder: 'LPT\u00b2', type: 'input' },
     ];
     for (const badServerReceipt of rewrittenReceipts) {
       rewrittenReceiptIdx += 1;
