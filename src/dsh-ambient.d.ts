@@ -17,7 +17,13 @@ export interface WebRoute {
 
 export interface DshWebServer {
   readonly protocol?: 'http:' | 'https:';
+  getOrigin?(): string;
+  permits?(request: { readonly headers: IncomingHttpHeaders; readonly url?: string }): boolean;
   register(route: WebRoute): () => void;
+}
+
+export interface DshWebApp {
+  getAdvertisedUrl?(): string;
 }
 
 export interface ConnectionTrustRequest {
@@ -87,13 +93,85 @@ export interface SidebarRightTabRegistry {
   register(definition: SidebarRightTabDefinition): () => void;
 }
 
-export interface SidebarRightController {
-  float?(tabId: string): void;
-  dock?(panelId: string): void;
-  split?(): void;
-  toggleFullscreen?(): void;
-  openTab?(tabId: string, params?: Record<string, unknown>): void;
+export interface SidebarRightTabInfo {
+  readonly sidebar: {
+    readonly expanded: boolean;
+    readonly fullscreen: boolean;
+  };
+  readonly panel: {
+    readonly id: string;
+    readonly isFloating: boolean;
+  };
+  readonly tab: {
+    readonly id: string;
+    readonly kind?: string;
+    readonly title?: string;
+    readonly visible: boolean;
+  };
 }
+
+export type UseSidebarRightTabInfo = () => SidebarRightTabInfo;
+
+export interface SidebarRightController {
+  float?(tabId: string, rect?: { x: number; y: number; width: number; height: number }): void;
+  dock?(panelId: string): void;
+  split?(paneId?: string): string | undefined;
+  toggleFullscreen?(target?: unknown): void;
+  openTab?(kind: string, options?: Record<string, unknown>): void;
+  focus?(tabId: string): void;
+}
+
+export interface ToolCallPreparingBlock {
+  readonly phase: 'preparing';
+  readonly callId: string;
+  readonly name: string;
+  readonly args?: unknown;
+}
+
+export interface ToolCallStartedBlock {
+  readonly phase: 'start';
+  readonly callId: string;
+  readonly name: string;
+  readonly argsRaw?: string;
+  readonly args?: unknown;
+}
+
+export interface ToolCallResultBlock {
+  readonly kind: 'tool-result';
+  readonly callId: string;
+  readonly name: string;
+  readonly call?: { readonly name: string; readonly argsRaw: string } | null;
+  readonly content: readonly ContentBlock[];
+  readonly isError: boolean;
+  readonly error?: { readonly name: string; readonly code: string; readonly reason?: string };
+  readonly meta?: unknown;
+}
+
+export type ToolCallViewProps =
+  | {
+      readonly phase: 'preparing';
+      readonly callId: string;
+      readonly toolName: string;
+      readonly block: ToolCallPreparingBlock;
+      readonly inspect?: () => void;
+      readonly t?: (key: string, params?: Record<string, unknown>) => string;
+    }
+  | {
+      readonly phase: 'start';
+      readonly callId: string;
+      readonly toolName: string;
+      readonly block: ToolCallStartedBlock;
+      readonly inspect?: () => void;
+      readonly t?: (key: string, params?: Record<string, unknown>) => string;
+    }
+  | {
+      readonly phase: 'result';
+      readonly callId: string;
+      readonly toolName: string;
+      readonly block: ToolCallResultBlock;
+      readonly inspect?: () => void;
+      readonly t?: (key: string, params?: Record<string, unknown>) => string;
+    };
 
 export interface DshClientLayout {
   selectPanel?(panelId: string): void;
@@ -132,6 +210,7 @@ declare module '@deepseek-ai/cordis' {
     inject(deps: readonly string[], callback: (ctx: Context) => void): () => void;
     get<K extends keyof Context>(name: K): Context[K] | undefined;
     webServer: DshWebServer;
+    webApp?: DshWebApp;
     connection: HostConnectionHandle;
     tools: DshToolsService;
     slots: ClientSlotRegistry;

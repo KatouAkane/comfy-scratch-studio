@@ -561,12 +561,16 @@ export class QueueScheduler {
       replacementSeed,
     );
 
-    return this.submitWorkspace({
+    const retryResult = this.submitWorkspace({
       workspace: downgradedWorkspace,
       targetQueue: options?.targetQueue ?? entry.lane,
       seedOverride: replacementSeed,
       userApproved: true,
     });
+    if (retryResult.accepted) {
+      this.recoveryOffers.delete(jobId);
+    }
+    return retryResult;
   }
 
   async cancelJob(jobId: string): Promise<QueueJobRecord | null> {

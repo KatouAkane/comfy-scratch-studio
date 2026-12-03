@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { resolveHardwareTierId } from '../../compiler/index.js';
 import {
   BLOCK_CATALOG,
@@ -9,6 +9,14 @@ import {
   type HardwareTierId,
   type QuickStylePresetId,
 } from '../../shared/index.js';
+import {
+  createStageBroadcastBridge,
+  detectCurrentDarkTheme,
+  FloatingPipStage,
+  openPopoutStage,
+  PreviewStagePanel,
+  type StageBroadcastBridge,
+} from '../stage/index.js';
 import {
   getActiveChainIds,
   getSharedStudioStore,
@@ -71,11 +79,80 @@ export function ComfyScratchWorkbench({
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const [dragSession, setDragSession] = useState<DragSessionState | null>(null);
   const [paletteOpenInCompact, setPaletteOpenInCompact] = useState(false);
+  const [stageCollapsedInDock, setStageCollapsedInDock] = useState(false);
+  const [dockStageHeight, setDockStageHeight] = useState(296);
+  const resizeStateRef = useRef<{ startY: number; startHeight: number } | null>(null);
+  const broadcastRef = useRef<StageBroadcastBridge | null>(null);
 
   // Connect reference-counted Host SSE stream while mounted
   useEffect(() => {
     return store.connect();
   }, [store]);
+
+  // Cross-window BroadcastChannel sync (theme + selected stage job) with same-origin Pop-out Stage
+  useEffect(() => {
+    const bridge = createStageBroadcastBridge({
+      onSelectJob: (jobId) => store.selectStageJob(jobId, 0),
+    });
+    broadcastRef.current = bridge;
+
+    if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.body) {
+      const observer = new MutationObserver(() => {
+        bridge.syncTheme(detectCurrentDarkTheme());
+      });
+      observer.observe(document.body, {
+        attributes: true,
+        attributeFilter: ['data-ds-dark-theme'],
+      });
+      return () => {
+        observer.disconnect();
+        bridge.close();
+        broadcastRef.current = null;
+      };
+    }
+    return () => {
+      bridge.close();
+      broadcastRef.current = null;
+    };
+  }, [store]);
+
+  // Resizable top preview stage height in narrow right-dock mode (220px ~ 360px, DESIGN_TOKENS.md §5.1)
+  useEffect(() => {
+    const handleMove = (e: PointerEvent) => {
+      const resize = resizeStateRef.current;
+      if (!resize) return;
+      const next = Math.max(220, Math.min(440, resize.startHeight + (e.clientY - resize.startY)));
+      setDockStageHeight(next);
+    };
+    const handleUp = () => {
+      resizeStateRef.current = null;
+    };
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+    return () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+    };
+  }, []);
+
+  const handleFloatStage = useCallback((): void => {
+    if (onFloatWindow) {
+      onFloatWindow();
+      return;
+    }
+    store.togglePipStage();
+  }, [onFloatWindow, store]);
+
+  const handlePopoutStage = useCallback((): void => {
+    if (onPopoutWindow) {
+      onPopoutWindow();
+      return;
+    }
+    void openPopoutStage({
+      store,
+      ...(onFloatWindow ? { onNativeFloat: onFloatWindow } : {}),
+    });
+  }, [onFloatWindow, onPopoutWindow, store]);
 
   // Global keyboard shortcuts for Undo (Ctrl+Z) & Redo (Ctrl+Y / Ctrl+Shift+Z)
   useEffect(() => {
@@ -294,30 +371,29 @@ export function ComfyScratchWorkbench({
                 🧱
               </button>
             )}
-            {onFloatWindow && (
-              <button
-                type="button"
-                className="cs-icon-head-btn"
-                title="浮窗 (Float)"
-                onClick={onFloatWindow}
-              >
-                ⧉
-              </button>
-            )}
-            {onPopoutWindow && (
-              <button
-                type="button"
-                className="cs-icon-head-btn"
-                title="独立窗口 (Pop-out)"
-                onClick={onPopoutWindow}
-              >
-                ↗
-              </button>
-            )}
+            <button
+              type="button"
+              className={`cs-icon-head-btn ${snapshot.pipStageOpen ? 'cs-icon-head-btn--active' : ''}`}
+              data-header-action="float"
+              title="浮窗 (Float)"
+              onClick={handleFloatStage}
+            >
+              ⧉
+            </button>
+            <button
+              type="button"
+              className="cs-icon-head-btn"
+              data-header-action="popout"
+              title="独立窗口 (Pop-out)"
+              onClick={handlePopoutStage}
+            >
+              ↗
+            </button>
             {onToggleFullscreen && (
               <button
                 type="button"
                 className="cs-icon-head-btn"
+                data-header-action="fullscreen"
                 title="全屏切换"
                 onClick={onToggleFullscreen}
               >
@@ -361,8 +437,39 @@ export function ComfyScratchWorkbench({
         })}
       </section>
 
-      {/* 3. Adaptive Workbench Body (Left 7-Color Palette + Right Dot-Grid Scratch SVG Canvas) */}
+      {/* 3. Adaptive Workbench Body:
+          - Narrow (<780px / right-dock): Top Resizable Preview Stage + Bottom Scratch Canvas
+          - Wide (>=780px / main-wide or fullscreen): Left Palette + Center Scratch Canvas + Right Preview Stage */}
       <div className="cs-workbench-body">
+        <div
+          className={`cs-stage-host ${stageCollapsedInDock ? 'cs-stage-host--collapsed' : ''}`}
+          style={{ '--cs-dock-stage-h': `${dockStageHeight}px` } as React.CSSProperties}
+        >
+          <PreviewStagePanel
+            variant={mode === 'right-dock' ? 'dock' : 'wide'}
+            store={store}
+            snapshot={snapshot}
+            collapsed={stageCollapsedInDock}
+            onToggleCollapsed={() => setStageCollapsedInDock((v) => !v)}
+            onFloatWindow={handleFloatStage}
+            onPopoutWindow={handlePopoutStage}
+            {...(onToggleFullscreen ? { onToggleFullscreen } : {})}
+            onSelectJobBroadcast={(jobId) => broadcastRef.current?.selectJob(jobId)}
+          />
+          {!stageCollapsedInDock && (
+            <div
+              className="cs-stage-resizer"
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="拖拽调整预览舞台高度"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                resizeStateRef.current = { startY: e.clientY, startHeight: dockStageHeight };
+              }}
+            />
+          )}
+        </div>
+
         <div
           className={`cs-palette-host ${
             mode === 'right-dock' && !paletteOpenInCompact ? 'cs-palette-host--collapsed-narrow' : ''
@@ -386,14 +493,24 @@ export function ComfyScratchWorkbench({
           />
         </div>
 
-        <ScratchCanvas
-          store={store}
-          snapshot={snapshot}
-          externalDrag={dragSession}
-          onUpdateExternalDrag={setDragSession}
-          onStartBlockDrag={(block, e) => setDragSession(createBlockDragSession(block, e))}
-        />
+        <div className="cs-canvas-host">
+          <ScratchCanvas
+            store={store}
+            snapshot={snapshot}
+            externalDrag={dragSession}
+            onUpdateExternalDrag={setDragSession}
+            onStartBlockDrag={(block, e) => setDragSession(createBlockDragSession(block, e))}
+          />
+        </div>
       </div>
+
+      {/* Option B In-Window Draggable/Resizable Floating PiP Stage */}
+      <FloatingPipStage
+        store={store}
+        snapshot={snapshot}
+        onPopoutWindow={handlePopoutStage}
+        onSelectJobBroadcast={(jobId) => broadcastRef.current?.selectJob(jobId)}
+      />
     </div>
   );
 }

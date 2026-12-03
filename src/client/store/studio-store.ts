@@ -17,6 +17,7 @@ import {
   type ScratchWorkspaceAst,
   type SlotSnapCheckResult,
   type SseEventEnvelope,
+  type StagePopoutInfoPayload,
 } from '../../shared/index.js';
 import {
   addDetachedDraftBlock,
@@ -68,6 +69,20 @@ export interface IdlePolicyView {
 
 export type SseConnectionState = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'offline';
 
+export interface LivePreviewFrame {
+  readonly jobId: string;
+  readonly step: number;
+  readonly totalSteps: number;
+  readonly previewDataUrl: string;
+  readonly receivedAt: number;
+}
+
+export interface AwaitingApprovalNotice {
+  readonly summaryZh: string;
+  readonly changedBlockIds: readonly string[];
+  readonly timestamp: number;
+}
+
 export interface StudioStoreSnapshot {
   readonly workspace: ScratchWorkspaceAst;
   readonly compiled: CompileOutput;
@@ -91,6 +106,12 @@ export interface StudioStoreSnapshot {
   readonly focusPromptBlockId: string | null;
   readonly dirtyFromPreset: boolean;
   readonly activePresetId: QuickStylePresetId | null;
+  readonly selectedStageJobId: string | null;
+  readonly selectedImageIndex: number;
+  readonly livePreview: LivePreviewFrame | null;
+  readonly pipStageOpen: boolean;
+  readonly popoutGuideNoticeZh: string | null;
+  readonly awaitingApprovalNotice: AwaitingApprovalNotice | null;
 }
 
 export interface StudioTransport {
@@ -101,12 +122,21 @@ export interface StudioTransport {
     readonly workspace: ScratchWorkspaceAst;
     readonly targetQueue: 'normal' | 'idle';
     readonly userApproved: boolean;
-  }) => Promise<{ ok: boolean; status?: string; error?: string }>;
+  }) => Promise<{ ok: boolean; status?: string; job?: QueueJobRecord; error?: string }>;
+  readonly retryDeadlockedJob?: (params: {
+    readonly jobId: string;
+    readonly seed?: number;
+    readonly tier?: HardwareTierId;
+  }) => Promise<{ ok: boolean; status?: string; job?: QueueJobRecord; error?: string }>;
+  readonly cancelJob?: (
+    jobId: string,
+  ) => Promise<{ ok: boolean; job?: QueueJobRecord; error?: string }>;
   readonly purgeVram?: () => Promise<{ ok: boolean }>;
   readonly updateIdlePolicy?: (patch: { awayModeEnabled: boolean }) => Promise<{
     ok: boolean;
     idleState?: Partial<IdlePolicyView>;
   }>;
+  readonly fetchPopoutInfo?: () => Promise<StagePopoutInfoPayload | null>;
   readonly openEventStream?: (
     onEvent: (envelope: SseEventEnvelope) => void,
     onStatus: (status: SseConnectionState) => void,
@@ -196,7 +226,25 @@ export function createRelativeHostTransport(): StudioTransport {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(params),
       });
-      return (await resp.json()) as { ok: boolean; status?: string; error?: string };
+      return (await resp.json()) as { ok: boolean; status?: string; job?: QueueJobRecord; error?: string };
+    },
+    async retryDeadlockedJob(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持重试请求' };
+      const resp = await fetch('comfy-scratch/api/queue/retry-deadlock', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as { ok: boolean; status?: string; job?: QueueJobRecord; error?: string };
+    },
+    async cancelJob(jobId) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持取消请求' };
+      const resp = await fetch('comfy-scratch/api/queue/cancel', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jobId }),
+      });
+      return (await resp.json()) as { ok: boolean; job?: QueueJobRecord; error?: string };
     },
     async purgeVram() {
       if (typeof fetch !== 'function') return { ok: false };
@@ -216,6 +264,12 @@ export function createRelativeHostTransport(): StudioTransport {
       });
       if (!resp.ok) return { ok: false };
       return (await resp.json()) as { ok: boolean; idleState?: Partial<IdlePolicyView> };
+    },
+    async fetchPopoutInfo() {
+      if (typeof fetch !== 'function') return null;
+      const resp = await fetch('comfy-scratch/api/stage/popout-info', { cache: 'no-store' });
+      if (!resp.ok) return null;
+      return (await resp.json()) as StagePopoutInfoPayload;
     },
     openEventStream(onEvent, onStatus) {
       if (typeof EventSource !== 'function') {
@@ -287,6 +341,12 @@ export class StudioStore {
   private statusMessageZh: string | null = null;
   private focusPromptBlockId: string | null = null;
   private dirtyFromPreset = false;
+  private selectedStageJobId: string | null = null;
+  private selectedImageIndex = 0;
+  private livePreview: LivePreviewFrame | null = null;
+  private pipStageOpen = false;
+  private popoutGuideNoticeZh: string | null = null;
+  private awaitingApprovalNotice: AwaitingApprovalNotice | null = null;
 
   private noticeSeq = 0;
   private rejectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -352,6 +412,12 @@ export class StudioStore {
       focusPromptBlockId: this.focusPromptBlockId,
       dirtyFromPreset: this.dirtyFromPreset,
       activePresetId: inferActivePresetId(this.workspace),
+      selectedStageJobId: this.selectedStageJobId,
+      selectedImageIndex: this.selectedImageIndex,
+      livePreview: this.livePreview,
+      pipStageOpen: this.pipStageOpen,
+      popoutGuideNoticeZh: this.popoutGuideNoticeZh,
+      awaitingApprovalNotice: this.awaitingApprovalNotice,
     };
   }
 
@@ -714,6 +780,150 @@ export class StudioStore {
     this.emit();
   }
 
+  selectStageJob(jobId: string | null, imageIndex = 0): void {
+    if (this.selectedStageJobId === jobId && this.selectedImageIndex === imageIndex) return;
+    this.selectedStageJobId = jobId;
+    this.selectedImageIndex = Math.max(0, imageIndex);
+    this.emit();
+  }
+
+  setSelectedImageIndex(imageIndex: number): void {
+    const safe = Math.max(0, Math.trunc(imageIndex));
+    if (this.selectedImageIndex === safe) return;
+    this.selectedImageIndex = safe;
+    this.emit();
+  }
+
+  setPipStageOpen(open: boolean): void {
+    if (this.pipStageOpen === open) return;
+    this.pipStageOpen = open;
+    this.emit();
+  }
+
+  togglePipStage(): void {
+    this.pipStageOpen = !this.pipStageOpen;
+    this.emit();
+  }
+
+  setPopoutGuideNotice(noticeZh: string | null): void {
+    if (this.popoutGuideNoticeZh === noticeZh) return;
+    this.popoutGuideNoticeZh = noticeZh;
+    this.emit();
+  }
+
+  dismissAwaitingApproval(): void {
+    if (this.awaitingApprovalNotice === null) return;
+    this.awaitingApprovalNotice = null;
+    this.emit();
+  }
+
+  dismissRecoveryOffer(jobId: string): void {
+    const next = this.recoveryOffers.filter((item) => item.jobId !== jobId);
+    if (next.length === this.recoveryOffers.length) return;
+    this.recoveryOffers = next;
+    this.emit();
+  }
+
+  async fetchStagePopoutInfo(): Promise<StagePopoutInfoPayload | null> {
+    try {
+      return (await this.transport.fetchPopoutInfo?.()) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async retryDeadlockedJob(
+    jobId: string,
+    mode: 'downgrade' | 'same_tier' = 'downgrade',
+  ): Promise<boolean> {
+    const offer = this.recoveryOffers.find((item) => item.jobId === jobId);
+    if (!offer) return false;
+    const targetTier = mode === 'downgrade' ? offer.downgradedTier : offer.previousTier;
+    // Never send offer.forbiddenSeed — always send offer.suggestedSeed (guaranteed != forbiddenSeed)
+    const replacementSeed =
+      offer.suggestedSeed !== offer.forbiddenSeed
+        ? offer.suggestedSeed
+        : Math.max(1, offer.forbiddenSeed + 7919);
+
+    this.isSubmitting = true;
+    this.emit();
+    try {
+      const result = await this.transport.retryDeadlockedJob?.({
+        jobId,
+        seed: replacementSeed,
+        tier: targetTier,
+      });
+      if (result?.ok) {
+        this.recoveryOffers = this.recoveryOffers.filter((item) => item.jobId !== jobId);
+        if (result.job) {
+          this.upsertJobRecord(result.job);
+          this.selectedStageJobId = result.job.jobId;
+          this.selectedImageIndex = 0;
+        }
+        let nextWs = mode === 'downgrade'
+          ? setWorkspaceHardwareTier(this.workspace, targetTier)
+          : this.workspace;
+        const samplerBlock = Object.values(nextWs.blocks).find(
+          (b) => b.kind === 'sampler_single_pass',
+        );
+        if (samplerBlock) {
+          nextWs = updateBlockParam(nextWs, samplerBlock.id, 'seed', replacementSeed);
+        }
+        if (nextWs !== this.workspace) {
+          this.workspace = nextWs;
+          this.compiled = compileWorkspaceAst(this.workspace);
+        }
+        this.flashStatus(
+          mode === 'downgrade'
+            ? `已启用新 Seed #${replacementSeed} 并降档安全重试`
+            : `已启用新 Seed #${replacementSeed} 原档安全重试`,
+        );
+        return true;
+      }
+      this.flashStatus(result?.error ?? '换新 Seed 重试未成功');
+      return false;
+    } catch {
+      this.flashStatus('当前处于离线模式，无法联系 Host 执行重试');
+      return false;
+    } finally {
+      this.isSubmitting = false;
+      this.emit();
+    }
+  }
+
+  async cancelJob(jobId: string): Promise<boolean> {
+    try {
+      const result = await this.transport.cancelJob?.(jobId);
+      if (result?.ok && result.job) {
+        this.upsertJobRecord(result.job);
+        this.flashStatus(`已取消任务 ${jobId}`);
+        this.emit();
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  private upsertJobRecord(updatedJob: QueueJobRecord): void {
+    const idx = this.jobs.findIndex((j) => j.jobId === updatedJob.jobId);
+    if (idx >= 0) {
+      const prev = this.jobs[idx]!;
+      const merged: QueueJobRecord = {
+        ...updatedJob,
+        ...(updatedJob.previewDataUrl === undefined && prev.previewDataUrl
+          ? { previewDataUrl: prev.previewDataUrl }
+          : {}),
+      };
+      const nextJobs = [...this.jobs];
+      nextJobs[idx] = merged;
+      this.jobs = nextJobs;
+    } else {
+      this.jobs = [updatedJob, ...this.jobs];
+    }
+  }
+
   async submitGenerate(targetQueue: 'normal' | 'idle' = 'normal'): Promise<void> {
     if (!this.compiled.ok) {
       this.flashStatus('存在硬件安全红线阻断，请先点击一键修复');
@@ -721,6 +931,7 @@ export class StudioStore {
       return;
     }
     this.isSubmitting = true;
+    this.awaitingApprovalNotice = null;
     this.emit();
     try {
       const result = await this.transport.submitQueue?.({
@@ -729,6 +940,11 @@ export class StudioStore {
         userApproved: true,
       });
       if (result?.ok) {
+        if (result.job) {
+          this.upsertJobRecord(result.job);
+          this.selectedStageJobId = result.job.jobId;
+          this.selectedImageIndex = 0;
+        }
         this.flashStatus(
           targetQueue === 'idle' ? '已加入「离开电脑 · 闲时队列」' : '已提交至串行生图队列 (concurrency=1)',
         );
@@ -806,6 +1022,55 @@ export class StudioStore {
 
     if (envelope.type === 'workspace_updated' && payload.workspace && typeof payload.workspace === 'object') {
       const incoming = payload.workspace as ScratchWorkspaceAst;
+      const source = typeof payload.source === 'string' ? payload.source : undefined;
+      const changedIds = Array.isArray(payload.changedBlockIds)
+        ? payload.changedBlockIds.filter((id): id is string => typeof id === 'string')
+        : [];
+      const actionSummaryZh =
+        typeof payload.actionSummaryZh === 'string' ? payload.actionSummaryZh : undefined;
+
+      if (source === 'agent_approval_request' || payload.awaitingUserApproval === true) {
+        this.awaitingApprovalNotice = {
+          summaryZh:
+            actionSummaryZh ??
+            'DeepSeek 已拼装积木并请求出图：当前为「先审积木再跑」安全模式，请审阅后点击「▶ 生成」',
+          changedBlockIds: changedIds,
+          timestamp: Date.now(),
+        };
+        if (changedIds.length > 0) {
+          this.flashHighlight(changedIds);
+        }
+        this.flashStatus('待人工审阅：请确认高亮积木后点击「▶ 生成」');
+        this.emit();
+        return;
+      }
+
+      if (source === 'agent_tool') {
+        if (incoming.updatedAt !== this.lastSyncedUpdatedAt) {
+          this.past = [
+            ...this.past.slice(-(this.maxUndo - 1)),
+            {
+              workspace: this.workspace,
+              labelZh: actionSummaryZh ? `AI 编辑：${actionSummaryZh}` : 'DeepSeek 自动拼装积木',
+              timestamp: Date.now(),
+            },
+          ];
+          this.future = [];
+          this.workspace = incoming;
+          this.compiled = compileWorkspaceAst(incoming);
+          this.lastSyncedUpdatedAt = incoming.updatedAt;
+          this.dirtyFromPreset = true;
+          if (changedIds.length > 0) {
+            this.flashHighlight(changedIds);
+          }
+          this.showUndoToast(
+            actionSummaryZh ? `DeepSeek 已更新积木：${actionSummaryZh}` : 'DeepSeek 已更新积木画布',
+          );
+          this.emit();
+        }
+        return;
+      }
+
       if (incoming.updatedAt !== this.lastSyncedUpdatedAt) {
         this.workspace = incoming;
         this.compiled = compileWorkspaceAst(incoming);
@@ -814,16 +1079,70 @@ export class StudioStore {
       return;
     }
 
-    if (envelope.type === 'job_progress' && typeof payload.jobId === 'string') {
-      const updatedJob = payload as unknown as QueueJobRecord;
-      const idx = this.jobs.findIndex((j) => j.jobId === updatedJob.jobId);
-      if (idx >= 0) {
-        const nextJobs = [...this.jobs];
-        nextJobs[idx] = updatedJob;
-        this.jobs = nextJobs;
-      } else {
-        this.jobs = [updatedJob, ...this.jobs];
+    if (envelope.type === 'job_progress') {
+      const nestedJob =
+        payload.job && typeof payload.job === 'object'
+          ? (payload.job as QueueJobRecord)
+          : typeof payload.jobId === 'string'
+            ? (payload as unknown as QueueJobRecord)
+            : null;
+      if (!nestedJob) return;
+
+      this.upsertJobRecord(nestedJob);
+      if (
+        nestedJob.status === 'running' ||
+        nestedJob.status === 'submitting' ||
+        nestedJob.status === 'succeeded' ||
+        this.selectedStageJobId === null
+      ) {
+        this.selectedStageJobId = nestedJob.jobId;
+        this.selectedImageIndex = 0;
       }
+      if (nestedJob.status === 'succeeded' && this.livePreview?.jobId === nestedJob.jobId) {
+        this.livePreview = null;
+      }
+      const nextHealth: HealthSnapshotPayload = {
+        ...this.health,
+        ...(typeof payload.backendState === 'string'
+          ? { backendState: payload.backendState as HealthSnapshotPayload['backendState'] }
+          : {}),
+        ...(typeof payload.queueDepth === 'number' ? { queueDepth: payload.queueDepth } : {}),
+        ...(typeof payload.idleQueueDepth === 'number'
+          ? { idleQueueDepth: payload.idleQueueDepth }
+          : {}),
+      };
+      this.health = nextHealth;
+      this.emit();
+      return;
+    }
+
+    if (
+      envelope.type === 'preview_frame' &&
+      typeof payload.jobId === 'string' &&
+      typeof payload.previewDataUrl === 'string'
+    ) {
+      const jobId = payload.jobId;
+      const step = typeof payload.step === 'number' ? payload.step : 0;
+      const totalSteps = typeof payload.totalSteps === 'number' ? payload.totalSteps : 12;
+      const previewDataUrl = payload.previewDataUrl;
+
+      this.livePreview = {
+        jobId,
+        step,
+        totalSteps,
+        previewDataUrl,
+        receivedAt: Date.now(),
+      };
+      const existing = this.jobs.find((j) => j.jobId === jobId);
+      if (existing) {
+        this.upsertJobRecord({
+          ...existing,
+          progressStep: step > 0 ? step : existing.progressStep,
+          totalSteps: totalSteps > 0 ? totalSteps : existing.totalSteps,
+          previewDataUrl,
+        });
+      }
+      this.selectedStageJobId = jobId;
       this.emit();
       return;
     }
@@ -835,6 +1154,12 @@ export class StudioStore {
     }
 
     if (envelope.type === 'watchdog_deadlock') {
+      const deadlockedJob =
+        payload.job && typeof payload.job === 'object' ? (payload.job as QueueJobRecord) : null;
+      if (deadlockedJob) {
+        this.upsertJobRecord(deadlockedJob);
+        this.selectedStageJobId = deadlockedJob.jobId;
+      }
       const offer = payload.recoveryOffer as DeadlockRecoveryOffer | undefined;
       if (offer) {
         this.recoveryOffers = [
@@ -842,6 +1167,10 @@ export class StudioStore {
           ...this.recoveryOffers.filter((item) => item.jobId !== offer.jobId),
         ];
       }
+      this.health = {
+        ...this.health,
+        backendState: 'ready_idle',
+      };
       this.flashStatus('检测到静默死锁，已触发 8s 重启并禁止同 Seed 重排');
       this.emit();
     }

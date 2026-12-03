@@ -1,11 +1,16 @@
 import React from 'react';
 import type { Context } from '@deepseek-ai/cordis';
+import type { ToolCallViewProps, UseSidebarRightTabInfo } from '../dsh-ambient.js';
+import type { ComfyAgentToolName } from '../shared/index.js';
 import { ComfyScratchWorkbench } from './scratch/index.js';
+import { ComfyToolViewCard, openPopoutStage } from './stage/index.js';
+import { getSharedStudioStore } from './store/index.js';
 import { COMFY_SCRATCH_BASE_CSS } from './styles.js';
 
 export { COMFY_SCRATCH_BASE_CSS } from './styles.js';
 export * from './store/index.js';
 export * from './scratch/index.js';
+export * from './stage/index.js';
 
 export const name = 'dsh-plugin-comfy-scratch';
 
@@ -15,6 +20,15 @@ const LOCALE_NS = 'comfyScratch';
 const STYLE_ELEMENT_ID = 'dsh-comfy-scratch-styles';
 const RIGHT_TAB_ID = 'dsh-plugin-comfy-scratch';
 const LEFT_PANEL_ID = 'comfy-scratch';
+
+export const COMFY_TOOLVIEW_KEYS: readonly ComfyAgentToolName[] = [
+  'comfy_workspace_get',
+  'comfy_workspace_patch',
+  'comfy_generate_submit',
+  'comfy_queue_control',
+  'comfy_lora_search',
+  'comfy_train_prepare',
+];
 
 const CLIENT_DICT_ZH: Record<string, string> = {
   tabTitle: 'Comfy 积木工坊',
@@ -82,18 +96,72 @@ export function apply(ctx: Context): void {
 
   const t = ctx.locale.bind(LOCALE_NS);
 
-  const RightDockStudio: React.ComponentType<Record<string, unknown>> = () => (
-    <ComfyScratchWorkbench
-      mode="right-dock"
-      onFloatWindow={() => ctx.sidebarRight?.float?.(RIGHT_TAB_ID)}
-      onToggleFullscreen={() => ctx.sidebarRight?.toggleFullscreen?.()}
-    />
-  );
+  const RightDockStudio: React.ComponentType<Record<string, unknown>> = (props) => {
+    const useTabInfo =
+      typeof props.useTabInfo === 'function' ? (props.useTabInfo as UseSidebarRightTabInfo) : null;
+    const tabInfo = useTabInfo ? useTabInfo() : null;
+    const store = getSharedStudioStore();
 
-  const WideMainStudio: React.ComponentType<Record<string, unknown>> = () => (
-    <ComfyScratchWorkbench
-      mode="main-wide"
-      onToggleFullscreen={() => ctx.sidebarRight?.toggleFullscreen?.()}
+    const handleNativeFloat = (): void => {
+      if (tabInfo && ctx.sidebarRight) {
+        if (tabInfo.panel.isFloating && typeof ctx.sidebarRight.dock === 'function') {
+          ctx.sidebarRight.dock(tabInfo.panel.id);
+          return;
+        }
+        if (typeof ctx.sidebarRight.float === 'function') {
+          ctx.sidebarRight.float(tabInfo.tab.id);
+          return;
+        }
+      } else if (typeof ctx.sidebarRight?.float === 'function') {
+        ctx.sidebarRight.float(RIGHT_TAB_ID);
+        return;
+      }
+      store.togglePipStage();
+    };
+
+    const handlePopout = (): void => {
+      void openPopoutStage({
+        store,
+        onNativeFloat: () => {
+          if (tabInfo && !tabInfo.panel.isFloating && typeof ctx.sidebarRight?.float === 'function') {
+            ctx.sidebarRight.float(tabInfo.tab.id);
+          }
+        },
+      });
+    };
+
+    return (
+      <ComfyScratchWorkbench
+        mode="right-dock"
+        onFloatWindow={handleNativeFloat}
+        onPopoutWindow={handlePopout}
+        onToggleFullscreen={() => ctx.sidebarRight?.toggleFullscreen?.()}
+      />
+    );
+  };
+
+  const WideMainStudio: React.ComponentType<Record<string, unknown>> = () => {
+    const store = getSharedStudioStore();
+    return (
+      <ComfyScratchWorkbench
+        mode="main-wide"
+        onFloatWindow={() => store.togglePipStage()}
+        onPopoutWindow={() => void openPopoutStage({ store })}
+        onToggleFullscreen={() => ctx.sidebarRight?.toggleFullscreen?.()}
+      />
+    );
+  };
+
+  const BoundToolViewCard: React.ComponentType<Record<string, unknown>> = (props) => (
+    <ComfyToolViewCard
+      {...(props as unknown as ToolCallViewProps)}
+      onOpenWorkbench={() => {
+        if (typeof ctx.sidebarRight?.openTab === 'function') {
+          ctx.sidebarRight.openTab(LEFT_PANEL_ID);
+        } else if (typeof ctx.layout?.selectPanel === 'function') {
+          ctx.layout.selectPanel(LEFT_PANEL_ID);
+        }
+      }}
     />
   );
 
@@ -157,6 +225,22 @@ export function apply(ctx: Context): void {
       ),
     ),
   );
+
+  // Chat stream tool.call.toolview cards for all 6 DeepSeek Agent Tools (ARCHITECTURE.md §1.3 & §8)
+  for (const toolKey of COMFY_TOOLVIEW_KEYS) {
+    ctx.effect(() =>
+      ctx.slots.inject('tool.call.toolview', () =>
+        ctx.slots.register(
+          {
+            name: 'tool.call.toolview',
+            key: toolKey,
+            locale: LOCALE_NS,
+          },
+          BoundToolViewCard,
+        ),
+      ),
+    );
+  }
 
   // Optional soft compatibility with dsh-better-sidebar (silently skipped if uninstalled)
   ctx.inject(['betterSidebar'], (betterCtx) => {

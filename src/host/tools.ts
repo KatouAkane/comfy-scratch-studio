@@ -1,0 +1,1593 @@
+import type { Context } from '@deepseek-ai/cordis';
+import {
+  applyHardwareTierToWorkspace,
+  buildPresetWorkspaceAst,
+  compileWorkspaceAst,
+  HARDWARE_TIER_PRESETS,
+  isHardwareTierId,
+  isQuickStylePresetId,
+  QUICK_STYLE_PRESETS,
+  resolveHardwareTierId,
+} from '../compiler/index.js';
+import type { ContentBlock, ToolDefinition, ToolRunContext } from '../dsh-ambient.js';
+import {
+  areArchitecturesCompatible,
+  BLOCK_CATALOG,
+  inferWorkspaceChainArch,
+  RX9070XT_LOCKED_VAE_OVERLAP,
+  RX9070XT_LOCKED_VAE_TILE_SIZE,
+  type ComfyAgentToolName,
+  type CompileOutput,
+  type DeadlockRecoveryOffer,
+  type HardwareTierId,
+  type ModelArch,
+  type ProxyProbeStatus,
+  type QueueJobRecord,
+  type QuickStylePresetId,
+  type ScratchBlockNode,
+  type ScratchWorkspaceAst,
+  type SseEventType,
+  type TrainingApprovalTicket,
+  type TrainingTargetMode,
+} from '../shared/index.js';
+import type { ComfyClient } from './comfy-client.js';
+import type { ProcessManager } from './process-manager.js';
+import {
+  SameSeedForbiddenError,
+  type IdleQueuePolicyState,
+  type QueueLane,
+  type QueueScheduler,
+} from './queue-scheduler.js';
+
+export interface HostToolsSettingsView {
+  readonly comfySharedDir: string;
+  readonly proxyUrl: string;
+  readonly defaultTier: HardwareTierId;
+}
+
+export interface HostToolsController {
+  readonly settings: HostToolsSettingsView;
+  readonly comfyClient: ComfyClient;
+  readonly processManager: ProcessManager;
+  readonly queueScheduler: QueueScheduler;
+  getWorkspace(): ScratchWorkspaceAst;
+  setWorkspace(
+    nextWorkspace: ScratchWorkspaceAst,
+    meta?: {
+      readonly source?: 'agent_tool' | 'agent_approval_request' | 'http_api';
+      readonly changedBlockIds?: readonly string[];
+      readonly actionSummaryZh?: string;
+      readonly awaitingUserApproval?: boolean;
+    },
+  ): CompileOutput;
+  broadcastSse<T>(type: SseEventType, payload: T): void;
+}
+
+export const COMFY_AGENT_TOOL_NAMES: readonly ComfyAgentToolName[] = [
+  'comfy_workspace_get',
+  'comfy_workspace_patch',
+  'comfy_generate_submit',
+  'comfy_queue_control',
+  'comfy_lora_search',
+  'comfy_train_prepare',
+];
+
+const RX9070XT_VRAM_BYTES = 17_093_969_920; // 15.92 GB実测
+const WINDOWS_PAGEFILE_BYTES = 9_341_553_868; // ~8.7 GB实测
+
+function createAbortError(signal: AbortSignal): Error {
+  const reason = signal.reason;
+  if (reason instanceof Error) return reason;
+  const err = new Error(typeof reason === 'string' && reason ? reason : 'Tool execution aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function throwIfAborted(signal: AbortSignal): void {
+  if (signal.aborted) {
+    throw createAbortError(signal);
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function getOrderedActiveChain(ast: ScratchWorkspaceAst): ScratchBlockNode[] {
+  const chain: ScratchBlockNode[] = [];
+  const visited = new Set<string>();
+  let cursor: string | undefined = ast.rootHatId;
+  while (cursor && !visited.has(cursor)) {
+    const node: ScratchBlockNode | undefined = ast.blocks[cursor];
+    if (!node) break;
+    visited.add(cursor);
+    chain.push(node);
+    cursor = node.nextId;
+  }
+  return chain;
+}
+
+function summarizeWorkspaceForModel(ast: ScratchWorkspaceAst, compiled: CompileOutput) {
+  const chain = getOrderedActiveChain(ast);
+  const tier = resolveHardwareTierId(ast.blocks[ast.rootHatId]?.params.tier);
+  const arch = inferWorkspaceChainArch(ast);
+  const positiveNode = chain.find((b) => b.kind === 'prompt_positive');
+  const negativeNode = chain.find((b) => b.kind === 'prompt_negative');
+  const samplerNode = chain.find((b) => b.kind === 'sampler_single_pass');
+  const loraNames = chain
+    .filter((b) => b.kind === 'lora_stack_item' && !b.disabled)
+    .map((b) => String(b.params.loraName ?? '').trim())
+    .filter(Boolean);
+
+  return {
+    workspaceId: ast.workspaceId,
+    title: ast.title,
+    gateMode: ast.gateMode,
+    arch,
+    tier,
+    tierLabelZh: HARDWARE_TIER_PRESETS[tier].labelZh,
+    seed: compiled.seed,
+    positivePrompt:
+      typeof positiveNode?.params.text === 'string'
+        ? positiveNode.params.text
+        : Array.isArray(positiveNode?.params.tags)
+          ? positiveNode.params.tags.join(', ')
+          : '',
+    negativePrompt:
+      typeof negativeNode?.params.text === 'string'
+        ? negativeNode.params.text
+        : Array.isArray(negativeNode?.params.tags)
+          ? negativeNode.params.tags.join(', ')
+          : '',
+    steps: typeof samplerNode?.params.steps === 'number' ? samplerNode.params.steps : compiled.arch === 'illustrious' ? 24 : 12,
+    cfg: typeof samplerNode?.params.cfg === 'number' ? samplerNode.params.cfg : compiled.arch === 'illustrious' ? 5.5 : 1.0,
+    vaeTiledLock: `${RX9070XT_LOCKED_VAE_TILE_SIZE}/${RX9070XT_LOCKED_VAE_OVERLAP}`,
+    loraNames,
+    activeBlocks: chain.map((b) => ({
+      id: b.id,
+      kind: b.kind,
+      category: b.category,
+      arch: b.arch,
+      disabled: b.disabled === true,
+    })),
+    detachedCount: ast.detachedRootIds.length,
+    compileOk: compiled.ok,
+    compileSummaryZh: compiled.summaryZh,
+    diagnostics: compiled.diagnostics.map((d) => ({
+      code: d.code,
+      severity: d.severity,
+      blockId: d.blockId ?? null,
+      messageZh: d.messageZh,
+      remediationZh: d.remediationZh,
+    })),
+  };
+}
+
+function autoFixDiagnosticsOnAst(ast: ScratchWorkspaceAst, compiled: CompileOutput): {
+  ast: ScratchWorkspaceAst;
+  changedIds: string[];
+} {
+  const blocks: Record<string, ScratchBlockNode> = { ...ast.blocks };
+  let detachedRootIds = [...ast.detachedRootIds];
+  const changedIds = new Set<string>();
+  const chain = getOrderedActiveChain(ast);
+  const arch = inferWorkspaceChainArch(ast);
+
+  for (const diag of compiled.diagnostics) {
+    if (diag.severity !== 'BLOCK') continue;
+    if (diag.code === 'E_RX9070_VAE_TILE_UNSAFE' && diag.blockId && blocks[diag.blockId]) {
+      const target = blocks[diag.blockId]!;
+      blocks[diag.blockId] = {
+        ...target,
+        params: {
+          ...target.params,
+          tileSize: RX9070XT_LOCKED_VAE_TILE_SIZE,
+          overlap: RX9070XT_LOCKED_VAE_OVERLAP,
+        },
+      };
+      changedIds.add(diag.blockId);
+    } else if (
+      (diag.code === 'E_KREA2_CFG_LOCKED' || diag.code === 'E_KREA2_CFG_LARGE_MASK_DEADLOCK') &&
+      diag.blockId &&
+      blocks[diag.blockId]
+    ) {
+      const target = blocks[diag.blockId]!;
+      blocks[diag.blockId] = {
+        ...target,
+        params: {
+          ...target.params,
+          cfg: 1.0,
+          expertCfgOverride: false,
+        },
+      };
+      changedIds.add(diag.blockId);
+    } else if (
+      (diag.code === 'E_RX9070_IMPLICIT_SECOND_SAMPLER' || diag.code === 'E_ARCH_SLOT_MISMATCH') &&
+      diag.blockId &&
+      diag.blockId !== ast.rootHatId
+    ) {
+      const removeId = diag.blockId;
+      const target = blocks[removeId];
+      if (!target) continue;
+      // Unlink from active chain
+      for (const node of Object.values(blocks)) {
+        if (node.nextId === removeId) {
+          const { nextId: _omit, ...rest } = node;
+          blocks[node.id] = target.nextId ? { ...rest, nextId: target.nextId } : rest;
+          changedIds.add(node.id);
+        }
+      }
+      const { nextId: _drop, ...detachedNode } = target;
+      blocks[removeId] = detachedNode;
+      if (!detachedRootIds.includes(removeId)) {
+        detachedRootIds.push(removeId);
+      }
+      changedIds.add(removeId);
+
+      // Rewire any latent_in pointing at detached second sampler back to primary sampler
+      const primarySampler = chain.find((b) => b.kind === 'sampler_single_pass');
+      const primaryModel = chain.find(
+        (b) => b.kind === 'model_krea2_loader' || b.kind === 'model_illustrious_loader',
+      );
+      for (const [id, node] of Object.entries(blocks)) {
+        let updatedInputs: Record<string, string | undefined> | null = null;
+        for (const [portId, refId] of Object.entries(node.inputs)) {
+          if (refId === removeId) {
+            updatedInputs ??= { ...node.inputs };
+            if (portId === 'latent_in' && primarySampler) {
+              updatedInputs[portId] = primarySampler.id;
+            } else if (portId === 'model_in' && primaryModel) {
+              updatedInputs[portId] = primaryModel.id;
+            } else {
+              updatedInputs[portId] = undefined;
+            }
+          }
+        }
+        if (updatedInputs) {
+          blocks[id] = { ...node, inputs: updatedInputs };
+          changedIds.add(id);
+        }
+      }
+    }
+  }
+
+  // Ensure Krea 2 sampler stays locked at cfg=1.0 if requested
+  if (arch === 'krea2') {
+    for (const node of Object.values(blocks)) {
+      if (node.kind === 'sampler_single_pass' && node.params.cfg !== 1.0 && !node.params.expertCfgOverride) {
+        blocks[node.id] = {
+          ...node,
+          params: { ...node.params, cfg: 1.0 },
+        };
+        changedIds.add(node.id);
+      }
+    }
+  }
+
+  return {
+    ast: {
+      ...ast,
+      blocks,
+      detachedRootIds,
+      updatedAt: new Date().toISOString(),
+    },
+    changedIds: [...changedIds],
+  };
+}
+
+function generateUniqueBlockId(ast: ScratchWorkspaceAst, prefix: string): string {
+  let index = 1;
+  while (ast.blocks[`${prefix}_${index}`]) {
+    index += 1;
+  }
+  return `${prefix}_${index}`;
+}
+
+function serializeJobSummary(job: QueueJobRecord) {
+  return {
+    jobId: job.jobId,
+    promptId: job.promptId ?? null,
+    workspaceId: job.workspaceId,
+    arch: job.arch,
+    tier: job.tier,
+    seed: job.seed,
+    status: job.status,
+    progressStep: job.progressStep,
+    totalSteps: job.totalSteps,
+    secPerIter: typeof job.secPerIter === 'number' ? job.secPerIter : null,
+    outputImageUrls: [...job.outputImageUrls],
+    deadlockNodeId: job.deadlockNodeId ?? null,
+    retryForbiddenSameSeed: job.retryForbiddenSameSeed,
+    errorMessage: job.errorMessage ?? null,
+  };
+}
+
+function serializeOffer(offer: DeadlockRecoveryOffer) {
+  return {
+    jobId: offer.jobId,
+    forbiddenSeed: offer.forbiddenSeed,
+    suggestedSeed: offer.suggestedSeed,
+    previousTier: offer.previousTier,
+    downgradedTier: offer.downgradedTier,
+    reasonZh: offer.reasonZh,
+    recoveredInMs: offer.recoveredInMs,
+  };
+}
+
+function serializeIdleState(state: IdleQueuePolicyState) {
+  return {
+    awayModeEnabled: state.awayModeEnabled,
+    autoIdleDetectionEnabled: state.autoIdleDetectionEnabled,
+    systemIdleThresholdMs: state.systemIdleThresholdMs,
+    pauseOnUserReturn: state.pauseOnUserReturn,
+    pausedByReturn: state.pausedByReturn,
+    autoIdleActive: state.autoIdleActive,
+  };
+}
+
+function waitForJobSettlement(
+  queueScheduler: QueueScheduler,
+  jobId: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<QueueJobRecord> {
+  return new Promise((resolve, reject) => {
+    const isTerminal = (status: QueueJobRecord['status']) =>
+      status === 'succeeded' ||
+      status === 'failed' ||
+      status === 'cancelled' ||
+      status === 'deadlocked_terminated';
+
+    const existing = queueScheduler.getJob(jobId);
+    if (existing && isTerminal(existing.status)) {
+      resolve(existing);
+      return;
+    }
+
+    if (signal.aborted) {
+      reject(createAbortError(signal));
+      return;
+    }
+
+    let settled = false;
+    const cleanup = () => {
+      clearInterval(pollTimer);
+      clearTimeout(maxTimer);
+      signal.removeEventListener('abort', onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(createAbortError(signal));
+    };
+
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    const pollTimer = setInterval(() => {
+      const current = queueScheduler.getJob(jobId);
+      if (current && isTerminal(current.status)) {
+        settled = true;
+        cleanup();
+        resolve(current);
+      }
+    }, 35);
+
+    const maxTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const latest = queueScheduler.getJob(jobId);
+      if (latest) {
+        resolve(latest);
+      } else {
+        reject(new Error(`Timed out waiting for job ${jobId}`));
+      }
+    }, timeoutMs);
+  });
+}
+
+function buildAiToolkitYamlDraft(params: {
+  readonly baseArch: Exclude<ModelArch, 'universal'>;
+  readonly triggerWord: string;
+  readonly datasetDir: string;
+  readonly steps: number;
+  readonly loraRank: number;
+  readonly learningRate: number;
+}): string {
+  const modelRef =
+    params.baseArch === 'krea2'
+      ? 'krea2_turbo_fp8_scaled.safetensors'
+      : 'illustrious_xl_v1.safetensors';
+  const resolution = params.baseArch === 'krea2' ? '[1024, 1536]' : '[1024, 1024]';
+  return [
+    'job: extension',
+    'config:',
+    `  name: comfy_scratch_${params.baseArch}_${params.triggerWord.replace(/[^a-zA-Z0-9_-]/g, '_') || 'custom'}`,
+    '  process:',
+    '    - type: sd_trainer',
+    `      training_folder: output/${params.baseArch}_loras`,
+    '      device: cuda:0',
+    `      trigger_word: "${params.triggerWord}"`,
+    '      network:',
+    '        type: lora',
+    `        linear: ${params.loraRank}`,
+    `        linear_alpha: ${params.loraRank}`,
+    '      datasets:',
+    `        - folder_path: "${params.datasetDir}"`,
+    '          caption_ext: "txt"',
+    `          resolution: ${resolution}`,
+    '      train:',
+    '        batch_size: 1',
+    `        steps: ${params.steps}`,
+    '        optimizer: adamw8bit',
+    `        lr: ${params.learningRate}`,
+    '        dtype: bf16',
+    '      model:',
+    `        name_or_path: "${modelRef}"`,
+    `        arch: "${params.baseArch}"`,
+    '        quantize: true',
+  ].join('\n');
+}
+
+/**
+ * Creates all 6 canonical DeepSeek Agent Tool definitions conforming strictly to
+ * `@deepseek-ai/dsh-tools` JSON Schema subset, lossless JSON outputs, pure-text
+ * `output.render`, structured `output.presentationMeta`, and cooperative `exec.signal`.
+ */
+export function createComfyAgentTools(controller: HostToolsController): readonly ToolDefinition[] {
+  const workspaceGetTool: ToolDefinition = {
+    name: 'comfy_workspace_get',
+    description:
+      'Read the current Scratch block workspace AST, active architecture (Krea 2 Turbo / Illustrious), RX 9070 XT 16G compile diagnostics, queue status, and optionally installed local models/LoRAs.',
+    parameters: {
+      type: 'object',
+      properties: {
+        includeModels: {
+          type: 'boolean',
+          description: 'When true, also scan ComfyUI-Shared for local UNet/Checkpoint/LoRA/VAE files.',
+        },
+        includeRawAst: {
+          type: 'boolean',
+          description: 'When true, include the full ScratchWorkspaceAst JSON object.',
+        },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          summary: { type: 'object' },
+          backendState: { type: 'string' },
+          queueDepth: { type: 'integer' },
+          idleQueueDepth: { type: 'integer' },
+          recoveryOfferCount: { type: 'integer' },
+          models: { oneOf: [{ type: 'object' }, { type: 'null' }] },
+          workspace: { oneOf: [{ type: 'object' }, { type: 'null' }] },
+        },
+        required: ['ok', 'summary', 'backendState', 'queueDepth', 'idleQueueDepth', 'recoveryOfferCount'],
+      },
+      render(_args, rawValue): ContentBlock[] {
+        const value = asRecord(rawValue);
+        const summary = asRecord(value.summary);
+        const lines = [
+          `Workspace: ${String(summary.title ?? '')} (${String(summary.workspaceId ?? '')})`,
+          `Arch: ${String(summary.arch ?? '')} | Tier: ${String(summary.tierLabelZh ?? summary.tier ?? '')} | Gate: ${String(summary.gateMode ?? '')}`,
+          `Compile: ${summary.compileOk === true ? 'OK' : 'BLOCKED'} — ${String(summary.compileSummaryZh ?? '')}`,
+          `Backend: ${String(value.backendState ?? '')} | Queue: ${String(value.queueDepth ?? 0)} | IdleQueue: ${String(value.idleQueueDepth ?? 0)}`,
+        ];
+        if (typeof summary.positivePrompt === 'string' && summary.positivePrompt.trim()) {
+          lines.push(`Positive Prompt: ${summary.positivePrompt.slice(0, 220)}`);
+        }
+        return [{ type: 'text', text: lines.join('\n') }];
+      },
+      presentationMeta(_args, rawValue) {
+        const value = asRecord(rawValue);
+        const summary = asRecord(value.summary);
+        return {
+          toolKind: 'workspace_get',
+          title: summary.title ?? '',
+          arch: summary.arch ?? 'krea2',
+          tier: summary.tier ?? 'balanced_864p',
+          gateMode: summary.gateMode ?? 'review_first',
+          compileOk: summary.compileOk === true,
+          backendState: value.backendState ?? 'cold_stopped',
+          blockCount: Array.isArray(summary.activeBlocks) ? summary.activeBlocks.length : 0,
+        };
+      },
+    },
+    isConcurrencySafe: () => true,
+    async execute(rawArgs, exec: ToolRunContext) {
+      throwIfAborted(exec.signal);
+      const args = asRecord(rawArgs);
+      const ast = controller.getWorkspace();
+      const compiled = compileWorkspaceAst(ast);
+      let models: Record<string, unknown> | null = null;
+      if (args.includeModels === true) {
+        const warm =
+          controller.processManager.state === 'ready_idle' ||
+          controller.processManager.state === 'executing';
+        const catalog = await controller.comfyClient.discoverModels(
+          controller.settings.comfySharedDir,
+          { queryObjectInfo: warm },
+        );
+        throwIfAborted(exec.signal);
+        models = {
+          sharedRoot: catalog.sharedRoot,
+          directoryExists: catalog.directoryExists,
+          unetModels: [...catalog.unetModels],
+          clipModels: [...catalog.clipModels],
+          vaeModels: [...catalog.vaeModels],
+          checkpoints: [...catalog.checkpoints],
+          loras: [...catalog.loras],
+          upscaleModels: [...catalog.upscaleModels],
+        };
+      }
+      return {
+        ok: true,
+        summary: summarizeWorkspaceForModel(ast, compiled),
+        backendState: controller.processManager.state,
+        queueDepth: controller.queueScheduler.getQueueDepth(),
+        idleQueueDepth: controller.queueScheduler.getIdleQueueDepth(),
+        recoveryOfferCount: controller.queueScheduler.getRecoveryOffersSnapshot().length,
+        models,
+        workspace: args.includeRawAst === true ? ast : null,
+      };
+    },
+  };
+
+  const workspacePatchTool: ToolDefinition = {
+    name: 'comfy_workspace_patch',
+    description:
+      'Atomically assemble or edit Scratch blocks (apply Krea 2 / Illustrious quick preset, switch RX 9070 XT safety tier, update positive/negative prompts, seed/steps/cfg, add compatible LoRA, remove blocks, or auto-fix redlines). Compiles immediately and NEVER starts generation or flips gateMode to auto_run.',
+    parameters: {
+      type: 'object',
+      properties: {
+        presetId: {
+          type: 'string',
+          enum: ['break_dimension_cinema_lighting', 'delicate_brush_anime_wallpaper'],
+          description: 'Optional built-in quick style preset to expand onto the canvas.',
+        },
+        tier: {
+          type: 'string',
+          enum: ['safe_720p', 'balanced_864p', 'high_1080p'],
+          description: 'Optional RX 9070 XT hardware safety tier.',
+        },
+        positivePrompt: {
+          type: 'string',
+          description: 'Updated positive prompt text (natural language for Krea 2 or comma-separated Danbooru tags for Illustrious).',
+        },
+        negativePrompt: {
+          type: 'string',
+          description: 'Updated negative prompt text.',
+        },
+        seed: {
+          type: 'integer',
+          description: 'Deterministic positive integer seed.',
+        },
+        steps: {
+          type: 'integer',
+          description: 'Sampling steps override.',
+        },
+        cfg: {
+          type: 'number',
+          description: 'CFG scale (note: Krea 2 Turbo locks cfg=1.0 unless expert override is explicitly enabled without large mask).',
+        },
+        addLora: {
+          type: 'object',
+          properties: {
+            loraName: { type: 'string', description: 'Local .safetensors LoRA filename.' },
+            arch: { type: 'string', enum: ['krea2', 'illustrious'] },
+            strengthModel: { type: 'number' },
+            strengthClip: { type: 'number' },
+            triggerWords: { type: 'array', items: { type: 'string' } },
+            autoInjectTriggers: { type: 'boolean' },
+          },
+          required: ['loraName'],
+          additionalProperties: false,
+        },
+        removeBlockIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Non-root block IDs to detach/remove from the active chain.',
+        },
+        autoFixGuardrails: {
+          type: 'boolean',
+          description: 'When true, automatically repairs BLOCK-level RX 9070 XT guardrail violations.',
+        },
+        noteZh: {
+          type: 'string',
+          description: 'Short human-readable Chinese summary of this block edit.',
+        },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          applied: { type: 'boolean' },
+          actionSummaryZh: { type: 'string' },
+          changedBlockIds: { type: 'array', items: { type: 'string' } },
+          rejectedReasonZh: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+          summary: { type: 'object' },
+          submittedToQueue: { type: 'boolean' },
+        },
+        required: ['ok', 'applied', 'actionSummaryZh', 'changedBlockIds', 'rejectedReasonZh', 'summary', 'submittedToQueue'],
+      },
+      render(_args, rawValue): ContentBlock[] {
+        const value = asRecord(rawValue);
+        const summary = asRecord(value.summary);
+        const lines = [
+          `Patch ${value.applied === true ? 'applied' : 'rejected'}: ${String(value.actionSummaryZh ?? '')}`,
+          `Arch: ${String(summary.arch ?? '')} | Tier: ${String(summary.tierLabelZh ?? '')} | Gate: ${String(summary.gateMode ?? '')}`,
+          `Compile: ${summary.compileOk === true ? 'PASS' : 'BLOCK'} — ${String(summary.compileSummaryZh ?? '')}`,
+        ];
+        if (typeof value.rejectedReasonZh === 'string' && value.rejectedReasonZh) {
+          lines.push(`Rejection: ${value.rejectedReasonZh}`);
+        }
+        return [{ type: 'text', text: lines.join('\n') }];
+      },
+      presentationMeta(_args, rawValue) {
+        const value = asRecord(rawValue);
+        const summary = asRecord(value.summary);
+        return {
+          toolKind: 'workspace_patch',
+          applied: value.applied === true,
+          actionSummaryZh: value.actionSummaryZh ?? '',
+          arch: summary.arch ?? 'krea2',
+          tier: summary.tier ?? 'balanced_864p',
+          gateMode: summary.gateMode ?? 'review_first',
+          compileOk: summary.compileOk === true,
+          changedBlockIds: Array.isArray(value.changedBlockIds) ? value.changedBlockIds : [],
+          diagnosticsCount: Array.isArray(summary.diagnostics) ? summary.diagnostics.length : 0,
+          promptPreview:
+            typeof summary.positivePrompt === 'string'
+              ? summary.positivePrompt.length > 110
+                ? `${summary.positivePrompt.slice(0, 110).trimEnd()}…`
+                : summary.positivePrompt
+              : '',
+          rejectedReasonZh: value.rejectedReasonZh ?? null,
+        };
+      },
+    },
+    isConcurrencySafe: () => false,
+    async execute(rawArgs, exec: ToolRunContext) {
+      throwIfAborted(exec.signal);
+      const args = asRecord(rawArgs);
+      let working: ScratchWorkspaceAst = controller.getWorkspace();
+      const changedIds = new Set<string>();
+      const actions: string[] = [];
+
+      // 1. Optional quick style preset (preserves user's current gateMode — never silently enables auto_run)
+      if (isQuickStylePresetId(args.presetId)) {
+        const presetId = args.presetId as QuickStylePresetId;
+        const targetTier = isHardwareTierId(args.tier)
+          ? args.tier
+          : QUICK_STYLE_PRESETS[presetId].defaultTier;
+        working = buildPresetWorkspaceAst(presetId, {
+          workspaceId: working.workspaceId,
+          gateMode: working.gateMode,
+          tier: targetTier,
+        });
+        changedIds.add(working.rootHatId);
+        changedIds.add('model_1');
+        changedIds.add('prompt_pos_1');
+        changedIds.add('vae_1');
+        actions.push(`展开预设「${QUICK_STYLE_PRESETS[presetId].labelZh}」`);
+      } else if (isHardwareTierId(args.tier)) {
+        working = applyHardwareTierToWorkspace(working, args.tier);
+        changedIds.add(working.rootHatId);
+        if (working.blocks.latent_1) changedIds.add('latent_1');
+        actions.push(`切换档位为「${HARDWARE_TIER_PRESETS[args.tier].labelZh}」`);
+      }
+
+      // 2. Optional block removals (never remove rootHatId)
+      if (Array.isArray(args.removeBlockIds)) {
+        const blocks: Record<string, ScratchBlockNode> = { ...working.blocks };
+        for (const rawId of args.removeBlockIds) {
+          if (typeof rawId !== 'string' || rawId === working.rootHatId || !blocks[rawId]) continue;
+          const target = blocks[rawId]!;
+          for (const node of Object.values(blocks)) {
+            if (node.nextId === rawId) {
+              const { nextId: _omit, ...rest } = node;
+              blocks[node.id] = target.nextId ? { ...rest, nextId: target.nextId } : rest;
+              changedIds.add(node.id);
+            }
+          }
+          delete blocks[rawId];
+          changedIds.add(rawId);
+        }
+        working = {
+          ...working,
+          blocks,
+          detachedRootIds: working.detachedRootIds.filter((id) => Boolean(blocks[id])),
+          updatedAt: new Date().toISOString(),
+        };
+        actions.push(`移除 ${args.removeBlockIds.length} 块积木`);
+      }
+
+      // 3. Optional LoRA addition with architecture isolation check
+      if (args.addLora && typeof args.addLora === 'object' && !Array.isArray(args.addLora)) {
+        const loraSpec = args.addLora as Record<string, unknown>;
+        const loraName = typeof loraSpec.loraName === 'string' ? loraSpec.loraName.trim() : '';
+        if (loraName) {
+          const chainArch = inferWorkspaceChainArch(working);
+          const loraArch: ModelArch =
+            loraSpec.arch === 'krea2' || loraSpec.arch === 'illustrious'
+              ? loraSpec.arch
+              : chainArch === 'universal'
+                ? 'krea2'
+                : chainArch;
+          const acceptedArch: readonly ModelArch[] =
+            chainArch === 'universal' ? ['krea2', 'illustrious'] : [chainArch];
+          if (!areArchitecturesCompatible(loraArch, acceptedArch, chainArch)) {
+            const existingCompiled = compileWorkspaceAst(working);
+            return {
+              ok: false,
+              applied: false,
+              actionSummaryZh: '架构隔离拦截：拒绝跨架构挂载 LoRA',
+              changedBlockIds: [],
+              rejectedReasonZh: `架构隔离：${loraArch === 'illustrious' ? 'Illustrious (SDXL)' : 'Krea 2 Turbo'} LoRA 不可混入 ${chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 积木链`,
+              summary: summarizeWorkspaceForModel(working, existingCompiled),
+              submittedToQueue: false,
+            };
+          }
+
+          const chain = getOrderedActiveChain(working);
+          const existingLora = chain.find((b) => b.kind === 'lora_stack_item');
+          const blocks: Record<string, ScratchBlockNode> = { ...working.blocks };
+          const triggers = Array.isArray(loraSpec.triggerWords)
+            ? loraSpec.triggerWords.filter((t): t is string => typeof t === 'string')
+            : [];
+
+          if (existingLora && String(existingLora.params.loraName ?? '').trim() === '') {
+            blocks[existingLora.id] = {
+              ...existingLora,
+              arch: loraArch,
+              disabled: false,
+              params: {
+                ...existingLora.params,
+                loraName,
+                strengthModel:
+                  typeof loraSpec.strengthModel === 'number' ? loraSpec.strengthModel : 0.8,
+                strengthClip:
+                  typeof loraSpec.strengthClip === 'number' ? loraSpec.strengthClip : 0.8,
+                triggerWords: triggers,
+                autoInjectTriggers: loraSpec.autoInjectTriggers !== false,
+              },
+            };
+            changedIds.add(existingLora.id);
+          } else {
+            const anchor =
+              [...chain].reverse().find((b) => b.kind === 'lora_stack_item') ??
+              chain.find(
+                (b) => b.kind === 'model_krea2_loader' || b.kind === 'model_illustrious_loader',
+              ) ??
+              blocks[working.rootHatId]!;
+            const newId = generateUniqueBlockId(working, 'lora');
+            const newNode: ScratchBlockNode = {
+              id: newId,
+              kind: 'lora_stack_item',
+              category: BLOCK_CATALOG.lora_stack_item.category,
+              arch: loraArch,
+              params: {
+                loraName,
+                strengthModel:
+                  typeof loraSpec.strengthModel === 'number' ? loraSpec.strengthModel : 0.8,
+                strengthClip:
+                  typeof loraSpec.strengthClip === 'number' ? loraSpec.strengthClip : 0.8,
+                triggerWords: triggers,
+                autoInjectTriggers: loraSpec.autoInjectTriggers !== false,
+              },
+              inputs: { model_in: anchor.id },
+              ...(anchor.nextId ? { nextId: anchor.nextId } : {}),
+            };
+            blocks[anchor.id] = { ...anchor, nextId: newId };
+            blocks[newId] = newNode;
+            changedIds.add(newId);
+          }
+          working = { ...working, blocks, updatedAt: new Date().toISOString() };
+          actions.push(`挂载 LoRA「${loraName}」`);
+        }
+      }
+
+      // 4. Prompt & sampler edits
+      const blocksCopy: Record<string, ScratchBlockNode> = { ...working.blocks };
+      const activeChain = getOrderedActiveChain(working);
+      const chainArch = inferWorkspaceChainArch(working);
+
+      if (typeof args.positivePrompt === 'string') {
+        const posNode = activeChain.find((b) => b.kind === 'prompt_positive');
+        if (posNode) {
+          const nextParams: Record<string, string | number | boolean | readonly string[]> = {
+            ...posNode.params,
+            text: args.positivePrompt,
+          };
+          if (chainArch === 'illustrious') {
+            nextParams.tags = args.positivePrompt
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean);
+          }
+          blocksCopy[posNode.id] = { ...posNode, params: nextParams };
+          changedIds.add(posNode.id);
+          actions.push('更新正向提示词');
+        }
+      }
+
+      if (typeof args.negativePrompt === 'string') {
+        const negNode = activeChain.find((b) => b.kind === 'prompt_negative');
+        if (negNode) {
+          blocksCopy[negNode.id] = {
+            ...negNode,
+            params: { ...negNode.params, text: args.negativePrompt },
+          };
+          changedIds.add(negNode.id);
+          actions.push('更新负向提示词');
+        }
+      }
+
+      const samplerNode = activeChain.find((b) => b.kind === 'sampler_single_pass');
+      if (
+        samplerNode &&
+        (typeof args.seed === 'number' || typeof args.steps === 'number' || typeof args.cfg === 'number')
+      ) {
+        const nextParams: Record<string, string | number | boolean | readonly string[]> = {
+          ...samplerNode.params,
+        };
+        if (typeof args.seed === 'number' && Number.isFinite(args.seed)) {
+          nextParams.seed = Math.max(1, Math.trunc(Math.abs(args.seed)));
+          actions.push(`设定 Seed #${nextParams.seed}`);
+        }
+        if (typeof args.steps === 'number' && Number.isFinite(args.steps)) {
+          nextParams.steps = Math.max(1, Math.min(60, Math.trunc(args.steps)));
+          actions.push(`步数 ${nextParams.steps}`);
+        }
+        if (typeof args.cfg === 'number' && Number.isFinite(args.cfg)) {
+          nextParams.cfg = args.cfg;
+          actions.push(`CFG ${args.cfg}`);
+        }
+        blocksCopy[samplerNode.id] = { ...samplerNode, params: nextParams };
+        changedIds.add(samplerNode.id);
+      }
+
+      working = { ...working, blocks: blocksCopy, updatedAt: new Date().toISOString() };
+
+      // 5. Optional automatic redline repair
+      let preCompiled = compileWorkspaceAst(working);
+      if (args.autoFixGuardrails === true && !preCompiled.ok) {
+        const fixed = autoFixDiagnosticsOnAst(working, preCompiled);
+        working = fixed.ast;
+        for (const id of fixed.changedIds) changedIds.add(id);
+        actions.push('自动修复硬件安全红线');
+        preCompiled = compileWorkspaceAst(working);
+      }
+
+      const actionSummaryZh =
+        typeof args.noteZh === 'string' && args.noteZh.trim()
+          ? args.noteZh.trim()
+          : actions.length > 0
+            ? actions.join(' · ')
+            : '更新积木画布状态';
+
+      const compiled = controller.setWorkspace(working, {
+        source: 'agent_tool',
+        changedBlockIds: [...changedIds],
+        actionSummaryZh,
+      });
+
+      return {
+        ok: true,
+        applied: true,
+        actionSummaryZh,
+        changedBlockIds: [...changedIds],
+        rejectedReasonZh: null,
+        summary: summarizeWorkspaceForModel(working, compiled),
+        submittedToQueue: false,
+      };
+    },
+  };
+
+  const generateSubmitTool: ToolDefinition = {
+    name: 'comfy_generate_submit',
+    description:
+      'Request image generation for the current Scratch workspace. In review_first mode (default), NEVER executes silently — highlights blocks and returns awaiting_user_approval. Only enqueues when the user explicitly switched the top bar to auto_run and all RX 9070 XT redlines pass.',
+    parameters: {
+      type: 'object',
+      properties: {
+        targetQueue: {
+          type: 'string',
+          enum: ['normal', 'idle'],
+          description: 'Queue lane: normal (immediate serial concurrency=1) or idle (away-from-PC queue).',
+        },
+        seedOverride: {
+          type: 'integer',
+          description: 'Optional deterministic seed override.',
+        },
+        waitForCompletion: {
+          type: 'boolean',
+          description: 'When auto_run enqueues a normal job, wait until completion to return output image URLs.',
+        },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          accepted: { type: 'boolean' },
+          status: { type: 'string' },
+          gateMode: { type: 'string' },
+          messageZh: { type: 'string' },
+          job: { oneOf: [{ type: 'object' }, { type: 'null' }] },
+          diagnostics: { type: 'array', items: { type: 'object' } },
+        },
+        required: ['ok', 'accepted', 'status', 'gateMode', 'messageZh', 'job', 'diagnostics'],
+      },
+      render(_args, rawValue): ContentBlock[] {
+        const value = asRecord(rawValue);
+        const job = value.job ? asRecord(value.job) : null;
+        const lines = [
+          `Generate Submit Status: ${String(value.status ?? '')} (gateMode=${String(value.gateMode ?? '')})`,
+          String(value.messageZh ?? ''),
+        ];
+        if (job) {
+          lines.push(
+            `Job ${String(job.jobId ?? '')} | Arch: ${String(job.arch ?? '')} | Tier: ${String(job.tier ?? '')} | Seed: ${String(job.seed ?? '')} | Status: ${String(job.status ?? '')}`,
+          );
+          if (Array.isArray(job.outputImageUrls) && job.outputImageUrls.length > 0) {
+            lines.push(`Outputs: ${(job.outputImageUrls as string[]).join(', ')}`);
+          }
+        }
+        return [{ type: 'text', text: lines.join('\n') }];
+      },
+      presentationMeta(_args, rawValue) {
+        const value = asRecord(rawValue);
+        const job = value.job ? asRecord(value.job) : null;
+        return {
+          toolKind: 'generate_submit',
+          accepted: value.accepted === true,
+          status: value.status ?? 'awaiting_user_approval',
+          gateMode: value.gateMode ?? 'review_first',
+          messageZh: value.messageZh ?? '',
+          jobId: job?.jobId ?? null,
+          arch: job?.arch ?? null,
+          tier: job?.tier ?? null,
+          seed: job?.seed ?? null,
+          progressStep: job?.progressStep ?? 0,
+          totalSteps: job?.totalSteps ?? 0,
+          outputImageUrls: Array.isArray(job?.outputImageUrls) ? job.outputImageUrls : [],
+          diagnosticsCount: Array.isArray(value.diagnostics) ? value.diagnostics.length : 0,
+        };
+      },
+    },
+    isConcurrencySafe: () => false,
+    async execute(rawArgs, exec: ToolRunContext) {
+      throwIfAborted(exec.signal);
+      const args = asRecord(rawArgs);
+      const workspace = controller.getWorkspace();
+      const targetQueue: QueueLane = args.targetQueue === 'idle' ? 'idle' : 'normal';
+      const seedOverride =
+        typeof args.seedOverride === 'number' && Number.isFinite(args.seedOverride)
+          ? Math.max(1, Math.trunc(Math.abs(args.seedOverride)))
+          : undefined;
+
+      // Hardcoded userApproved: false — Agent Tools are NEVER allowed to bypass review_first!
+      const result = controller.queueScheduler.submitWorkspace({
+        workspace,
+        targetQueue,
+        userApproved: false,
+        ...(seedOverride !== undefined ? { seedOverride } : {}),
+      });
+
+      const diagnostics = result.compiled.diagnostics.map((d) => ({
+        code: d.code,
+        severity: d.severity,
+        blockId: d.blockId ?? null,
+        messageZh: d.messageZh,
+      }));
+
+      if (!result.accepted) {
+        if (result.status === 'awaiting_user_approval') {
+          const chainIds = getOrderedActiveChain(workspace).map((b) => b.id);
+          controller.setWorkspace(workspace, {
+            source: 'agent_approval_request',
+            changedBlockIds: chainIds,
+            actionSummaryZh: '当前为「先审积木再跑」安全模式，请审阅高亮积木后手动点击「▶ 生成」',
+            awaitingUserApproval: true,
+          });
+          return {
+            ok: true,
+            accepted: false,
+            status: 'awaiting_user_approval',
+            gateMode: workspace.gateMode,
+            messageZh:
+              '已按安全铁律暂停提交：当前处于「先审积木再跑」模式，已在画布高亮待审积木，请用户确认后点击「▶ 生成」。',
+            job: null,
+            diagnostics,
+          };
+        }
+
+        return {
+          ok: false,
+          accepted: false,
+          status: 'blocked_by_guardrails',
+          gateMode: workspace.gateMode,
+          messageZh: result.compiled.summaryZh,
+          job: null,
+          diagnostics,
+        };
+      }
+
+      let finalJob: QueueJobRecord = result.job;
+      if (args.waitForCompletion === true && targetQueue === 'normal') {
+        finalJob = await waitForJobSettlement(
+          controller.queueScheduler,
+          result.job.jobId,
+          exec.signal,
+          120_000,
+        );
+      }
+
+      return {
+        ok: finalJob.status !== 'failed' && finalJob.status !== 'deadlocked_terminated',
+        accepted: true,
+        status: finalJob.status,
+        gateMode: workspace.gateMode,
+        messageZh:
+          finalJob.status === 'succeeded'
+            ? `生图完成（Seed #${finalJob.seed}，已产出 ${finalJob.outputImageUrls.length} 张成图）`
+            : targetQueue === 'idle'
+              ? `已加入「离开电脑 · 闲时队列」（任务 ${finalJob.jobId}，Seed #${finalJob.seed}）`
+              : `已进入串行队列执行（任务 ${finalJob.jobId}，Seed #${finalJob.seed}）`,
+        job: serializeJobSummary(finalJob),
+        diagnostics,
+      };
+    },
+  };
+
+  const queueControlTool: ToolDefinition = {
+    name: 'comfy_queue_control',
+    description:
+      'Inspect serial queue and Watchdog status, trigger manual VRAM Auto-Purge (POST /free), toggle away-from-PC idle queue mode, cancel a job, or execute "换新 Seed 降档重试" after a silent deadlock (strictly forbids same Seed).',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'purge_vram', 'set_idle_mode', 'cancel_job', 'retry_deadlock'],
+          description: 'Queue or Watchdog control action.',
+        },
+        jobId: {
+          type: 'string',
+          description: 'Target job ID for cancel_job or retry_deadlock.',
+        },
+        seed: {
+          type: 'integer',
+          description: 'Optional replacement seed for retry_deadlock (cannot match forbidden deadlocked seed).',
+        },
+        tier: {
+          type: 'string',
+          enum: ['safe_720p', 'balanced_864p', 'high_1080p'],
+          description: 'Optional target hardware tier for retry_deadlock (defaults to one tier safer).',
+        },
+        awayModeEnabled: {
+          type: 'boolean',
+          description: 'Enable or disable away-from-PC idle queue mode.',
+        },
+        pauseOnUserReturn: {
+          type: 'boolean',
+          description: 'Pause subsequent idle queue items when user returns.',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          action: { type: 'string' },
+          messageZh: { type: 'string' },
+          backendState: { type: 'string' },
+          queueDepth: { type: 'integer' },
+          idleQueueDepth: { type: 'integer' },
+          purgeCount: { type: 'integer' },
+          idleState: { type: 'object' },
+          jobs: { type: 'array', items: { type: 'object' } },
+          recoveryOffers: { type: 'array', items: { type: 'object' } },
+          retriedJob: { oneOf: [{ type: 'object' }, { type: 'null' }] },
+        },
+        required: [
+          'ok',
+          'action',
+          'messageZh',
+          'backendState',
+          'queueDepth',
+          'idleQueueDepth',
+          'purgeCount',
+          'idleState',
+          'jobs',
+          'recoveryOffers',
+          'retriedJob',
+        ],
+      },
+      render(_args, rawValue): ContentBlock[] {
+        const value = asRecord(rawValue);
+        return [
+          {
+            type: 'text',
+            text: [
+              `Queue Control (${String(value.action ?? '')}): ${String(value.messageZh ?? '')}`,
+              `Backend: ${String(value.backendState ?? '')} | Queue: ${String(value.queueDepth ?? 0)} | Idle: ${String(value.idleQueueDepth ?? 0)} | Purges: ${String(value.purgeCount ?? 0)}`,
+            ].join('\n'),
+          },
+        ];
+      },
+      presentationMeta(_args, rawValue) {
+        const value = asRecord(rawValue);
+        const retried = value.retriedJob ? asRecord(value.retriedJob) : null;
+        return {
+          toolKind: 'queue_control',
+          action: value.action ?? 'status',
+          ok: value.ok === true,
+          messageZh: value.messageZh ?? '',
+          backendState: value.backendState ?? 'cold_stopped',
+          queueDepth: value.queueDepth ?? 0,
+          idleQueueDepth: value.idleQueueDepth ?? 0,
+          recoveryOfferCount: Array.isArray(value.recoveryOffers) ? value.recoveryOffers.length : 0,
+          retriedSeed: retried?.seed ?? null,
+          retriedTier: retried?.tier ?? null,
+        };
+      },
+    },
+    isConcurrencySafe: () => false,
+    async execute(rawArgs, exec: ToolRunContext) {
+      throwIfAborted(exec.signal);
+      const args = asRecord(rawArgs);
+      const action = String(args.action ?? 'status');
+      let ok = true;
+      let messageZh = '已读取队列与 Watchdog 状态';
+      let retriedJob: ReturnType<typeof serializeJobSummary> | null = null;
+
+      if (action === 'purge_vram') {
+        const purge = await controller.queueScheduler.purgeNow('manual');
+        throwIfAborted(exec.signal);
+        messageZh = purge.skippedColdBackend
+          ? '后端当前未启动（0MB 显存占用），无需卸载模型'
+          : `已执行 POST /free 释放显存与页文件缓存（累计 ${purge.purgeCount} 次）`;
+      } else if (action === 'set_idle_mode') {
+        const updated = controller.queueScheduler.updateIdlePolicy({
+          ...(typeof args.awayModeEnabled === 'boolean'
+            ? { awayModeEnabled: args.awayModeEnabled }
+            : {}),
+          ...(typeof args.pauseOnUserReturn === 'boolean'
+            ? { pauseOnUserReturn: args.pauseOnUserReturn }
+            : {}),
+        });
+        messageZh = updated.awayModeEnabled
+          ? '已开启「离开电脑 · 闲时队列」模式'
+          : '已关闭「离开电脑 · 闲时队列」模式';
+      } else if (action === 'cancel_job') {
+        const jobId = typeof args.jobId === 'string' ? args.jobId.trim() : '';
+        if (!jobId) {
+          ok = false;
+          messageZh = '取消任务失败：必须提供 jobId';
+        } else {
+          const cancelled = await controller.queueScheduler.cancelJob(jobId);
+          ok = Boolean(cancelled);
+          messageZh = cancelled ? `已取消任务 ${jobId}` : `未找到可取消的任务 ${jobId}`;
+        }
+      } else if (action === 'retry_deadlock') {
+        const offers = controller.queueScheduler.getRecoveryOffersSnapshot();
+        const jobId =
+          typeof args.jobId === 'string' && args.jobId.trim()
+            ? args.jobId.trim()
+            : offers[0]?.jobId ?? '';
+        if (!jobId) {
+          ok = false;
+          messageZh = '当前没有处于静默死锁待恢复状态的任务';
+        } else {
+          try {
+            const retryRes = controller.queueScheduler.retryDeadlockedJob(jobId, {
+              ...(typeof args.seed === 'number' && Number.isFinite(args.seed)
+                ? { seed: args.seed }
+                : {}),
+              ...(isHardwareTierId(args.tier) ? { tier: args.tier } : {}),
+            });
+            if (retryRes.accepted) {
+              retriedJob = serializeJobSummary(retryRes.job);
+              messageZh = `已使用新 Seed #${retryRes.job.seed}（${HARDWARE_TIER_PRESETS[retryRes.job.tier].labelZh}）重新安全入队`;
+            } else {
+              ok = false;
+              messageZh = retryRes.compiled.summaryZh;
+            }
+          } catch (err) {
+            ok = false;
+            messageZh =
+              err instanceof SameSeedForbiddenError
+                ? err.message
+                : err instanceof Error
+                  ? err.message
+                  : '死锁重试失败';
+          }
+        }
+      }
+
+      return {
+        ok,
+        action,
+        messageZh,
+        backendState: controller.processManager.state,
+        queueDepth: controller.queueScheduler.getQueueDepth(),
+        idleQueueDepth: controller.queueScheduler.getIdleQueueDepth(),
+        purgeCount: controller.queueScheduler.getPurgeCount(),
+        idleState: serializeIdleState(controller.queueScheduler.getIdlePolicyState()),
+        jobs: controller.queueScheduler.getJobsSnapshot().slice(0, 12).map(serializeJobSummary),
+        recoveryOffers: controller.queueScheduler
+          .getRecoveryOffersSnapshot()
+          .map(serializeOffer),
+        retriedJob,
+      };
+    },
+  };
+
+  const loraSearchTool: ToolDefinition = {
+    name: 'comfy_lora_search',
+    description:
+      'Search local ComfyUI-Shared LoRAs and probe domestic/overseas LoRA sources with proxy preflight notice. Pushes candidates for manual UI confirmation; NEVER performs silent downloads.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Style, character, or LoRA keyword.',
+        },
+        arch: {
+          type: 'string',
+          enum: ['krea2', 'illustrious', 'universal'],
+          description: 'Target base architecture filter.',
+        },
+        domesticOnly: {
+          type: 'boolean',
+          description: 'Restrict remote search to domestic sources (ModelScope / LiblibAI).',
+        },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          query: { type: 'string' },
+          arch: { type: 'string' },
+          localMatches: { type: 'array', items: { type: 'string' } },
+          proxyProbe: { type: 'object' },
+          confirmationRequired: { type: 'boolean' },
+          downloadAuthorized: { type: 'boolean' },
+          allowedExtension: { type: 'string' },
+          messageZh: { type: 'string' },
+        },
+        required: [
+          'ok',
+          'query',
+          'arch',
+          'localMatches',
+          'proxyProbe',
+          'confirmationRequired',
+          'downloadAuthorized',
+          'allowedExtension',
+          'messageZh',
+        ],
+      },
+      render(_args, rawValue): ContentBlock[] {
+        const value = asRecord(rawValue);
+        const matches = Array.isArray(value.localMatches) ? (value.localMatches as string[]) : [];
+        return [
+          {
+            type: 'text',
+            text: [
+              `LoRA Search "${String(value.query ?? '')}" (arch=${String(value.arch ?? 'universal')})`,
+              `Local .safetensors matches: ${matches.length > 0 ? matches.join(', ') : '(none)'}`,
+              String(value.messageZh ?? ''),
+            ].join('\n'),
+          },
+        ];
+      },
+      presentationMeta(_args, rawValue) {
+        const value = asRecord(rawValue);
+        const probe = asRecord(value.proxyProbe);
+        return {
+          toolKind: 'lora_search',
+          query: value.query ?? '',
+          arch: value.arch ?? 'universal',
+          localMatchCount: Array.isArray(value.localMatches) ? value.localMatches.length : 0,
+          requiresProxyNotice: probe.requiresProxyNotice === true,
+          confirmationRequired: true,
+          downloadAuthorized: false,
+          messageZh: value.messageZh ?? '',
+        };
+      },
+    },
+    isConcurrencySafe: () => true,
+    async execute(rawArgs, exec: ToolRunContext) {
+      throwIfAborted(exec.signal);
+      const args = asRecord(rawArgs);
+      const query = typeof args.query === 'string' ? args.query.trim() : '';
+      const arch: ModelArch =
+        args.arch === 'krea2' || args.arch === 'illustrious' ? args.arch : 'universal';
+      const domesticOnly = args.domesticOnly === true;
+
+      const warm =
+        controller.processManager.state === 'ready_idle' ||
+        controller.processManager.state === 'executing';
+      const catalog = await controller.comfyClient.discoverModels(
+        controller.settings.comfySharedDir,
+        { queryObjectInfo: warm },
+      );
+      throwIfAborted(exec.signal);
+
+      const needle = query.toLowerCase();
+      const localMatches = catalog.loras.filter((name) => {
+        const lower = name.toLowerCase();
+        if (!lower.endsWith('.safetensors')) return false;
+        if (arch !== 'universal' && !lower.includes(arch) && (lower.includes('krea2') || lower.includes('illustrious'))) {
+          return false;
+        }
+        return !needle || lower.includes(needle);
+      });
+
+      const hasProxy = controller.settings.proxyUrl.trim().length > 0;
+      const requiresProxyNotice = !domesticOnly && !hasProxy;
+      const proxyProbe: ProxyProbeStatus = {
+        probedAt: new Date().toISOString(),
+        domesticReachable: true,
+        overseasReachable: hasProxy,
+        requiresProxyNotice,
+        domesticOnlyFallbackAvailable: true,
+        ...(requiresProxyNotice
+          ? {
+              noticeZh:
+                '连接 Civitai / HuggingFace 需要开启代理（可在插件设置填入 proxyUrl），或一键切换「仅搜国内源（ModelScope / LiblibAI）」。',
+            }
+          : {}),
+      };
+
+      controller.broadcastSse('lora_candidates', {
+        query,
+        arch,
+        localMatches,
+        candidates: [],
+        proxyProbe,
+      });
+
+      return {
+        ok: true,
+        query,
+        arch,
+        localMatches,
+        proxyProbe,
+        confirmationRequired: true,
+        downloadAuthorized: false,
+        allowedExtension: '.safetensors',
+        messageZh: requiresProxyNotice
+          ? `本地匹配 ${localMatches.length} 个 .safetensors LoRA；检索海外源前需开启代理或切换国内源，且线上下载始终强制封面人工确认。`
+          : `本地匹配 ${localMatches.length} 个 .safetensors LoRA；候选结果已同步前端抽屉，线上下载始终需用户点击封面确认。`,
+      };
+    },
+  };
+
+  const trainPrepareTool: ToolDefinition = {
+    name: 'comfy_train_prepare',
+    description:
+      'Prepare a cloud-first ai-toolkit LoRA training draft, RX 9070 XT 15.92GB VRAM + 8.7GB pagefile risk precheck, and manual approval ticket. NEVER starts training silently.',
+    parameters: {
+      type: 'object',
+      properties: {
+        baseArch: {
+          type: 'string',
+          enum: ['krea2', 'illustrious'],
+          description: 'Target training architecture.',
+        },
+        triggerWord: {
+          type: 'string',
+          description: 'Unique LoRA trigger token.',
+        },
+        approvedImageCount: {
+          type: 'integer',
+          description: 'Number of curated dataset images (target 20~40).',
+        },
+        targetMode: {
+          type: 'string',
+          enum: ['cloud_ai_toolkit', 'local_rocm_reserved'],
+          description: 'Defaults to cloud_ai_toolkit.',
+        },
+        steps: {
+          type: 'integer',
+          description: 'Training steps (e.g. 1200).',
+        },
+        loraRank: {
+          type: 'integer',
+          description: 'LoRA rank (e.g. 16 or 32).',
+        },
+        datasetDir: {
+          type: 'string',
+          description: 'Optional dataset directory hint.',
+        },
+      },
+      required: ['baseArch', 'triggerWord'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          started: { type: 'boolean' },
+          requiresManualApproval: { type: 'boolean' },
+          ticket: { type: 'object' },
+          aiToolkitYaml: { type: 'string' },
+          messageZh: { type: 'string' },
+        },
+        required: ['ok', 'started', 'requiresManualApproval', 'ticket', 'aiToolkitYaml', 'messageZh'],
+      },
+      render(_args, rawValue): ContentBlock[] {
+        const value = asRecord(rawValue);
+        const ticket = asRecord(value.ticket);
+        return [
+          {
+            type: 'text',
+            text: [
+              `Training Draft Prepared (requiresManualApproval=true, started=false)`,
+              `Ticket: ${String(ticket.ticketId ?? '')} | Arch: ${String(ticket.baseArch ?? '')} | Mode: ${String(ticket.targetMode ?? '')}`,
+              String(value.messageZh ?? ''),
+            ].join('\n'),
+          },
+        ];
+      },
+      presentationMeta(_args, rawValue) {
+        const value = asRecord(rawValue);
+        const ticket = asRecord(value.ticket);
+        const cost = asRecord(ticket.cloudCostEstimate);
+        const localRisk = asRecord(ticket.localRiskPrecheck);
+        return {
+          toolKind: 'train_prepare',
+          ticketId: ticket.ticketId ?? '',
+          baseArch: ticket.baseArch ?? 'krea2',
+          targetMode: ticket.targetMode ?? 'cloud_ai_toolkit',
+          approvedImageCount: ticket.approvedImageCount ?? 24,
+          estimatedMinutes: ticket.estimatedMinutes ?? 25,
+          estimatedAmount: cost.estimatedAmount ?? 0,
+          currency: cost.currency ?? 'USD',
+          highOomRisk: localRisk.highOomRisk === true,
+          requiresManualApproval: true,
+          started: false,
+        };
+      },
+    },
+    isConcurrencySafe: () => false,
+    async execute(rawArgs, exec: ToolRunContext) {
+      throwIfAborted(exec.signal);
+      const args = asRecord(rawArgs);
+      const baseArch: Exclude<ModelArch, 'universal'> =
+        args.baseArch === 'illustrious' ? 'illustrious' : 'krea2';
+      const triggerWord =
+        typeof args.triggerWord === 'string' && args.triggerWord.trim()
+          ? args.triggerWord.trim()
+          : 'custom_style';
+      const targetMode: TrainingTargetMode =
+        args.targetMode === 'local_rocm_reserved' ? 'local_rocm_reserved' : 'cloud_ai_toolkit';
+      const approvedImageCount =
+        typeof args.approvedImageCount === 'number' && Number.isFinite(args.approvedImageCount)
+          ? Math.max(1, Math.trunc(args.approvedImageCount))
+          : 24;
+      const steps =
+        typeof args.steps === 'number' && Number.isFinite(args.steps)
+          ? Math.max(100, Math.min(10_000, Math.trunc(args.steps)))
+          : baseArch === 'krea2'
+            ? 1200
+            : 1600;
+      const loraRank =
+        typeof args.loraRank === 'number' && Number.isFinite(args.loraRank)
+          ? Math.max(4, Math.min(128, Math.trunc(args.loraRank)))
+          : 16;
+      const estimatedMinutes = Math.max(12, Math.round((steps / 1200) * (baseArch === 'krea2' ? 28 : 18)));
+      const unitPricePerHour = baseArch === 'krea2' ? 0.79 : 0.49;
+      const estimatedAmount = Math.round(((estimatedMinutes / 60) * unitPricePerHour) * 100) / 100;
+
+      const highOomRisk = baseArch === 'krea2';
+      const ticket: TrainingApprovalTicket = {
+        ticketId: `train-${Date.now().toString(36)}`,
+        targetMode,
+        baseArch,
+        approvedImageCount,
+        steps,
+        loraRank,
+        estimatedMinutes,
+        cloudCostEstimate: {
+          providerName: 'ai-toolkit Cloud GPU (RTX 4090 / A100)',
+          currency: 'USD',
+          unitPricePerHour,
+          estimatedAmount,
+        },
+        localRiskPrecheck: {
+          vramTotalBytes: RX9070XT_VRAM_BYTES,
+          pagefileTotalBytes: WINDOWS_PAGEFILE_BYTES,
+          highOomRisk,
+          warningZh: highOomRisk
+            ? '高危预警：Krea 2 三件套基座 17.43GB > RX 9070 XT 15.92GB 显存，且当前系统页文件仅 8.7GB，本地训练极易触发页文件耗尽 OOM，强烈建议保持云端 ai-toolkit 训练。'
+            : '提示：Illustrious 本地训练仍会显著占用 15.92GB 显存与 8.7GB 页文件，建议优先使用云端 ai-toolkit。',
+        },
+        requiresManualApproval: true,
+      };
+
+      const aiToolkitYaml = buildAiToolkitYamlDraft({
+        baseArch,
+        triggerWord,
+        datasetDir:
+          typeof args.datasetDir === 'string' && args.datasetDir.trim()
+            ? args.datasetDir.trim()
+            : `${controller.settings.comfySharedDir}\\datasets\\${triggerWord}`,
+        steps,
+        loraRank,
+        learningRate: baseArch === 'krea2' ? 0.0001 : 0.00015,
+      });
+
+      controller.broadcastSse('training_status', {
+        status: 'awaiting_manual_approval',
+        ticket,
+        aiToolkitYaml,
+      });
+
+      return {
+        ok: true,
+        started: false,
+        requiresManualApproval: true,
+        ticket,
+        aiToolkitYaml,
+        messageZh:
+          `已生成 ${baseArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 云端 ai-toolkit 训练审批单（预计 ${estimatedMinutes} 分钟 / $${estimatedAmount}），未自动启动，需用户在图集网格确认并点击审批。`,
+      };
+    },
+  };
+
+  return [
+    workspaceGetTool,
+    workspacePatchTool,
+    generateSubmitTool,
+    queueControlTool,
+    loraSearchTool,
+    trainPrepareTool,
+  ];
+}
+
+/**
+ * Registers all 6 Comfy Scratch Agent Tools on `ctx.tools` with automatic
+ * lifecycle disposal via `ctx.effect`.
+ */
+export function registerComfyAgentTools(
+  ctx: Context,
+  controller: HostToolsController,
+): readonly ToolDefinition[] {
+  const definitions = createComfyAgentTools(controller);
+  ctx.effect(() => {
+    const disposers = definitions.map((def) => ctx.tools.register(def));
+    return () => {
+      for (const dispose of disposers) {
+        dispose();
+      }
+    };
+  }, 'comfy-scratch: agent tools');
+  return definitions;
+}

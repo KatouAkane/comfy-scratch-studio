@@ -19,6 +19,7 @@ import {
   type SimulatorMode,
   type SseEventEnvelope,
   type SseEventType,
+  type StagePopoutInfoPayload,
 } from '../shared/index.js';
 import type { Rx9070XtSimulator } from '../simulator/index.js';
 import { ComfyClient } from './comfy-client.js';
@@ -33,12 +34,16 @@ import {
   SameSeedForbiddenError,
   type QueueLane,
 } from './queue-scheduler.js';
+import { renderStandaloneStageHtml } from './stage-page.js';
+import { registerComfyAgentTools } from './tools.js';
 import { SilentDeadlockWatchdog } from './watchdog.js';
 
 export * from './comfy-client.js';
 export * from './process-manager.js';
 export * from './watchdog.js';
 export * from './queue-scheduler.js';
+export * from './stage-page.js';
+export * from './tools.js';
 
 export const PLUGIN_VERSION = '0.1.0';
 export const API_PREFIX = '/comfy-scratch';
@@ -342,6 +347,93 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
+function resolveDynamicHostOrigin(ctx: Context, req: IncomingMessage): string | undefined {
+  try {
+    const webApp = typeof ctx.get === 'function' ? ctx.get('webApp') : undefined;
+    const advertised = webApp?.getAdvertisedUrl?.();
+    if (typeof advertised === 'string' && advertised.trim()) {
+      return new URL(advertised).origin;
+    }
+  } catch {
+    // fallback to webServer.getOrigin
+  }
+  try {
+    const origin = ctx.webServer.getOrigin?.();
+    if (typeof origin === 'string' && origin.trim()) {
+      return new URL(origin).origin;
+    }
+  } catch {
+    // fallback to request host header
+  }
+  const hostHeader = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+  if (typeof hostHeader === 'string' && hostHeader.trim()) {
+    const proto = ctx.webServer.protocol === 'https:' ? 'https:' : 'http:';
+    try {
+      return new URL(`${proto}//${hostHeader.trim()}`).origin;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function buildStagePopoutInfo(ctx: Context, req: IncomingMessage): StagePopoutInfoPayload {
+  const origin = resolveDynamicHostOrigin(ctx, req);
+  const hostAuthority = origin ? new URL(origin).host : undefined;
+  const browserAccessEnabled =
+    typeof ctx.webServer.permits === 'function'
+      ? ctx.webServer.permits({
+          headers: hostAuthority ? { host: hostAuthority } : {},
+          url: `${API_PREFIX}/stage`,
+        })
+      : true;
+
+  if (!origin) {
+    return {
+      ok: true,
+      mode: 'same_origin',
+      browserAccessEnabled,
+      relativeStagePath: 'comfy-scratch/stage',
+      hintZh: '同源 Web 模式可直接打开独立预览小窗。',
+    };
+  }
+
+  const rawStageUrl = `${origin}${API_PREFIX}/stage`;
+  if (!browserAccessEnabled) {
+    return {
+      ok: true,
+      mode: 'native_float_only',
+      browserAccessEnabled: false,
+      relativeStagePath: 'comfy-scratch/stage',
+      hintZh:
+        '桌面端当前关闭了「允许浏览器访问」，已为你优先启用零端口原生浮窗；如需跨屏 OS 独立窗，可在 DSH 设置开启官方「浏览器访问」。',
+    };
+  }
+
+  if (typeof ctx.connection.authenticatedUrl === 'function') {
+    const stageUrl = ctx.connection.authenticatedUrl(rawStageUrl);
+    const authEntryUrl = ctx.connection.authenticatedUrl(`${origin}/`);
+    return {
+      ok: true,
+      mode: 'browser_auth',
+      browserAccessEnabled: true,
+      relativeStagePath: 'comfy-scratch/stage',
+      stageUrl,
+      authEntryUrl,
+      hintZh: '已复用宿主官方 BrowserAuth 通道（零额外端口）打开独立预览窗。',
+    };
+  }
+
+  return {
+    ok: true,
+    mode: 'same_origin',
+    browserAccessEnabled: true,
+    relativeStagePath: 'comfy-scratch/stage',
+    stageUrl: rawStageUrl,
+    hintZh: '已就绪同源独立预览窗。',
+  };
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -459,6 +551,30 @@ export function apply(
   });
   buildSnapshotPayloadRef = buildSnapshotPayload;
 
+  registerComfyAgentTools(ctx, {
+    settings,
+    comfyClient: runtime.comfyClient,
+    processManager: runtime.processManager,
+    queueScheduler: runtime.queueScheduler,
+    getWorkspace: () => activeWorkspace,
+    setWorkspace: (nextWorkspace, meta) => {
+      activeWorkspace = nextWorkspace;
+      const compiled = compileWorkspaceAst(activeWorkspace);
+      broadcastSse('workspace_updated', {
+        workspace: activeWorkspace,
+        compiled,
+        ...(meta?.source ? { source: meta.source } : {}),
+        ...(meta?.changedBlockIds ? { changedBlockIds: meta.changedBlockIds } : {}),
+        ...(meta?.actionSummaryZh ? { actionSummaryZh: meta.actionSummaryZh } : {}),
+        ...(meta?.awaitingUserApproval !== undefined
+          ? { awaitingUserApproval: meta.awaitingUserApproval }
+          : {}),
+      });
+      return compiled;
+    },
+    broadcastSse,
+  });
+
   ctx.on('loader/volatile-update', () => {
     void runtime.processManager.syncPriorityPolicy();
     broadcastSse('snapshot', buildSnapshotPayload());
@@ -492,6 +608,22 @@ export function apply(
         try {
           if (method === 'GET' && pathname === `${API_PREFIX}/api/health`) {
             sendJson(res, 200, buildHealthSnapshot());
+            return;
+          }
+
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/stage/popout-info`) {
+            sendJson(res, 200, buildStagePopoutInfo(ctx, req));
+            return;
+          }
+
+          if (method === 'GET' && (pathname === `${API_PREFIX}/stage` || pathname === `${API_PREFIX}/stage/`)) {
+            const themeParam = urlObj.searchParams.get('theme');
+            const initialTheme = themeParam === 'dark' ? 'dark' : 'light';
+            const html = renderStandaloneStageHtml({ initialTheme });
+            res.statusCode = 200;
+            res.setHeader('content-type', 'text/html; charset=utf-8');
+            res.setHeader('cache-control', 'no-store');
+            res.end(html);
             return;
           }
 
@@ -637,6 +769,7 @@ export function apply(
               sendJson(res, 422, { ok: false, ...result });
               return;
             }
+            broadcastSse('snapshot', buildSnapshotPayload());
             sendJson(res, 200, { ok: true, ...result });
             return;
           }

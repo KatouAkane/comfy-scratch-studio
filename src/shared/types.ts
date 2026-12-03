@@ -343,3 +343,23 @@ export interface HealthSnapshotPayload {
   readonly queueDepth: number;
   readonly idleQueueDepth: number;
 }
+
+export type ComfyAgentToolName =
+  | 'comfy_workspace_get'
+  | 'comfy_workspace_patch'
+  | 'comfy_generate_submit'
+  | 'comfy_queue_control'
+  | 'comfy_lora_search'
+  | 'comfy_train_prepare';
+
+export type StagePopoutChannelMode = 'same_origin' | 'browser_auth' | 'native_float_only';
+
+export interface StagePopoutInfoPayload {
+  readonly ok: true;
+  readonly mode: StagePopoutChannelMode;
+  readonly browserAccessEnabled: boolean;
+  readonly relativeStagePath: string;
+  readonly stageUrl?: string;
+  readonly authEntryUrl?: string;
+  readonly hintZh: string;
+}
