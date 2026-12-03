@@ -9,7 +9,7 @@ import {
   type HardwareTierId,
   type QuickStylePresetId,
 } from '../../shared/index.js';
-import { LoraSearchDrawer } from '../drawers/index.js';
+import { LoraSearchDrawer, TrainingStudioDrawer } from '../drawers/index.js';
 import {
   createStageBroadcastBridge,
   detectCurrentDarkTheme,
@@ -318,6 +318,20 @@ export function ComfyScratchWorkbench({
             </button>
             <button
               type="button"
+              className={`cs-pill cs-pill--action cs-pill--train ${snapshot.training.open ? 'cs-pill--train-open' : ''}`}
+              data-action="open-training-drawer"
+              title="云端 ai-toolkit 优先炼丹（图集筛选 + 费用/8.7GB 页文件预检 + 强制人工审批）"
+              onClick={() => store.openTrainingDrawer()}
+            >
+              🧪 炼丹
+              {snapshot.training.unreadAgentDraftCount > 0 && (
+                <span className="cs-train-unread-badge">
+                  {snapshot.training.unreadAgentDraftCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
               className="cs-pill cs-pill--action"
               title="发送 POST /free 卸载模型并释放显存/页文件"
               onClick={() => void store.purgeVramNow()}
@@ -527,6 +541,9 @@ export function ComfyScratchWorkbench({
 
       {/* T006: Multi-Source LoRA Discovery & Manual Confirmation Drawer */}
       <LoraSearchDrawer store={store} snapshot={snapshot} />
+
+      {/* T007: Cloud-First ai-toolkit LoRA Training Curation & Approval Drawer */}
+      <TrainingStudioDrawer store={store} snapshot={snapshot} />
     </div>
   );
 }

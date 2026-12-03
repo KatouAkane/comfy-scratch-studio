@@ -39,6 +39,12 @@ import {
   type QueueLane,
   type QueueScheduler,
 } from './queue-scheduler.js';
+import {
+  buildAiToolkitYamlConfig,
+  estimateCloudTrainingCost,
+  evaluateLocalHardwareRiskPrecheck,
+  type TrainerHub,
+} from './trainer-hub.js';
 
 export interface HostToolsSettingsView {
   readonly comfySharedDir: string;
@@ -52,6 +58,7 @@ export interface HostToolsController {
   readonly processManager: ProcessManager;
   readonly queueScheduler: QueueScheduler;
   readonly loraHub?: LoraHub;
+  readonly trainerHub?: TrainerHub;
   getWorkspace(): ScratchWorkspaceAst;
   setWorkspace(
     nextWorkspace: ScratchWorkspaceAst,
@@ -73,9 +80,6 @@ export const COMFY_AGENT_TOOL_NAMES: readonly ComfyAgentToolName[] = [
   'comfy_lora_search',
   'comfy_train_prepare',
 ];
-
-const RX9070XT_VRAM_BYTES = 17_093_969_920; // 15.92 GB実测
-const WINDOWS_PAGEFILE_BYTES = 9_341_553_868; // ~8.7 GB实测
 
 function createAbortError(signal: AbortSignal): Error {
   const reason = signal.reason;
@@ -390,49 +394,6 @@ function waitForJobSettlement(
       }
     }, timeoutMs);
   });
-}
-
-function buildAiToolkitYamlDraft(params: {
-  readonly baseArch: Exclude<ModelArch, 'universal'>;
-  readonly triggerWord: string;
-  readonly datasetDir: string;
-  readonly steps: number;
-  readonly loraRank: number;
-  readonly learningRate: number;
-}): string {
-  const modelRef =
-    params.baseArch === 'krea2'
-      ? 'krea2_turbo_fp8_scaled.safetensors'
-      : 'illustrious_xl_v1.safetensors';
-  const resolution = params.baseArch === 'krea2' ? '[1024, 1536]' : '[1024, 1024]';
-  return [
-    'job: extension',
-    'config:',
-    `  name: comfy_scratch_${params.baseArch}_${params.triggerWord.replace(/[^a-zA-Z0-9_-]/g, '_') || 'custom'}`,
-    '  process:',
-    '    - type: sd_trainer',
-    `      training_folder: output/${params.baseArch}_loras`,
-    '      device: cuda:0',
-    `      trigger_word: "${params.triggerWord}"`,
-    '      network:',
-    '        type: lora',
-    `        linear: ${params.loraRank}`,
-    `        linear_alpha: ${params.loraRank}`,
-    '      datasets:',
-    `        - folder_path: "${params.datasetDir}"`,
-    '          caption_ext: "txt"',
-    `          resolution: ${resolution}`,
-    '      train:',
-    '        batch_size: 1',
-    `        steps: ${params.steps}`,
-    '        optimizer: adamw8bit',
-    `        lr: ${params.learningRate}`,
-    '        dtype: bf16',
-    '      model:',
-    `        name_or_path: "${modelRef}"`,
-    `        arch: "${params.baseArch}"`,
-    '        quantize: true',
-  ].join('\n');
 }
 
 /**
@@ -1466,7 +1427,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
   const trainPrepareTool: ToolDefinition = {
     name: 'comfy_train_prepare',
     description:
-      'Prepare a cloud-first ai-toolkit LoRA training draft, RX 9070 XT 15.92GB VRAM + 8.7GB pagefile risk precheck, and manual approval ticket. NEVER starts training silently.',
+      'Prepare a cloud-first ai-toolkit LoRA training draft, itemized cloud cost estimate, RX 9070 XT 15.92GB VRAM + 8.7GB pagefile risk precheck, and push to the manual curation/approval drawer. NEVER starts training silently (even in auto_run mode).',
     parameters: {
       type: 'object',
       properties: {
@@ -1481,16 +1442,21 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         },
         approvedImageCount: {
           type: 'integer',
-          description: 'Number of curated dataset images (target 20~40).',
+          description: 'Target number of curated dataset images (recommended 20~40).',
         },
         targetMode: {
           type: 'string',
           enum: ['cloud_ai_toolkit', 'local_rocm_reserved'],
           description: 'Defaults to cloud_ai_toolkit.',
         },
+        cloudProviderId: {
+          type: 'string',
+          enum: ['runpod', 'autodl', 'modal', 'custom_worker'],
+          description: 'Cloud ai-toolkit GPU provider (defaults to runpod).',
+        },
         steps: {
           type: 'integer',
-          description: 'Training steps (e.g. 1200).',
+          description: 'Training steps (e.g. 1200 for Krea 2, 1600 for Illustrious).',
         },
         loraRank: {
           type: 'integer',
@@ -1511,6 +1477,8 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           ok: { type: 'boolean' },
           started: { type: 'boolean' },
           requiresManualApproval: { type: 'boolean' },
+          autoRunExemptBlocked: { type: 'boolean' },
+          sessionId: { type: 'string' },
           ticket: { type: 'object' },
           aiToolkitYaml: { type: 'string' },
           messageZh: { type: 'string' },
@@ -1524,8 +1492,8 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           {
             type: 'text',
             text: [
-              `Training Draft Prepared (requiresManualApproval=true, started=false)`,
-              `Ticket: ${String(ticket.ticketId ?? '')} | Arch: ${String(ticket.baseArch ?? '')} | Mode: ${String(ticket.targetMode ?? '')}`,
+              `Training Draft Prepared (requiresManualApproval=true, autoRunExemptBlocked=true, started=false)`,
+              `Session: ${String(value.sessionId ?? '')} | Ticket: ${String(ticket.ticketId ?? '')} | Arch: ${String(ticket.baseArch ?? '')} | Mode: ${String(ticket.targetMode ?? '')}`,
               String(value.messageZh ?? ''),
             ].join('\n'),
           },
@@ -1538,16 +1506,21 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         const localRisk = asRecord(ticket.localRiskPrecheck);
         return {
           toolKind: 'train_prepare',
+          sessionId: value.sessionId ?? '',
           ticketId: ticket.ticketId ?? '',
           baseArch: ticket.baseArch ?? 'krea2',
+          triggerWord: ticket.triggerWord ?? '',
           targetMode: ticket.targetMode ?? 'cloud_ai_toolkit',
+          providerName: cost.providerName ?? '',
           approvedImageCount: ticket.approvedImageCount ?? 24,
           estimatedMinutes: ticket.estimatedMinutes ?? 25,
           estimatedAmount: cost.estimatedAmount ?? 0,
           currency: cost.currency ?? 'USD',
           highOomRisk: localRisk.highOomRisk === true,
           requiresManualApproval: true,
+          autoRunExemptBlocked: true,
           started: false,
+          messageZh: value.messageZh ?? '',
         };
       },
     },
@@ -1563,6 +1536,12 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           : 'custom_style';
       const targetMode: TrainingTargetMode =
         args.targetMode === 'local_rocm_reserved' ? 'local_rocm_reserved' : 'cloud_ai_toolkit';
+      const cloudProviderId =
+        args.cloudProviderId === 'autodl' ||
+        args.cloudProviderId === 'modal' ||
+        args.cloudProviderId === 'custom_worker'
+          ? args.cloudProviderId
+          : 'runpod';
       const approvedImageCount =
         typeof args.approvedImageCount === 'number' && Number.isFinite(args.approvedImageCount)
           ? Math.max(1, Math.trunc(args.approvedImageCount))
@@ -1577,46 +1556,68 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         typeof args.loraRank === 'number' && Number.isFinite(args.loraRank)
           ? Math.max(4, Math.min(128, Math.trunc(args.loraRank)))
           : 16;
-      const estimatedMinutes = Math.max(12, Math.round((steps / 1200) * (baseArch === 'krea2' ? 28 : 18)));
-      const unitPricePerHour = baseArch === 'krea2' ? 0.79 : 0.49;
-      const estimatedAmount = Math.round(((estimatedMinutes / 60) * unitPricePerHour) * 100) / 100;
+      const datasetDir =
+        typeof args.datasetDir === 'string' && args.datasetDir.trim()
+          ? args.datasetDir.trim()
+          : undefined;
 
-      const highOomRisk = baseArch === 'krea2';
+      if (controller.trainerHub) {
+        const prepared = controller.trainerHub.prepareDraftFromTool({
+          baseArch,
+          triggerWord,
+          approvedImageCount,
+          targetMode,
+          cloudProviderId,
+          steps,
+          loraRank,
+          ...(datasetDir ? { datasetDir } : {}),
+        });
+        return {
+          ok: true,
+          started: false,
+          requiresManualApproval: true,
+          autoRunExemptBlocked: true,
+          sessionId: prepared.session.sessionId,
+          ticket: prepared.redactedTicket,
+          aiToolkitYaml: prepared.aiToolkitYaml,
+          messageZh: prepared.messageZh,
+        };
+      }
+
+      // Fallback when minimal tests invoke tools without wiring TrainerHub
+      const { estimatedMinutes, cloudCostEstimate } = estimateCloudTrainingCost({
+        baseArch,
+        providerId: cloudProviderId,
+        approvedImageCount,
+        steps,
+        loraRank,
+      });
+      const localRiskPrecheck = evaluateLocalHardwareRiskPrecheck({
+        baseArch,
+        loraRank,
+      });
       const ticket: TrainingApprovalTicket = {
         ticketId: `train-${Date.now().toString(36)}`,
+        triggerWord,
         targetMode,
         baseArch,
         approvedImageCount,
         steps,
         loraRank,
         estimatedMinutes,
-        cloudCostEstimate: {
-          providerName: 'ai-toolkit Cloud GPU (RTX 4090 / A100)',
-          currency: 'USD',
-          unitPricePerHour,
-          estimatedAmount,
-        },
-        localRiskPrecheck: {
-          vramTotalBytes: RX9070XT_VRAM_BYTES,
-          pagefileTotalBytes: WINDOWS_PAGEFILE_BYTES,
-          highOomRisk,
-          warningZh: highOomRisk
-            ? '高危预警：Krea 2 三件套基座 17.43GB > RX 9070 XT 15.92GB 显存，且当前系统页文件仅 8.7GB，本地训练极易触发页文件耗尽 OOM，强烈建议保持云端 ai-toolkit 训练。'
-            : '提示：Illustrious 本地训练仍会显著占用 15.92GB 显存与 8.7GB 页文件，建议优先使用云端 ai-toolkit。',
-        },
+        cloudCostEstimate,
+        localRiskPrecheck,
         requiresManualApproval: true,
+        autoRunExemptBlocked: true,
       };
-
-      const aiToolkitYaml = buildAiToolkitYamlDraft({
+      const aiToolkitYaml = buildAiToolkitYamlConfig({
         baseArch,
         triggerWord,
-        datasetDir:
-          typeof args.datasetDir === 'string' && args.datasetDir.trim()
-            ? args.datasetDir.trim()
-            : `${controller.settings.comfySharedDir}\\datasets\\${triggerWord}`,
+        datasetDir: datasetDir ?? `${controller.settings.comfySharedDir}\\datasets\\${triggerWord}`,
         steps,
         loraRank,
         learningRate: baseArch === 'krea2' ? 0.0001 : 0.00015,
+        providerId: cloudProviderId,
       });
 
       controller.broadcastSse('training_status', {
@@ -1629,10 +1630,11 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         ok: true,
         started: false,
         requiresManualApproval: true,
+        autoRunExemptBlocked: true,
+        sessionId: '',
         ticket,
         aiToolkitYaml,
-        messageZh:
-          `已生成 ${baseArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 云端 ai-toolkit 训练审批单（预计 ${estimatedMinutes} 分钟 / $${estimatedAmount}），未自动启动，需用户在图集网格确认并点击审批。`,
+        messageZh: `已生成 ${baseArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 云端 ai-toolkit 训练审批单（预计 ${estimatedMinutes} 分钟 / ${cloudCostEstimate.currency === 'CNY' ? `¥${cloudCostEstimate.estimatedAmount}` : `$${cloudCostEstimate.estimatedAmount}`}），未自动启动，需用户在图集网格确认并点击审批。`,
       };
     },
   };

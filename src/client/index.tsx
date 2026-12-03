@@ -169,6 +169,10 @@ export function apply(ctx: Context): void {
         openWorkbenchPanel();
         getSharedStudioStore().openLoraDrawer({ autoProbe: false });
       }}
+      onOpenTrainingDrawer={() => {
+        openWorkbenchPanel();
+        getSharedStudioStore().openTrainingDrawer();
+      }}
     />
   );
 

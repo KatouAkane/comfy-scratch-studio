@@ -5,6 +5,7 @@ import { HARDWARE_TIER_PRESETS, type HardwareTierId } from '../../shared/index.j
 export type ComfyToolViewCardProps = ToolCallViewProps & {
   readonly onOpenWorkbench?: () => void;
   readonly onOpenLoraDrawer?: () => void;
+  readonly onOpenTrainingDrawer?: () => void;
 };
 
 interface ParsedToolCardState {
@@ -319,7 +320,7 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
         </div>
       )}
 
-      {/* Training risk / cost highlight */}
+      {/* Training risk / cost highlight + manual approval drawer CTA */}
       {props.toolName === 'comfy_train_prepare' && props.phase === 'result' && (
         <div className="cs-tv-train-grid">
           <span>图集：{String(card.meta.approvedImageCount ?? 24)} 张</span>
@@ -329,6 +330,15 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
           </span>
           {card.meta.highOomRisk === true && (
             <span className="cs-tv-risk-tag">⚠ 本地 8.7GB 页文件高危 · 推荐云端</span>
+          )}
+          {(props.onOpenTrainingDrawer || props.onOpenWorkbench) && (
+            <button
+              type="button"
+              className="cs-tv-cta-btn"
+              onClick={props.onOpenTrainingDrawer ?? props.onOpenWorkbench}
+            >
+              🧪 打开炼丹抽屉筛选图集并人工审批
+            </button>
           )}
         </div>
       )}

@@ -23,7 +23,11 @@ import {
   type SseEventType,
   type StagePopoutInfoPayload,
 } from '../shared/index.js';
-import { LoraHubSimulator, type Rx9070XtSimulator } from '../simulator/index.js';
+import {
+  LoraHubSimulator,
+  TrainerCloudSimulator,
+  type Rx9070XtSimulator,
+} from '../simulator/index.js';
 import { ComfyClient } from './comfy-client.js';
 import {
   LoraHub,
@@ -44,6 +48,12 @@ import {
 } from './queue-scheduler.js';
 import { renderStandaloneStageHtml } from './stage-page.js';
 import { registerComfyAgentTools } from './tools.js';
+import {
+  evaluateLocalHardwareRiskPrecheck,
+  TrainerHub,
+  TrainerHubError,
+  type LocalDroppedImageInput,
+} from './trainer-hub.js';
 import { SilentDeadlockWatchdog } from './watchdog.js';
 
 export * from './comfy-client.js';
@@ -53,6 +63,7 @@ export * from './watchdog.js';
 export * from './queue-scheduler.js';
 export * from './stage-page.js';
 export * from './tools.js';
+export * from './trainer-hub.js';
 
 export const PLUGIN_VERSION = '0.1.0';
 export const API_PREFIX = '/comfy-scratch';
@@ -148,6 +159,11 @@ export interface HostRuntimeDeps {
   readonly loraFetchImpl?: typeof fetch;
   readonly loraProbeTimeoutMs?: number;
   readonly loraSearchTimeoutMs?: number;
+  readonly trainerHub?: TrainerHub;
+  readonly trainerSimulator?: TrainerCloudSimulator;
+  readonly trainerCloudWorkerBaseUrl?: string;
+  readonly trainerFetchImpl?: typeof fetch;
+  readonly trainerPollIntervalMs?: number;
 }
 
 export interface HostRuntimeInstance {
@@ -157,6 +173,7 @@ export interface HostRuntimeInstance {
   readonly watchdog: SilentDeadlockWatchdog;
   readonly queueScheduler: QueueScheduler;
   readonly loraHub: LoraHub;
+  readonly trainerHub: TrainerHub;
   dispose(): Promise<void>;
 }
 
@@ -408,6 +425,62 @@ export function createHostRuntime(
       },
     });
 
+  let ownedTrainerSimulator: TrainerCloudSimulator | null = null;
+  let trainerSimulatorStartPromise: Promise<string> | null = null;
+  const injectedTrainerSim = deps.trainerSimulator;
+
+  const resolveTrainerCloudEndpoint =
+    deps.trainerCloudWorkerBaseUrl || deps.trainerFetchImpl
+      ? undefined
+      : async (): Promise<string | null> => {
+          if (injectedTrainerSim) {
+            const started = await injectedTrainerSim.start();
+            return started.baseUrl;
+          }
+          if (settings.simulatorMode !== 'rx9070xt_twin') {
+            return null;
+          }
+          if (!trainerSimulatorStartPromise) {
+            ownedTrainerSimulator = new TrainerCloudSimulator({
+              stepDelayMs: 180,
+              totalSimTicks: 6,
+            });
+            trainerSimulatorStartPromise = ownedTrainerSimulator
+              .start()
+              .then((info) => info.baseUrl);
+          }
+          return await trainerSimulatorStartPromise;
+        };
+
+  const trainerHub =
+    deps.trainerHub ??
+    new TrainerHub({
+      settings,
+      resolveSharedDir: resolveEffectiveSharedDir,
+      comfyClient,
+      isBackendWarm: () =>
+        processManager.state === 'ready_idle' || processManager.state === 'executing',
+      ...(deps.trainerCloudWorkerBaseUrl
+        ? { cloudWorkerBaseUrl: deps.trainerCloudWorkerBaseUrl }
+        : {}),
+      ...(resolveTrainerCloudEndpoint
+        ? { resolveCloudWorkerBaseUrl: resolveTrainerCloudEndpoint }
+        : {}),
+      ...(deps.trainerFetchImpl ? { fetchImpl: deps.trainerFetchImpl } : {}),
+      ...(deps.trainerPollIntervalMs !== undefined
+        ? { pollIntervalMs: deps.trainerPollIntervalMs }
+        : {}),
+      ...(deps.now ? { now: deps.now } : {}),
+      onSessionUpdated: (session) => {
+        callbacks?.onSseBroadcast?.('training_status', {
+          status: session.status,
+          session,
+          ticket: session.ticket,
+          aiToolkitYaml: session.aiToolkitYaml,
+        });
+      },
+    });
+
   return {
     settings,
     comfyClient,
@@ -415,13 +488,19 @@ export function createHostRuntime(
     watchdog,
     queueScheduler,
     loraHub,
+    trainerHub,
     async dispose(): Promise<void> {
+      trainerHub.dispose();
       watchdog.dispose();
       await queueScheduler.dispose();
       await processManager.stop();
       if (ownedLoraSimulator) {
         await ownedLoraSimulator.stop();
         ownedLoraSimulator = null;
+      }
+      if (ownedTrainerSimulator) {
+        await ownedTrainerSimulator.stop();
+        ownedTrainerSimulator = null;
       }
     },
   };
@@ -527,13 +606,16 @@ function buildStagePopoutInfo(ctx: Context, req: IncomingMessage): StagePopoutIn
   };
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = MAX_JSON_BODY_BYTES,
+): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > MAX_JSON_BODY_BYTES) {
+    if (total > maxBytes) {
       throw Object.assign(new Error('Request body too large'), { status: 413 });
     }
     chunks.push(buf);
@@ -643,6 +725,7 @@ export function apply(
     recoveryOffers: runtime.queueScheduler.getRecoveryOffersSnapshot(),
     loraProbe: runtime.loraHub.getLastProbe(),
     loraSearch: runtime.loraHub.getLastSearch(),
+    trainingSession: runtime.trainerHub.getActiveSession(),
   });
   buildSnapshotPayloadRef = buildSnapshotPayload;
 
@@ -652,6 +735,7 @@ export function apply(
     processManager: runtime.processManager,
     queueScheduler: runtime.queueScheduler,
     loraHub: runtime.loraHub,
+    trainerHub: runtime.trainerHub,
     getWorkspace: () => activeWorkspace,
     setWorkspace: (nextWorkspace, meta) => {
       activeWorkspace = nextWorkspace;
@@ -953,6 +1037,230 @@ export function apply(
             return;
           }
 
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/training/state`) {
+            const session = runtime.trainerHub.getActiveSession();
+            sendJson(res, 200, {
+              ok: true,
+              session,
+              localRiskBaseline: {
+                krea2: evaluateLocalHardwareRiskPrecheck({ baseArch: 'krea2', loraRank: 16 }),
+                illustrious: evaluateLocalHardwareRiskPrecheck({
+                  baseArch: 'illustrious',
+                  loraRank: 16,
+                }),
+              },
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/training/session`) {
+            const body = await readJsonBody(req);
+            const session = runtime.trainerHub.createOrUpdateSession({
+              ...(typeof body.sessionId === 'string' && body.sessionId.trim()
+                ? { sessionId: body.sessionId.trim() }
+                : {}),
+              ...(typeof body.title === 'string' ? { title: body.title } : {}),
+              ...(body.baseArch === 'krea2' || body.baseArch === 'illustrious'
+                ? { baseArch: body.baseArch }
+                : {}),
+              ...(typeof body.triggerWord === 'string' ? { triggerWord: body.triggerWord } : {}),
+              ...(typeof body.loraSlug === 'string' ? { loraSlug: body.loraSlug } : {}),
+              ...(body.targetMode === 'cloud_ai_toolkit' ||
+              body.targetMode === 'local_rocm_reserved'
+                ? { targetMode: body.targetMode }
+                : {}),
+              ...(body.cloudProviderId === 'runpod' ||
+              body.cloudProviderId === 'autodl' ||
+              body.cloudProviderId === 'modal' ||
+              body.cloudProviderId === 'custom_worker'
+                ? { cloudProviderId: body.cloudProviderId }
+                : {}),
+              ...(typeof body.customWorkerUrl === 'string'
+                ? { customWorkerUrl: body.customWorkerUrl }
+                : {}),
+              ...(typeof body.steps === 'number' && Number.isFinite(body.steps)
+                ? { steps: body.steps }
+                : {}),
+              ...(typeof body.loraRank === 'number' && Number.isFinite(body.loraRank)
+                ? { loraRank: body.loraRank }
+                : {}),
+              ...(typeof body.learningRate === 'number' && Number.isFinite(body.learningRate)
+                ? { learningRate: body.learningRate }
+                : {}),
+              origin: 'ui',
+            });
+            sendJson(res, 200, { ok: true, session });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/training/dataset/import`) {
+            const body = await readJsonBody(req, 16 * 1024 * 1024);
+            const mode =
+              body.mode === 'local_drop' ||
+              body.mode === 'local_folder' ||
+              body.mode === 'ai_web_ref' ||
+              body.mode === 'local_synth_multiview'
+                ? body.mode
+                : null;
+            if (!mode) {
+              sendJson(res, 400, { ok: false, error: 'Unsupported dataset import mode' });
+              return;
+            }
+            const files: LocalDroppedImageInput[] | undefined = Array.isArray(body.files)
+              ? body.files
+                  .filter((item): item is Record<string, unknown> => item !== null && typeof item === 'object')
+                  .map((item) => ({
+                    filename: typeof item.filename === 'string' ? item.filename : 'image.png',
+                    ...(typeof item.dataUrl === 'string' ? { dataUrl: item.dataUrl } : {}),
+                    ...(typeof item.base64 === 'string' ? { base64: item.base64 } : {}),
+                    ...(typeof item.caption === 'string' ? { caption: item.caption } : {}),
+                  }))
+              : undefined;
+
+            const result = await runtime.trainerHub.importDatasetImages({
+              ...(typeof body.sessionId === 'string' && body.sessionId.trim()
+                ? { sessionId: body.sessionId.trim() }
+                : {}),
+              mode,
+              ...(files ? { files } : {}),
+              ...(typeof body.folderPath === 'string' ? { folderPath: body.folderPath } : {}),
+              ...(typeof body.query === 'string' ? { query: body.query } : {}),
+              ...(typeof body.count === 'number' && Number.isFinite(body.count)
+                ? { count: body.count }
+                : {}),
+            });
+            sendJson(res, 200, { ok: true, ...result });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/training/dataset/curate`) {
+            const body = await readJsonBody(req);
+            const action =
+              body.action === 'toggle_include' ||
+              body.action === 'update_caption' ||
+              body.action === 'remove_image' ||
+              body.action === 'include_all' ||
+              body.action === 'batch_sync_trigger'
+                ? body.action
+                : null;
+            if (!action) {
+              sendJson(res, 400, { ok: false, error: 'Unsupported curation action' });
+              return;
+            }
+            const session = await runtime.trainerHub.curateDataset({
+              ...(typeof body.sessionId === 'string' && body.sessionId.trim()
+                ? { sessionId: body.sessionId.trim() }
+                : {}),
+              action,
+              ...(typeof body.imageId === 'string' ? { imageId: body.imageId } : {}),
+              ...(typeof body.included === 'boolean' ? { included: body.included } : {}),
+              ...(typeof body.caption === 'string' ? { caption: body.caption } : {}),
+              ...(typeof body.captionVerified === 'boolean'
+                ? { captionVerified: body.captionVerified }
+                : {}),
+            });
+            sendJson(res, 200, { ok: true, session });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/training/dataset/confirm`) {
+            const body = await readJsonBody(req);
+            const session = await runtime.trainerHub.confirmDatasetGrid(
+              typeof body.sessionId === 'string' && body.sessionId.trim()
+                ? body.sessionId.trim()
+                : undefined,
+            );
+            sendJson(res, 200, { ok: true, session });
+            return;
+          }
+
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/training/image`) {
+            const sessionId = urlObj.searchParams.get('sessionId')?.trim() ?? '';
+            const imageId = urlObj.searchParams.get('imageId')?.trim() ?? '';
+            if (!sessionId || !imageId) {
+              sendJson(res, 400, { ok: false, error: 'sessionId and imageId are required' });
+              return;
+            }
+            const image = await runtime.trainerHub.readStagedImage(sessionId, imageId);
+            if (!image) {
+              sendJson(res, 404, { ok: false, error: 'Training dataset image not found' });
+              return;
+            }
+            res.statusCode = 200;
+            res.setHeader('content-type', image.contentType);
+            res.setHeader('content-length', String(image.bytes.length));
+            res.setHeader('cache-control', 'private, max-age=120');
+            res.end(image.bytes);
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/training/approve`) {
+            const body = await readJsonBody(req);
+            const ticketId = typeof body.ticketId === 'string' ? body.ticketId.trim() : '';
+            const confirmationToken =
+              typeof body.confirmationToken === 'string' ? body.confirmationToken.trim() : '';
+            const session = await runtime.trainerHub.approveAndStartTraining({
+              ...(typeof body.sessionId === 'string' && body.sessionId.trim()
+                ? { sessionId: body.sessionId.trim() }
+                : {}),
+              ticketId,
+              confirmationToken,
+              userApproved: body.userApproved === true,
+              acknowledgedLocalRisk: body.acknowledgedLocalRisk === true,
+              workspaceGateMode: activeWorkspace.gateMode,
+            });
+            sendJson(res, 200, { ok: true, session });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/training/cancel`) {
+            const body = await readJsonBody(req);
+            const session = await runtime.trainerHub.cancelTraining(
+              typeof body.sessionId === 'string' && body.sessionId.trim()
+                ? body.sessionId.trim()
+                : undefined,
+            );
+            sendJson(res, 200, { ok: true, session });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/training/verify-canvas`) {
+            const body = await readJsonBody(req);
+            const strengthModel =
+              typeof body.strengthModel === 'number' && Number.isFinite(body.strengthModel)
+                ? body.strengthModel
+                : undefined;
+            const built = runtime.trainerHub.buildVerificationCanvasForSession({
+              ...(typeof body.sessionId === 'string' && body.sessionId.trim()
+                ? { sessionId: body.sessionId.trim() }
+                : {}),
+              currentGateMode: activeWorkspace.gateMode,
+              ...(strengthModel !== undefined ? { strengthModel } : {}),
+            });
+            activeWorkspace = built.workspace;
+            broadcastSse('workspace_updated', {
+              workspace: activeWorkspace,
+              compiled: built.compiled,
+              source: 'http_api',
+              changedBlockIds: [built.mountedBlockId, built.promptBlockId].filter(Boolean),
+              actionSummaryZh: built.summaryZh,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              sessionId: built.session.sessionId,
+              session: built.session,
+              relativeLoraPath: built.relativeLoraPath,
+              triggerWord: built.triggerWord,
+              baseArch: built.baseArch,
+              mountedBlockId: built.mountedBlockId,
+              promptBlockId: built.promptBlockId,
+              workspace: built.workspace,
+              compiled: built.compiled,
+              summaryZh: built.summaryZh,
+            });
+            return;
+          }
+
           if (method === 'GET' && pathname === `${API_PREFIX}/api/queue`) {
             sendJson(res, 200, {
               ok: true,
@@ -1181,6 +1489,14 @@ export function apply(
             return;
           }
           if (err instanceof LoraHubError) {
+            sendJson(res, err.status, {
+              ok: false,
+              code: err.code,
+              error: err.message,
+            });
+            return;
+          }
+          if (err instanceof TrainerHubError) {
             sendJson(res, err.status, {
               ok: false,
               code: err.code,

@@ -26,6 +26,11 @@ import {
   type SlotSnapCheckResult,
   type SseEventEnvelope,
   type StagePopoutInfoPayload,
+  type TrainingCloudProviderId,
+  type TrainingDatasetSourceKind,
+  type TrainingSessionSnapshot,
+  type TrainingTargetMode,
+  type TrainingVerifyCanvasResultPayload,
 } from '../../shared/index.js';
 import {
   addDetachedDraftBlock,
@@ -111,6 +116,20 @@ export interface LoraDrawerState {
   readonly unreadAgentPushCount: number;
 }
 
+export type TrainingDrawerTab = 'dataset' | 'approval' | 'progress';
+
+export interface TrainingDrawerState {
+  readonly open: boolean;
+  readonly activeTab: TrainingDrawerTab;
+  readonly session: TrainingSessionSnapshot | null;
+  readonly isLoading: boolean;
+  readonly isImporting: boolean;
+  readonly isSubmittingApproval: boolean;
+  readonly isBuildingCanvas: boolean;
+  readonly lastErrorZh: string | null;
+  readonly unreadAgentDraftCount: number;
+}
+
 export interface StudioStoreSnapshot {
   readonly workspace: ScratchWorkspaceAst;
   readonly compiled: CompileOutput;
@@ -141,6 +160,7 @@ export interface StudioStoreSnapshot {
   readonly popoutGuideNoticeZh: string | null;
   readonly awaitingApprovalNotice: AwaitingApprovalNotice | null;
   readonly lora: LoraDrawerState;
+  readonly training: TrainingDrawerState;
 }
 
 export interface StudioTransport {
@@ -198,6 +218,92 @@ export interface StudioTransport {
     readonly workspace?: ScratchWorkspaceAst;
     readonly error?: string;
   }>;
+  readonly fetchTrainingState?: () => Promise<{
+    readonly ok: boolean;
+    readonly session?: TrainingSessionSnapshot | null;
+    readonly error?: string;
+  }>;
+  readonly upsertTrainingSession?: (params: {
+    readonly sessionId?: string;
+    readonly title?: string;
+    readonly baseArch?: Exclude<ModelArch, 'universal'>;
+    readonly triggerWord?: string;
+    readonly loraSlug?: string;
+    readonly targetMode?: TrainingTargetMode;
+    readonly cloudProviderId?: TrainingCloudProviderId;
+    readonly customWorkerUrl?: string;
+    readonly steps?: number;
+    readonly loraRank?: number;
+    readonly learningRate?: number;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly session?: TrainingSessionSnapshot;
+    readonly error?: string;
+  }>;
+  readonly importTrainingDataset?: (params: {
+    readonly sessionId?: string;
+    readonly mode: TrainingDatasetSourceKind;
+    readonly files?: readonly {
+      readonly filename: string;
+      readonly dataUrl?: string;
+      readonly base64?: string;
+      readonly caption?: string;
+    }[];
+    readonly folderPath?: string;
+    readonly query?: string;
+    readonly count?: number;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly session?: TrainingSessionSnapshot;
+    readonly addedCount?: number;
+    readonly error?: string;
+  }>;
+  readonly curateTrainingDataset?: (params: {
+    readonly sessionId?: string;
+    readonly action:
+      | 'toggle_include'
+      | 'update_caption'
+      | 'remove_image'
+      | 'include_all'
+      | 'batch_sync_trigger';
+    readonly imageId?: string;
+    readonly included?: boolean;
+    readonly caption?: string;
+    readonly captionVerified?: boolean;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly session?: TrainingSessionSnapshot;
+    readonly error?: string;
+  }>;
+  readonly confirmTrainingGrid?: (sessionId?: string) => Promise<{
+    readonly ok: boolean;
+    readonly session?: TrainingSessionSnapshot;
+    readonly error?: string;
+  }>;
+  readonly approveTraining?: (params: {
+    readonly sessionId?: string;
+    readonly ticketId: string;
+    readonly confirmationToken: string;
+    readonly userApproved: true;
+    readonly acknowledgedLocalRisk?: boolean;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly session?: TrainingSessionSnapshot;
+    readonly code?: string;
+    readonly error?: string;
+  }>;
+  readonly cancelTraining?: (sessionId?: string) => Promise<{
+    readonly ok: boolean;
+    readonly session?: TrainingSessionSnapshot;
+    readonly error?: string;
+  }>;
+  readonly buildTrainingVerificationCanvas?: (params: {
+    readonly sessionId?: string;
+    readonly strengthModel?: number;
+  }) => Promise<
+    | (TrainingVerifyCanvasResultPayload & { readonly session?: TrainingSessionSnapshot })
+    | { readonly ok: false; readonly error?: string }
+  >;
   readonly openEventStream?: (
     onEvent: (envelope: SseEventEnvelope) => void,
     onStatus: (status: SseConnectionState) => void,
@@ -270,6 +376,18 @@ const DEFAULT_LORA_STATE: LoraDrawerState = {
   downloadsByCandidateId: {},
   lastErrorZh: null,
   unreadAgentPushCount: 0,
+};
+
+const DEFAULT_TRAINING_STATE: TrainingDrawerState = {
+  open: false,
+  activeTab: 'dataset',
+  session: null,
+  isLoading: false,
+  isImporting: false,
+  isSubmittingApproval: false,
+  isBuildingCanvas: false,
+  lastErrorZh: null,
+  unreadAgentDraftCount: 0,
 };
 
 /**
@@ -407,6 +525,106 @@ export function createRelativeHostTransport(): StudioTransport {
         readonly error?: string;
       };
     },
+    async fetchTrainingState() {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持获取炼丹状态' };
+      const resp = await fetch('comfy-scratch/api/training/state', { cache: 'no-store' });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly session?: TrainingSessionSnapshot | null;
+        readonly error?: string;
+      };
+    },
+    async upsertTrainingSession(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持炼丹会话请求' };
+      const resp = await fetch('comfy-scratch/api/training/session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly session?: TrainingSessionSnapshot;
+        readonly error?: string;
+      };
+    },
+    async importTrainingDataset(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持图集导入' };
+      const resp = await fetch('comfy-scratch/api/training/dataset/import', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly session?: TrainingSessionSnapshot;
+        readonly addedCount?: number;
+        readonly error?: string;
+      };
+    },
+    async curateTrainingDataset(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持图集校对' };
+      const resp = await fetch('comfy-scratch/api/training/dataset/curate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly session?: TrainingSessionSnapshot;
+        readonly error?: string;
+      };
+    },
+    async confirmTrainingGrid(sessionId) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持图集确认' };
+      const resp = await fetch('comfy-scratch/api/training/dataset/confirm', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(sessionId ? { sessionId } : {}),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly session?: TrainingSessionSnapshot;
+        readonly error?: string;
+      };
+    },
+    async approveTraining(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持炼丹审批' };
+      const resp = await fetch('comfy-scratch/api/training/approve', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly session?: TrainingSessionSnapshot;
+        readonly code?: string;
+        readonly error?: string;
+      };
+    },
+    async cancelTraining(sessionId) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持取消炼丹' };
+      const resp = await fetch('comfy-scratch/api/training/cancel', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(sessionId ? { sessionId } : {}),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly session?: TrainingSessionSnapshot;
+        readonly error?: string;
+      };
+    },
+    async buildTrainingVerificationCanvas(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持生成验收画布' };
+      const resp = await fetch('comfy-scratch/api/training/verify-canvas', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as
+        | (TrainingVerifyCanvasResultPayload & { readonly session?: TrainingSessionSnapshot })
+        | { readonly ok: false; readonly error?: string };
+    },
     openEventStream(onEvent, onStatus) {
       if (typeof EventSource !== 'function') {
         onStatus('offline');
@@ -423,6 +641,7 @@ export function createRelativeHostTransport(): StudioTransport {
         'vram_purged',
         'lora_candidates',
         'lora_download_progress',
+        'training_status',
       ];
       const handleMessage = (raw: Event) => {
         const msg = raw as MessageEvent<string>;
@@ -486,6 +705,7 @@ export class StudioStore {
   private popoutGuideNoticeZh: string | null = null;
   private awaitingApprovalNotice: AwaitingApprovalNotice | null = null;
   private lora: LoraDrawerState = DEFAULT_LORA_STATE;
+  private training: TrainingDrawerState = DEFAULT_TRAINING_STATE;
 
   private noticeSeq = 0;
   private rejectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -558,6 +778,7 @@ export class StudioStore {
       popoutGuideNoticeZh: this.popoutGuideNoticeZh,
       awaitingApprovalNotice: this.awaitingApprovalNotice,
       lora: this.lora,
+      training: this.training,
     };
   }
 
@@ -1485,6 +1706,419 @@ export class StudioStore {
     return false;
   }
 
+  // ==================== T007: Cloud-First ai-toolkit LoRA Training Drawer ====================
+
+  openTrainingDrawer(options?: { readonly tab?: TrainingDrawerTab }): void {
+    const inferredTab: TrainingDrawerTab =
+      options?.tab ??
+      (this.training.session &&
+      (this.training.session.status === 'training_running' ||
+        this.training.session.status === 'uploading_dataset' ||
+        this.training.session.status === 'downloading_artifact' ||
+        this.training.session.status === 'verifying_safetensors' ||
+        this.training.session.status === 'completed')
+        ? 'progress'
+        : this.training.session?.gridConfirmed
+          ? 'approval'
+          : 'dataset');
+
+    this.training = {
+      ...this.training,
+      open: true,
+      activeTab: inferredTab,
+      unreadAgentDraftCount: 0,
+      lastErrorZh: null,
+    };
+    this.emit();
+
+    if (!this.training.session) {
+      void this.hydrateOrInitTrainingSession();
+    }
+  }
+
+  closeTrainingDrawer(): void {
+    if (!this.training.open) return;
+    this.training = {
+      ...this.training,
+      open: false,
+    };
+    this.emit();
+  }
+
+  setTrainingTab(tab: TrainingDrawerTab): void {
+    if (this.training.activeTab === tab) return;
+    this.training = {
+      ...this.training,
+      activeTab: tab,
+      lastErrorZh: null,
+    };
+    this.emit();
+  }
+
+  private async hydrateOrInitTrainingSession(): Promise<TrainingSessionSnapshot | null> {
+    this.training = { ...this.training, isLoading: true, lastErrorZh: null };
+    this.emit();
+    try {
+      if (this.transport.fetchTrainingState) {
+        const stateRes = await this.transport.fetchTrainingState();
+        if (stateRes.ok && stateRes.session) {
+          this.training = {
+            ...this.training,
+            isLoading: false,
+            session: stateRes.session,
+            lastErrorZh: null,
+          };
+          this.emit();
+          return stateRes.session;
+        }
+      }
+      if (this.transport.upsertTrainingSession) {
+        const chainArch = inferWorkspaceChainArch(this.workspace);
+        const baseArch: Exclude<ModelArch, 'universal'> =
+          chainArch === 'illustrious' ? 'illustrious' : 'krea2';
+        const initRes = await this.transport.upsertTrainingSession({ baseArch });
+        if (initRes.ok && initRes.session) {
+          this.training = {
+            ...this.training,
+            isLoading: false,
+            session: initRes.session,
+            lastErrorZh: null,
+          };
+          this.emit();
+          return initRes.session;
+        }
+        this.training = {
+          ...this.training,
+          isLoading: false,
+          lastErrorZh: initRes.error ?? '初始化炼丹会话失败',
+        };
+        this.emit();
+        return null;
+      }
+    } catch {
+      this.training = {
+        ...this.training,
+        isLoading: false,
+        lastErrorZh: '离线模式无法连接 Host 初始化炼丹会话',
+      };
+      this.emit();
+      return null;
+    }
+    this.training = { ...this.training, isLoading: false };
+    this.emit();
+    return null;
+  }
+
+  async updateTrainingSession(patch: {
+    readonly baseArch?: Exclude<ModelArch, 'universal'>;
+    readonly triggerWord?: string;
+    readonly loraSlug?: string;
+    readonly targetMode?: TrainingTargetMode;
+    readonly cloudProviderId?: TrainingCloudProviderId;
+    readonly customWorkerUrl?: string;
+    readonly steps?: number;
+    readonly loraRank?: number;
+    readonly learningRate?: number;
+    readonly createNew?: boolean;
+  }): Promise<TrainingSessionSnapshot | null> {
+    if (!this.transport.upsertTrainingSession) return null;
+    this.training = { ...this.training, isLoading: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const { createNew, ...rest } = patch;
+      const res = await this.transport.upsertTrainingSession({
+        ...(!createNew && this.training.session?.sessionId
+          ? { sessionId: this.training.session.sessionId }
+          : {}),
+        ...rest,
+      });
+      if (res.ok && res.session) {
+        this.training = {
+          ...this.training,
+          isLoading: false,
+          session: res.session,
+          ...(createNew ? { activeTab: 'dataset' as const } : {}),
+          lastErrorZh: null,
+        };
+        this.emit();
+        return res.session;
+      }
+      this.training = {
+        ...this.training,
+        isLoading: false,
+        lastErrorZh: res.error ?? '更新炼丹参数失败',
+      };
+      this.emit();
+      return null;
+    } catch {
+      this.training = {
+        ...this.training,
+        isLoading: false,
+        lastErrorZh: '更新炼丹参数请求失败',
+      };
+      this.emit();
+      return null;
+    }
+  }
+
+  async importTrainingDataset(params: {
+    readonly mode: TrainingDatasetSourceKind;
+    readonly files?: readonly {
+      readonly filename: string;
+      readonly dataUrl?: string;
+      readonly base64?: string;
+      readonly caption?: string;
+    }[];
+    readonly folderPath?: string;
+    readonly query?: string;
+    readonly count?: number;
+  }): Promise<boolean> {
+    if (!this.transport.importTrainingDataset) return false;
+    this.training = { ...this.training, isImporting: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const res = await this.transport.importTrainingDataset({
+        ...(this.training.session?.sessionId ? { sessionId: this.training.session.sessionId } : {}),
+        ...params,
+      });
+      if (res.ok && res.session) {
+        this.training = {
+          ...this.training,
+          isImporting: false,
+          session: res.session,
+          lastErrorZh: null,
+        };
+        this.flashStatus(`已导入 ${res.addedCount ?? 0} 张图集素材，当前保留 ${res.session.includedCount} 张`);
+        this.emit();
+        return true;
+      }
+      this.training = {
+        ...this.training,
+        isImporting: false,
+        lastErrorZh: res.error ?? '导入图集失败',
+      };
+      this.emit();
+      return false;
+    } catch {
+      this.training = {
+        ...this.training,
+        isImporting: false,
+        lastErrorZh: '导入图集网络请求异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async curateTrainingDataset(params: {
+    readonly action:
+      | 'toggle_include'
+      | 'update_caption'
+      | 'remove_image'
+      | 'include_all'
+      | 'batch_sync_trigger';
+    readonly imageId?: string;
+    readonly included?: boolean;
+    readonly caption?: string;
+    readonly captionVerified?: boolean;
+  }): Promise<boolean> {
+    if (!this.transport.curateTrainingDataset) return false;
+    try {
+      const res = await this.transport.curateTrainingDataset({
+        ...(this.training.session?.sessionId ? { sessionId: this.training.session.sessionId } : {}),
+        ...params,
+      });
+      if (res.ok && res.session) {
+        this.training = {
+          ...this.training,
+          session: res.session,
+          lastErrorZh: null,
+        };
+        this.emit();
+        return true;
+      }
+      this.training = {
+        ...this.training,
+        lastErrorZh: res.error ?? '更新筛选网格失败',
+      };
+      this.emit();
+      return false;
+    } catch {
+      this.training = {
+        ...this.training,
+        lastErrorZh: '筛选网格同步失败',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async confirmTrainingDatasetGrid(): Promise<boolean> {
+    if (!this.transport.confirmTrainingGrid) return false;
+    this.training = { ...this.training, isLoading: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const res = await this.transport.confirmTrainingGrid(this.training.session?.sessionId);
+      if (res.ok && res.session) {
+        this.training = {
+          ...this.training,
+          isLoading: false,
+          session: res.session,
+          activeTab: 'approval',
+          lastErrorZh: null,
+        };
+        this.flashStatus(`已确认 ${res.session.includedCount} 张筛选图集，请核对费用与风险审批单`);
+        this.emit();
+        return true;
+      }
+      this.training = {
+        ...this.training,
+        isLoading: false,
+        lastErrorZh: res.error ?? '确认筛选网格失败',
+      };
+      this.emit();
+      return false;
+    } catch {
+      this.training = {
+        ...this.training,
+        isLoading: false,
+        lastErrorZh: '确认筛选网格请求失败',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async approveAndStartTraining(options?: {
+    readonly acknowledgedLocalRisk?: boolean;
+  }): Promise<boolean> {
+    const session = this.training.session;
+    if (!session || !session.ticket.confirmationToken) {
+      this.training = {
+        ...this.training,
+        lastErrorZh: '请先在图集网格确认素材以生成人工审批票据。',
+      };
+      this.emit();
+      return false;
+    }
+    if (!this.transport.approveTraining) return false;
+
+    this.training = { ...this.training, isSubmittingApproval: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const res = await this.transport.approveTraining({
+        sessionId: session.sessionId,
+        ticketId: session.ticket.ticketId,
+        confirmationToken: session.ticket.confirmationToken,
+        userApproved: true,
+        ...(options?.acknowledgedLocalRisk ? { acknowledgedLocalRisk: true } : {}),
+      });
+      if (res.ok && res.session) {
+        this.training = {
+          ...this.training,
+          isSubmittingApproval: false,
+          session: res.session,
+          activeTab: 'progress',
+          lastErrorZh: null,
+        };
+        this.flashStatus('已通过人工审批并启动云端 ai-toolkit 训练');
+        this.emit();
+        return true;
+      }
+      this.training = {
+        ...this.training,
+        isSubmittingApproval: false,
+        lastErrorZh: res.error ?? '炼丹审批未通过',
+      };
+      this.emit();
+      return false;
+    } catch {
+      this.training = {
+        ...this.training,
+        isSubmittingApproval: false,
+        lastErrorZh: '发送炼丹人工审批请求失败',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async cancelTrainingJob(): Promise<boolean> {
+    if (!this.transport.cancelTraining || !this.training.session) return false;
+    try {
+      const res = await this.transport.cancelTraining(this.training.session.sessionId);
+      if (res.ok && res.session) {
+        this.training = {
+          ...this.training,
+          session: res.session,
+          lastErrorZh: null,
+        };
+        this.flashStatus('已取消云端炼丹任务');
+        this.emit();
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  async buildTrainingVerificationCanvas(strengthModel = 0.8): Promise<boolean> {
+    const activeSession = this.training.session;
+    if (!this.transport.buildTrainingVerificationCanvas || !activeSession) return false;
+    const sessionId = activeSession.sessionId;
+    this.training = { ...this.training, isBuildingCanvas: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const res = await this.transport.buildTrainingVerificationCanvas({
+        sessionId,
+        strengthModel,
+      });
+      if (res.ok) {
+        this.past = [
+          ...this.past.slice(-(this.maxUndo - 1)),
+          {
+            workspace: this.workspace,
+            labelZh: `一键生成炼丹验收画布「${res.triggerWord}」`,
+            timestamp: Date.now(),
+          },
+        ];
+        this.future = [];
+        this.workspace = res.workspace;
+        this.compiled = res.compiled;
+        this.lastSyncedUpdatedAt = res.workspace.updatedAt;
+        this.dirtyFromPreset = true;
+        this.selectedBlockId = res.mountedBlockId;
+        this.flashHighlight([res.mountedBlockId, res.promptBlockId].filter(Boolean));
+        this.training = {
+          ...this.training,
+          isBuildingCanvas: false,
+          open: false,
+          ...(res.session ? { session: res.session } : {}),
+          lastErrorZh: null,
+        };
+        this.showUndoToast(res.summaryZh);
+        this.emit();
+        return true;
+      }
+      this.training = {
+        ...this.training,
+        isBuildingCanvas: false,
+        lastErrorZh: res.error ?? '生成验收画布失败',
+      };
+      this.emit();
+      return false;
+    } catch {
+      this.training = {
+        ...this.training,
+        isBuildingCanvas: false,
+        lastErrorZh: '生成炼丹验收画布请求异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
   applyServerEnvelope(envelope: SseEventEnvelope): void {
     const payload = envelope.payload as Record<string, unknown> | null;
     if (!payload) return;
@@ -1527,6 +2161,12 @@ export class StudioStore {
           ...(typeof prevSearch.searchedAt === 'string'
             ? { searchedAt: prevSearch.searchedAt }
             : {}),
+        };
+      }
+      if (payload.trainingSession && typeof payload.trainingSession === 'object') {
+        this.training = {
+          ...this.training,
+          session: payload.trainingSession as TrainingSessionSnapshot,
         };
       }
       if (
@@ -1769,6 +2409,42 @@ export class StudioStore {
             : c,
         ),
       };
+      this.emit();
+      return;
+    }
+
+    if (envelope.type === 'training_status') {
+      const incomingSession =
+        payload.session && typeof payload.session === 'object'
+          ? (payload.session as TrainingSessionSnapshot)
+          : null;
+      if (!incomingSession) return;
+
+      const isAgentDraft = incomingSession.origin === 'agent_tool';
+      const isRunningOrFinished =
+        incomingSession.status === 'uploading_dataset' ||
+        incomingSession.status === 'training_running' ||
+        incomingSession.status === 'downloading_artifact' ||
+        incomingSession.status === 'verifying_safetensors' ||
+        incomingSession.status === 'completed';
+
+      this.training = {
+        ...this.training,
+        session: incomingSession,
+        activeTab:
+          this.training.open && isRunningOrFinished ? 'progress' : this.training.activeTab,
+        unreadAgentDraftCount:
+          isAgentDraft && !this.training.open ? 1 : this.training.unreadAgentDraftCount,
+        ...(incomingSession.errorZh ? { lastErrorZh: incomingSession.errorZh } : {}),
+      };
+
+      if (incomingSession.status === 'completed' && incomingSession.artifact) {
+        this.flashStatus(
+          `炼丹完成！${incomingSession.artifact.relativeLoraPath} 已校验落盘，可一键生成验收画布`,
+        );
+      } else if (isAgentDraft && !this.training.open) {
+        this.flashStatus('DeepSeek 已起草炼丹审批单（需人工筛选图集并审批，不受自动直出豁免）');
+      }
       this.emit();
     }
   }

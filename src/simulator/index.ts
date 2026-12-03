@@ -21,3 +21,8 @@ export type {
   LoraHubSimulatorOptions,
   SimulatedLoraItem,
 } from './lora-hub-simulator.js';
+export { TrainerCloudSimulator } from './trainer-cloud-simulator.js';
+export type {
+  SimulatedTrainingFaultKind,
+  TrainerCloudSimulatorOptions,
+} from './trainer-cloud-simulator.js';

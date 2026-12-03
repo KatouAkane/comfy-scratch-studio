@@ -327,27 +327,155 @@ export interface LoraDownloadResultPayload {
 
 export type TrainingTargetMode = 'cloud_ai_toolkit' | 'local_rocm_reserved';
 
+export type TrainingCloudProviderId = 'runpod' | 'autodl' | 'modal' | 'custom_worker';
+
+export type TrainingDatasetSourceKind =
+  | 'local_drop'
+  | 'local_folder'
+  | 'ai_web_ref'
+  | 'local_synth_multiview';
+
+export type TrainingCaptionStyle = 'natural_language' | 'danbooru_tags';
+
+export type TrainingJobStatus =
+  | 'draft_curation'
+  | 'grid_confirmed'
+  | 'awaiting_manual_approval'
+  | 'uploading_dataset'
+  | 'training_running'
+  | 'downloading_artifact'
+  | 'verifying_safetensors'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface TrainingDatasetImage {
+  readonly imageId: string;
+  readonly filename: string;
+  readonly source: TrainingDatasetSourceKind;
+  readonly sourceLabelZh: string;
+  readonly width: number;
+  readonly height: number;
+  readonly sizeBytes: number;
+  readonly aspectLabel: string;
+  readonly cropPreviewHintZh: string;
+  readonly included: boolean;
+  readonly caption: string;
+  readonly captionVerified: boolean;
+  readonly qualityScore: number;
+  readonly qualityWarningZh?: string;
+  readonly previewUrl: string;
+}
+
+export interface TrainingCloudCostEstimate {
+  readonly providerId?: TrainingCloudProviderId;
+  readonly providerName: string;
+  readonly gpuSpec?: string;
+  readonly currency: string;
+  readonly unitPricePerHour: number;
+  readonly computeAmount?: number;
+  readonly storageTransferAmount?: number;
+  readonly estimatedAmount: number;
+  readonly billingNoteZh?: string;
+}
+
+export interface TrainingLocalRiskPrecheck {
+  readonly gpuName?: string;
+  readonly vramTotalBytes: number;
+  readonly pagefileTotalBytes: number;
+  readonly baseModelFootprintBytes?: number;
+  readonly estimatedPeakVramBytes?: number;
+  readonly estimatedPagefilePressureBytes?: number;
+  readonly riskLevel?: 'critical' | 'elevated';
+  readonly highOomRisk: boolean;
+  readonly recommendationZh?: string;
+  readonly warningZh: string;
+}
+
 export interface TrainingApprovalTicket {
   readonly ticketId: string;
+  readonly sessionId?: string;
+  readonly triggerWord?: string;
+  readonly loraSlug?: string;
   readonly targetMode: TrainingTargetMode;
   readonly baseArch: Exclude<ModelArch, 'universal'>;
   readonly approvedImageCount: number;
   readonly steps: number;
   readonly loraRank: number;
+  readonly learningRate?: number;
+  readonly resolutionBuckets?: readonly number[];
   readonly estimatedMinutes: number;
-  readonly cloudCostEstimate: {
-    readonly providerName: string;
-    readonly currency: string;
-    readonly unitPricePerHour: number;
-    readonly estimatedAmount: number;
-  };
-  readonly localRiskPrecheck: {
-    readonly vramTotalBytes: number;
-    readonly pagefileTotalBytes: number;
-    readonly highOomRisk: boolean;
-    readonly warningZh: string;
-  };
+  readonly cloudCostEstimate: TrainingCloudCostEstimate;
+  readonly localRiskPrecheck: TrainingLocalRiskPrecheck;
   readonly requiresManualApproval: true;
+  /** Enforced server-side: auto_run NEVER exempts training launch. */
+  readonly autoRunExemptBlocked?: true;
+  readonly gridConfirmed?: boolean;
+  readonly datasetTargetRange?: readonly [number, number];
+  /** Cryptographic UI-only single-session approval token (stripped from Agent Tool returns). */
+  readonly confirmationToken?: string;
+  readonly issuedAt?: string;
+  readonly expiresAt?: string;
+}
+
+export interface TrainingArtifactRecord {
+  readonly filename: string;
+  readonly relativeLoraPath: string;
+  readonly absolutePath: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+  readonly verifiedHeader: true;
+  readonly installedAt: string;
+  readonly triggerWord: string;
+  readonly baseArch: Exclude<ModelArch, 'universal'>;
+  readonly verificationCanvasBuilt?: boolean;
+}
+
+export interface TrainingSessionSnapshot {
+  readonly sessionId: string;
+  readonly title: string;
+  readonly baseArch: Exclude<ModelArch, 'universal'>;
+  readonly captionStyle: TrainingCaptionStyle;
+  readonly triggerWord: string;
+  readonly loraSlug: string;
+  readonly targetMode: TrainingTargetMode;
+  readonly cloudProviderId: TrainingCloudProviderId;
+  readonly customWorkerUrl: string;
+  readonly steps: number;
+  readonly loraRank: number;
+  readonly learningRate: number;
+  readonly status: TrainingJobStatus;
+  readonly images: readonly TrainingDatasetImage[];
+  readonly includedCount: number;
+  readonly recommendedMinImages: number;
+  readonly recommendedMaxImages: number;
+  readonly gridConfirmed: boolean;
+  readonly gridConfirmedAt: string | null;
+  readonly aiToolkitYaml: string;
+  readonly ticket: TrainingApprovalTicket;
+  readonly remoteJobId: string | null;
+  readonly progressStep: number;
+  readonly totalSteps: number;
+  readonly currentLoss: number | null;
+  readonly etaSeconds: number | null;
+  readonly logTail: readonly string[];
+  readonly artifact: TrainingArtifactRecord | null;
+  readonly errorZh: string | null;
+  readonly origin: 'ui' | 'agent_tool';
+  readonly updatedAt: string;
+}
+
+export interface TrainingVerifyCanvasResultPayload {
+  readonly ok: true;
+  readonly sessionId: string;
+  readonly relativeLoraPath: string;
+  readonly triggerWord: string;
+  readonly baseArch: Exclude<ModelArch, 'universal'>;
+  readonly mountedBlockId: string;
+  readonly promptBlockId: string;
+  readonly workspace: ScratchWorkspaceAst;
+  readonly compiled: CompileOutput;
+  readonly summaryZh: string;
 }
 
 export interface ComfySystemDeviceStats {
