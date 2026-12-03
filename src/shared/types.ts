@@ -1,0 +1,345 @@
+/**
+ * Frozen shared contracts for `dsh-plugin-comfy-scratch` (T000/T001).
+ * Upstream ground truth: docs/ARCHITECTURE.md §3–§9 & PROJECT_RULES.md.
+ */
+
+/** 模型架构域：严格隔离 Krea 2 自然语言流与 Illustrious (SDXL) Danbooru 标签流 */
+export type ModelArch = 'krea2' | 'illustrious' | 'universal';
+
+/**
+ * 按 ComfyUI 模块统一的七大积木分类与槽口值类型：
+ * 特别是 VAE 模块不论 Loader / Encode / DecodeTiled 均统一归属 'vae' 模块与 'VAE_UNIFIED' 翡翠绿六角槽口。
+ */
+export type BlockModuleCategory =
+  | 'preset_hat'   // 橙色：总控帽积木、硬件安全档位、快捷风格宏
+  | 'model'        // 皇家蓝：Checkpoint / UNet+CLIP 底座加载
+  | 'lora'         // 紫罗兰：LoRA 风格微调链
+  | 'conditioning' // 琥珀金：正/负向提示词（自然语言 / Danbooru 标签胶囊）
+  | 'sampler'      // 洋红：潜空间尺寸与单遍 KSampler
+  | 'vae'          // 翡翠绿：统一 VAE 模块（VAELoader / VAEEncode / VAEDecodeTiled 512/64）
+  | 'image_io';    // 青蓝：参考图输入、遮罩、后期纯像素放大（无第二 KSampler）、保存输出
+
+export type UnifiedSlotType =
+  | 'MODEL_PIPE'        // ◆ 菱形槽：承载底座模型流（携带 ModelArch 标签）
+  | 'LORA_CHAIN'        // ◈ 六角胶囊槽：LoRA 串联修饰链（校验底座 ModelArch）
+  | 'CONDITIONING_TEXT' // ● 圆形槽：已编码正/负条件向量
+  | 'LATENT_TENSOR'     // ▣ 圆角方槽：潜空间张量
+  | 'VAE_UNIFIED'       // ⬡ 翡翠绿统一六角槽：VAE 实例与编解码通道统一接口
+  | 'IMAGE_PIXELS'      // ▲ 青蓝梯形槽：RGB 像素图像
+  | 'MASK_ALPHA';       // ◐ 半圆遮罩槽：局部重绘遮罩（携带 maskAreaRatio 元数据）
+
+/** RX 9070 XT 16G 三档实测安全预设 */
+export type HardwareTierId = 'safe_720p' | 'balanced_864p' | 'high_1080p';
+
+/** 两大内置快捷预设 ID */
+export type QuickStylePresetId =
+  | 'break_dimension_cinema_lighting' // 打破次元壁·电影实拍光影（Krea 2 Turbo）
+  | 'delicate_brush_anime_wallpaper'; // 细腻笔触·二次元壁纸（Illustrious SDXL）
+
+/** 顶栏运行审批模式：下载线上 LoRA 与启动炼丹始终强制人工确认，不受 auto_run 豁免 */
+export type ExecutionGateMode = 'auto_run' | 'review_first';
+
+/** 单个槽口连接点定义 */
+export interface BlockPortSpec {
+  readonly portId: string;
+  readonly labelZh: string;
+  readonly direction: 'input' | 'output';
+  readonly slotType: UnifiedSlotType;
+  readonly acceptedArch: readonly ModelArch[];
+  readonly required: boolean;
+}
+
+export type BlockParamValue = string | number | boolean | readonly string[];
+
+export type BlockKind =
+  | 'hat_workflow_entry'          // 橙色帽积木：选择运行模式 + 硬件安全档位（高/中/保底）
+  | 'macro_quick_preset'          // 橙色快捷预设宏（一键展开或内联承载两大预设）
+  | 'model_krea2_loader'          // 皇家蓝：Krea 2 Turbo 三件套（UNet FP8 + Qwen3VL 4B FP8 + Qwen VAE）
+  | 'model_illustrious_loader'    // 皇家蓝：Illustrious SDXL Checkpoint 加载器
+  | 'lora_stack_item'             // 紫罗兰：单个 LoRA 挂载块（含触发词自动注入开关与权重）
+  | 'prompt_positive'             // 琥珀金：正向提示词（依底座自动切换自然语言段 vs Danbooru 标签）
+  | 'prompt_negative'             // 琥珀金：负向提示词（Krea 2 cfg=1.0 时静态提示负向词不参与引导）
+  | 'latent_canvas_size'          // 洋红：画幅比例与分辨率（受硬件档位约束）
+  | 'sampler_single_pass'         // 洋红：主 KSampler（保底/中档锁死单遍）
+  | 'sampler_second_pass_expert'  // 洋红（专家块，默认折叠）：第二遍精细采样（触发标黄降速/死锁告警）
+  | 'vae_unified_codec'           // 翡翠绿：统一 VAE 编解码积木（DecodeTiled 硬锁 tile=512, overlap=64）
+  | 'image_load_inpaint_mask'     // 青蓝：参考图与重绘遮罩输入（计算 maskAreaRatio）
+  | 'image_pixel_upscale'         // 青蓝：纯像素/ESRGAN 后期放大（零 KSampler，保底档黄金搭档）
+  | 'image_output_stage';         // 青蓝：保存至 ComfyUI-Shared/output 并推送预览舞台
+
+/** 类 Scratch 积木实例节点（支持纵向凸榫堆叠 Stack 与嵌入式参数槽 Reporter） */
+export interface ScratchBlockNode {
+  readonly id: string;
+  readonly kind: BlockKind;
+  readonly category: BlockModuleCategory;
+  readonly arch: ModelArch;
+  readonly collapsed?: boolean;
+  readonly disabled?: boolean;
+  /** 字面量参数（如 prompt 文本、seed、tier、loraWeight、upscaleFactor 等） */
+  readonly params: Readonly<Record<string, BlockParamValue>>;
+  /** 嵌入到本积木槽口内的子积木 ID 映射（portId -> childBlockId） */
+  readonly inputs: Readonly<Record<string, string | undefined>>;
+  /** 纵向凸榫下一块积木 ID */
+  readonly nextId?: string;
+}
+
+/** 完整积木画布工作区文档（支持 JSON 导入/导出、撤销栈与 Agent Tool 原子 Patch） */
+export interface ScratchWorkspaceAst {
+  readonly schemaVersion: 1;
+  readonly workspaceId: string;
+  readonly title: string;
+  readonly gateMode: ExecutionGateMode;
+  readonly rootHatId: string;
+  readonly blocks: Readonly<Record<string, ScratchBlockNode>>;
+  /** 游离未吸附的草稿积木根 ID 列表（不参与编译） */
+  readonly detachedRootIds: readonly string[];
+  readonly updatedAt: string;
+}
+
+/** 编译器静态诊断分级：`BLOCK` 直接拦截禁止提交 ComfyUI，`WARN` 标黄警示但允许运行 */
+export type DiagnosticSeverity = 'BLOCK' | 'WARN' | 'INFO';
+
+export type GuardrailRuleCode =
+  | 'E_RX9070_VAE_TILE_UNSAFE'          // [BLOCK] 红线 1：VAEDecodeTiled tile_size != 512 或 overlap != 64
+  | 'E_RX9070_IMPLICIT_SECOND_SAMPLER'  // [BLOCK] 红线 2a：保底档/中档出现第二个 KSampler
+  | 'W_RX9070_SECOND_KSAMPLER_SLOW'     // [WARN]  红线 2b：高档手动挂载第二 KSampler（25~32 s/it + 偶发死锁风险）
+  | 'E_KREA2_CFG_LARGE_MASK_DEADLOCK'   // [BLOCK] 红线 3a：Krea 2 Turbo cfg > 1.0 且大遮罩局部重绘
+  | 'E_KREA2_CFG_LOCKED'                // [BLOCK] 红线 3b：Krea 2 Turbo 未显式解锁却传入 cfg != 1.0
+  | 'W_KREA2_CFG_SPEED_HALVED'          // [WARN]  Krea 2 纯文生图手动超驰 cfg > 1.0（速度减半告警）
+  | 'E_ARCH_SLOT_MISMATCH'              // [BLOCK] Krea 2 与 Illustrious 模型/LoRA/VAE 跨架构混插
+  | 'E_SLOT_TYPE_MISMATCH'              // [BLOCK] 槽口几何类型不匹配（如非 VAE 接入翡翠绿六角槽）
+  | 'W_KREA2_NEGATIVE_IGNORED';         // [INFO]  Krea 2 cfg=1.0 下负向提示词不生效提示
+
+export interface CompileDiagnostic {
+  readonly code: GuardrailRuleCode;
+  readonly severity: DiagnosticSeverity;
+  readonly blockId?: string;
+  readonly messageZh: string;
+  readonly remediationZh: string;
+}
+
+export interface ComfyNodeSpec {
+  readonly class_type: string;
+  readonly inputs: Record<string, unknown>;
+}
+
+export type ComfyPromptGraph = Record<string, ComfyNodeSpec>;
+
+export interface CompileOutput {
+  readonly ok: boolean;
+  readonly arch: ModelArch;
+  readonly tier: HardwareTierId;
+  readonly seed: number;
+  readonly diagnostics: readonly CompileDiagnostic[];
+  /** 仅当 ok === true（零 BLOCK 诊断）时生成可提交给 ComfyUI POST /prompt 的节点图 */
+  readonly comfyPrompt?: ComfyPromptGraph;
+  readonly summaryZh: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Hardware, Simulator, Queue, Watchdog, LoRA, Trainer & SSE Shared Contracts */
+/* -------------------------------------------------------------------------- */
+
+export interface ArchSamplingDefaults {
+  readonly width: number;
+  readonly height: number;
+  readonly steps: number;
+  readonly cfg: number;
+  readonly samplerName: string;
+  readonly scheduler: string;
+  readonly vaeTileSize: 512;
+  readonly vaeTileOverlap: 64;
+  readonly defaultPixelUpscale: boolean;
+  readonly defaultPixelUpscaleFactor: number;
+}
+
+export interface HardwareTierSpec {
+  readonly id: HardwareTierId;
+  readonly labelZh: string;
+  readonly labelEn: string;
+  readonly badgeZh: string;
+  readonly singlePassEnforced: boolean;
+  readonly allowExpertSecondSamplerWithWarn: boolean;
+  readonly estimatedHintZh: string;
+  readonly krea2: ArchSamplingDefaults;
+  readonly illustrious: ArchSamplingDefaults;
+}
+
+export type SimulatorMode = 'disabled' | 'rx9070xt_twin';
+
+export type BackendProcessState =
+  | 'cold_stopped'
+  | 'starting'
+  | 'ready_idle'
+  | 'executing'
+  | 'deadlocked'
+  | 'restarting'
+  | 'error';
+
+export type JobStatus =
+  | 'queued'
+  | 'idle_queued'
+  | 'submitting'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+  | 'deadlocked_terminated';
+
+export interface QueueJobRecord {
+  readonly jobId: string;
+  readonly promptId?: string;
+  readonly workspaceId: string;
+  readonly arch: ModelArch;
+  readonly tier: HardwareTierId;
+  readonly seed: number;
+  readonly status: JobStatus;
+  readonly progressStep: number;
+  readonly totalSteps: number;
+  readonly secPerIter?: number;
+  readonly previewDataUrl?: string;
+  readonly outputImageUrls: readonly string[];
+  readonly deadlockNodeId?: string;
+  readonly retryForbiddenSameSeed: boolean;
+  readonly createdAt: string;
+  readonly startedAt?: string;
+  readonly finishedAt?: string;
+  readonly errorMessage?: string;
+}
+
+export interface DeadlockRecoveryOffer {
+  readonly jobId: string;
+  readonly forbiddenSeed: number;
+  readonly suggestedSeed: number;
+  readonly previousTier: HardwareTierId;
+  readonly downgradedTier: HardwareTierId;
+  readonly reasonZh: string;
+  readonly recoveredInMs: number;
+}
+
+export type LoraSourceId = 'modelscope' | 'liblib' | 'civitai' | 'huggingface';
+
+export interface LoraCandidateCard {
+  readonly candidateId: string;
+  readonly title: string;
+  readonly source: LoraSourceId;
+  readonly arch: ModelArch;
+  readonly coverUrl: string;
+  readonly triggerWords: readonly string[];
+  readonly sizeBytes: number;
+  readonly fileExtension: '.safetensors';
+  readonly downloadUrl: string;
+  readonly sha256?: string;
+  readonly confirmationRequired: true;
+}
+
+export interface ProxyProbeStatus {
+  readonly probedAt: string;
+  readonly domesticReachable: boolean;
+  readonly overseasReachable: boolean;
+  readonly requiresProxyNotice: boolean;
+  readonly domesticOnlyFallbackAvailable: boolean;
+  readonly noticeZh?: string;
+}
+
+export type TrainingTargetMode = 'cloud_ai_toolkit' | 'local_rocm_reserved';
+
+export interface TrainingApprovalTicket {
+  readonly ticketId: string;
+  readonly targetMode: TrainingTargetMode;
+  readonly baseArch: Exclude<ModelArch, 'universal'>;
+  readonly approvedImageCount: number;
+  readonly steps: number;
+  readonly loraRank: number;
+  readonly estimatedMinutes: number;
+  readonly cloudCostEstimate: {
+    readonly providerName: string;
+    readonly currency: string;
+    readonly unitPricePerHour: number;
+    readonly estimatedAmount: number;
+  };
+  readonly localRiskPrecheck: {
+    readonly vramTotalBytes: number;
+    readonly pagefileTotalBytes: number;
+    readonly highOomRisk: boolean;
+    readonly warningZh: string;
+  };
+  readonly requiresManualApproval: true;
+}
+
+export interface ComfySystemDeviceStats {
+  readonly name: string;
+  readonly type: string;
+  readonly index: number;
+  readonly vram_total: number;
+  readonly vram_free: number;
+  readonly torch_vram_total: number;
+  readonly torch_vram_free: number;
+}
+
+export interface ComfySystemStatsPayload {
+  readonly system: {
+    readonly os: string;
+    readonly ram_total: number;
+    readonly ram_free: number;
+    readonly pagefile_total?: number;
+    readonly pagefile_free?: number;
+    readonly comfyui_version: string;
+    readonly python_version: string;
+    readonly pytorch_version: string;
+    readonly embedded_python: boolean;
+    readonly argv: readonly string[];
+  };
+  readonly devices: readonly ComfySystemDeviceStats[];
+}
+
+export interface EnvSnapshotManifest {
+  readonly schemaVersion: 1;
+  readonly capturedAt: string;
+  readonly comfyuiVersion: string;
+  readonly pythonVersion: string;
+  readonly pytorchVersion: string;
+  readonly launchArgs: readonly string[];
+  readonly gpuDeviceName: string;
+  readonly vramTotalBytes: number;
+  readonly ramTotalBytes: number;
+  readonly pagefileTotalBytes: number;
+  readonly comfyRoot: string;
+  readonly sharedRoot: string;
+  readonly unetModels: readonly string[];
+  readonly clipModels: readonly string[];
+  readonly vaeModels: readonly string[];
+  readonly checkpoints: readonly string[];
+  readonly loras: readonly string[];
+  readonly upscaleModels: readonly string[];
+}
+
+export type SseEventType =
+  | 'snapshot'
+  | 'workspace_updated'
+  | 'job_progress'
+  | 'preview_frame'
+  | 'watchdog_deadlock'
+  | 'vram_purged'
+  | 'lora_candidates'
+  | 'training_status';
+
+export interface SseEventEnvelope<TPayload = unknown> {
+  readonly seq: number;
+  readonly type: SseEventType;
+  readonly timestamp: string;
+  readonly payload: TPayload;
+}
+
+export interface HealthSnapshotPayload {
+  readonly ok: true;
+  readonly plugin: 'dsh-plugin-comfy-scratch';
+  readonly version: string;
+  readonly simulatorMode: SimulatorMode;
+  readonly backendState: BackendProcessState;
+  readonly defaultGateMode: ExecutionGateMode;
+  readonly defaultTier: HardwareTierId;
+  readonly activeWorkspaceId: string;
+  readonly queueDepth: number;
+  readonly idleQueueDepth: number;
+}

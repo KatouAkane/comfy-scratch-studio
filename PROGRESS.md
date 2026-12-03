@@ -5,7 +5,7 @@
 ## 里程碑总览
 
 - [x] **T000** 宿主实测勘探与架构/视觉契约冻结（`Carbon High`）— 已冻结 `ARCHITECTURE.md` / `DESIGN_TOKENS.md` / `PROJECT_RULES.md §6`
-- [ ] **T001** 双面工程脚手架、`shared/types.ts` 与 RX 9070 XT 16G 高保真仿真器（`Orchestrator` / `Neon High`）
+- [x] **T001** 双面工程脚手架、`shared/types.ts` 与 RX 9070 XT 16G 高保真仿真器（`Orchestrator` / `Neon High`）— 已交付双面构建与纯度校验门禁、`src/shared/*` 冻结契约及 `src/simulator/` 仿真器
 - [ ] **T002** 双架构（Krea 2 / Illustrious）编译器 + 三条崩溃红线静态拦截引擎（Codex `BUILD`: `GPT-6.2 Astra + 高` → `Carbon` 盲审）
 - [ ] **T003** Host 进程按需冷启、串行队列、10min 静默死锁 8s 重启 Watchdog、Auto-Purge 与闲时队列（`Carbon/Neon High` 或 Codex `BUILD`）
 - [ ] **T004** React 现代类 Scratch SVG 积木画布（七色统一模块与翡翠绿统一 VAE 槽口 + 双快捷预设）（`Neon XHigh` + 浏览器视觉验收）
@@ -16,5 +16,5 @@
 
 ## 当前指针
 
-- **最新完成**：`T000`（本机 `@deepseek-ai/dsh@0.2.2-rc.3` & `dsh-desktop-next@2.0.23-next` 接口核验与核心契约落盘）
-- **下一单**：`T001`（初始化 `package.json` / `tsconfig` / `vitest` / 懒加载 CJS 打包脚本、`src/shared/*` 正式类型及 `src/simulator/` 仿真器）
+- **最新完成**：`T001`（双面工程脚手架与 `npm run check` 门禁、`src/shared/*` 正式契约与统一槽口规则、`src/simulator/` RX 9070 XT 16G 仿真器）
+- **下一单**：`T002`（双架构 Krea 2 / Illustrious 编译器 + 三条 RX 9070 XT 16G 崩溃红线静态拦截引擎）

@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "capturedAt": "2026-12-03T00:00:00.000Z",
+  "comfyuiVersion": "0.42.1",
+  "pythonVersion": "3.13.12 (main, win-amd64)",
+  "pytorchVersion": "2.12.0+rocm7.14.0",
+  "launchArgs": [
+    "--disable-dynamic-vram",
+    "--disable-smart-memory"
+  ],
+  "gpuDeviceName": "AMD Radeon RX 9070 XT (gfx1201)",
+  "vramTotalBytes": 17093969920,
+  "ramTotalBytes": 34359738368,
+  "pagefileTotalBytes": 9341553664,
+  "comfyRoot": "E:\\Comfy-Desktop\\ComfyUI-Installs\\ComfyUI\\ComfyUI",
+  "sharedRoot": "E:\\Comfy-Desktop\\ComfyUI-Shared",
+  "unetModels": [
+    "krea2_turbo_fp8_scaled.safetensors"
+  ],
+  "clipModels": [
+    "qwen3vl_4b_fp8_scaled.safetensors"
+  ],
+  "vaeModels": [
+    "qwen_image_vae.safetensors",
+    "sdxl_vae_fp16_fix.safetensors"
+  ],
+  "checkpoints": [
+    "illustrious_xl_v11.safetensors"
+  ],
+  "loras": [
+    "krea2/cinema_kodak_500t_v1.safetensors",
+    "illustrious/delicate_brush_v2.safetensors"
+  ],
+  "upscaleModels": [
+    "4x-UltraSharp.safetensors",
+    "4x-AnimeSharp.safetensors"
+  ]
+}

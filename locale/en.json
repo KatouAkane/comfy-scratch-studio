@@ -1,0 +1,22 @@
+{
+  "$description": "Scratch-style modular ComfyUI studio for DeepSeek Harness tuned for AMD RX 9070 XT 16G (Krea 2 Turbo & Illustrious)",
+  "tabTitle": "Comfy Scratch",
+  "guideDesc": "Visual block studio for Krea 2 Turbo & Illustrious with RX 9070 XT 16G hardware guardrails and live denoising stage",
+  "panelLabel": "Comfy Scratch",
+  "modeReviewFirst": "Review Blocks First",
+  "modeAutoRun": "Auto Run",
+  "tierSafe720p": "Safe 720p + Pixel Upscale",
+  "tierBalanced864p": "Balanced 864p (Default)",
+  "tierHigh1080p": "High 1080p",
+  "presetCinema": "Cinema Lighting (Krea 2)",
+  "presetAnime": "Delicate Anime Wallpaper (Illustrious)",
+  "statusColdStopped": "ComfyUI Stopped (0MB)",
+  "statusReadyIdle": "Backend Ready · Idle",
+  "statusExecuting": "Generating",
+  "statusDeadlocked": "Silent Deadlock Detected · Recovering",
+  "btnPurgeVram": "Purge VRAM",
+  "btnIdleQueue": "Idle Queue",
+  "btnFloat": "Float",
+  "btnPopout": "Pop-out",
+  "btnFullscreen": "Fullscreen"
+}

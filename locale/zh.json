@@ -1,0 +1,22 @@
+{
+  "$description": "面向 AMD RX 9070 XT 16G 的 DeepSeek Harness 类 Scratch ComfyUI 双架构生图工作台（Krea 2 Turbo / Illustrious）",
+  "tabTitle": "Comfy 积木工坊",
+  "guideDesc": "类 Scratch 模块化拼装 Krea 2 / Illustrious 工作流，内置 RX 9070 XT 16G 防崩护栏与实时去噪舞台",
+  "panelLabel": "Comfy 积木工坊",
+  "modeReviewFirst": "先审积木再跑",
+  "modeAutoRun": "自动直出",
+  "tierSafe720p": "保底 720p+像素超分",
+  "tierBalanced864p": "中档 864p (默认)",
+  "tierHigh1080p": "高档 1080p",
+  "presetCinema": "打破次元壁·电影实拍光影",
+  "presetAnime": "细腻笔触·二次元壁纸",
+  "statusColdStopped": "ComfyUI 未启动 (0MB)",
+  "statusReadyIdle": "后端就绪 · 空闲",
+  "statusExecuting": "正在生成中",
+  "statusDeadlocked": "检测到静默卡死 · 已触发重启恢复",
+  "btnPurgeVram": "释放显存",
+  "btnIdleQueue": "闲时队列",
+  "btnFloat": "浮窗",
+  "btnPopout": "独立窗口",
+  "btnFullscreen": "全屏"
+}
