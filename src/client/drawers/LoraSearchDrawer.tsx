@@ -1,0 +1,820 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  areArchitecturesCompatible,
+  inferWorkspaceChainArch,
+  type LoraCandidateCard,
+  type LoraSourceId,
+  type ModelArch,
+} from '../../shared/index.js';
+import type { StudioStore, StudioStoreSnapshot } from '../store/index.js';
+
+export interface LoraSearchDrawerProps {
+  readonly store: StudioStore;
+  readonly snapshot: StudioStoreSnapshot;
+}
+
+const SOURCE_LABELS: Readonly<Record<LoraSourceId, { readonly name: string; readonly regionZh: string }>> = {
+  modelscope: { name: 'ModelScope 魔搭', regionZh: '国内直连' },
+  liblib: { name: 'LiblibAI 哩布', regionZh: '国内直连' },
+  civitai: { name: 'Civitai', regionZh: '海外源' },
+  huggingface: { name: 'HuggingFace', regionZh: '海外源' },
+};
+
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '体积待确认';
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${bytes} B`;
+}
+
+function resolveCoverSrc(candidate: LoraCandidateCard): string | null {
+  const raw = candidate.coverUrl.trim();
+  if (!raw) return null;
+  if (raw.startsWith('data:') || raw.startsWith('blob:') || raw.startsWith('comfy-scratch/') || raw.startsWith('/')) {
+    return raw;
+  }
+  if (/^https?:\/\//i.test(raw)) {
+    return `comfy-scratch/api/lora/cover?candidateId=${encodeURIComponent(candidate.candidateId)}`;
+  }
+  return null;
+}
+
+function LoraCoverThumb({
+  candidate,
+  large = false,
+}: {
+  readonly candidate: LoraCandidateCard;
+  readonly large?: boolean;
+}): React.ReactElement {
+  const [failed, setFailed] = useState(false);
+  const src = useMemo(() => resolveCoverSrc(candidate), [candidate]);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [candidate.candidateId, src]);
+
+  const sourceMeta = SOURCE_LABELS[candidate.source];
+  const isDomestic = candidate.source === 'modelscope' || candidate.source === 'liblib';
+
+  return (
+    <div
+      className={`cs-lora-cover ${large ? 'cs-lora-cover--lg' : ''} cs-lora-cover--${candidate.arch}`}
+    >
+      {src && !failed ? (
+        <img
+          src={src}
+          alt={`${candidate.title} 封面预览`}
+          className="cs-lora-cover-img"
+          loading="lazy"
+          onError={() => setFailed(true)}
+        />
+      ) : (
+        <div className="cs-lora-cover-fallback" aria-hidden="true">
+          <span className="cs-lora-cover-glyph">◈</span>
+          <span className="cs-lora-cover-arch cs-mono">
+            {candidate.arch === 'krea2'
+              ? 'KREA 2'
+              : candidate.arch === 'illustrious'
+                ? 'ILLUSTRIOUS'
+                : 'LORA'}
+          </span>
+        </div>
+      )}
+      <span className={`cs-lora-source-tag ${isDomestic ? 'cs-lora-source-tag--cn' : 'cs-lora-source-tag--intl'}`}>
+        {sourceMeta.name}
+      </span>
+      <span className="cs-lora-ext-tag cs-mono" title="仅允许 .safetensors 白名单格式">
+        ✓ .safetensors
+      </span>
+    </div>
+  );
+}
+
+/**
+ * Multi-source LoRA discovery & manual confirmation drawer
+ * (PROJECT_RULES.md §4.1, ARCHITECTURE.md §6, DESIGN_TOKENS.md §5.2).
+ */
+export function LoraSearchDrawer({
+  store,
+  snapshot,
+}: LoraSearchDrawerProps): React.ReactElement | null {
+  const { lora, workspace } = snapshot;
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [confirmMountChecked, setConfirmMountChecked] = useState(true);
+  const [confirmStrength, setConfirmStrength] = useState(0.75);
+  const [isConfirmSubmitting, setIsConfirmSubmitting] = useState(false);
+
+  const chainArch = useMemo(() => inferWorkspaceChainArch(workspace), [workspace]);
+
+  const confirmingCandidate = useMemo(
+    () =>
+      lora.confirmingCandidateId
+        ? lora.candidates.find((c) => c.candidateId === lora.confirmingCandidateId) ?? null
+        : null,
+    [lora.candidates, lora.confirmingCandidateId],
+  );
+
+  const confirmingArchCompatible = useMemo(() => {
+    if (!confirmingCandidate) return false;
+    if (confirmingCandidate.incompatibleBase) return false;
+    return areArchitecturesCompatible(
+      confirmingCandidate.arch,
+      ['krea2', 'illustrious', 'universal'],
+      chainArch,
+    );
+  }, [chainArch, confirmingCandidate]);
+
+  useEffect(() => {
+    if (confirmingCandidate) {
+      setConfirmMountChecked(confirmingArchCompatible);
+      setConfirmStrength(0.75);
+    }
+  }, [confirmingCandidate, confirmingArchCompatible]);
+
+  // Escape closes confirmation modal first, then drawer
+  useEffect(() => {
+    if (!lora.open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (lora.confirmingCandidateId) {
+        store.openLoraConfirmTicket(null);
+      } else {
+        store.closeLoraDrawer();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lora.open, lora.confirmingCandidateId, store]);
+
+  const handleCopyTriggers = useCallback((id: string, triggerWords: readonly string[]) => {
+    const joined = triggerWords.join(', ');
+    if (!joined) return;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(joined).catch(() => {});
+    }
+    setCopiedId(id);
+    setTimeout(() => {
+      setCopiedId((prev) => (prev === id ? null : prev));
+    }, 1800);
+  }, []);
+
+  const handleSubmitSearch = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      void store.searchLoras();
+    },
+    [store],
+  );
+
+  const handleConfirmDownload = useCallback(async () => {
+    if (!confirmingCandidate || isConfirmSubmitting) return;
+    setIsConfirmSubmitting(true);
+    try {
+      await store.confirmAndDownloadLora(confirmingCandidate.candidateId, {
+        mountToCanvas: confirmingArchCompatible && confirmMountChecked,
+        strengthModel: confirmStrength,
+      });
+    } finally {
+      setIsConfirmSubmitting(false);
+    }
+  }, [
+    confirmingCandidate,
+    isConfirmSubmitting,
+    store,
+    confirmingArchCompatible,
+    confirmMountChecked,
+    confirmStrength,
+  ]);
+
+  if (!lora.open) return null;
+
+  const activeFilterArch: ModelArch =
+    lora.archFilter === 'auto' ? chainArch : lora.archFilter;
+
+  const localDisplayList =
+    lora.localMatches.length > 0 ? lora.localMatches : lora.allLocalLoras;
+
+  return (
+    <div
+      className="cs-lora-drawer-backdrop"
+      role="presentation"
+      data-lora-drawer-backdrop="true"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          store.closeLoraDrawer();
+        }
+      }}
+    >
+      <aside
+        className="cs-lora-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label="多源搜 LoRA 与封面确认下载抽屉"
+        data-lora-drawer="true"
+      >
+        {/* 1. Drawer Header */}
+        <header className="cs-lora-drawer-head">
+          <div className="cs-lora-head-title-wrap">
+            <div className="cs-lora-head-title-row">
+              <span className="cs-lora-emblem" aria-hidden="true">◈</span>
+              <h2 className="cs-lora-head-title">多源搜 LoRA</h2>
+              <span className="cs-lora-safe-pill cs-mono" title="仅允许 .safetensors 白名单格式">
+                ✓ 仅 .safetensors
+              </span>
+              <span className="cs-lora-lock-pill" title="下载 LoRA 始终需要人工核对封面并确认，不受自动直出豁免">
+                🔒 人工确认
+              </span>
+            </div>
+            <p className="cs-lora-head-sub">
+              1500ms 代理前置探测 · 原子落盘 <code className="cs-mono">ComfyUI-Shared/models/loras</code> 并回挂画布
+            </p>
+          </div>
+          <button
+            type="button"
+            className="cs-icon-head-btn"
+            data-action="close-lora-drawer"
+            aria-label="关闭多源搜 LoRA 抽屉"
+            onClick={() => store.closeLoraDrawer()}
+          >
+            ✕
+          </button>
+        </header>
+
+        {/* 2. Search Bar & Filters */}
+        <form className="cs-lora-search-section" onSubmit={handleSubmitSearch}>
+          <div className="cs-lora-search-row">
+            <input
+              type="text"
+              className="cs-lora-search-input"
+              data-lora-search-input="true"
+              aria-label="搜索 LoRA 关键词"
+              placeholder="输入画风、光影或角色关键词，如 Kodak 500T / 细腻笔触…"
+              value={lora.query}
+              onChange={(e) => store.setLoraQuery(e.target.value)}
+            />
+            <button
+              type="submit"
+              className="cs-lora-search-btn"
+              data-action="lora-run-search"
+              disabled={lora.isSearching}
+            >
+              {lora.isSearching ? '检索中…' : '🔍 搜索'}
+            </button>
+          </div>
+
+          <div className="cs-lora-filter-row">
+            <div className="cs-lora-filter-group" role="group" aria-label="目标底座筛选">
+              {(
+                [
+                  { id: 'auto', label: `跟随画布 (${chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'})` },
+                  { id: 'krea2', label: 'Krea 2' },
+                  { id: 'illustrious', label: 'Illustrious' },
+                  { id: 'universal', label: '全部底座' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-lora-arch-filter={opt.id}
+                  aria-pressed={lora.archFilter === opt.id}
+                  className={`cs-lora-chip-btn ${lora.archFilter === opt.id ? 'cs-lora-chip-btn--active' : ''}`}
+                  onClick={() => store.setLoraArchFilter(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="cs-lora-scope-group" role="group" aria-label="检索源范围">
+              <button
+                type="button"
+                data-lora-scope="all"
+                aria-pressed={!lora.domesticOnly}
+                className={`cs-lora-chip-btn ${!lora.domesticOnly ? 'cs-lora-chip-btn--active' : ''}`}
+                onClick={() => store.setLoraDomesticOnly(false, true)}
+              >
+                🌐 全网多源
+              </button>
+              <button
+                type="button"
+                data-lora-scope="domestic"
+                aria-pressed={lora.domesticOnly}
+                className={`cs-lora-chip-btn ${lora.domesticOnly ? 'cs-lora-chip-btn--domestic-active' : ''}`}
+                onClick={() => store.setLoraDomesticOnly(true, true)}
+              >
+                🇨🇳 仅国内源
+              </button>
+              <button
+                type="button"
+                className="cs-lora-chip-btn"
+                data-action="lora-reprobe"
+                disabled={lora.isProbing}
+                title="执行 1500ms 代理与多源前置连通性探测"
+                onClick={() => void store.probeLoraConnectivity(lora.domesticOnly)}
+              >
+                {lora.isProbing ? '探测中…' : '↻ 探测'}
+              </button>
+            </div>
+          </div>
+        </form>
+
+        {/* 3. 1500ms Preflight Connectivity Strip & Proxy Alert Banner */}
+        <div className="cs-lora-body-scroll">
+          {lora.proxyProbe && (
+            <section className="cs-lora-probe-section" aria-label="1500ms 多源连通性探测结果">
+              <div className="cs-lora-probe-pills">
+                {(lora.proxyProbe.sources ?? []).map((src) => {
+                  const meta = SOURCE_LABELS[src.source];
+                  return (
+                    <span
+                      key={src.source}
+                      data-probe-source={src.source}
+                      data-probe-reachable={String(src.reachable)}
+                      className={`cs-lora-probe-pill ${
+                        src.reachable ? 'cs-lora-probe-pill--ok' : 'cs-lora-probe-pill--fail'
+                      }`}
+                      title={src.error ? `${meta.name}: ${src.error}` : `${meta.name} 已连通 (${src.latencyMs}ms)`}
+                    >
+                      <span className="cs-lora-probe-dot" aria-hidden="true" />
+                      <span>{meta.name.split(' ')[0]}</span>
+                      <span className="cs-mono">
+                        {src.reachable ? `${src.latencyMs}ms` : '未连通'}
+                      </span>
+                    </span>
+                  );
+                })}
+                {lora.domesticOnly && (
+                  <span className="cs-lora-probe-pill cs-lora-probe-pill--cn">
+                    🇨🇳 已启用仅国内源直连模式
+                  </span>
+                )}
+              </div>
+
+              {lora.proxyProbe.requiresProxyNotice && (
+                <div
+                  className="cs-lora-proxy-alert"
+                  role="alert"
+                  data-lora-proxy-alert="true"
+                >
+                  <div className="cs-lora-proxy-alert-text">
+                    <strong>⚠ 连接 Civitai / HuggingFace 需要开启代理</strong>
+                    <span>
+                      {lora.proxyProbe.noticeZh ??
+                        '1500ms 前置探测未连通海外源，可在 DSH 插件设置中填入本地代理地址 proxyUrl，避免长时间卡死。'}
+                    </span>
+                  </div>
+                  <div className="cs-lora-proxy-alert-actions">
+                    <button
+                      type="button"
+                      className="cs-lora-domestic-cta"
+                      data-action="lora-switch-domestic"
+                      onClick={() => void store.switchToDomesticOnlyAndSearch()}
+                    >
+                      🇨🇳 一键仅搜国内源（ModelScope / LiblibAI）
+                    </button>
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
+          {lora.lastErrorZh && (
+            <div className="cs-lora-error-banner" role="alert">
+              ⛔ {lora.lastErrorZh}
+            </div>
+          )}
+
+          {/* 4. Local ComfyUI-Shared .safetensors Quick Mount Section */}
+          {localDisplayList.length > 0 && (
+            <section className="cs-lora-local-section" aria-label="本地已安装 LoRA">
+              <div className="cs-lora-section-head">
+                <strong>📁 本地 ComfyUI-Shared 已就绪 ({localDisplayList.length})</strong>
+                <span className="cs-lora-section-hint">点击即可回挂至当前积木画布</span>
+              </div>
+              <div className="cs-lora-local-list">
+                {localDisplayList.slice(0, 8).map((relPath) => {
+                  const lower = relPath.toLowerCase();
+                  const inferredArch: ModelArch = lower.includes('krea2')
+                    ? 'krea2'
+                    : lower.includes('illustrious')
+                      ? 'illustrious'
+                      : activeFilterArch;
+                  const compat = areArchitecturesCompatible(
+                    inferredArch,
+                    ['krea2', 'illustrious', 'universal'],
+                    chainArch,
+                  );
+                  return (
+                    <div key={relPath} className="cs-lora-local-row">
+                      <div className="cs-lora-local-meta">
+                        <span
+                          className={`cs-lora-arch-mini cs-lora-arch-mini--${inferredArch}`}
+                        >
+                          {inferredArch === 'krea2'
+                            ? 'KREA 2'
+                            : inferredArch === 'illustrious'
+                              ? 'ILLU'
+                              : '通用'}
+                        </span>
+                        <code className="cs-lora-local-name cs-mono" title={relPath}>
+                          {relPath}
+                        </code>
+                      </div>
+                      <button
+                        type="button"
+                        className="cs-lora-mount-btn"
+                        disabled={!compat}
+                        title={
+                          compat
+                            ? '立即挂载到当前 Scratch 画布'
+                            : `架构隔离：与当前 ${chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 画布不兼容`
+                        }
+                        onClick={() =>
+                          void store.mountLocalLora(relPath, {
+                            arch: inferredArch,
+                          })
+                        }
+                      >
+                        {compat ? '＋ 挂载' : '架构隔离'}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* 5. Multi-Source Remote Candidates (3:4 Cover + Base + Triggers + Size + Manual Confirm) */}
+          <section className="cs-lora-results-section" aria-label="多源在线候选 LoRA">
+            <div className="cs-lora-section-head">
+              <strong>
+                ◈ 在线候选 .safetensors ({lora.candidates.length})
+              </strong>
+              <span className="cs-lora-section-hint">
+                {lora.searchedSources.length > 0
+                  ? `来源：${lora.searchedSources.map((s) => SOURCE_LABELS[s].name.split(' ')[0]).join(' · ')}`
+                  : '输入关键词后点击搜索，或点击「一键仅搜国内源」'}
+              </span>
+            </div>
+
+            {lora.candidates.length === 0 && !lora.isSearching && (
+              <div className="cs-lora-empty">
+                <div className="cs-lora-empty-icon" aria-hidden="true">◈</div>
+                <p>
+                  {lora.searchedAt
+                    ? '未匹配到符合 .safetensors 白名单的在线候选，请尝试更换关键词或切换检索源。'
+                    : '输入关键词搜索 ModelScope / LiblibAI / Civitai / HuggingFace，全部候选均需人工核对封面与底座后才会下载。'}
+                </p>
+                <div className="cs-lora-empty-actions">
+                  <button
+                    type="button"
+                    className="cs-lora-search-btn"
+                    onClick={() => void store.searchLoras({ query: lora.query || 'film' })}
+                  >
+                    🔍 立即检索推荐 LoRA
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="cs-lora-card-list">
+              {lora.candidates.map((card) => {
+                const progress = lora.downloadsByCandidateId[card.candidateId];
+                const state = card.downloadState ?? 'pending_confirmation';
+                const archCompatibleWithCanvas =
+                  !card.incompatibleBase &&
+                  areArchitecturesCompatible(
+                    card.arch,
+                    ['krea2', 'illustrious', 'universal'],
+                    chainArch,
+                  );
+                const pct =
+                  progress && progress.totalBytes > 0
+                    ? Math.min(100, Math.round((progress.receivedBytes / progress.totalBytes) * 100))
+                    : state === 'verifying'
+                      ? 95
+                      : 0;
+
+                return (
+                  <article
+                    key={card.candidateId}
+                    data-lora-candidate={card.candidateId}
+                    data-lora-source={card.source}
+                    data-lora-state={state}
+                    className={`cs-lora-card ${!archCompatibleWithCanvas ? 'cs-lora-card--warn' : ''}`}
+                  >
+                    <LoraCoverThumb candidate={card} />
+
+                    <div className="cs-lora-card-info">
+                      <div className="cs-lora-card-top">
+                        <h3 className="cs-lora-card-title" title={card.title}>
+                          {card.title}
+                        </h3>
+                        <span className="cs-lora-size-chip cs-mono">
+                          {formatFileSize(card.sizeBytes)}
+                        </span>
+                      </div>
+
+                      <div className="cs-lora-badges-row">
+                        {card.incompatibleBase ? (
+                          <span
+                            className="cs-lora-arch-badge cs-lora-arch-badge--incompat"
+                            title={card.incompatibleReasonZh}
+                          >
+                            ⚠ 不兼容：{card.baseModelLabel ?? '其他底座'}
+                          </span>
+                        ) : (
+                          <span className={`cs-lora-arch-badge cs-lora-arch-badge--${card.arch}`}>
+                            {card.arch === 'krea2'
+                              ? 'KREA 2 · 自然语言'
+                              : card.arch === 'illustrious'
+                                ? 'ILLUSTRIOUS · TAGS'
+                                : card.baseModelLabel ?? 'UNIVERSAL'}
+                          </span>
+                        )}
+                        {!card.incompatibleBase && !archCompatibleWithCanvas && (
+                          <span className="cs-lora-arch-badge cs-lora-arch-badge--mismatch">
+                            ⚠ 与当前画布底座不同
+                          </span>
+                        )}
+                        {card.author && (
+                          <span className="cs-lora-author">by {card.author}</span>
+                        )}
+                      </div>
+
+                      {card.descriptionZh && (
+                        <p className="cs-lora-card-desc">{card.descriptionZh}</p>
+                      )}
+
+                      {card.triggerWords.length > 0 && (
+                        <div className="cs-lora-triggers-row">
+                          <div className="cs-lora-trigger-chips">
+                            {card.triggerWords.slice(0, 4).map((tw) => (
+                              <span key={tw} className="cs-lora-trigger-chip cs-mono">
+                                {tw}
+                              </span>
+                            ))}
+                            {card.triggerWords.length > 4 && (
+                              <span className="cs-lora-trigger-more">
+                                +{card.triggerWords.length - 4}
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            className="cs-lora-copy-btn"
+                            data-action="copy-lora-triggers"
+                            onClick={() => handleCopyTriggers(card.candidateId, card.triggerWords)}
+                          >
+                            {copiedId === card.candidateId ? '✓ 已复制' : '📋 复制触发词'}
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Progress or Action Footer */}
+                      <div className="cs-lora-card-footer">
+                        {(state === 'downloading' || state === 'verifying') && (
+                          <div className="cs-lora-progress-wrap">
+                            <div className="cs-lora-progress-head">
+                              <span>
+                                {state === 'verifying'
+                                  ? '校验 .safetensors 文件头与 SHA-256…'
+                                  : `流式写入 .part (${pct}%)`}
+                              </span>
+                              <span className="cs-mono">
+                                {formatFileSize(progress?.receivedBytes ?? 0)} /{' '}
+                                {formatFileSize(progress?.totalBytes ?? card.sizeBytes)}
+                              </span>
+                            </div>
+                            <div className="cs-lora-progress-track">
+                              <div
+                                className="cs-lora-progress-fill"
+                                style={{ width: `${Math.max(8, pct)}%` }}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {state === 'installed' && (
+                          <div className="cs-lora-installed-row">
+                            <span className="cs-lora-installed-badge">
+                              ✓ 已原子落盘
+                            </span>
+                            {card.installedRelPath && (
+                              <code className="cs-lora-installed-path cs-mono">
+                                {card.installedRelPath}
+                              </code>
+                            )}
+                            {card.installedBlockId ? (
+                              <span className="cs-lora-mounted-tag">
+                                已回挂画布 #{card.installedBlockId}
+                              </span>
+                            ) : (
+                              card.installedRelPath &&
+                              archCompatibleWithCanvas && (
+                                <button
+                                  type="button"
+                                  className="cs-lora-mount-btn"
+                                  onClick={() =>
+                                    void store.mountLocalLora(card.installedRelPath!, {
+                                      arch: card.arch,
+                                      triggerWords: card.triggerWords,
+                                    })
+                                  }
+                                >
+                                  ＋ 回挂画布
+                                </button>
+                              )
+                            )}
+                          </div>
+                        )}
+
+                        {(state === 'pending_confirmation' || state === 'failed') && (
+                          <div className="cs-lora-action-row">
+                            {state === 'failed' && card.downloadErrorZh && (
+                              <span className="cs-lora-inline-err">{card.downloadErrorZh}</span>
+                            )}
+                            <button
+                              type="button"
+                              className={`cs-lora-confirm-open-btn ${
+                                card.incompatibleBase ? 'cs-lora-confirm-open-btn--secondary' : ''
+                              }`}
+                              data-action="open-lora-confirm"
+                              data-candidate-id={card.candidateId}
+                              disabled={!card.confirmationToken}
+                              onClick={() => store.openLoraConfirmTicket(card.candidateId)}
+                            >
+                              🔒 核对封面并确认下载
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+        </div>
+
+        {/* 6. Manual Confirmation Ticket Sheet (ALWAYS required, exempt from auto_run) */}
+        {confirmingCandidate && (
+          <div
+            className="cs-lora-ticket-overlay"
+            role="dialog"
+            aria-modal="true"
+            aria-label="人工确认下载 LoRA 票据"
+            data-lora-confirm-ticket="true"
+          >
+            <div className="cs-lora-ticket-card">
+              <div className="cs-lora-ticket-head">
+                <div>
+                  <span className="cs-lora-lock-pill">🔒 人工确认下载票据 · 不受自动直出豁免</span>
+                  <h3 className="cs-lora-ticket-title">{confirmingCandidate.title}</h3>
+                </div>
+                <button
+                  type="button"
+                  className="cs-icon-head-btn"
+                  aria-label="关闭确认票据"
+                  onClick={() => store.openLoraConfirmTicket(null)}
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div className="cs-lora-ticket-preview">
+                <LoraCoverThumb candidate={confirmingCandidate} large />
+                <div className="cs-lora-ticket-grid">
+                  <div className="cs-lora-ticket-cell">
+                    <span className="cs-lora-ticket-label">来源站点</span>
+                    <strong>{SOURCE_LABELS[confirmingCandidate.source].name}</strong>
+                  </div>
+                  <div className="cs-lora-ticket-cell">
+                    <span className="cs-lora-ticket-label">目标底座</span>
+                    <strong className={confirmingCandidate.incompatibleBase ? 'cs-lora-text-err' : ''}>
+                      {confirmingCandidate.baseModelLabel ?? confirmingCandidate.arch}
+                    </strong>
+                  </div>
+                  <div className="cs-lora-ticket-cell">
+                    <span className="cs-lora-ticket-label">文件体积</span>
+                    <strong className="cs-mono">
+                      {formatFileSize(confirmingCandidate.sizeBytes)}
+                    </strong>
+                  </div>
+                  <div className="cs-lora-ticket-cell">
+                    <span className="cs-lora-ticket-label">安全白名单校验</span>
+                    <strong className="cs-lora-text-ok cs-mono">
+                      ✓ .safetensors {confirmingCandidate.sha256 ? '· SHA-256' : '· 头部校验'}
+                    </strong>
+                  </div>
+                </div>
+              </div>
+
+              <div className="cs-lora-ticket-path-box">
+                <span className="cs-lora-ticket-label">原子落盘路径（先 .part 校验后原子重命名）</span>
+                <code className="cs-mono">
+                  ComfyUI-Shared/models/loras/{confirmingCandidate.arch}/
+                  {confirmingCandidate.filename ?? 'lora.safetensors'}
+                </code>
+              </div>
+
+              {confirmingCandidate.triggerWords.length > 0 && (
+                <div className="cs-lora-ticket-triggers">
+                  <div className="cs-lora-ticket-triggers-head">
+                    <span className="cs-lora-ticket-label">
+                      触发词 ({confirmingCandidate.triggerWords.length})
+                    </span>
+                    <button
+                      type="button"
+                      className="cs-lora-copy-btn"
+                      onClick={() =>
+                        handleCopyTriggers(
+                          `ticket-${confirmingCandidate.candidateId}`,
+                          confirmingCandidate.triggerWords,
+                        )
+                      }
+                    >
+                      {copiedId === `ticket-${confirmingCandidate.candidateId}`
+                        ? '✓ 已复制'
+                        : '📋 一键复制'}
+                    </button>
+                  </div>
+                  <div className="cs-lora-trigger-chips">
+                    {confirmingCandidate.triggerWords.map((tw) => (
+                      <span key={tw} className="cs-lora-trigger-chip cs-mono">
+                        {tw}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {confirmingArchCompatible ? (
+                <div className="cs-lora-ticket-mount-opts">
+                  <label className="cs-lora-ticket-check">
+                    <input
+                      type="checkbox"
+                      checked={confirmMountChecked}
+                      onChange={(e) => setConfirmMountChecked(e.target.checked)}
+                    />
+                    <span>下载完成后自动回挂到当前 Scratch 画布并前置注入触发词</span>
+                  </label>
+                  {confirmMountChecked && (
+                    <label className="cs-lora-ticket-weight">
+                      <span>初始权重 {confirmStrength.toFixed(2)}</span>
+                      <input
+                        type="range"
+                        min={0.1}
+                        max={1.4}
+                        step={0.05}
+                        value={confirmStrength}
+                        onChange={(e) => setConfirmStrength(Number(e.target.value))}
+                      />
+                    </label>
+                  )}
+                </div>
+              ) : (
+                <div className="cs-lora-ticket-incompat-warn" role="alert">
+                  ⚠{' '}
+                  {confirmingCandidate.incompatibleReasonZh ??
+                    `架构隔离：该 LoRA 与当前 ${chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 画布底座不同。确认下载后将安全落盘至 ComfyUI-Shared/models/loras/${confirmingCandidate.arch}/，不会污染当前积木链。`}
+                </div>
+              )}
+
+              <div className="cs-lora-ticket-actions">
+                <button
+                  type="button"
+                  className="cs-lora-ticket-cancel"
+                  disabled={isConfirmSubmitting}
+                  onClick={() => store.openLoraConfirmTicket(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="cs-lora-ticket-submit"
+                  data-action="confirm-lora-download"
+                  disabled={isConfirmSubmitting}
+                  onClick={() => void handleConfirmDownload()}
+                >
+                  {isConfirmSubmitting
+                    ? '正在流式下载与校验…'
+                    : confirmingArchCompatible && confirmMountChecked
+                      ? '✓ 确认下载 .safetensors 并挂载积木'
+                      : '✓ 确认下载 .safetensors 至 ComfyUI-Shared'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </aside>
+    </div>
+  );
+}

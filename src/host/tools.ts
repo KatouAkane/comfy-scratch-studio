@@ -31,6 +31,7 @@ import {
   type TrainingTargetMode,
 } from '../shared/index.js';
 import type { ComfyClient } from './comfy-client.js';
+import type { LoraHub } from './lora-hub.js';
 import type { ProcessManager } from './process-manager.js';
 import {
   SameSeedForbiddenError,
@@ -50,6 +51,7 @@ export interface HostToolsController {
   readonly comfyClient: ComfyClient;
   readonly processManager: ProcessManager;
   readonly queueScheduler: QueueScheduler;
+  readonly loraHub?: LoraHub;
   getWorkspace(): ScratchWorkspaceAst;
   setWorkspace(
     nextWorkspace: ScratchWorkspaceAst,
@@ -1272,7 +1274,11 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           ok: { type: 'boolean' },
           query: { type: 'string' },
           arch: { type: 'string' },
+          domesticOnly: { type: 'boolean' },
+          searchedSources: { type: 'array', items: { type: 'string' } },
           localMatches: { type: 'array', items: { type: 'string' } },
+          candidateCount: { type: 'integer' },
+          candidates: { type: 'array', items: { type: 'object' } },
           proxyProbe: { type: 'object' },
           confirmationRequired: { type: 'boolean' },
           downloadAuthorized: { type: 'boolean' },
@@ -1283,7 +1289,11 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           'ok',
           'query',
           'arch',
+          'domesticOnly',
+          'searchedSources',
           'localMatches',
+          'candidateCount',
+          'candidates',
           'proxyProbe',
           'confirmationRequired',
           'downloadAuthorized',
@@ -1294,12 +1304,27 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
       render(_args, rawValue): ContentBlock[] {
         const value = asRecord(rawValue);
         const matches = Array.isArray(value.localMatches) ? (value.localMatches as string[]) : [];
+        const cands = Array.isArray(value.candidates)
+          ? (value.candidates as Array<Record<string, unknown>>)
+          : [];
+        const topLines = cands.slice(0, 5).map((c) => {
+          const triggers = Array.isArray(c.triggerWords)
+            ? (c.triggerWords as string[]).slice(0, 3).join(', ')
+            : '';
+          const sizeMb =
+            typeof c.sizeBytes === 'number' && c.sizeBytes > 0
+              ? `${(c.sizeBytes / (1024 * 1024)).toFixed(1)} MB`
+              : '未知体积';
+          return `- [${String(c.source ?? '')}] ${String(c.title ?? '')} (${String(c.baseModelLabel ?? c.arch ?? '')}, ${sizeMb}${triggers ? `, 触发词: ${triggers}` : ''})${c.incompatibleBase === true ? ' [底座不兼容警告]' : ''}`;
+        });
         return [
           {
             type: 'text',
             text: [
-              `LoRA Search "${String(value.query ?? '')}" (arch=${String(value.arch ?? 'universal')})`,
+              `LoRA Search "${String(value.query ?? '')}" (arch=${String(value.arch ?? 'universal')}, domesticOnly=${String(value.domesticOnly === true)})`,
               `Local .safetensors matches: ${matches.length > 0 ? matches.join(', ') : '(none)'}`,
+              `Remote .safetensors candidates pushed to UI drawer: ${cands.length}`,
+              ...topLines,
               String(value.messageZh ?? ''),
             ].join('\n'),
           },
@@ -1312,8 +1337,11 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           toolKind: 'lora_search',
           query: value.query ?? '',
           arch: value.arch ?? 'universal',
+          domesticOnly: value.domesticOnly === true,
           localMatchCount: Array.isArray(value.localMatches) ? value.localMatches.length : 0,
+          candidateCount: typeof value.candidateCount === 'number' ? value.candidateCount : 0,
           requiresProxyNotice: probe.requiresProxyNotice === true,
+          proxyNoticeZh: typeof probe.noticeZh === 'string' ? probe.noticeZh : '',
           confirmationRequired: true,
           downloadAuthorized: false,
           messageZh: value.messageZh ?? '',
@@ -1328,6 +1356,44 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
       const arch: ModelArch =
         args.arch === 'krea2' || args.arch === 'illustrious' ? args.arch : 'universal';
       const domesticOnly = args.domesticOnly === true;
+
+      if (controller.loraHub) {
+        const searchResult = await controller.loraHub.search({
+          query,
+          arch,
+          domesticOnly,
+          origin: 'agent_tool',
+          signal: exec.signal,
+        });
+        throwIfAborted(exec.signal);
+
+        // Push full cards WITH cryptographic UI confirmation tokens strictly over authenticated SSE
+        controller.broadcastSse('lora_candidates', searchResult);
+
+        // Strip confirmationToken before returning to LLM — Agent Tool has ZERO download authority
+        const sanitizedCandidates = controller.loraHub.sanitizeCandidatesForAgent(
+          searchResult.candidates,
+        );
+        const messageZh = searchResult.proxyProbe.requiresProxyNotice
+          ? `本地匹配 ${searchResult.localMatches.length} 个、国内源推送 ${sanitizedCandidates.length} 个 .safetensors 候选至前端确认抽屉；海外源需开启代理或一键切换仅搜国内源，严禁静默下载。`
+          : `本地匹配 ${searchResult.localMatches.length} 个、远程推送 ${sanitizedCandidates.length} 个 .safetensors 候选至前端抽屉；请用户在 UI 核对封面、底座与触发词后手动确认下载。`;
+
+        return {
+          ok: true,
+          query,
+          arch,
+          domesticOnly,
+          searchedSources: [...searchResult.searchedSources],
+          localMatches: [...searchResult.localMatches],
+          candidateCount: sanitizedCandidates.length,
+          candidates: sanitizedCandidates,
+          proxyProbe: searchResult.proxyProbe,
+          confirmationRequired: true,
+          downloadAuthorized: false,
+          allowedExtension: '.safetensors',
+          messageZh,
+        };
+      }
 
       const warm =
         controller.processManager.state === 'ready_idle' ||
@@ -1367,16 +1433,25 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
       controller.broadcastSse('lora_candidates', {
         query,
         arch,
+        domesticOnly,
+        searchedSources: [],
         localMatches,
         candidates: [],
         proxyProbe,
+        sourceErrors: [],
+        searchedAt: new Date().toISOString(),
+        origin: 'agent_tool',
       });
 
       return {
         ok: true,
         query,
         arch,
+        domesticOnly,
+        searchedSources: [],
         localMatches,
+        candidateCount: 0,
+        candidates: [],
         proxyProbe,
         confirmationRequired: true,
         downloadAuthorized: false,

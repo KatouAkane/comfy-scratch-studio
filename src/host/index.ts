@@ -1,5 +1,6 @@
-import { readFile } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
@@ -14,6 +15,7 @@ import {
   type ExecutionGateMode,
   type HardwareTierId,
   type HealthSnapshotPayload,
+  type ModelArch,
   type QuickStylePresetId,
   type ScratchWorkspaceAst,
   type SimulatorMode,
@@ -21,8 +23,14 @@ import {
   type SseEventType,
   type StagePopoutInfoPayload,
 } from '../shared/index.js';
-import type { Rx9070XtSimulator } from '../simulator/index.js';
+import { LoraHubSimulator, type Rx9070XtSimulator } from '../simulator/index.js';
 import { ComfyClient } from './comfy-client.js';
+import {
+  LoraHub,
+  LoraHubError,
+  mountLoraIntoWorkspace,
+  type LoraSourceEndpoints,
+} from './lora-hub.js';
 import {
   ProcessManager,
   type ProcessPrioritySetter,
@@ -39,6 +47,7 @@ import { registerComfyAgentTools } from './tools.js';
 import { SilentDeadlockWatchdog } from './watchdog.js';
 
 export * from './comfy-client.js';
+export * from './lora-hub.js';
 export * from './process-manager.js';
 export * from './watchdog.js';
 export * from './queue-scheduler.js';
@@ -133,6 +142,12 @@ export interface HostRuntimeDeps {
   readonly now?: () => number;
   readonly randomSeedGenerator?: () => number;
   readonly fetchImpl?: typeof fetch;
+  readonly loraHub?: LoraHub;
+  readonly loraSimulator?: LoraHubSimulator;
+  readonly loraEndpoints?: Partial<LoraSourceEndpoints>;
+  readonly loraFetchImpl?: typeof fetch;
+  readonly loraProbeTimeoutMs?: number;
+  readonly loraSearchTimeoutMs?: number;
 }
 
 export interface HostRuntimeInstance {
@@ -141,6 +156,7 @@ export interface HostRuntimeInstance {
   readonly processManager: ProcessManager;
   readonly watchdog: SilentDeadlockWatchdog;
   readonly queueScheduler: QueueScheduler;
+  readonly loraHub: LoraHub;
   dispose(): Promise<void>;
 }
 
@@ -320,16 +336,93 @@ export function createHostRuntime(
   });
   queueSchedulerRef = queueScheduler;
 
+  let ownedLoraSimulator: LoraHubSimulator | null = null;
+  let loraSimulatorStartPromise: Promise<LoraSourceEndpoints> | null = null;
+  const injectedLoraSim = deps.loraSimulator;
+
+  const resolveEffectiveSharedDir = async (): Promise<string> => {
+    const configured = settings.comfySharedDir.trim();
+    if (settings.simulatorMode !== 'rx9070xt_twin') {
+      return configured;
+    }
+    // In rx9070xt_twin simulator mode, honor custom test dirs directly; only fall back to OS tmpdir
+    // if the default E:\Comfy-Desktop\ComfyUI-Shared path does not exist on this dev machine.
+    const isDefaultWindowsPath =
+      configured.toLowerCase() === 'e:\\comfy-desktop\\comfyui-shared';
+    if (!isDefaultWindowsPath) {
+      return configured;
+    }
+    try {
+      await access(configured);
+      return configured;
+    } catch {
+      return deps.runtimeTempDir
+        ? path.join(deps.runtimeTempDir, 'ComfyUI-Shared-Twin')
+        : path.join(os.tmpdir(), 'dsh-comfy-scratch-shared-twin');
+    }
+  };
+
+  const resolveLoraEndpoints =
+    deps.loraEndpoints || deps.loraFetchImpl
+      ? undefined
+      : async (): Promise<Partial<LoraSourceEndpoints>> => {
+          if (injectedLoraSim) {
+            await injectedLoraSim.start();
+            return injectedLoraSim.getEndpoints();
+          }
+          if (settings.simulatorMode !== 'rx9070xt_twin') {
+            return {};
+          }
+          if (!loraSimulatorStartPromise) {
+            ownedLoraSimulator = new LoraHubSimulator({
+              isOverseasBlocked: () => settings.proxyUrl.trim().length === 0,
+              overseasTimeoutDelayMs: Math.max(200, (deps.loraProbeTimeoutMs ?? 1_500) + 250),
+            });
+            loraSimulatorStartPromise = ownedLoraSimulator
+              .start()
+              .then(() => ownedLoraSimulator!.getEndpoints());
+          }
+          return await loraSimulatorStartPromise;
+        };
+
+  const loraHub =
+    deps.loraHub ??
+    new LoraHub({
+      settings,
+      resolveSharedDir: resolveEffectiveSharedDir,
+      comfyClient,
+      isBackendWarm: () =>
+        processManager.state === 'ready_idle' || processManager.state === 'executing',
+      ...(deps.loraProbeTimeoutMs !== undefined
+        ? { probeTimeoutMs: deps.loraProbeTimeoutMs }
+        : {}),
+      ...(deps.loraSearchTimeoutMs !== undefined
+        ? { searchTimeoutMs: deps.loraSearchTimeoutMs }
+        : {}),
+      ...(deps.loraEndpoints ? { endpoints: deps.loraEndpoints } : {}),
+      ...(resolveLoraEndpoints ? { resolveEndpoints: resolveLoraEndpoints } : {}),
+      ...(deps.loraFetchImpl ? { fetchImpl: deps.loraFetchImpl } : {}),
+      ...(deps.now ? { now: deps.now } : {}),
+      onDownloadProgress: (event) => {
+        callbacks?.onSseBroadcast?.('lora_download_progress', event);
+      },
+    });
+
   return {
     settings,
     comfyClient,
     processManager,
     watchdog,
     queueScheduler,
+    loraHub,
     async dispose(): Promise<void> {
       watchdog.dispose();
       await queueScheduler.dispose();
       await processManager.stop();
+      if (ownedLoraSimulator) {
+        await ownedLoraSimulator.stop();
+        ownedLoraSimulator = null;
+      }
     },
   };
 }
@@ -548,6 +641,8 @@ export function apply(
     jobs: runtime.queueScheduler.getJobsSnapshot(),
     idleState: runtime.queueScheduler.getIdlePolicyState(),
     recoveryOffers: runtime.queueScheduler.getRecoveryOffersSnapshot(),
+    loraProbe: runtime.loraHub.getLastProbe(),
+    loraSearch: runtime.loraHub.getLastSearch(),
   });
   buildSnapshotPayloadRef = buildSnapshotPayload;
 
@@ -556,6 +651,7 @@ export function apply(
     comfyClient: runtime.comfyClient,
     processManager: runtime.processManager,
     queueScheduler: runtime.queueScheduler,
+    loraHub: runtime.loraHub,
     getWorkspace: () => activeWorkspace,
     setWorkspace: (nextWorkspace, meta) => {
       activeWorkspace = nextWorkspace;
@@ -691,6 +787,169 @@ export function apply(
               queryObjectInfo: backendWarm,
             });
             sendJson(res, 200, { ok: true, catalog });
+            return;
+          }
+
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/lora/probe`) {
+            const domesticOnly = urlObj.searchParams.get('domesticOnly') === 'true';
+            const proxyProbe = await runtime.loraHub.probeConnectivity({ domesticOnly });
+            sendJson(res, 200, { ok: true, proxyProbe });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/lora/search`) {
+            const body = await readJsonBody(req);
+            const query = typeof body.query === 'string' ? body.query.trim() : '';
+            const arch: ModelArch =
+              body.arch === 'krea2' || body.arch === 'illustrious' ? body.arch : 'universal';
+            const domesticOnly = body.domesticOnly === true;
+            const limitPerSource =
+              typeof body.limitPerSource === 'number' && Number.isFinite(body.limitPerSource)
+                ? body.limitPerSource
+                : undefined;
+
+            const result = await runtime.loraHub.search({
+              query,
+              arch,
+              domesticOnly,
+              origin: 'ui',
+              ...(limitPerSource !== undefined ? { limitPerSource } : {}),
+            });
+            broadcastSse('lora_candidates', result);
+            sendJson(res, 200, { ok: true, ...result });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/lora/download`) {
+            const body = await readJsonBody(req);
+            const candidateId = typeof body.candidateId === 'string' ? body.candidateId.trim() : '';
+            const confirmationToken =
+              typeof body.confirmationToken === 'string' ? body.confirmationToken.trim() : '';
+            const userConfirmed = body.userConfirmed === true;
+            const mountToCanvas = body.mountToCanvas !== false;
+            const strengthModel =
+              typeof body.strengthModel === 'number' && Number.isFinite(body.strengthModel)
+                ? body.strengthModel
+                : undefined;
+            const strengthClip =
+              typeof body.strengthClip === 'number' && Number.isFinite(body.strengthClip)
+                ? body.strengthClip
+                : undefined;
+
+            if (!candidateId) {
+              sendJson(res, 400, { ok: false, error: 'candidateId is required' });
+              return;
+            }
+
+            const downloaded = await runtime.loraHub.downloadConfirmedCandidate({
+              candidateId,
+              confirmationToken,
+              userConfirmed,
+              mountToCanvas,
+              ...(strengthModel !== undefined ? { strengthModel } : {}),
+              ...(strengthClip !== undefined ? { strengthClip } : {}),
+            });
+
+            let mountedToCanvas = false;
+            let mountedBlockId: string | undefined;
+            let mountRejectedReasonZh: string | undefined;
+            let updatedWorkspace: ScratchWorkspaceAst | undefined;
+            let updatedCompiled: ReturnType<typeof compileWorkspaceAst> | undefined;
+
+            if (mountToCanvas) {
+              const mounted = mountLoraIntoWorkspace(activeWorkspace, {
+                loraName: downloaded.relativeLoraPath,
+                arch: downloaded.candidate.arch,
+                triggerWords: downloaded.candidate.triggerWords,
+                ...(strengthModel !== undefined ? { strengthModel } : {}),
+                ...(strengthClip !== undefined ? { strengthClip } : {}),
+              });
+              if (mounted.mounted) {
+                activeWorkspace = mounted.workspace;
+                mountedToCanvas = true;
+                mountedBlockId = mounted.blockId;
+                updatedWorkspace = mounted.workspace;
+                updatedCompiled = mounted.compiled;
+                broadcastSse('workspace_updated', {
+                  workspace: activeWorkspace,
+                  compiled: updatedCompiled,
+                  source: 'http_api',
+                  changedBlockIds: [mounted.blockId],
+                  actionSummaryZh: `已下载并回挂 LoRA「${downloaded.candidate.title}」`,
+                });
+              } else {
+                mountRejectedReasonZh = mounted.reasonZh;
+              }
+            }
+
+            const { candidate: _candidate, ...publicDownload } = downloaded;
+            sendJson(res, 200, {
+              ...publicDownload,
+              mountedToCanvas,
+              ...(mountedBlockId ? { mountedBlockId } : {}),
+              ...(mountRejectedReasonZh ? { mountRejectedReasonZh } : {}),
+              ...(updatedWorkspace ? { workspace: updatedWorkspace } : {}),
+              ...(updatedCompiled ? { compiled: updatedCompiled } : {}),
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/lora/mount`) {
+            const body = await readJsonBody(req);
+            const loraName = typeof body.loraName === 'string' ? body.loraName.trim() : '';
+            const arch: ModelArch =
+              body.arch === 'krea2' || body.arch === 'illustrious' ? body.arch : 'universal';
+            const triggerWords = Array.isArray(body.triggerWords)
+              ? body.triggerWords.filter((item): item is string => typeof item === 'string')
+              : [];
+            const strengthModel =
+              typeof body.strengthModel === 'number' && Number.isFinite(body.strengthModel)
+                ? body.strengthModel
+                : undefined;
+
+            const mounted = mountLoraIntoWorkspace(activeWorkspace, {
+              loraName,
+              arch,
+              triggerWords,
+              ...(strengthModel !== undefined ? { strengthModel } : {}),
+            });
+            if (!mounted.mounted) {
+              sendJson(res, 422, { ok: false, error: mounted.reasonZh });
+              return;
+            }
+            activeWorkspace = mounted.workspace;
+            broadcastSse('workspace_updated', {
+              workspace: activeWorkspace,
+              compiled: mounted.compiled,
+              source: 'http_api',
+              changedBlockIds: [mounted.blockId],
+              actionSummaryZh: `已挂载本地 LoRA「${loraName}」`,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              blockId: mounted.blockId,
+              workspace: mounted.workspace,
+              compiled: mounted.compiled,
+            });
+            return;
+          }
+
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/lora/cover`) {
+            const candidateId = urlObj.searchParams.get('candidateId')?.trim() ?? '';
+            if (!candidateId) {
+              sendJson(res, 400, { ok: false, error: 'candidateId is required' });
+              return;
+            }
+            const cover = await runtime.loraHub.fetchCandidateCover(candidateId);
+            if (!cover) {
+              sendJson(res, 404, { ok: false, error: 'LoRA cover image unavailable' });
+              return;
+            }
+            res.statusCode = 200;
+            res.setHeader('content-type', cover.contentType);
+            res.setHeader('content-length', String(cover.bytes.length));
+            res.setHeader('cache-control', 'private, max-age=300');
+            res.end(cover.bytes);
             return;
           }
 
@@ -917,6 +1176,14 @@ export function apply(
               ok: false,
               code: err.code,
               forbiddenSeed: err.forbiddenSeed,
+              error: err.message,
+            });
+            return;
+          }
+          if (err instanceof LoraHubError) {
+            sendJson(res, err.status, {
+              ok: false,
+              code: err.code,
               error: err.message,
             });
             return;

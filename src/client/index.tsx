@@ -11,6 +11,7 @@ export { COMFY_SCRATCH_BASE_CSS } from './styles.js';
 export * from './store/index.js';
 export * from './scratch/index.js';
 export * from './stage/index.js';
+export * from './drawers/index.js';
 
 export const name = 'dsh-plugin-comfy-scratch';
 
@@ -152,15 +153,21 @@ export function apply(ctx: Context): void {
     );
   };
 
+  const openWorkbenchPanel = (): void => {
+    if (typeof ctx.sidebarRight?.openTab === 'function') {
+      ctx.sidebarRight.openTab(LEFT_PANEL_ID);
+    } else if (typeof ctx.layout?.selectPanel === 'function') {
+      ctx.layout.selectPanel(LEFT_PANEL_ID);
+    }
+  };
+
   const BoundToolViewCard: React.ComponentType<Record<string, unknown>> = (props) => (
     <ComfyToolViewCard
       {...(props as unknown as ToolCallViewProps)}
-      onOpenWorkbench={() => {
-        if (typeof ctx.sidebarRight?.openTab === 'function') {
-          ctx.sidebarRight.openTab(LEFT_PANEL_ID);
-        } else if (typeof ctx.layout?.selectPanel === 'function') {
-          ctx.layout.selectPanel(LEFT_PANEL_ID);
-        }
+      onOpenWorkbench={openWorkbenchPanel}
+      onOpenLoraDrawer={() => {
+        openWorkbenchPanel();
+        getSharedStudioStore().openLoraDrawer({ autoProbe: false });
       }}
     />
   );

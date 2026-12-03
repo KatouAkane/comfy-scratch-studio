@@ -3,6 +3,7 @@ import {
   QUICK_STYLE_PRESETS,
   SCRATCH_SVG_GEOMETRY,
   buildPresetWorkspaceAst,
+  inferWorkspaceChainArch,
   type BlockKind,
   type BlockModuleCategory,
   type BlockParamValue,
@@ -11,7 +12,14 @@ import {
   type ExecutionGateMode,
   type HardwareTierId,
   type HealthSnapshotPayload,
+  type LoraCandidateCard,
+  type LoraDownloadProgressPayload,
+  type LoraDownloadResultPayload,
+  type LoraSearchResultPayload,
+  type LoraSearchSourceError,
+  type LoraSourceId,
   type ModelArch,
+  type ProxyProbeStatus,
   type QueueJobRecord,
   type QuickStylePresetId,
   type ScratchWorkspaceAst,
@@ -83,6 +91,26 @@ export interface AwaitingApprovalNotice {
   readonly timestamp: number;
 }
 
+export interface LoraDrawerState {
+  readonly open: boolean;
+  readonly query: string;
+  readonly archFilter: ModelArch | 'auto';
+  readonly domesticOnly: boolean;
+  readonly isProbing: boolean;
+  readonly isSearching: boolean;
+  readonly proxyProbe: ProxyProbeStatus | null;
+  readonly localMatches: readonly string[];
+  readonly allLocalLoras: readonly string[];
+  readonly candidates: readonly LoraCandidateCard[];
+  readonly searchedSources: readonly LoraSourceId[];
+  readonly sourceErrors: readonly LoraSearchSourceError[];
+  readonly searchedAt: string | null;
+  readonly confirmingCandidateId: string | null;
+  readonly downloadsByCandidateId: Readonly<Record<string, LoraDownloadProgressPayload>>;
+  readonly lastErrorZh: string | null;
+  readonly unreadAgentPushCount: number;
+}
+
 export interface StudioStoreSnapshot {
   readonly workspace: ScratchWorkspaceAst;
   readonly compiled: CompileOutput;
@@ -112,6 +140,7 @@ export interface StudioStoreSnapshot {
   readonly pipStageOpen: boolean;
   readonly popoutGuideNoticeZh: string | null;
   readonly awaitingApprovalNotice: AwaitingApprovalNotice | null;
+  readonly lora: LoraDrawerState;
 }
 
 export interface StudioTransport {
@@ -137,6 +166,38 @@ export interface StudioTransport {
     idleState?: Partial<IdlePolicyView>;
   }>;
   readonly fetchPopoutInfo?: () => Promise<StagePopoutInfoPayload | null>;
+  readonly fetchLocalModels?: () => Promise<{
+    ok: boolean;
+    catalog?: { readonly loras?: readonly string[] };
+  }>;
+  readonly probeLoraConnectivity?: (domesticOnly?: boolean) => Promise<{
+    ok: boolean;
+    proxyProbe?: ProxyProbeStatus;
+    error?: string;
+  }>;
+  readonly searchLoras?: (params: {
+    readonly query: string;
+    readonly arch: ModelArch;
+    readonly domesticOnly: boolean;
+  }) => Promise<({ ok: boolean; error?: string } & Partial<LoraSearchResultPayload>)>;
+  readonly confirmDownloadLora?: (params: {
+    readonly candidateId: string;
+    readonly confirmationToken: string;
+    readonly userConfirmed: true;
+    readonly mountToCanvas: boolean;
+    readonly strengthModel?: number;
+  }) => Promise<LoraDownloadResultPayload | { readonly ok: false; readonly code?: string; readonly error?: string }>;
+  readonly mountLocalLora?: (params: {
+    readonly loraName: string;
+    readonly arch: ModelArch;
+    readonly triggerWords?: readonly string[];
+    readonly strengthModel?: number;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly blockId?: string;
+    readonly workspace?: ScratchWorkspaceAst;
+    readonly error?: string;
+  }>;
   readonly openEventStream?: (
     onEvent: (envelope: SseEventEnvelope) => void,
     onStatus: (status: SseConnectionState) => void,
@@ -189,6 +250,26 @@ const DEFAULT_IDLE_STATE: IdlePolicyView = {
   pauseOnUserReturn: true,
   pausedByReturn: false,
   autoIdleActive: false,
+};
+
+const DEFAULT_LORA_STATE: LoraDrawerState = {
+  open: false,
+  query: '',
+  archFilter: 'auto',
+  domesticOnly: false,
+  isProbing: false,
+  isSearching: false,
+  proxyProbe: null,
+  localMatches: [],
+  allLocalLoras: [],
+  candidates: [],
+  searchedSources: [],
+  sourceErrors: [],
+  searchedAt: null,
+  confirmingCandidateId: null,
+  downloadsByCandidateId: {},
+  lastErrorZh: null,
+  unreadAgentPushCount: 0,
 };
 
 /**
@@ -271,6 +352,61 @@ export function createRelativeHostTransport(): StudioTransport {
       if (!resp.ok) return null;
       return (await resp.json()) as StagePopoutInfoPayload;
     },
+    async fetchLocalModels() {
+      if (typeof fetch !== 'function') return { ok: false };
+      const resp = await fetch('comfy-scratch/api/models', { cache: 'no-store' });
+      if (!resp.ok) return { ok: false };
+      return (await resp.json()) as {
+        ok: boolean;
+        catalog?: { readonly loras?: readonly string[] };
+      };
+    },
+    async probeLoraConnectivity(domesticOnly = false) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持连通性探测' };
+      const resp = await fetch(
+        `comfy-scratch/api/lora/probe?domesticOnly=${domesticOnly ? 'true' : 'false'}`,
+        { cache: 'no-store' },
+      );
+      return (await resp.json()) as {
+        ok: boolean;
+        proxyProbe?: ProxyProbeStatus;
+        error?: string;
+      };
+    },
+    async searchLoras(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持搜 LoRA 请求' };
+      const resp = await fetch('comfy-scratch/api/lora/search', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as { ok: boolean; error?: string } & Partial<LoraSearchResultPayload>;
+    },
+    async confirmDownloadLora(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持 LoRA 下载' };
+      const resp = await fetch('comfy-scratch/api/lora/download', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as
+        | LoraDownloadResultPayload
+        | { readonly ok: false; readonly code?: string; readonly error?: string };
+    },
+    async mountLocalLora(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持挂载请求' };
+      const resp = await fetch('comfy-scratch/api/lora/mount', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly blockId?: string;
+        readonly workspace?: ScratchWorkspaceAst;
+        readonly error?: string;
+      };
+    },
     openEventStream(onEvent, onStatus) {
       if (typeof EventSource !== 'function') {
         onStatus('offline');
@@ -285,6 +421,8 @@ export function createRelativeHostTransport(): StudioTransport {
         'preview_frame',
         'watchdog_deadlock',
         'vram_purged',
+        'lora_candidates',
+        'lora_download_progress',
       ];
       const handleMessage = (raw: Event) => {
         const msg = raw as MessageEvent<string>;
@@ -347,6 +485,7 @@ export class StudioStore {
   private pipStageOpen = false;
   private popoutGuideNoticeZh: string | null = null;
   private awaitingApprovalNotice: AwaitingApprovalNotice | null = null;
+  private lora: LoraDrawerState = DEFAULT_LORA_STATE;
 
   private noticeSeq = 0;
   private rejectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -418,6 +557,7 @@ export class StudioStore {
       pipStageOpen: this.pipStageOpen,
       popoutGuideNoticeZh: this.popoutGuideNoticeZh,
       awaitingApprovalNotice: this.awaitingApprovalNotice,
+      lora: this.lora,
     };
   }
 
@@ -987,6 +1127,364 @@ export class StudioStore {
     this.emit();
   }
 
+  openLoraDrawer(options?: {
+    readonly query?: string;
+    readonly archFilter?: ModelArch | 'auto';
+    readonly autoProbe?: boolean;
+  }): void {
+    this.lora = {
+      ...this.lora,
+      open: true,
+      unreadAgentPushCount: 0,
+      lastErrorZh: null,
+      ...(options?.query !== undefined ? { query: options.query } : {}),
+      ...(options?.archFilter !== undefined ? { archFilter: options.archFilter } : {}),
+    };
+    this.emit();
+
+    if (this.lora.allLocalLoras.length === 0 && this.transport.fetchLocalModels) {
+      void this.transport
+        .fetchLocalModels()
+        .then((res) => {
+          if (res.ok && Array.isArray(res.catalog?.loras)) {
+            this.lora = { ...this.lora, allLocalLoras: res.catalog.loras };
+            this.emit();
+          }
+        })
+        .catch(() => {});
+    }
+
+    if (options?.autoProbe !== false && !this.lora.proxyProbe && !this.lora.isProbing) {
+      void this.probeLoraConnectivity(this.lora.domesticOnly);
+    }
+  }
+
+  closeLoraDrawer(): void {
+    if (!this.lora.open && this.lora.confirmingCandidateId === null) return;
+    this.lora = {
+      ...this.lora,
+      open: false,
+      confirmingCandidateId: null,
+    };
+    this.emit();
+  }
+
+  setLoraQuery(query: string): void {
+    if (this.lora.query === query) return;
+    this.lora = { ...this.lora, query };
+    this.emit();
+  }
+
+  setLoraArchFilter(archFilter: ModelArch | 'auto'): void {
+    if (this.lora.archFilter === archFilter) return;
+    this.lora = { ...this.lora, archFilter };
+    this.emit();
+  }
+
+  setLoraDomesticOnly(domesticOnly: boolean, rerunSearch = false): void {
+    this.lora = { ...this.lora, domesticOnly, lastErrorZh: null };
+    this.emit();
+    if (rerunSearch) {
+      void this.searchLoras({ domesticOnly });
+    }
+  }
+
+  openLoraConfirmTicket(candidateId: string | null): void {
+    this.lora = {
+      ...this.lora,
+      confirmingCandidateId: candidateId,
+      lastErrorZh: null,
+    };
+    this.emit();
+  }
+
+  async probeLoraConnectivity(domesticOnly = this.lora.domesticOnly): Promise<ProxyProbeStatus | null> {
+    if (!this.transport.probeLoraConnectivity) return null;
+    this.lora = { ...this.lora, isProbing: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const res = await this.transport.probeLoraConnectivity(domesticOnly);
+      if (res.ok && res.proxyProbe) {
+        this.lora = {
+          ...this.lora,
+          isProbing: false,
+          proxyProbe: res.proxyProbe,
+        };
+        this.emit();
+        return res.proxyProbe;
+      }
+      this.lora = {
+        ...this.lora,
+        isProbing: false,
+        lastErrorZh: res.error ?? '连通性探测未成功',
+      };
+      this.emit();
+      return null;
+    } catch {
+      this.lora = {
+        ...this.lora,
+        isProbing: false,
+        lastErrorZh: '离线预览模式无法执行 Host 连通性探测',
+      };
+      this.emit();
+      return null;
+    }
+  }
+
+  async searchLoras(overrides?: {
+    readonly query?: string;
+    readonly archFilter?: ModelArch | 'auto';
+    readonly domesticOnly?: boolean;
+  }): Promise<boolean> {
+    const query = overrides?.query ?? this.lora.query;
+    const archFilter = overrides?.archFilter ?? this.lora.archFilter;
+    const domesticOnly = overrides?.domesticOnly ?? this.lora.domesticOnly;
+    const effectiveArch: ModelArch =
+      archFilter === 'auto' ? inferWorkspaceChainArch(this.workspace) : archFilter;
+
+    this.lora = {
+      ...this.lora,
+      query,
+      archFilter,
+      domesticOnly,
+      isSearching: true,
+      lastErrorZh: null,
+      confirmingCandidateId: null,
+    };
+    this.emit();
+
+    if (!this.transport.searchLoras) {
+      this.lora = { ...this.lora, isSearching: false };
+      this.emit();
+      return false;
+    }
+
+    try {
+      const res = await this.transport.searchLoras({
+        query,
+        arch: effectiveArch,
+        domesticOnly,
+      });
+      if (res.ok) {
+        this.lora = {
+          ...this.lora,
+          isSearching: false,
+          proxyProbe: res.proxyProbe ?? this.lora.proxyProbe,
+          localMatches: res.localMatches ?? [],
+          candidates: res.candidates ?? [],
+          searchedSources: res.searchedSources ?? [],
+          sourceErrors: res.sourceErrors ?? [],
+          searchedAt: res.searchedAt ?? new Date().toISOString(),
+          lastErrorZh: null,
+        };
+        this.emit();
+        return true;
+      }
+      this.lora = {
+        ...this.lora,
+        isSearching: false,
+        lastErrorZh: res.error ?? '检索候选 LoRA 失败',
+      };
+      this.emit();
+      return false;
+    } catch {
+      this.lora = {
+        ...this.lora,
+        isSearching: false,
+        lastErrorZh: '当前处于离线模式，无法联系 Host 执行多源搜 LoRA',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async switchToDomesticOnlyAndSearch(): Promise<boolean> {
+    return await this.searchLoras({ domesticOnly: true });
+  }
+
+  async confirmAndDownloadLora(
+    candidateId: string,
+    options?: { readonly mountToCanvas?: boolean; readonly strengthModel?: number },
+  ): Promise<boolean> {
+    const candidate = this.lora.candidates.find((c) => c.candidateId === candidateId);
+    if (!candidate || !candidate.confirmationToken) {
+      this.lora = {
+        ...this.lora,
+        lastErrorZh: '缺少有效人工确认票据，请重新搜索 LoRA。',
+      };
+      this.emit();
+      return false;
+    }
+    if (!this.transport.confirmDownloadLora) {
+      return false;
+    }
+
+    const mountToCanvas = options?.mountToCanvas !== false;
+    this.lora = {
+      ...this.lora,
+      lastErrorZh: null,
+      candidates: this.lora.candidates.map((c) =>
+        c.candidateId === candidateId ? { ...c, downloadState: 'downloading' } : c,
+      ),
+    };
+    this.emit();
+
+    try {
+      const res = await this.transport.confirmDownloadLora({
+        candidateId,
+        confirmationToken: candidate.confirmationToken,
+        userConfirmed: true,
+        mountToCanvas,
+        ...(options?.strengthModel !== undefined ? { strengthModel: options.strengthModel } : {}),
+      });
+
+      if (res.ok) {
+        const nextCandidates = this.lora.candidates.map((c) =>
+          c.candidateId === candidateId
+            ? {
+                ...c,
+                downloadState: 'installed' as const,
+                installedRelPath: res.relativeLoraPath,
+                ...(res.mountedBlockId ? { installedBlockId: res.mountedBlockId } : {}),
+              }
+            : c,
+        );
+        this.lora = {
+          ...this.lora,
+          candidates: nextCandidates,
+          allLocalLoras: res.localLoras,
+          localMatches: res.localLoras.includes(res.relativeLoraPath)
+            ? [...new Set([res.relativeLoraPath, ...this.lora.localMatches])]
+            : this.lora.localMatches,
+          confirmingCandidateId: null,
+          lastErrorZh: null,
+        };
+
+        if (res.workspace && res.mountedToCanvas) {
+          this.past = [
+            ...this.past.slice(-(this.maxUndo - 1)),
+            {
+              workspace: this.workspace,
+              labelZh: `挂载 LoRA「${candidate.title}」`,
+              timestamp: Date.now(),
+            },
+          ];
+          this.future = [];
+          this.workspace = res.workspace;
+          this.compiled = res.compiled ?? compileWorkspaceAst(res.workspace);
+          this.lastSyncedUpdatedAt = res.workspace.updatedAt;
+          this.dirtyFromPreset = true;
+          if (res.mountedBlockId) {
+            this.selectedBlockId = res.mountedBlockId;
+            this.flashHighlight([res.mountedBlockId]);
+          }
+          this.showUndoToast(`已下载 .safetensors 并回挂画布：${res.relativeLoraPath}`);
+        } else if (res.mountRejectedReasonZh) {
+          this.flashStatus(res.mountRejectedReasonZh);
+        } else {
+          this.flashStatus(`已原子落盘至 ComfyUI-Shared：${res.relativeLoraPath}`);
+        }
+
+        this.emit();
+        return true;
+      }
+
+      const errorZh = res.error ?? 'LoRA 下载或校验未通过';
+      this.lora = {
+        ...this.lora,
+        confirmingCandidateId: null,
+        lastErrorZh: errorZh,
+        candidates: this.lora.candidates.map((c) =>
+          c.candidateId === candidateId
+            ? { ...c, downloadState: 'failed', downloadErrorZh: errorZh }
+            : c,
+        ),
+      };
+      this.flashStatus(errorZh);
+      this.emit();
+      return false;
+    } catch {
+      const errorZh = '连接 Host 下载服务失败，请检查网络或代理设置';
+      this.lora = {
+        ...this.lora,
+        confirmingCandidateId: null,
+        lastErrorZh: errorZh,
+        candidates: this.lora.candidates.map((c) =>
+          c.candidateId === candidateId
+            ? { ...c, downloadState: 'failed', downloadErrorZh: errorZh }
+            : c,
+        ),
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async mountLocalLora(
+    loraName: string,
+    options?: {
+      readonly arch?: ModelArch;
+      readonly triggerWords?: readonly string[];
+      readonly strengthModel?: number;
+    },
+  ): Promise<boolean> {
+    const targetArch = options?.arch ?? inferWorkspaceChainArch(this.workspace);
+    if (this.transport.mountLocalLora) {
+      try {
+        const res = await this.transport.mountLocalLora({
+          loraName,
+          arch: targetArch,
+          ...(options?.triggerWords ? { triggerWords: options.triggerWords } : {}),
+          ...(options?.strengthModel !== undefined ? { strengthModel: options.strengthModel } : {}),
+        });
+        if (res.ok && res.workspace) {
+          this.past = [
+            ...this.past.slice(-(this.maxUndo - 1)),
+            {
+              workspace: this.workspace,
+              labelZh: `挂载本地 LoRA「${loraName}」`,
+              timestamp: Date.now(),
+            },
+          ];
+          this.future = [];
+          this.workspace = res.workspace;
+          this.compiled = compileWorkspaceAst(res.workspace);
+          this.lastSyncedUpdatedAt = res.workspace.updatedAt;
+          this.dirtyFromPreset = true;
+          if (res.blockId) {
+            this.selectedBlockId = res.blockId;
+            this.flashHighlight([res.blockId]);
+          }
+          this.showUndoToast(`已挂载本地 LoRA：${loraName}`);
+          this.emit();
+          return true;
+        }
+        if (res.error) {
+          this.lora = { ...this.lora, lastErrorZh: res.error };
+          this.flashStatus(res.error);
+          this.emit();
+        }
+        return false;
+      } catch {
+        // Fall back to local canvas update below when offline
+      }
+    }
+
+    const existingLora = Object.values(this.workspace.blocks).find(
+      (b) => b.kind === 'lora_stack_item',
+    );
+    if (existingLora) {
+      this.updateBlockParam(existingLora.id, 'loraName', loraName);
+      if (options?.triggerWords) {
+        this.updateBlockParam(existingLora.id, 'triggerWords', options.triggerWords);
+      }
+      this.flashHighlight([existingLora.id]);
+      this.flashStatus(`已挂载本地 LoRA：${loraName}`);
+      return true;
+    }
+    return false;
+  }
+
   applyServerEnvelope(envelope: SseEventEnvelope): void {
     const payload = envelope.payload as Record<string, unknown> | null;
     if (!payload) return;
@@ -1003,6 +1501,33 @@ export class StudioStore {
       }
       if (payload.idleState && typeof payload.idleState === 'object') {
         this.idleState = { ...this.idleState, ...(payload.idleState as Partial<IdlePolicyView>) };
+      }
+      if (payload.loraProbe && typeof payload.loraProbe === 'object') {
+        this.lora = { ...this.lora, proxyProbe: payload.loraProbe as ProxyProbeStatus };
+      }
+      if (payload.loraSearch && typeof payload.loraSearch === 'object') {
+        const prevSearch = payload.loraSearch as Partial<LoraSearchResultPayload>;
+        this.lora = {
+          ...this.lora,
+          ...(typeof prevSearch.query === 'string' ? { query: prevSearch.query } : {}),
+          ...(typeof prevSearch.domesticOnly === 'boolean'
+            ? { domesticOnly: prevSearch.domesticOnly }
+            : {}),
+          ...(prevSearch.proxyProbe ? { proxyProbe: prevSearch.proxyProbe } : {}),
+          ...(Array.isArray(prevSearch.localMatches)
+            ? { localMatches: prevSearch.localMatches }
+            : {}),
+          ...(Array.isArray(prevSearch.candidates) ? { candidates: prevSearch.candidates } : {}),
+          ...(Array.isArray(prevSearch.searchedSources)
+            ? { searchedSources: prevSearch.searchedSources }
+            : {}),
+          ...(Array.isArray(prevSearch.sourceErrors)
+            ? { sourceErrors: prevSearch.sourceErrors }
+            : {}),
+          ...(typeof prevSearch.searchedAt === 'string'
+            ? { searchedAt: prevSearch.searchedAt }
+            : {}),
+        };
       }
       if (
         payload.workspace &&
@@ -1172,6 +1697,78 @@ export class StudioStore {
         backendState: 'ready_idle',
       };
       this.flashStatus('检测到静默死锁，已触发 8s 重启并禁止同 Seed 重排');
+      this.emit();
+      return;
+    }
+
+    if (envelope.type === 'lora_candidates') {
+      const incoming = payload as Partial<LoraSearchResultPayload>;
+      const candidates = Array.isArray(incoming.candidates) ? incoming.candidates : [];
+      const fromAgent = incoming.origin === 'agent_tool';
+      this.lora = {
+        ...this.lora,
+        ...(typeof incoming.query === 'string' ? { query: incoming.query } : {}),
+        ...(typeof incoming.domesticOnly === 'boolean'
+          ? { domesticOnly: incoming.domesticOnly }
+          : {}),
+        ...(incoming.proxyProbe ? { proxyProbe: incoming.proxyProbe } : {}),
+        ...(Array.isArray(incoming.localMatches) ? { localMatches: incoming.localMatches } : {}),
+        candidates,
+        ...(Array.isArray(incoming.searchedSources)
+          ? { searchedSources: incoming.searchedSources }
+          : {}),
+        ...(Array.isArray(incoming.sourceErrors) ? { sourceErrors: incoming.sourceErrors } : {}),
+        searchedAt:
+          typeof incoming.searchedAt === 'string'
+            ? incoming.searchedAt
+            : new Date().toISOString(),
+        isSearching: false,
+        lastErrorZh: null,
+        unreadAgentPushCount:
+          fromAgent && !this.lora.open
+            ? Math.max(1, candidates.length)
+            : this.lora.unreadAgentPushCount,
+      };
+      if (fromAgent) {
+        this.flashStatus(
+          candidates.length > 0
+            ? `DeepSeek 推送 ${candidates.length} 个候选 LoRA 至确认抽屉（需人工核对封面后下载）`
+            : 'DeepSeek 已完成 LoRA 检索与 1500ms 代理探测',
+        );
+      }
+      this.emit();
+      return;
+    }
+
+    if (
+      envelope.type === 'lora_download_progress' &&
+      typeof payload.candidateId === 'string'
+    ) {
+      const progress = payload as unknown as LoraDownloadProgressPayload;
+      const mappedState =
+        progress.status === 'completed'
+          ? 'installed'
+          : progress.status === 'failed'
+            ? 'failed'
+            : progress.status;
+      this.lora = {
+        ...this.lora,
+        downloadsByCandidateId: {
+          ...this.lora.downloadsByCandidateId,
+          [progress.candidateId]: progress,
+        },
+        candidates: this.lora.candidates.map((c) =>
+          c.candidateId === progress.candidateId
+            ? {
+                ...c,
+                downloadState: mappedState,
+                ...(progress.relativeLoraPath ? { installedRelPath: progress.relativeLoraPath } : {}),
+                ...(progress.mountedBlockId ? { installedBlockId: progress.mountedBlockId } : {}),
+                ...(progress.errorZh ? { downloadErrorZh: progress.errorZh } : {}),
+              }
+            : c,
+        ),
+      };
       this.emit();
     }
   }

@@ -4,6 +4,7 @@ import { HARDWARE_TIER_PRESETS, type HardwareTierId } from '../../shared/index.j
 
 export type ComfyToolViewCardProps = ToolCallViewProps & {
   readonly onOpenWorkbench?: () => void;
+  readonly onOpenLoraDrawer?: () => void;
 };
 
 interface ParsedToolCardState {
@@ -297,6 +298,26 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
             </button>
           </div>
         )}
+
+      {/* LoRA Search manual confirmation CTA (NEVER silent download) */}
+      {props.toolName === 'comfy_lora_search' && props.phase === 'result' && (
+        <div className="cs-tv-train-grid">
+          <span>本地匹配：{String(card.meta.localMatchCount ?? 0)} 个</span>
+          <span>在线候选：{String(card.meta.candidateCount ?? 0)} 个 (.safetensors)</span>
+          {card.meta.requiresProxyNotice === true && (
+            <span className="cs-tv-risk-tag">⚠ 海外源需代理 · 可一键切国内源</span>
+          )}
+          {(props.onOpenLoraDrawer || props.onOpenWorkbench) && (
+            <button
+              type="button"
+              className="cs-tv-cta-btn"
+              onClick={props.onOpenLoraDrawer ?? props.onOpenWorkbench}
+            >
+              ◈ 打开多源 LoRA 抽屉核对封面并确认下载
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Training risk / cost highlight */}
       {props.toolName === 'comfy_train_prepare' && props.phase === 'result' && (

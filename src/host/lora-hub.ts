@@ -1,0 +1,2037 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { createWriteStream } from 'node:fs';
+import { mkdir, open, rename, stat, unlink } from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import tls from 'node:tls';
+import { compileWorkspaceAst } from '../compiler/index.js';
+import {
+  areArchitecturesCompatible,
+  BLOCK_CATALOG,
+  inferWorkspaceChainArch,
+  type CompileOutput,
+  type LoraCandidateCard,
+  type LoraDownloadProgressPayload,
+  type LoraDownloadResultPayload,
+  type LoraSearchResultPayload,
+  type LoraSearchSourceError,
+  type LoraSourceId,
+  type LoraSourceProbeDetail,
+  type LoraSourceRegion,
+  type ModelArch,
+  type ProxyProbeStatus,
+  type ScratchBlockNode,
+  type ScratchWorkspaceAst,
+} from '../shared/index.js';
+import { scanSharedModelsDir, type ComfyClient } from './comfy-client.js';
+
+export const DEFAULT_PROXY_PROBE_TIMEOUT_MS = 1_500;
+export const DEFAULT_LORA_SEARCH_TIMEOUT_MS = 6_000;
+export const DEFAULT_LORA_DOWNLOAD_TIMEOUT_MS = 180_000;
+export const DEFAULT_CONFIRMATION_TICKET_TTL_MS = 30 * 60_000;
+export const ALLOWED_LORA_EXTENSION = '.safetensors' as const;
+
+export const DOMESTIC_LORA_SOURCES: readonly LoraSourceId[] = ['modelscope', 'liblib'];
+export const OVERSEAS_LORA_SOURCES: readonly LoraSourceId[] = ['civitai', 'huggingface'];
+
+const MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024;
+const MAX_REDIRECTS = 5;
+const MAX_TICKETS = 256;
+
+export type LoraHubErrorCode =
+  | 'E_LORA_CONFIRMATION_REQUIRED'
+  | 'E_LORA_INVALID_TICKET'
+  | 'E_LORA_TICKET_EXPIRED'
+  | 'E_LORA_EXTENSION_FORBIDDEN'
+  | 'E_LORA_PATH_TRAVERSAL'
+  | 'E_LORA_INVALID_HEADER'
+  | 'E_LORA_SHA256_MISMATCH'
+  | 'E_LORA_DOWNLOAD_FAILED';
+
+export class LoraHubError extends Error {
+  readonly code: LoraHubErrorCode;
+  readonly status: number;
+
+  constructor(code: LoraHubErrorCode, status: number, message: string) {
+    super(message);
+    this.name = 'LoraHubError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export interface LoraHubSettingsView {
+  readonly comfySharedDir: string;
+  readonly proxyUrl: string;
+  readonly civitaiApiKey: string;
+  readonly hfToken: string;
+}
+
+export interface LoraSourceEndpoints {
+  readonly modelscopeProbeUrl: string;
+  readonly modelscopeSearchUrl: string;
+  readonly liblibProbeUrl: string;
+  readonly liblibSearchUrl: string;
+  readonly civitaiProbeUrl: string;
+  readonly civitaiSearchUrl: string;
+  readonly huggingfaceProbeUrl: string;
+  readonly huggingfaceSearchUrl: string;
+}
+
+export const DEFAULT_LORA_SOURCE_ENDPOINTS: LoraSourceEndpoints = {
+  modelscopeProbeUrl: 'https://www.modelscope.cn',
+  modelscopeSearchUrl: 'https://www.modelscope.cn/api/v1/dolphin/models',
+  liblibProbeUrl: 'https://www.liblib.art',
+  liblibSearchUrl: 'https://www.liblib.art/api/www/model/list',
+  civitaiProbeUrl: 'https://civitai.com/api/v1/models?types=LORA&limit=1',
+  civitaiSearchUrl: 'https://civitai.com/api/v1/models',
+  huggingfaceProbeUrl: 'https://huggingface.co/api/models?limit=1',
+  huggingfaceSearchUrl: 'https://huggingface.co/api/models',
+};
+
+export interface LoraHubOptions {
+  readonly settings: LoraHubSettingsView;
+  readonly resolveSharedDir?: () => Promise<string> | string;
+  readonly comfyClient?: Pick<ComfyClient, 'discoverModels'>;
+  readonly isBackendWarm?: () => boolean;
+  readonly probeTimeoutMs?: number;
+  readonly searchTimeoutMs?: number;
+  readonly downloadTimeoutMs?: number;
+  readonly ticketTtlMs?: number;
+  readonly endpoints?: Partial<LoraSourceEndpoints>;
+  readonly resolveEndpoints?: () => Promise<Partial<LoraSourceEndpoints>> | Partial<LoraSourceEndpoints>;
+  readonly fetchImpl?: typeof fetch;
+  readonly onDownloadProgress?: (event: LoraDownloadProgressPayload) => void;
+  readonly now?: () => number;
+}
+
+export interface LoraSearchOptions {
+  readonly query: string;
+  readonly arch?: ModelArch;
+  readonly domesticOnly?: boolean;
+  readonly limitPerSource?: number;
+  readonly origin?: 'ui' | 'agent_tool';
+  readonly signal?: AbortSignal;
+}
+
+export interface LoraDownloadConfirmRequest {
+  readonly candidateId: string;
+  readonly confirmationToken: string;
+  readonly userConfirmed: boolean;
+  readonly mountToCanvas?: boolean;
+  readonly strengthModel?: number;
+  readonly strengthClip?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface LoraMountOptions {
+  readonly loraName: string;
+  readonly arch: ModelArch;
+  readonly triggerWords?: readonly string[];
+  readonly strengthModel?: number;
+  readonly strengthClip?: number;
+  readonly autoInjectTriggers?: boolean;
+}
+
+export type LoraMountResult =
+  | {
+      readonly mounted: true;
+      readonly blockId: string;
+      readonly workspace: ScratchWorkspaceAst;
+      readonly compiled: CompileOutput;
+    }
+  | {
+      readonly mounted: false;
+      readonly reasonZh: string;
+    };
+
+interface StoredConfirmationTicket {
+  readonly confirmationToken: string;
+  readonly candidate: LoraCandidateCard;
+  readonly filename: string;
+  readonly issuedAtMs: number;
+  readonly expiresAtMs: number;
+  inFlight: boolean;
+}
+
+interface HttpResponseLike {
+  readonly status: number;
+  readonly finalUrl: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly bodyStream: Readable;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && (err.name === 'AbortError' || err.message.includes('aborted'));
+}
+
+function createAbortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error) return reason;
+  const err = new Error(typeof reason === 'string' && reason ? reason : 'Operation aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
+}
+
+export function getLoraSourceRegion(source: LoraSourceId): LoraSourceRegion {
+  return DOMESTIC_LORA_SOURCES.includes(source) ? 'domestic' : 'overseas';
+}
+
+export function extractFilenameFromUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    const last = segments[segments.length - 1] ?? '';
+    return decodeURIComponent(last);
+  } catch {
+    const clean = rawUrl.split('?')[0]?.split('#')[0] ?? '';
+    const segments = clean.split('/').filter(Boolean);
+    return segments[segments.length - 1] ?? '';
+  }
+}
+
+export function extractFilenameFromContentDisposition(headerValue: string | undefined): string | null {
+  if (!headerValue) return null;
+  const utf8Match = /filename\*\s*=\s*UTF-8''([^;\r\n]+)/i.exec(headerValue);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim().replace(/^"|"$/g, ''));
+    } catch {
+      return utf8Match[1].trim().replace(/^"|"$/g, '');
+    }
+  }
+  const plainMatch = /filename\s*=\s*"?([^";\r\n]+)"?/i.exec(headerValue);
+  if (plainMatch?.[1]) {
+    return plainMatch[1].trim();
+  }
+  return null;
+}
+
+/**
+ * Strictly enforces `.safetensors`-only whitelist and rejects path traversal or dangerous formats
+ * (`.ckpt`, `.pt`, `.pth`, `.bin`, `.pickle`, etc.) per PROJECT_RULES.md §4.1 & ARCHITECTURE.md §6.
+ */
+export function assertSafetensorsFilename(rawName: string, label = '文件名'): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) {
+    throw new LoraHubError(
+      'E_LORA_EXTENSION_FORBIDDEN',
+      422,
+      `${label}为空，仅允许下载 .safetensors 格式的 LoRA 权重。`,
+    );
+  }
+  if (
+    trimmed.includes('..') ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('\0')
+  ) {
+    throw new LoraHubError(
+      'E_LORA_PATH_TRAVERSAL',
+      403,
+      `检测到非法路径字符（${trimmed}），已拦截越界落盘尝试。`,
+    );
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (!lower.endsWith(ALLOWED_LORA_EXTENSION)) {
+    const ext = path.extname(lower) || '(无扩展名)';
+    throw new LoraHubError(
+      'E_LORA_EXTENSION_FORBIDDEN',
+      422,
+      `安全白名单拦截：禁止下载 ${ext} 格式（${trimmed}），仅允许 .safetensors 文件。`,
+    );
+  }
+
+  const baseWithoutExt = trimmed.slice(0, -ALLOWED_LORA_EXTENSION.length);
+  const sanitizedStem = baseWithoutExt
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^\.+/, '')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 96);
+
+  if (!sanitizedStem) {
+    throw new LoraHubError(
+      'E_LORA_EXTENSION_FORBIDDEN',
+      422,
+      `无效的 .safetensors 文件名：${trimmed}`,
+    );
+  }
+
+  return `${sanitizedStem}${ALLOWED_LORA_EXTENSION}`;
+}
+
+export function isSafetensorsUrlOrName(downloadUrl: string, explicitFilename?: string): boolean {
+  const candidates: string[] = [];
+  if (explicitFilename && explicitFilename.trim()) {
+    candidates.push(explicitFilename.trim());
+  }
+  const fromUrl = extractFilenameFromUrl(downloadUrl);
+  if (fromUrl) {
+    candidates.push(fromUrl);
+  }
+  if (candidates.length === 0) return false;
+  // Every provided filename hint with an explicit extension must be `.safetensors`
+  for (const name of candidates) {
+    const ext = path.extname(name.toLowerCase());
+    if (ext && ext !== ALLOWED_LORA_EXTENSION) {
+      return false;
+    }
+  }
+  return candidates.some((name) => name.toLowerCase().endsWith(ALLOWED_LORA_EXTENSION));
+}
+
+/**
+ * Verifies the HuggingFace safetensors binary specification on a downloaded file:
+ * - First 8 bytes: uint64 LE header JSON length `N` (2 <= N <= 100 MiB, 8 + N <= size)
+ * - Rejects pickle (`0x80 0x02..0x05`), ZIP/PyTorch (`PK\x03\x04`), and HTML login/error pages
+ * - Parses header JSON and validates tensor offset bounds (`0 <= start <= end <= dataLen`)
+ */
+export async function verifySafetensorsFile(filePath: string): Promise<{
+  readonly sizeBytes: number;
+  readonly headerBytes: number;
+  readonly tensorCount: number;
+}> {
+  const fileStat = await stat(filePath);
+  const sizeBytes = fileStat.size;
+  if (sizeBytes < 10) {
+    throw new LoraHubError(
+      'E_LORA_INVALID_HEADER',
+      422,
+      `文件体积过小（${sizeBytes} bytes），不是合法的 .safetensors 文件。`,
+    );
+  }
+
+  const handle = await open(filePath, 'r');
+  try {
+    const prefix = Buffer.alloc(16);
+    const { bytesRead } = await handle.read(prefix, 0, Math.min(16, sizeBytes), 0);
+    if (bytesRead < 8) {
+      throw new LoraHubError('E_LORA_INVALID_HEADER', 422, '无法读取 .safetensors 8 字节文件头。');
+    }
+
+    // Reject ZIP (PyTorch .pt/.ckpt), Pickle protocol, and HTML error pages
+    if (prefix[0] === 0x50 && prefix[1] === 0x4b && prefix[2] === 0x03 && prefix[3] === 0x04) {
+      throw new LoraHubError(
+        'E_LORA_INVALID_HEADER',
+        422,
+        '魔数校验拦截：检测到 ZIP/PyTorch 归档魔数（PK），严禁伪装为 .safetensors 落盘。',
+      );
+    }
+    if (prefix[0] === 0x80 && (prefix[1] ?? 0) >= 0x02 && (prefix[1] ?? 0) <= 0x05) {
+      throw new LoraHubError(
+        'E_LORA_INVALID_HEADER',
+        422,
+        '魔数校验拦截：检测到 Python Pickle 序列化魔数，已拒收高危权重文件。',
+      );
+    }
+    const asciiPrefix = prefix.toString('utf8', 0, Math.min(bytesRead, 16)).trimStart().toLowerCase();
+    if (asciiPrefix.startsWith('<!doctype') || asciiPrefix.startsWith('<html') || asciiPrefix.startsWith('<?xml')) {
+      throw new LoraHubError(
+        'E_LORA_INVALID_HEADER',
+        422,
+        '响应校验拦截：远端返回了 HTML/XML 页面（可能需要登录或 API Key），而非 .safetensors 权重。',
+      );
+    }
+
+    const headerLenBig = prefix.readBigUInt64LE(0);
+    if (
+      headerLenBig < 2n ||
+      headerLenBig > BigInt(MAX_SAFETENSORS_HEADER_BYTES) ||
+      8n + headerLenBig > BigInt(sizeBytes)
+    ) {
+      throw new LoraHubError(
+        'E_LORA_INVALID_HEADER',
+        422,
+        `非法 .safetensors 头部长度（${headerLenBig.toString()} bytes，总大小 ${sizeBytes} bytes）。`,
+      );
+    }
+
+    const headerLen = Number(headerLenBig);
+    const headerBuf = Buffer.alloc(headerLen);
+    const headerRead = await handle.read(headerBuf, 0, headerLen, 8);
+    if (headerRead.bytesRead !== headerLen) {
+      throw new LoraHubError('E_LORA_INVALID_HEADER', 422, '.safetensors JSON 头部截断。');
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(headerBuf.toString('utf8'));
+    } catch {
+      throw new LoraHubError(
+        'E_LORA_INVALID_HEADER',
+        422,
+        '.safetensors JSON 元数据头解析失败，文件已损坏或被伪造。',
+      );
+    }
+
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new LoraHubError(
+        'E_LORA_INVALID_HEADER',
+        422,
+        '.safetensors 头部必须是 JSON 对象。',
+      );
+    }
+
+    const dataSectionBytes = sizeBytes - 8 - headerLen;
+    let tensorCount = 0;
+    for (const [key, entry] of Object.entries(parsed as Record<string, unknown>)) {
+      if (key === '__metadata__') continue;
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new LoraHubError(
+          'E_LORA_INVALID_HEADER',
+          422,
+          `.safetensors 张量元数据格式无效（${key}）。`,
+        );
+      }
+      const tensor = entry as Record<string, unknown>;
+      const offsets = tensor.data_offsets;
+      if (
+        typeof tensor.dtype !== 'string' ||
+        !Array.isArray(tensor.shape) ||
+        !Array.isArray(offsets) ||
+        offsets.length !== 2 ||
+        typeof offsets[0] !== 'number' ||
+        typeof offsets[1] !== 'number' ||
+        !Number.isInteger(offsets[0]) ||
+        !Number.isInteger(offsets[1]) ||
+        offsets[0] < 0 ||
+        offsets[1] < offsets[0] ||
+        offsets[1] > dataSectionBytes
+      ) {
+        throw new LoraHubError(
+          'E_LORA_INVALID_HEADER',
+          422,
+          `.safetensors 张量偏移越界或字段缺失（${key}）。`,
+        );
+      }
+      tensorCount += 1;
+    }
+
+    return { sizeBytes, headerBytes: headerLen, tensorCount };
+  } finally {
+    await handle.close();
+  }
+}
+
+export function classifyLoraBaseModel(
+  rawBaseModel: string | undefined,
+  hints: readonly string[],
+  requestedArch: ModelArch,
+): {
+  readonly arch: ModelArch;
+  readonly baseModelLabel: string;
+  readonly incompatibleBase: boolean;
+  readonly incompatibleReasonZh?: string;
+} {
+  const combined = [rawBaseModel ?? '', ...hints].join(' ').toLowerCase();
+
+  let detectedArch: ModelArch | 'unsupported' = 'universal';
+  let label = rawBaseModel?.trim() || '';
+
+  if (/\bkrea\s*2\b|\bkrea2\b|\bqwen[_ -]?image\b/.test(combined)) {
+    detectedArch = 'krea2';
+    label = label || 'Krea 2 Turbo';
+  } else if (/\billustrious\b|\bnoobai\b|\bpony\b|\bsdxl\b/.test(combined)) {
+    detectedArch = 'illustrious';
+    label = label || 'Illustrious (SDXL)';
+  } else if (
+    /\bsd\s*1\.?5\b|\bsd15\b|\bsd\s*2\.?1\b|\bflux\b|\bsd\s*3\b|\bkolors\b|\bhunyuan\b|\bwan\s*2\b/.test(
+      combined,
+    )
+  ) {
+    detectedArch = 'unsupported';
+    label = label || '非 Krea2/Illustrious 底座';
+  } else if (requestedArch !== 'universal') {
+    detectedArch = requestedArch;
+    label = label || (requestedArch === 'krea2' ? 'Krea 2 Turbo' : 'Illustrious (SDXL)');
+  } else {
+    label = label || '通用 / 未标明底座';
+  }
+
+  if (detectedArch === 'unsupported') {
+    return {
+      arch: 'universal',
+      baseModelLabel: label,
+      incompatibleBase: true,
+      incompatibleReasonZh: `底座不兼容（${label}），不可混入 Krea 2 Turbo 或 Illustrious 积木链`,
+    };
+  }
+
+  if (
+    requestedArch !== 'universal' &&
+    detectedArch !== 'universal' &&
+    detectedArch !== requestedArch
+  ) {
+    const candName = detectedArch === 'krea2' ? 'Krea 2 Turbo' : 'Illustrious (SDXL)';
+    const reqName = requestedArch === 'krea2' ? 'Krea 2 Turbo' : 'Illustrious (SDXL)';
+    return {
+      arch: detectedArch,
+      baseModelLabel: label,
+      incompatibleBase: true,
+      incompatibleReasonZh: `架构隔离警告：该 LoRA 属于 ${candName}，不可直接挂载到当前 ${reqName} 画布链`,
+    };
+  }
+
+  return {
+    arch: detectedArch,
+    baseModelLabel: label,
+    incompatibleBase: false,
+  };
+}
+
+function normalizeHeadersMap(raw: Headers | http.IncomingHttpHeaders): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (raw instanceof Headers) {
+    raw.forEach((v, k) => {
+      out[k.toLowerCase()] = v;
+    });
+    return out;
+  }
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'string') {
+      out[k.toLowerCase()] = v;
+    } else if (Array.isArray(v) && v.length > 0) {
+      out[k.toLowerCase()] = v.join(', ');
+    }
+  }
+  return out;
+}
+
+function createCombinedTimeoutSignal(
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): { readonly signal: AbortSignal; readonly cleanup: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  timer.unref?.();
+
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason ?? new Error('Operation aborted'));
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    },
+  };
+}
+
+async function nodeProxySingleRequest(params: {
+  readonly url: string;
+  readonly method: string;
+  readonly headers: Record<string, string>;
+  readonly body?: string;
+  readonly proxyUrl: string;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+}): Promise<HttpResponseLike> {
+  throwIfAborted(params.signal);
+  const target = new URL(params.url);
+  const proxy = new URL(params.proxyUrl);
+  const proxyPort = proxy.port ? Number(proxy.port) : proxy.protocol === 'https:' ? 443 : 80;
+  const proxyAuth =
+    proxy.username || proxy.password
+      ? `Basic ${Buffer.from(
+          `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`,
+        ).toString('base64')}`
+      : undefined;
+
+  return await new Promise<HttpResponseLike>((resolve, reject) => {
+    let settled = false;
+    const finishErr = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+    const finishOk = (resp: HttpResponseLike) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(resp);
+    };
+
+    const timer = setTimeout(() => {
+      finishErr(new Error(`Proxy request timed out after ${params.timeoutMs}ms`));
+    }, params.timeoutMs);
+    timer.unref?.();
+
+    let activeReq: http.ClientRequest | null = null;
+    let activeTunnelReq: http.ClientRequest | null = null;
+
+    const onAbort = () => {
+      activeTunnelReq?.destroy();
+      activeReq?.destroy();
+      finishErr(createAbortError(params.signal));
+    };
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      params.signal?.removeEventListener('abort', onAbort);
+    };
+
+    params.signal?.addEventListener('abort', onAbort, { once: true });
+
+    if (target.protocol === 'http:') {
+      const reqHeaders: Record<string, string> = {
+        ...params.headers,
+        host: target.host,
+        ...(proxyAuth ? { 'proxy-authorization': proxyAuth } : {}),
+      };
+      activeReq = http.request(
+        {
+          host: proxy.hostname,
+          port: proxyPort,
+          method: params.method,
+          path: target.href,
+          headers: reqHeaders,
+        },
+        (res) => {
+          finishOk({
+            status: res.statusCode ?? 0,
+            finalUrl: params.url,
+            headers: normalizeHeadersMap(res.headers),
+            bodyStream: res,
+          });
+        },
+      );
+      activeReq.on('error', finishErr);
+      if (params.body) activeReq.write(params.body);
+      activeReq.end();
+      return;
+    }
+
+    // HTTPS over HTTP CONNECT tunnel
+    const targetPort = target.port ? Number(target.port) : 443;
+    const authority = `${target.hostname}:${targetPort}`;
+    activeTunnelReq = http.request({
+      host: proxy.hostname,
+      port: proxyPort,
+      method: 'CONNECT',
+      path: authority,
+      headers: {
+        host: authority,
+        ...(proxyAuth ? { 'proxy-authorization': proxyAuth } : {}),
+      },
+    });
+    activeTunnelReq.on('error', finishErr);
+    activeTunnelReq.on('connect', (connectRes, socket) => {
+      if ((connectRes.statusCode ?? 0) !== 200) {
+        socket.destroy();
+        finishErr(new Error(`Proxy CONNECT failed with HTTP ${connectRes.statusCode ?? 0}`));
+        return;
+      }
+      const tlsSocket = tls.connect({
+        socket,
+        servername: target.hostname,
+      });
+      tlsSocket.on('error', finishErr);
+
+      activeReq = https.request(
+        {
+          hostname: target.hostname,
+          port: targetPort,
+          path: `${target.pathname}${target.search}`,
+          method: params.method,
+          headers: params.headers,
+          createConnection: () => tlsSocket,
+        },
+        (res) => {
+          finishOk({
+            status: res.statusCode ?? 0,
+            finalUrl: params.url,
+            headers: normalizeHeadersMap(res.headers),
+            bodyStream: res,
+          });
+        },
+      );
+      activeReq.on('error', finishErr);
+      if (params.body) activeReq.write(params.body);
+      activeReq.end();
+    });
+    activeTunnelReq.end();
+  });
+}
+
+async function performHttpRequest(params: {
+  readonly url: string;
+  readonly method?: string;
+  readonly headers?: Record<string, string>;
+  readonly body?: string;
+  readonly proxyUrl?: string;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+  readonly fetchImpl?: typeof fetch;
+}): Promise<HttpResponseLike> {
+  const method = params.method ?? 'GET';
+  let currentUrl = params.url;
+  let currentHeaders = { ...(params.headers ?? {}) };
+  const initialOrigin = (() => {
+    try {
+      return new URL(params.url).origin;
+    } catch {
+      return '';
+    }
+  })();
+
+  const useNodeProxy = Boolean(params.proxyUrl && params.proxyUrl.trim() && !params.fetchImpl);
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    throwIfAborted(params.signal);
+
+    let response: HttpResponseLike;
+    if (useNodeProxy) {
+      response = await nodeProxySingleRequest({
+        url: currentUrl,
+        method,
+        headers: currentHeaders,
+        ...(params.body !== undefined ? { body: params.body } : {}),
+        proxyUrl: params.proxyUrl!.trim(),
+        timeoutMs: params.timeoutMs,
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+    } else {
+      const fetchFn = params.fetchImpl ?? globalThis.fetch;
+      if (typeof fetchFn !== 'function') {
+        throw new Error('Fetch API is unavailable in this runtime');
+      }
+      const { signal, cleanup } = createCombinedTimeoutSignal(params.timeoutMs, params.signal);
+      try {
+        const res = await fetchFn(currentUrl, {
+          method,
+          headers: currentHeaders,
+          ...(params.body !== undefined ? { body: params.body } : {}),
+          redirect: 'manual',
+          signal,
+        });
+        const bodyStream = res.body
+          ? Readable.fromWeb(res.body as unknown as Parameters<typeof Readable.fromWeb>[0])
+          : Readable.from([]);
+        response = {
+          status: res.status,
+          finalUrl: res.url || currentUrl,
+          headers: normalizeHeadersMap(res.headers),
+          bodyStream,
+        };
+      } finally {
+        cleanup();
+      }
+    }
+
+    if (
+      response.status === 301 ||
+      response.status === 302 ||
+      response.status === 303 ||
+      response.status === 307 ||
+      response.status === 308
+    ) {
+      const location = response.headers.location;
+      response.bodyStream.destroy();
+      if (!location || hop === MAX_REDIRECTS) {
+        return response;
+      }
+      const nextUrl = new URL(location, currentUrl).href;
+      // Strip authorization header across origins to prevent credential leaks
+      if (new URL(nextUrl).origin !== initialOrigin) {
+        const sanitized: Record<string, string> = {};
+        for (const [k, v] of Object.entries(currentHeaders)) {
+          if (k.toLowerCase() !== 'authorization') {
+            sanitized[k] = v;
+          }
+        }
+        currentHeaders = sanitized;
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    return response;
+  }
+
+  throw new Error('Too many redirects');
+}
+
+async function readStreamToBuffer(stream: Readable, maxBytes = 8 * 1024 * 1024): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      stream.destroy();
+      throw new Error(`Response exceeded limit of ${maxBytes} bytes`);
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
+
+function buildSearchUrl(base: string, params: Record<string, string>): string {
+  const u = new URL(base);
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== '') u.searchParams.set(k, v);
+  }
+  return u.href;
+}
+
+function parseTriggerWords(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => (typeof item === 'string' ? item.trim() : ''))
+      .filter(Boolean)
+      .slice(0, 12);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw
+      .split(/[,，\n]+/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .slice(0, 12);
+  }
+  return [];
+}
+
+function makeCandidateId(source: LoraSourceId, rawId: string, filename: string): string {
+  const digest = createHash('sha256')
+    .update(`${source}:${rawId}:${filename}`)
+    .digest('hex')
+    .slice(0, 12);
+  return `${source}_${digest}`;
+}
+
+function parseGenericOrDomesticItems(
+  source: 'modelscope' | 'liblib',
+  json: unknown,
+  requestedArch: ModelArch,
+  limit: number,
+): LoraCandidateCard[] {
+  const root = asRecord(json);
+  const dataObj = asRecord(root.Data ?? root.data);
+  const modelObj = asRecord(dataObj.Model ?? dataObj.model);
+  const rawList: unknown[] = Array.isArray(root.items)
+    ? root.items
+    : Array.isArray(dataObj.data)
+      ? dataObj.data
+      : Array.isArray(dataObj.list)
+        ? dataObj.list
+        : Array.isArray(dataObj.Models)
+          ? dataObj.Models
+          : Array.isArray(modelObj.Models)
+            ? modelObj.Models
+            : Array.isArray(json)
+              ? json
+              : [];
+
+  const cards: LoraCandidateCard[] = [];
+  for (const entry of rawList) {
+    if (cards.length >= limit) break;
+    const item = asRecord(entry);
+    const title = String(item.title ?? item.Name ?? item.name ?? item.chineseName ?? '').trim();
+    const rawDownloadUrl = String(
+      item.downloadUrl ?? item.DownloadUrl ?? item.safetensorsUrl ?? item.fileUrl ?? '',
+    ).trim();
+    const rawFilename = String(
+      item.filename ?? item.fileName ?? extractFilenameFromUrl(rawDownloadUrl),
+    ).trim();
+
+    if (!title || !rawDownloadUrl || !isSafetensorsUrlOrName(rawDownloadUrl, rawFilename)) {
+      continue;
+    }
+
+    let safeFilename: string;
+    try {
+      safeFilename = assertSafetensorsFilename(rawFilename || extractFilenameFromUrl(rawDownloadUrl));
+    } catch {
+      continue;
+    }
+
+    const baseModelStr = typeof item.baseModel === 'string'
+      ? item.baseModel
+      : typeof item.BaseModel === 'string'
+        ? item.BaseModel
+        : typeof item.arch === 'string'
+          ? item.arch
+          : undefined;
+    const tags = Array.isArray(item.tags) ? item.tags.map(String) : [];
+    const classified = classifyLoraBaseModel(baseModelStr, [title, safeFilename, ...tags], requestedArch);
+    const triggerWords = parseTriggerWords(
+      item.triggerWords ?? item.trainedWords ?? item.triggers,
+    );
+    const sizeBytes =
+      typeof item.sizeBytes === 'number' && Number.isFinite(item.sizeBytes) && item.sizeBytes > 0
+        ? Math.round(item.sizeBytes)
+        : typeof item.sizeKB === 'number' && Number.isFinite(item.sizeKB) && item.sizeKB > 0
+          ? Math.round(item.sizeKB * 1024)
+          : 0;
+    const coverUrl = String(
+      item.coverUrl ?? item.cover ?? item.imageUrl ?? item.thumbnail ?? '',
+    ).trim();
+    const sha256 =
+      typeof item.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(item.sha256.trim())
+        ? item.sha256.trim().toLowerCase()
+        : undefined;
+    const rawId = String(item.id ?? item.candidateId ?? item.Path ?? title);
+
+    cards.push({
+      candidateId: makeCandidateId(source, rawId, safeFilename),
+      title,
+      source,
+      arch: classified.arch,
+      coverUrl,
+      triggerWords,
+      sizeBytes,
+      fileExtension: '.safetensors',
+      downloadUrl: rawDownloadUrl,
+      ...(sha256 ? { sha256 } : {}),
+      confirmationRequired: true,
+      filename: safeFilename,
+      baseModelLabel: classified.baseModelLabel,
+      incompatibleBase: classified.incompatibleBase,
+      ...(classified.incompatibleReasonZh ? { incompatibleReasonZh: classified.incompatibleReasonZh } : {}),
+      ...(typeof item.author === 'string' && item.author.trim() ? { author: item.author.trim() } : {}),
+      ...(typeof item.homepageUrl === 'string' && item.homepageUrl.trim()
+        ? { homepageUrl: item.homepageUrl.trim() }
+        : {}),
+      ...(typeof item.descriptionZh === 'string' && item.descriptionZh.trim()
+        ? { descriptionZh: item.descriptionZh.trim() }
+        : {}),
+      downloadState: 'pending_confirmation',
+    });
+  }
+  return cards;
+}
+
+function parseCivitaiItems(
+  json: unknown,
+  requestedArch: ModelArch,
+  limit: number,
+): LoraCandidateCard[] {
+  const root = asRecord(json);
+  const rawItems = Array.isArray(root.items) ? root.items : [];
+  const cards: LoraCandidateCard[] = [];
+
+  for (const entry of rawItems) {
+    if (cards.length >= limit) break;
+    const item = asRecord(entry);
+    const title = String(item.name ?? item.title ?? '').trim();
+    const versions = Array.isArray(item.modelVersions) ? item.modelVersions : [];
+    const primaryVersion = asRecord(versions[0]);
+    const files = Array.isArray(primaryVersion.files) ? primaryVersion.files : [];
+
+    // Strict `.safetensors`-only filter (ignore `.ckpt`, `.pt`, `.pickle` completely)
+    const safeFile = files
+      .map((f) => asRecord(f))
+      .find((f) => {
+        const fname = String(f.name ?? '');
+        const durl = String(f.downloadUrl ?? '');
+        return Boolean(durl) && isSafetensorsUrlOrName(durl, fname);
+      });
+
+    if (!title || !safeFile) continue;
+
+    const rawFilename = String(safeFile.name ?? extractFilenameFromUrl(String(safeFile.downloadUrl ?? '')));
+    let safeFilename: string;
+    try {
+      safeFilename = assertSafetensorsFilename(rawFilename);
+    } catch {
+      continue;
+    }
+
+    const downloadUrl = String(safeFile.downloadUrl ?? '').trim();
+    const hashes = asRecord(safeFile.hashes);
+    const sha256Raw = typeof hashes.SHA256 === 'string' ? hashes.SHA256.trim().toLowerCase() : '';
+    const sha256 = /^[a-f0-9]{64}$/.test(sha256Raw) ? sha256Raw : undefined;
+    const sizeKB = typeof safeFile.sizeKB === 'number' ? safeFile.sizeKB : 0;
+    const sizeBytes =
+      typeof safeFile.sizeBytes === 'number' && safeFile.sizeBytes > 0
+        ? Math.round(safeFile.sizeBytes)
+        : Math.max(0, Math.round(sizeKB * 1024));
+
+    const images = Array.isArray(primaryVersion.images) ? primaryVersion.images : [];
+    const firstImage = asRecord(images[0]);
+    const coverUrl = String(firstImage.url ?? '').trim();
+    const triggerWords = parseTriggerWords(primaryVersion.trainedWords);
+    const baseModel =
+      typeof primaryVersion.baseModel === 'string' ? primaryVersion.baseModel : undefined;
+    const tags = Array.isArray(item.tags) ? item.tags.map(String) : [];
+    const classified = classifyLoraBaseModel(baseModel, [title, safeFilename, ...tags], requestedArch);
+    const creator = asRecord(item.creator);
+
+    cards.push({
+      candidateId: makeCandidateId('civitai', String(item.id ?? title), safeFilename),
+      title,
+      source: 'civitai',
+      arch: classified.arch,
+      coverUrl,
+      triggerWords,
+      sizeBytes,
+      fileExtension: '.safetensors',
+      downloadUrl,
+      ...(sha256 ? { sha256 } : {}),
+      confirmationRequired: true,
+      filename: safeFilename,
+      baseModelLabel: classified.baseModelLabel,
+      incompatibleBase: classified.incompatibleBase,
+      ...(classified.incompatibleReasonZh ? { incompatibleReasonZh: classified.incompatibleReasonZh } : {}),
+      ...(typeof creator.username === 'string' && creator.username.trim()
+        ? { author: creator.username.trim() }
+        : {}),
+      ...(item.id !== undefined ? { homepageUrl: `https://civitai.com/models/${String(item.id)}` } : {}),
+      downloadState: 'pending_confirmation',
+    });
+  }
+
+  return cards;
+}
+
+function parseHuggingFaceItems(
+  json: unknown,
+  requestedArch: ModelArch,
+  limit: number,
+  searchEndpointBase: string,
+): LoraCandidateCard[] {
+  const rawList = Array.isArray(json)
+    ? json
+    : Array.isArray(asRecord(json).items)
+      ? (asRecord(json).items as unknown[])
+      : [];
+  const cards: LoraCandidateCard[] = [];
+  const hfOrigin = (() => {
+    try {
+      return new URL(searchEndpointBase).origin;
+    } catch {
+      return 'https://huggingface.co';
+    }
+  })();
+
+  for (const entry of rawList) {
+    if (cards.length >= limit) break;
+    const item = asRecord(entry);
+    const repoId = String(item.id ?? item.modelId ?? '').trim();
+    if (!repoId) continue;
+
+    const siblings = Array.isArray(item.siblings) ? item.siblings : [];
+    const safeSibling = siblings
+      .map((s) => asRecord(s))
+      .find((s) => {
+        const rfilename = String(s.rfilename ?? '');
+        return rfilename.toLowerCase().endsWith(ALLOWED_LORA_EXTENSION);
+      });
+
+    if (!safeSibling) continue;
+    const rfilename = String(safeSibling.rfilename ?? '');
+    const basename = path.posix.basename(rfilename);
+    let safeFilename: string;
+    try {
+      safeFilename = assertSafetensorsFilename(basename);
+    } catch {
+      continue;
+    }
+
+    const explicitDownloadUrl =
+      typeof safeSibling.downloadUrl === 'string' && safeSibling.downloadUrl.trim()
+        ? safeSibling.downloadUrl.trim()
+        : `${hfOrigin}/${repoId}/resolve/main/${rfilename}`;
+    const lfs = asRecord(safeSibling.lfs);
+    const sizeBytes =
+      typeof safeSibling.size === 'number' && safeSibling.size > 0
+        ? Math.round(safeSibling.size)
+        : typeof lfs.size === 'number' && lfs.size > 0
+          ? Math.round(lfs.size)
+          : 0;
+    const sha256Raw =
+      typeof lfs.sha256 === 'string'
+        ? lfs.sha256.trim().toLowerCase()
+        : typeof safeSibling.sha256 === 'string'
+          ? safeSibling.sha256.trim().toLowerCase()
+          : '';
+    const sha256 = /^[a-f0-9]{64}$/.test(sha256Raw) ? sha256Raw : undefined;
+
+    const cardData = asRecord(item.cardData);
+    const tags = Array.isArray(item.tags) ? item.tags.map(String) : [];
+    const baseModel =
+      typeof cardData.base_model === 'string'
+        ? cardData.base_model
+        : typeof item.baseModel === 'string'
+          ? item.baseModel
+          : undefined;
+    const title = String(item.title ?? repoId.split('/').pop() ?? repoId).trim();
+    const classified = classifyLoraBaseModel(baseModel, [repoId, title, safeFilename, ...tags], requestedArch);
+    const triggerWords = parseTriggerWords(
+      cardData.instance_prompt ?? cardData.trigger_words ?? item.triggerWords,
+    );
+    const coverUrl = String(item.coverUrl ?? cardData.thumbnail ?? '').trim();
+
+    cards.push({
+      candidateId: makeCandidateId('huggingface', repoId, safeFilename),
+      title,
+      source: 'huggingface',
+      arch: classified.arch,
+      coverUrl,
+      triggerWords,
+      sizeBytes,
+      fileExtension: '.safetensors',
+      downloadUrl: explicitDownloadUrl,
+      ...(sha256 ? { sha256 } : {}),
+      confirmationRequired: true,
+      filename: safeFilename,
+      baseModelLabel: classified.baseModelLabel,
+      incompatibleBase: classified.incompatibleBase,
+      ...(classified.incompatibleReasonZh ? { incompatibleReasonZh: classified.incompatibleReasonZh } : {}),
+      ...(typeof item.author === 'string' && item.author.trim() ? { author: item.author.trim() } : {}),
+      homepageUrl: `https://huggingface.co/${repoId}`,
+      downloadState: 'pending_confirmation',
+    });
+  }
+
+  return cards;
+}
+
+function getOrderedActiveChain(ast: ScratchWorkspaceAst): ScratchBlockNode[] {
+  const ordered: ScratchBlockNode[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined = ast.rootHatId;
+  while (cursor && !seen.has(cursor)) {
+    seen.add(cursor);
+    const node: ScratchBlockNode | undefined = ast.blocks[cursor];
+    if (!node) break;
+    ordered.push(node);
+    cursor = node.nextId;
+  }
+  return ordered;
+}
+
+function generateUniqueLoraBlockId(ast: ScratchWorkspaceAst): string {
+  let n = 1;
+  while (ast.blocks[`lora_${n}`]) n += 1;
+  return `lora_${n}`;
+}
+
+/**
+ * Pure workspace helper: mounts a local/downloaded `.safetensors` LoRA back onto the active
+ * Scratch canvas while strictly enforcing Krea 2 / Illustrious architecture isolation.
+ */
+export function mountLoraIntoWorkspace(
+  workspace: ScratchWorkspaceAst,
+  options: LoraMountOptions,
+): LoraMountResult {
+  const trimmedName = options.loraName.trim().replace(/\\/g, '/');
+  if (!trimmedName || !trimmedName.toLowerCase().endsWith(ALLOWED_LORA_EXTENSION)) {
+    return {
+      mounted: false,
+      reasonZh: `仅允许挂载 .safetensors 格式的 LoRA（当前：${trimmedName || '空'}）。`,
+    };
+  }
+
+  const chainArch = inferWorkspaceChainArch(workspace);
+  const inferredArch: ModelArch =
+    options.arch !== 'universal'
+      ? options.arch
+      : trimmedName.toLowerCase().includes('krea2')
+        ? 'krea2'
+        : trimmedName.toLowerCase().includes('illustrious')
+          ? 'illustrious'
+          : chainArch;
+
+  if (!areArchitecturesCompatible(inferredArch, ['krea2', 'illustrious', 'universal'], chainArch)) {
+    const loraArchLabel = inferredArch === 'krea2' ? 'Krea 2 Turbo' : 'Illustrious (SDXL)';
+    const chainArchLabel = chainArch === 'krea2' ? 'Krea 2 Turbo' : 'Illustrious (SDXL)';
+    return {
+      mounted: false,
+      reasonZh: `架构隔离：${loraArchLabel} LoRA 不可混入当前 ${chainArchLabel} 积木链；文件已安全保存在 ComfyUI-Shared，切换对应底座预设后即可一键挂载。`,
+    };
+  }
+
+  const chain = getOrderedActiveChain(workspace);
+  const blocks: Record<string, ScratchBlockNode> = { ...workspace.blocks };
+  const triggers = (options.triggerWords ?? []).map((t) => t.trim()).filter(Boolean);
+  const strengthModel =
+    typeof options.strengthModel === 'number' && Number.isFinite(options.strengthModel)
+      ? Math.max(0, Math.min(2, options.strengthModel))
+      : 0.75;
+  const strengthClip =
+    typeof options.strengthClip === 'number' && Number.isFinite(options.strengthClip)
+      ? Math.max(0, Math.min(2, options.strengthClip))
+      : strengthModel;
+  const autoInjectTriggers = options.autoInjectTriggers ?? true;
+
+  // Prefer filling an existing empty LoRA slot on the canvas (like `lora_1` in built-in presets)
+  const emptySlot = chain.find(
+    (b) => b.kind === 'lora_stack_item' && String(b.params.loraName ?? '').trim() === '',
+  );
+  // Or update an existing slot already referencing the same LoRA path
+  const sameSlot = chain.find(
+    (b) =>
+      b.kind === 'lora_stack_item' &&
+      String(b.params.loraName ?? '').trim().replace(/\\/g, '/') === trimmedName,
+  );
+
+  let targetBlockId: string;
+  if (sameSlot || emptySlot) {
+    const slot = sameSlot ?? emptySlot!;
+    targetBlockId = slot.id;
+    blocks[slot.id] = {
+      ...slot,
+      arch: inferredArch,
+      disabled: false,
+      params: {
+        ...slot.params,
+        loraName: trimmedName,
+        strengthModel,
+        strengthClip,
+        triggerWords: triggers,
+        autoInjectTriggers,
+      },
+    };
+  } else {
+    const lastLora = [...chain].reverse().find((b) => b.kind === 'lora_stack_item');
+    const modelBlock = chain.find(
+      (b) => b.kind === 'model_krea2_loader' || b.kind === 'model_illustrious_loader',
+    );
+    const anchor = lastLora ?? modelBlock ?? blocks[workspace.rootHatId];
+    if (!anchor) {
+      return { mounted: false, reasonZh: '当前画布缺少有效主链路起点，无法回挂 LoRA 积木。' };
+    }
+    targetBlockId = generateUniqueLoraBlockId(workspace);
+    const newNode: ScratchBlockNode = {
+      id: targetBlockId,
+      kind: 'lora_stack_item',
+      category: BLOCK_CATALOG.lora_stack_item.category,
+      arch: inferredArch,
+      params: {
+        loraName: trimmedName,
+        strengthModel,
+        strengthClip,
+        triggerWords: triggers,
+        autoInjectTriggers,
+      },
+      inputs: {
+        ...(modelBlock ? { model_in: modelBlock.id } : {}),
+        ...(lastLora ? { lora_in: lastLora.id } : {}),
+      },
+      ...(anchor.nextId ? { nextId: anchor.nextId } : {}),
+    };
+    blocks[anchor.id] = {
+      ...anchor,
+      nextId: targetBlockId,
+    };
+    blocks[targetBlockId] = newNode;
+  }
+
+  const nextWorkspace: ScratchWorkspaceAst = {
+    ...workspace,
+    blocks,
+    updatedAt: new Date().toISOString(),
+  };
+  const compiled = compileWorkspaceAst(nextWorkspace);
+  return {
+    mounted: true,
+    blockId: targetBlockId,
+    workspace: nextWorkspace,
+    compiled,
+  };
+}
+
+/**
+ * Multi-source LoRA hub (PROJECT_RULES.md §4.1 & ARCHITECTURE.md §6):
+ * - 1500ms concurrent preflight connectivity probe with proxy alert & domestic-only fallback
+ * - Multi-source adapters: ModelScope, LiblibAI, Civitai, HuggingFace (zero hardcoded fake catalogs)
+ * - Per-candidate cryptographic confirmation tickets (UI manual confirmation mandatory)
+ * - Strict `.safetensors`-only whitelist + binary header + SHA-256 + atomic `.part -> rename` into ComfyUI-Shared
+ */
+export class LoraHub {
+  private readonly settings: LoraHubSettingsView;
+  private readonly resolveSharedDirFn?: () => Promise<string> | string;
+  private readonly comfyClient?: Pick<ComfyClient, 'discoverModels'>;
+  private readonly isBackendWarm: () => boolean;
+  private readonly probeTimeoutMs: number;
+  private readonly searchTimeoutMs: number;
+  private readonly downloadTimeoutMs: number;
+  private readonly ticketTtlMs: number;
+  private readonly staticEndpoints: LoraSourceEndpoints;
+  private readonly resolveEndpointsFn?: () => Promise<Partial<LoraSourceEndpoints>> | Partial<LoraSourceEndpoints>;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly onDownloadProgress?: (event: LoraDownloadProgressPayload) => void;
+  private readonly now: () => number;
+
+  private readonly ticketsByToken = new Map<string, StoredConfirmationTicket>();
+  private readonly candidatesById = new Map<string, LoraCandidateCard>();
+  private lastProbe: ProxyProbeStatus | null = null;
+  private lastSearch: LoraSearchResultPayload | null = null;
+
+  constructor(options: LoraHubOptions) {
+    this.settings = options.settings;
+    if (options.resolveSharedDir) this.resolveSharedDirFn = options.resolveSharedDir;
+    if (options.comfyClient) this.comfyClient = options.comfyClient;
+    this.isBackendWarm = options.isBackendWarm ?? (() => false);
+    this.probeTimeoutMs = Math.max(100, options.probeTimeoutMs ?? DEFAULT_PROXY_PROBE_TIMEOUT_MS);
+    this.searchTimeoutMs = Math.max(500, options.searchTimeoutMs ?? DEFAULT_LORA_SEARCH_TIMEOUT_MS);
+    this.downloadTimeoutMs = Math.max(
+      1_000,
+      options.downloadTimeoutMs ?? DEFAULT_LORA_DOWNLOAD_TIMEOUT_MS,
+    );
+    this.ticketTtlMs = Math.max(10_000, options.ticketTtlMs ?? DEFAULT_CONFIRMATION_TICKET_TTL_MS);
+    this.staticEndpoints = {
+      ...DEFAULT_LORA_SOURCE_ENDPOINTS,
+      ...(options.endpoints ?? {}),
+    };
+    if (options.resolveEndpoints) this.resolveEndpointsFn = options.resolveEndpoints;
+    if (options.fetchImpl) this.fetchImpl = options.fetchImpl;
+    if (options.onDownloadProgress) this.onDownloadProgress = options.onDownloadProgress;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  private async getActiveEndpoints(): Promise<LoraSourceEndpoints> {
+    if (!this.resolveEndpointsFn) return this.staticEndpoints;
+    const dynamic = await this.resolveEndpointsFn();
+    return {
+      ...this.staticEndpoints,
+      ...dynamic,
+    };
+  }
+
+  private async getActiveSharedDir(): Promise<string> {
+    if (this.resolveSharedDirFn) {
+      return await this.resolveSharedDirFn();
+    }
+    return this.settings.comfySharedDir;
+  }
+
+  getLastProbe(): ProxyProbeStatus | null {
+    return this.lastProbe;
+  }
+
+  getLastSearch(): LoraSearchResultPayload | null {
+    return this.lastSearch;
+  }
+
+  getCandidate(candidateId: string): LoraCandidateCard | undefined {
+    return this.candidatesById.get(candidateId);
+  }
+
+  private getProxyForSource(source: LoraSourceId, targetUrl?: string): string | undefined {
+    if (getLoraSourceRegion(source) === 'domestic') {
+      return undefined;
+    }
+    if (targetUrl) {
+      try {
+        const host = new URL(targetUrl).hostname;
+        if (host === '127.0.0.1' || host === 'localhost' || host === '::1') {
+          return undefined;
+        }
+      } catch {
+        // ignore URL parse error
+      }
+    }
+    const raw = this.settings.proxyUrl.trim();
+    return raw.length > 0 ? raw : undefined;
+  }
+
+  private buildSourceHeaders(source: LoraSourceId): Record<string, string> {
+    const headers: Record<string, string> = {
+      'user-agent': 'dsh-plugin-comfy-scratch/0.1.0',
+      accept: 'application/json',
+    };
+    if (source === 'civitai' && this.settings.civitaiApiKey.trim()) {
+      headers.authorization = `Bearer ${this.settings.civitaiApiKey.trim()}`;
+    }
+    if (source === 'huggingface' && this.settings.hfToken.trim()) {
+      headers.authorization = `Bearer ${this.settings.hfToken.trim()}`;
+    }
+    return headers;
+  }
+
+  private async probeSingleSource(
+    source: LoraSourceId,
+    url: string,
+    signal?: AbortSignal,
+  ): Promise<LoraSourceProbeDetail> {
+    const region = getLoraSourceRegion(source);
+    const proxyUrl = this.getProxyForSource(source, url);
+    const started = this.now();
+
+    try {
+      const resp = await performHttpRequest({
+        url,
+        method: 'HEAD',
+        headers: this.buildSourceHeaders(source),
+        ...(proxyUrl ? { proxyUrl } : {}),
+        timeoutMs: this.probeTimeoutMs,
+        ...(signal ? { signal } : {}),
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+      });
+      resp.bodyStream.destroy();
+      const latencyMs = Math.max(0, this.now() - started);
+      // Any non-5xx HTTP status proves TLS + network path is open (even 401/403/405).
+      const reachable = resp.status > 0 && resp.status < 500;
+      return {
+        source,
+        region,
+        reachable,
+        latencyMs,
+        viaProxy: Boolean(proxyUrl),
+        statusCode: resp.status,
+        ...(!reachable ? { error: `HTTP ${resp.status}` } : {}),
+      };
+    } catch (err) {
+      if (signal?.aborted) {
+        throw createAbortError(signal);
+      }
+      const latencyMs = Math.max(0, this.now() - started);
+      return {
+        source,
+        region,
+        reachable: false,
+        latencyMs,
+        viaProxy: Boolean(proxyUrl),
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /**
+   * 1500ms concurrent preflight connectivity probe across ModelScope, LiblibAI, Civitai, HuggingFace.
+   * Never stalls 30s when overseas endpoints are blocked; emits clear proxy alert + domestic fallback flag.
+   */
+  async probeConnectivity(options?: {
+    readonly domesticOnly?: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<ProxyProbeStatus> {
+    throwIfAborted(options?.signal);
+    const domesticOnly = options?.domesticOnly === true;
+    const proxyConfigured = this.settings.proxyUrl.trim().length > 0;
+    const endpoints = await this.getActiveEndpoints();
+
+    const probeTargets: Array<{ source: LoraSourceId; url: string }> = [
+      { source: 'modelscope', url: endpoints.modelscopeProbeUrl },
+      { source: 'liblib', url: endpoints.liblibProbeUrl },
+    ];
+    if (!domesticOnly) {
+      probeTargets.push(
+        { source: 'civitai', url: endpoints.civitaiProbeUrl },
+        { source: 'huggingface', url: endpoints.huggingfaceProbeUrl },
+      );
+    }
+
+    const sources = await Promise.all(
+      probeTargets.map((target) => this.probeSingleSource(target.source, target.url, options?.signal)),
+    );
+
+    const domesticReachable = sources.some((s) => s.region === 'domestic' && s.reachable);
+    const overseasReachable = domesticOnly
+      ? false
+      : sources.some((s) => s.region === 'overseas' && s.reachable);
+    const requiresProxyNotice = !domesticOnly && !overseasReachable;
+
+    const noticeZh = requiresProxyNotice
+      ? proxyConfigured
+        ? `已配置代理但 ${this.probeTimeoutMs}ms 内未能连通 Civitai / HuggingFace，请检查代理服务状态，或一键切换「仅搜国内源（ModelScope / LiblibAI）」。`
+        : `连接 Civitai / HuggingFace 需要开启代理（${this.probeTimeoutMs}ms 探测未连通，可在插件设置填入 proxyUrl），或一键切换「仅搜国内源（ModelScope / LiblibAI）」。`
+      : undefined;
+
+    const status: ProxyProbeStatus = {
+      probedAt: new Date(this.now()).toISOString(),
+      domesticReachable,
+      overseasReachable,
+      requiresProxyNotice,
+      domesticOnlyFallbackAvailable: true,
+      timeoutMs: this.probeTimeoutMs,
+      proxyConfigured,
+      sources,
+      ...(noticeZh ? { noticeZh } : {}),
+    };
+
+    this.lastProbe = status;
+    return status;
+  }
+
+  private async scanLocalLoras(query: string, arch: ModelArch): Promise<string[]> {
+    const sharedDir = await this.getActiveSharedDir();
+    const catalog = this.comfyClient
+      ? await this.comfyClient.discoverModels(sharedDir, {
+          queryObjectInfo: this.isBackendWarm(),
+        })
+      : await scanSharedModelsDir(sharedDir);
+
+    const needle = query.trim().toLowerCase();
+    return catalog.loras.filter((name) => {
+      const lower = name.toLowerCase();
+      if (!lower.endsWith(ALLOWED_LORA_EXTENSION)) return false;
+      if (
+        arch !== 'universal' &&
+        !lower.includes(arch) &&
+        (lower.includes('krea2') || lower.includes('illustrious'))
+      ) {
+        return false;
+      }
+      return !needle || lower.includes(needle);
+    });
+  }
+
+  private async querySource(
+    source: LoraSourceId,
+    endpoints: LoraSourceEndpoints,
+    query: string,
+    arch: ModelArch,
+    limit: number,
+    signal?: AbortSignal,
+  ): Promise<LoraCandidateCard[]> {
+    const headers = this.buildSourceHeaders(source);
+    const effectiveQuery =
+      query.trim() || (arch === 'krea2' ? 'krea2' : arch === 'illustrious' ? 'illustrious' : 'lora');
+
+    let url: string;
+    switch (source) {
+      case 'modelscope':
+        url = buildSearchUrl(endpoints.modelscopeSearchUrl, {
+          Name: effectiveQuery,
+          PageSize: String(limit),
+          PageNumber: '1',
+          ...(arch !== 'universal' ? { Arch: arch } : {}),
+        });
+        break;
+      case 'liblib':
+        url = buildSearchUrl(endpoints.liblibSearchUrl, {
+          keyword: effectiveQuery,
+          pageSize: String(limit),
+          modelType: 'LORA',
+          ...(arch !== 'universal' ? { arch } : {}),
+        });
+        break;
+      case 'civitai':
+        url = buildSearchUrl(endpoints.civitaiSearchUrl, {
+          types: 'LORA',
+          query: effectiveQuery,
+          limit: String(limit),
+        });
+        break;
+      case 'huggingface':
+        url = buildSearchUrl(endpoints.huggingfaceSearchUrl, {
+          search: effectiveQuery,
+          filter: 'lora',
+          full: 'true',
+          limit: String(limit),
+        });
+        break;
+    }
+
+    const proxyUrl = this.getProxyForSource(source, url);
+    const resp = await performHttpRequest({
+      url,
+      method: 'GET',
+      headers,
+      ...(proxyUrl ? { proxyUrl } : {}),
+      timeoutMs: this.searchTimeoutMs,
+      ...(signal ? { signal } : {}),
+      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+    });
+
+    if (resp.status < 200 || resp.status >= 300) {
+      resp.bodyStream.destroy();
+      throw new Error(`HTTP ${resp.status}`);
+    }
+
+    const buf = await readStreamToBuffer(resp.bodyStream, 4 * 1024 * 1024);
+    const json = JSON.parse(buf.toString('utf8')) as unknown;
+
+    switch (source) {
+      case 'modelscope':
+      case 'liblib':
+        return parseGenericOrDomesticItems(source, json, arch, limit);
+      case 'civitai':
+        return parseCivitaiItems(json, arch, limit);
+      case 'huggingface':
+        return parseHuggingFaceItems(json, arch, limit, endpoints.huggingfaceSearchUrl);
+    }
+  }
+
+  private issueConfirmationTicket(candidate: LoraCandidateCard): LoraCandidateCard {
+    const nowMs = this.now();
+    const expiresAtMs = nowMs + this.ticketTtlMs;
+    const token = `lora_cfm_${randomBytes(18).toString('base64url')}`;
+    const filename = assertSafetensorsFilename(
+      candidate.filename || extractFilenameFromUrl(candidate.downloadUrl),
+    );
+
+    const enriched: LoraCandidateCard = {
+      ...candidate,
+      filename,
+      fileExtension: '.safetensors',
+      confirmationRequired: true,
+      confirmationToken: token,
+      ticketExpiresAt: new Date(expiresAtMs).toISOString(),
+      downloadState: 'pending_confirmation',
+    };
+
+    // Prune expired / overflow tickets
+    if (this.ticketsByToken.size >= MAX_TICKETS) {
+      for (const [k, ticket] of this.ticketsByToken.entries()) {
+        if (!ticket.inFlight && (ticket.expiresAtMs <= nowMs || this.ticketsByToken.size >= MAX_TICKETS)) {
+          this.ticketsByToken.delete(k);
+        }
+      }
+    }
+
+    this.ticketsByToken.set(token, {
+      confirmationToken: token,
+      candidate: enriched,
+      filename,
+      issuedAtMs: nowMs,
+      expiresAtMs,
+      inFlight: false,
+    });
+    this.candidatesById.set(enriched.candidateId, enriched);
+    return enriched;
+  }
+
+  /**
+   * Runs 1500ms preflight connectivity probe + concurrent multi-source search + local scan.
+   * All returned remote candidates are strictly `.safetensors` in `pending_confirmation` state
+   * with fresh UI confirmation tickets. Never initiates any download.
+   */
+  async search(options: LoraSearchOptions): Promise<LoraSearchResultPayload> {
+    throwIfAborted(options.signal);
+    const query = options.query.trim();
+    const arch: ModelArch = options.arch ?? 'universal';
+    const domesticOnly = options.domesticOnly === true;
+    const limitPerSource = Math.max(1, Math.min(20, options.limitPerSource ?? 8));
+
+    const [localMatches, proxyProbe] = await Promise.all([
+      this.scanLocalLoras(query, arch),
+      this.probeConnectivity({
+        domesticOnly,
+        ...(options.signal ? { signal: options.signal } : {}),
+      }),
+    ]);
+    throwIfAborted(options.signal);
+
+    // Only query reachable sources so blocked overseas endpoints never cause a 30s stall
+    const probeMap = new Map((proxyProbe.sources ?? []).map((s) => [s.source, s]));
+    const activeSources: LoraSourceId[] = [];
+    for (const src of DOMESTIC_LORA_SOURCES) {
+      const detail = probeMap.get(src);
+      if (!detail || detail.reachable) {
+        activeSources.push(src);
+      }
+    }
+    if (!domesticOnly) {
+      for (const src of OVERSEAS_LORA_SOURCES) {
+        const detail = probeMap.get(src);
+        if (detail?.reachable) {
+          activeSources.push(src);
+        }
+      }
+    }
+
+    const sourceErrors: LoraSearchSourceError[] = [];
+    const collected: LoraCandidateCard[] = [];
+
+    const endpoints = await this.getActiveEndpoints();
+    await Promise.all(
+      activeSources.map(async (source) => {
+        try {
+          const items = await this.querySource(source, endpoints, query, arch, limitPerSource, options.signal);
+          for (const item of items) {
+            collected.push(this.issueConfirmationTicket(item));
+          }
+        } catch (err) {
+          if (isAbortError(err) && options.signal?.aborted) {
+            throw err;
+          }
+          sourceErrors.push({
+            source,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }),
+    );
+
+    // Sort compatible candidates first, then domestic sources for faster download UX
+    const sortedCandidates = [...collected].sort((a, b) => {
+      const incompatDiff = Number(Boolean(a.incompatibleBase)) - Number(Boolean(b.incompatibleBase));
+      if (incompatDiff !== 0) return incompatDiff;
+      const domesticDiff =
+        Number(getLoraSourceRegion(a.source) === 'overseas') -
+        Number(getLoraSourceRegion(b.source) === 'overseas');
+      if (domesticDiff !== 0) return domesticDiff;
+      return a.title.localeCompare(b.title);
+    });
+
+    const result: LoraSearchResultPayload = {
+      query,
+      arch,
+      domesticOnly,
+      searchedSources: activeSources,
+      localMatches,
+      candidates: sortedCandidates,
+      proxyProbe,
+      sourceErrors,
+      searchedAt: new Date(this.now()).toISOString(),
+      ...(options.origin ? { origin: options.origin } : {}),
+    };
+
+    this.lastSearch = result;
+    return result;
+  }
+
+  /**
+   * Strips cryptographic `confirmationToken` fields before returning candidate summaries to LLM
+   * Agent Tools so only the authenticated human UI can authorize a download.
+   */
+  sanitizeCandidatesForAgent(candidates: readonly LoraCandidateCard[]): Array<Record<string, unknown>> {
+    return candidates.map((c) => ({
+      candidateId: c.candidateId,
+      title: c.title,
+      source: c.source,
+      arch: c.arch,
+      baseModelLabel: c.baseModelLabel ?? c.arch,
+      incompatibleBase: c.incompatibleBase === true,
+      triggerWords: [...c.triggerWords],
+      sizeBytes: c.sizeBytes,
+      fileExtension: c.fileExtension,
+      confirmationRequired: true,
+    }));
+  }
+
+  /**
+   * Fetches cover image bytes strictly for an already-registered candidateId (zero open-proxy SSRF).
+   */
+  async fetchCandidateCover(
+    candidateId: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly bytes: Buffer; readonly contentType: string } | null> {
+    const candidate = this.candidatesById.get(candidateId);
+    if (!candidate || !candidate.coverUrl) return null;
+    const coverUrl = candidate.coverUrl.trim();
+    if (!/^https?:\/\//i.test(coverUrl)) return null;
+
+    const proxyUrl = this.getProxyForSource(candidate.source, coverUrl);
+    const resp = await performHttpRequest({
+      url: coverUrl,
+      method: 'GET',
+      headers: {
+        'user-agent': 'dsh-plugin-comfy-scratch/0.1.0',
+        accept: 'image/avif,image/webp,image/png,image/jpeg,image/svg+xml,*/*;q=0.8',
+      },
+      ...(proxyUrl ? { proxyUrl } : {}),
+      timeoutMs: Math.max(this.probeTimeoutMs, 4_000),
+      ...(signal ? { signal } : {}),
+      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+    });
+
+    if (resp.status < 200 || resp.status >= 300) {
+      resp.bodyStream.destroy();
+      return null;
+    }
+
+    const contentType = resp.headers['content-type'] ?? 'image/png';
+    if (!contentType.toLowerCase().startsWith('image/')) {
+      resp.bodyStream.destroy();
+      return null;
+    }
+
+    const bytes = await readStreamToBuffer(resp.bodyStream, 5 * 1024 * 1024);
+    return { bytes, contentType };
+  }
+
+  /**
+   * Executes user-confirmed `.safetensors` download with strict confirmation ticket verification,
+   * extension whitelist, binary safetensors header validation, optional SHA-256 verification, and
+   * atomic `.part -> rename` persistence into `ComfyUI-Shared/models/loras/<arch>/`.
+   */
+  async downloadConfirmedCandidate(
+    request: LoraDownloadConfirmRequest,
+  ): Promise<
+    Omit<LoraDownloadResultPayload, 'mountedToCanvas' | 'mountedBlockId' | 'mountRejectedReasonZh' | 'workspace' | 'compiled'> & {
+      readonly candidate: LoraCandidateCard;
+    }
+  > {
+    throwIfAborted(request.signal);
+
+    if (request.userConfirmed !== true) {
+      throw new LoraHubError(
+        'E_LORA_CONFIRMATION_REQUIRED',
+        403,
+        '严禁静默下载：必须经用户在封面确认抽屉中显式点击确认后才可下载 LoRA。',
+      );
+    }
+
+    const token = typeof request.confirmationToken === 'string' ? request.confirmationToken.trim() : '';
+    const ticket = token ? this.ticketsByToken.get(token) : undefined;
+    if (!ticket || ticket.candidate.candidateId !== request.candidateId) {
+      throw new LoraHubError(
+        'E_LORA_INVALID_TICKET',
+        403,
+        '人工确认票据无效或与候选 LoRA 不匹配，请重新检索并在 UI 中点击封面确认。',
+      );
+    }
+
+    if (ticket.expiresAtMs <= this.now()) {
+      this.ticketsByToken.delete(token);
+      throw new LoraHubError(
+        'E_LORA_TICKET_EXPIRED',
+        403,
+        '人工确认票据已过期，请刷新候选列表并重新确认。',
+      );
+    }
+
+    if (ticket.inFlight) {
+      throw new LoraHubError(
+        'E_LORA_DOWNLOAD_FAILED',
+        409,
+        '该 LoRA 正在下载中，请勿重复提交。',
+      );
+    }
+
+    const { candidate } = ticket;
+    // Double-check `.safetensors` extension whitelist on both ticket filename & download URL
+    const safeFilename = assertSafetensorsFilename(ticket.filename, '候选文件名');
+    const urlFilename = extractFilenameFromUrl(candidate.downloadUrl);
+    if (urlFilename && path.extname(urlFilename)) {
+      assertSafetensorsFilename(urlFilename, '下载链接文件名');
+    }
+
+    const archDir: ModelArch =
+      candidate.arch === 'krea2' || candidate.arch === 'illustrious' ? candidate.arch : 'universal';
+    const activeSharedDir = await this.getActiveSharedDir();
+    const lorasBaseDir = path.resolve(activeSharedDir, 'models', 'loras');
+    const targetDir = path.resolve(lorasBaseDir, archDir);
+    const finalPath = path.resolve(targetDir, safeFilename);
+    const relCheck = path.relative(lorasBaseDir, finalPath);
+    if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+      throw new LoraHubError(
+        'E_LORA_PATH_TRAVERSAL',
+        403,
+        '目标落盘路径超出 ComfyUI-Shared/models/loras 安全边界。',
+      );
+    }
+
+    const relativeLoraPath = `${archDir}/${safeFilename}`;
+    const downloadId = `lora_dl_${randomBytes(6).toString('hex')}`;
+    const partPath = `${finalPath}.part.${randomBytes(4).toString('hex')}`;
+
+    ticket.inFlight = true;
+    const emitProgress = (progress: LoraDownloadProgressPayload) => {
+      this.onDownloadProgress?.(progress);
+    };
+
+    try {
+      await mkdir(targetDir, { recursive: true });
+      emitProgress({
+        downloadId,
+        candidateId: candidate.candidateId,
+        title: candidate.title,
+        source: candidate.source,
+        arch: archDir,
+        status: 'downloading',
+        receivedBytes: 0,
+        totalBytes: candidate.sizeBytes,
+      });
+
+      const proxyUrl = this.getProxyForSource(candidate.source, candidate.downloadUrl);
+      const resp = await performHttpRequest({
+        url: candidate.downloadUrl,
+        method: 'GET',
+        headers: {
+          ...this.buildSourceHeaders(candidate.source),
+          accept: 'application/octet-stream,*/*',
+        },
+        ...(proxyUrl ? { proxyUrl } : {}),
+        timeoutMs: this.downloadTimeoutMs,
+        ...(request.signal ? { signal: request.signal } : {}),
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+      });
+
+      if (resp.status < 200 || resp.status >= 300) {
+        resp.bodyStream.destroy();
+        throw new LoraHubError(
+          'E_LORA_DOWNLOAD_FAILED',
+          502,
+          `远端下载失败（HTTP ${resp.status}）`,
+        );
+      }
+
+      // Guard against HTML login walls or renamed dangerous attachments on redirect
+      const respContentType = (resp.headers['content-type'] ?? '').toLowerCase();
+      if (respContentType.includes('text/html')) {
+        resp.bodyStream.destroy();
+        throw new LoraHubError(
+          'E_LORA_INVALID_HEADER',
+          422,
+          '远端返回了 HTML 页面而非 .safetensors 权重，请检查来源站点登录态或 API Key。',
+        );
+      }
+
+      const dispositionName = extractFilenameFromContentDisposition(resp.headers['content-disposition']);
+      if (dispositionName) {
+        assertSafetensorsFilename(dispositionName, '响应头 Content-Disposition');
+      }
+      const finalUrlName = extractFilenameFromUrl(resp.finalUrl);
+      if (finalUrlName && path.extname(finalUrlName)) {
+        assertSafetensorsFilename(finalUrlName, '重定向后目标文件');
+      }
+
+      const contentLengthHeader = Number.parseInt(resp.headers['content-length'] ?? '', 10);
+      const totalBytes =
+        Number.isFinite(contentLengthHeader) && contentLengthHeader > 0
+          ? contentLengthHeader
+          : candidate.sizeBytes;
+
+      const hash = createHash('sha256');
+      let receivedBytes = 0;
+      let lastEmitBytes = 0;
+      const outStream = createWriteStream(partPath);
+
+      try {
+        for await (const chunk of resp.bodyStream) {
+          throwIfAborted(request.signal);
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          hash.update(buf);
+          receivedBytes += buf.length;
+          if (!outStream.write(buf)) {
+            await new Promise<void>((resolve, reject) => {
+              outStream.once('drain', resolve);
+              outStream.once('error', reject);
+            });
+          }
+          if (receivedBytes - lastEmitBytes >= 64 * 1024 || receivedBytes === totalBytes) {
+            lastEmitBytes = receivedBytes;
+            emitProgress({
+              downloadId,
+              candidateId: candidate.candidateId,
+              title: candidate.title,
+              source: candidate.source,
+              arch: archDir,
+              status: 'downloading',
+              receivedBytes,
+              totalBytes: Math.max(totalBytes, receivedBytes),
+            });
+          }
+        }
+        await new Promise<void>((resolve, reject) => {
+          outStream.end(() => resolve());
+          outStream.once('error', reject);
+        });
+      } catch (err) {
+        outStream.destroy();
+        throw err;
+      }
+
+      emitProgress({
+        downloadId,
+        candidateId: candidate.candidateId,
+        title: candidate.title,
+        source: candidate.source,
+        arch: archDir,
+        status: 'verifying',
+        receivedBytes,
+        totalBytes: Math.max(totalBytes, receivedBytes),
+      });
+
+      const computedSha256 = hash.digest('hex').toLowerCase();
+      if (candidate.sha256 && computedSha256 !== candidate.sha256.toLowerCase()) {
+        throw new LoraHubError(
+          'E_LORA_SHA256_MISMATCH',
+          422,
+          `SHA-256 校验失败：期望 ${candidate.sha256.slice(0, 12)}…，实际 ${computedSha256.slice(0, 12)}…，已销毁临时文件。`,
+        );
+      }
+
+      const verified = await verifySafetensorsFile(partPath);
+
+      // Atomic move into ComfyUI-Shared/models/loras/<arch>/<slug>.safetensors
+      try {
+        await rename(partPath, finalPath);
+      } catch {
+        // Windows rename onto existing target fallback after part is already verified
+        await unlink(finalPath).catch(() => {});
+        await rename(partPath, finalPath);
+      }
+
+      // Consume one-time ticket after successful atomic commit
+      this.ticketsByToken.delete(token);
+
+      const updatedCandidate: LoraCandidateCard = {
+        ...candidate,
+        downloadState: 'installed',
+        installedRelPath: relativeLoraPath,
+      };
+      this.candidatesById.set(candidate.candidateId, updatedCandidate);
+
+      const catalog = this.comfyClient
+        ? await this.comfyClient.discoverModels(activeSharedDir, {
+            queryObjectInfo: this.isBackendWarm(),
+          })
+        : await scanSharedModelsDir(activeSharedDir);
+
+      emitProgress({
+        downloadId,
+        candidateId: candidate.candidateId,
+        title: candidate.title,
+        source: candidate.source,
+        arch: archDir,
+        status: 'completed',
+        receivedBytes: verified.sizeBytes,
+        totalBytes: verified.sizeBytes,
+        relativeLoraPath,
+      });
+
+      return {
+        ok: true,
+        downloadId,
+        candidateId: candidate.candidateId,
+        relativeLoraPath,
+        absolutePath: finalPath,
+        sizeBytes: verified.sizeBytes,
+        sha256: computedSha256,
+        localLoras: catalog.loras,
+        candidate: updatedCandidate,
+      };
+    } catch (err) {
+      await unlink(partPath).catch(() => {});
+      ticket.inFlight = false;
+      const errorZh = err instanceof Error ? err.message : String(err);
+      emitProgress({
+        downloadId,
+        candidateId: candidate.candidateId,
+        title: candidate.title,
+        source: candidate.source,
+        arch: archDir,
+        status: 'failed',
+        receivedBytes: 0,
+        totalBytes: candidate.sizeBytes,
+        errorZh,
+      });
+      if (err instanceof LoraHubError) throw err;
+      throw new LoraHubError('E_LORA_DOWNLOAD_FAILED', 502, errorZh);
+    }
+  }
+}

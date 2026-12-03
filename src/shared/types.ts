@@ -219,6 +219,25 @@ export interface DeadlockRecoveryOffer {
 
 export type LoraSourceId = 'modelscope' | 'liblib' | 'civitai' | 'huggingface';
 
+export type LoraSourceRegion = 'domestic' | 'overseas';
+
+export interface LoraSourceProbeDetail {
+  readonly source: LoraSourceId;
+  readonly region: LoraSourceRegion;
+  readonly reachable: boolean;
+  readonly latencyMs: number;
+  readonly viaProxy: boolean;
+  readonly statusCode?: number;
+  readonly error?: string;
+}
+
+export type LoraCandidateDownloadState =
+  | 'pending_confirmation'
+  | 'downloading'
+  | 'verifying'
+  | 'installed'
+  | 'failed';
+
 export interface LoraCandidateCard {
   readonly candidateId: string;
   readonly title: string;
@@ -231,6 +250,19 @@ export interface LoraCandidateCard {
   readonly downloadUrl: string;
   readonly sha256?: string;
   readonly confirmationRequired: true;
+  readonly filename?: string;
+  readonly baseModelLabel?: string;
+  readonly incompatibleBase?: boolean;
+  readonly incompatibleReasonZh?: string;
+  readonly author?: string;
+  readonly homepageUrl?: string;
+  readonly descriptionZh?: string;
+  readonly confirmationToken?: string;
+  readonly ticketExpiresAt?: string;
+  readonly downloadState?: LoraCandidateDownloadState;
+  readonly installedRelPath?: string;
+  readonly installedBlockId?: string;
+  readonly downloadErrorZh?: string;
 }
 
 export interface ProxyProbeStatus {
@@ -240,6 +272,57 @@ export interface ProxyProbeStatus {
   readonly requiresProxyNotice: boolean;
   readonly domesticOnlyFallbackAvailable: boolean;
   readonly noticeZh?: string;
+  readonly timeoutMs?: number;
+  readonly proxyConfigured?: boolean;
+  readonly sources?: readonly LoraSourceProbeDetail[];
+}
+
+export interface LoraSearchSourceError {
+  readonly source: LoraSourceId;
+  readonly message: string;
+}
+
+export interface LoraSearchResultPayload {
+  readonly query: string;
+  readonly arch: ModelArch;
+  readonly domesticOnly: boolean;
+  readonly searchedSources: readonly LoraSourceId[];
+  readonly localMatches: readonly string[];
+  readonly candidates: readonly LoraCandidateCard[];
+  readonly proxyProbe: ProxyProbeStatus;
+  readonly sourceErrors: readonly LoraSearchSourceError[];
+  readonly searchedAt: string;
+  readonly origin?: 'ui' | 'agent_tool';
+}
+
+export interface LoraDownloadProgressPayload {
+  readonly downloadId: string;
+  readonly candidateId: string;
+  readonly title: string;
+  readonly source: LoraSourceId;
+  readonly arch: ModelArch;
+  readonly status: 'downloading' | 'verifying' | 'completed' | 'failed';
+  readonly receivedBytes: number;
+  readonly totalBytes: number;
+  readonly relativeLoraPath?: string;
+  readonly mountedBlockId?: string;
+  readonly errorZh?: string;
+}
+
+export interface LoraDownloadResultPayload {
+  readonly ok: true;
+  readonly downloadId: string;
+  readonly candidateId: string;
+  readonly relativeLoraPath: string;
+  readonly absolutePath: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+  readonly mountedToCanvas: boolean;
+  readonly mountedBlockId?: string;
+  readonly mountRejectedReasonZh?: string;
+  readonly localLoras: readonly string[];
+  readonly workspace?: ScratchWorkspaceAst;
+  readonly compiled?: CompileOutput;
 }
 
 export type TrainingTargetMode = 'cloud_ai_toolkit' | 'local_rocm_reserved';
@@ -322,6 +405,7 @@ export type SseEventType =
   | 'watchdog_deadlock'
   | 'vram_purged'
   | 'lora_candidates'
+  | 'lora_download_progress'
   | 'training_status';
 
 export interface SseEventEnvelope<TPayload = unknown> {

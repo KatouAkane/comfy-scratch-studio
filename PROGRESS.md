@@ -10,11 +10,11 @@
 - [x] **T003** Host 进程按需冷启、串行队列、10min 静默死锁 8s 重启 Watchdog、Auto-Purge 与闲时队列（`Carbon High`）— 已交付 `src/host/{comfy-client,process-manager,watchdog,queue-scheduler}.ts` 并接入 `src/host/index.ts` 与仿真器故障注入回归测试
 - [x] **T004** React 现代类 Scratch SVG 积木画布（七色统一模块与翡翠绿统一 VAE 槽口 + 双快捷预设）（`Neon XHigh` + 浏览器视觉验收）— 已交付 `src/client/{store,scratch,styles,index}` 双槽位画布、架构/类型磁吸防呆与抖动气泡、双快捷预设 + 三档安全预设、撤销重做栈及亮/暗色浏览器验收零报错通过
 - [x] **T005** 右侧停靠舞台 + Pop-out 独立预览窗 + DeepSeek Agent Tools 双向联调（`Neon XHigh` + 浏览器视觉验收）— 已交付 `src/client/stage/*`（实时去噪舞台、方案 B 零端口原生浮窗/宿主 BrowserAuth `/comfy-scratch/stage`、静默死锁换新 Seed 降档重试条、聊天流 `tool.call.toolview` 卡片）与 `src/host/{tools,stage-page}.ts`（6 个 Agent Tools 注册与安全门禁），并通过亮/暗色与仿真器真出图联调验收
-- [ ] **T006** 多源搜 LoRA（代理前置探测提醒 + 国内源切换 + 封面人工确认 `.safetensors` 下载）（`Neon High`）
+- [x] **T006** 多源搜 LoRA（代理前置探测提醒 + 国内源切换 + 封面人工确认 `.safetensors` 下载）（`Neon XHigh` + 浏览器视觉验收）— 已交付 `src/host/lora-hub.ts`（1500ms 代理前置探测提醒、HTTP 代理隧道、ModelScope/LiblibAI/Civitai/HuggingFace 适配、加密人工确认票据、`.safetensors` 扩展名+二进制头部+SHA-256 白名单校验与 `.part -> rename` 原子落盘 `ComfyUI-Shared` 回挂画布）、`src/simulator/lora-hub-simulator.ts` 与 `src/client/drawers/LoraSearchDrawer.tsx`，接入 `comfy_lora_search` 工具与工作台，通过 47 项单测与亮/暗色 + 460px 右栏浏览器验收
 - [ ] **T007** 云端 `ai-toolkit` 优先炼丹闭环（图集网格筛选 + 费用/页文件风险审批单 + 自动落盘验收）（`Neon High`）
 - [ ] **R1** 全仓异构红队只读盲审与 P0/P1 清零收官（Codex `AUDIT`: `GPT-6.2 Astra + 高` → `Neon High` 修复）
 
 ## 当前指针
 
-- **最新完成**：`T005`（`src/client/stage/*` + `src/host/{tools,stage-page}.ts`：实时去噪预览舞台与历史胶片条、方案 B 零端口 PiP 浮窗/宿主 BrowserAuth 独立窗、Watchdog 静默死锁换新 Seed 降档重试恢复条、6 个 DeepSeek Agent Tools 与 `tool.call.toolview` 聊天流卡片，通过 `npm run check` 与亮/暗色 + 460px 右栏 + 仿真器真出图浏览器视觉轨零报错验收）
-- **下一单**：`T006`（多源搜 LoRA：代理前置探测提醒 + 国内源切换 + 封面人工确认 `.safetensors` 下载）
+- **最新完成**：`T006`（`src/host/lora-hub.ts` + `src/simulator/lora-hub-simulator.ts` + `src/client/drawers/LoraSearchDrawer.tsx`：1500ms 代理前置连通性探测与一键国内源切换、封面/底座/触发词/体积人工确认票据、仅 `.safetensors` 白名单二进制头+SHA-256 校验原子落盘 `ComfyUI-Shared` 并按架构隔离回挂画布、接入 `comfy_lora_search` 与工作台，通过 `npm run check`（10 套件 47 测试）及亮/暗色 + 460px 右栏零报错视觉轨验收）
+- **下一单**：`T007`（云端 `ai-toolkit` 优先炼丹闭环：图集网格筛选 + 费用/页文件风险审批单 + 自动落盘验收）

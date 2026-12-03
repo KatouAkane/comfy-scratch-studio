@@ -49,6 +49,7 @@ export const COMFY_SCRATCH_BASE_CSS = `
   --cs-mod-image-fill: ${MODULE_THEME_PALETTE.image_io.lightFill};
   --cs-mod-image-border: ${MODULE_THEME_PALETTE.image_io.lightBorder};
 
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -235,7 +236,7 @@ body[data-ds-dark-theme] .cs-studio-root {
 
 .cs-pill--action {
   cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease;
+  transition: border-color 120ms ease;
 }
 
 .cs-pill--action:hover {
@@ -363,7 +364,7 @@ body[data-ds-dark-theme] .cs-studio-root {
   text-align: left;
   cursor: pointer;
   overflow: hidden;
-  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
 .cs-preset-card::before {
@@ -2815,5 +2816,1202 @@ body[data-ds-dark-theme] .cs-tv-chip--illustrious {
   word-break: break-word;
   max-height: 180px;
   overflow-y: auto;
+}
+
+/* ---------------- T006: Multi-Source LoRA Drawer & Confirmation Ticket ---------------- */
+.cs-pill--lora {
+  border-color: rgba(124, 58, 237, 0.38);
+  background: rgba(124, 58, 237, 0.1);
+  color: #6d28d9;
+  font-weight: 600;
+}
+
+.cs-pill--lora:hover {
+  background: rgba(124, 58, 237, 0.18);
+}
+
+.cs-pill--lora-open {
+  background: var(--cs-mod-lora-fill);
+  border-color: var(--cs-mod-lora-border);
+  color: #ffffff;
+}
+
+body[data-ds-dark-theme] .cs-pill--lora {
+  border-color: rgba(167, 139, 250, 0.42);
+  background: rgba(124, 58, 237, 0.22);
+  color: #ddd6fe;
+}
+
+body[data-ds-dark-theme] .cs-pill--lora-open {
+  background: var(--cs-mod-lora-fill);
+  border-color: var(--cs-mod-lora-border);
+  color: #ffffff;
+}
+
+.cs-lora-unread-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--cs-mod-lora-fill);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.cs-pill--lora-open .cs-lora-unread-badge {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.cs-lora-block-search-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  border-radius: 999px;
+  corner-shape: round;
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.cs-lora-block-search-btn:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.cs-lora-drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 45;
+  display: flex;
+  justify-content: flex-end;
+  background: rgba(15, 23, 42, 0.38);
+  backdrop-filter: blur(4px);
+}
+
+body[data-ds-dark-theme] .cs-lora-drawer-backdrop {
+  background: rgba(0, 0, 0, 0.56);
+}
+
+.cs-lora-drawer {
+  position: relative;
+  width: min(560px, 100%);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--cs-bg-canvas);
+  color: var(--cs-text-primary);
+  border-left: 1px solid var(--cs-border-strong);
+  box-shadow: var(--cs-shadow-panel);
+  overflow: hidden;
+}
+
+.cs-lora-drawer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--cs-border-subtle);
+  background: var(--cs-surface-elevated);
+  flex-shrink: 0;
+}
+
+.cs-lora-head-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cs-lora-head-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cs-lora-emblem {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--cs-mod-lora-fill);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.cs-lora-head-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--cs-text-primary);
+}
+
+.cs-lora-safe-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: rgba(5, 150, 105, 0.14);
+  color: #047857;
+  border: 1px solid rgba(5, 150, 105, 0.34);
+}
+
+body[data-ds-dark-theme] .cs-lora-safe-pill {
+  background: rgba(16, 185, 129, 0.2);
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.38);
+}
+
+.cs-lora-lock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(217, 119, 6, 0.13);
+  color: #b45309;
+  border: 1px solid rgba(217, 119, 6, 0.34);
+}
+
+body[data-ds-dark-theme] .cs-lora-lock-pill {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fcd34d;
+  border-color: rgba(251, 191, 36, 0.4);
+}
+
+.cs-lora-head-sub {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--cs-text-secondary);
+}
+
+.cs-lora-search-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--cs-border-subtle);
+  background: var(--cs-surface-card);
+  flex-shrink: 0;
+}
+
+.cs-lora-search-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cs-lora-search-input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--cs-border-strong);
+  background: var(--cs-bg-canvas);
+  color: var(--cs-text-primary);
+  font-size: 13px;
+}
+
+.cs-lora-search-btn {
+  height: 34px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--cs-mod-lora-fill);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cs-lora-search-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.cs-lora-filter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cs-lora-filter-group,
+.cs-lora-scope-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.cs-lora-chip-btn {
+  border: 1px solid var(--cs-border-subtle);
+  background: var(--cs-bg-canvas);
+  color: var(--cs-text-secondary);
+  border-radius: 999px;
+  corner-shape: round;
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 120ms ease;
+}
+
+.cs-lora-chip-btn:hover {
+  background: var(--cs-surface-hover);
+  color: var(--cs-text-primary);
+}
+
+.cs-lora-chip-btn--active {
+  background: var(--cs-mod-lora-fill);
+  border-color: var(--cs-mod-lora-border);
+  color: #ffffff;
+}
+
+.cs-lora-chip-btn--domestic-active {
+  background: #059669;
+  border-color: #047857;
+  color: #ffffff;
+}
+
+.cs-lora-body-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cs-lora-probe-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cs-lora-probe-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cs-lora-probe-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 11px;
+  border: 1px solid var(--cs-border-subtle);
+  background: var(--cs-surface-card);
+  color: var(--cs-text-secondary);
+}
+
+.cs-lora-probe-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  corner-shape: round;
+  background: var(--cs-text-tertiary);
+}
+
+.cs-lora-probe-pill--ok {
+  border-color: rgba(5, 150, 105, 0.34);
+  color: #047857;
+}
+
+body[data-ds-dark-theme] .cs-lora-probe-pill--ok {
+  color: #6ee7b7;
+}
+
+.cs-lora-probe-pill--ok .cs-lora-probe-dot {
+  background: #10b981;
+}
+
+.cs-lora-probe-pill--fail {
+  border-color: rgba(217, 119, 6, 0.38);
+  color: #b45309;
+}
+
+body[data-ds-dark-theme] .cs-lora-probe-pill--fail {
+  color: #fcd34d;
+}
+
+.cs-lora-probe-pill--fail .cs-lora-probe-dot {
+  background: #f59e0b;
+}
+
+.cs-lora-probe-pill--cn {
+  border-color: rgba(5, 150, 105, 0.4);
+  background: rgba(5, 150, 105, 0.12);
+  color: #047857;
+  font-weight: 600;
+}
+
+body[data-ds-dark-theme] .cs-lora-probe-pill--cn {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.18);
+}
+
+.cs-lora-proxy-alert {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(217, 119, 6, 0.42);
+  background: rgba(254, 243, 199, 0.72);
+  color: #78350f;
+}
+
+body[data-ds-dark-theme] .cs-lora-proxy-alert {
+  border-color: rgba(251, 191, 36, 0.42);
+  background: rgba(120, 53, 15, 0.32);
+  color: #fef3c7;
+}
+
+.cs-lora-proxy-alert-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+}
+
+.cs-lora-proxy-alert-text strong {
+  font-size: 12.5px;
+}
+
+.cs-lora-proxy-alert-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cs-lora-domestic-cta {
+  border: 0;
+  border-radius: 999px;
+  corner-shape: round;
+  padding: 6px 13px;
+  background: #059669;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.cs-lora-domestic-cta:hover {
+  background: #047857;
+}
+
+.cs-lora-error-banner {
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(220, 38, 38, 0.38);
+  background: rgba(254, 226, 226, 0.72);
+  color: #991b1b;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+body[data-ds-dark-theme] .cs-lora-error-banner {
+  background: rgba(127, 29, 29, 0.36);
+  color: #fecaca;
+}
+
+.cs-lora-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 12.5px;
+}
+
+.cs-lora-section-hint {
+  font-size: 11px;
+  color: var(--cs-text-tertiary);
+}
+
+.cs-lora-local-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--cs-border-subtle);
+  background: var(--cs-surface-card);
+}
+
+.cs-lora-local-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.cs-lora-local-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--cs-bg-canvas);
+  border: 1px solid var(--cs-border-subtle);
+}
+
+.cs-lora-local-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cs-lora-arch-mini {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.cs-lora-arch-mini--krea2 {
+  background: rgba(15, 118, 110, 0.16);
+  color: #0f766e;
+}
+
+body[data-ds-dark-theme] .cs-lora-arch-mini--krea2 {
+  background: rgba(45, 212, 191, 0.2);
+  color: #5eead4;
+}
+
+.cs-lora-arch-mini--illustrious {
+  background: rgba(190, 24, 93, 0.15);
+  color: #be185d;
+}
+
+body[data-ds-dark-theme] .cs-lora-arch-mini--illustrious {
+  background: rgba(244, 114, 182, 0.2);
+  color: #f9a8d4;
+}
+
+.cs-lora-arch-mini--universal {
+  background: var(--cs-surface-hover);
+  color: var(--cs-text-secondary);
+}
+
+.cs-lora-local-name {
+  font-size: 11.5px;
+  color: var(--cs-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cs-lora-mount-btn {
+  flex-shrink: 0;
+  border: 1px solid rgba(124, 58, 237, 0.42);
+  background: rgba(124, 58, 237, 0.1);
+  color: #6d28d9;
+  border-radius: 999px;
+  corner-shape: round;
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+body[data-ds-dark-theme] .cs-lora-mount-btn {
+  color: #ddd6fe;
+  background: rgba(124, 58, 237, 0.24);
+}
+
+.cs-lora-mount-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  border-color: var(--cs-border-subtle);
+  background: transparent;
+  color: var(--cs-text-tertiary);
+}
+
+.cs-lora-results-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cs-lora-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  padding: 24px 16px;
+  border-radius: 12px;
+  border: 1px dashed var(--cs-border-strong);
+  background: var(--cs-surface-card);
+  color: var(--cs-text-secondary);
+  font-size: 12.5px;
+}
+
+.cs-lora-empty p {
+  margin: 0;
+  max-width: 380px;
+}
+
+.cs-lora-empty-icon {
+  font-size: 26px;
+  color: var(--cs-mod-lora-fill);
+}
+
+.cs-lora-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cs-lora-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--cs-border-subtle);
+  background: var(--cs-surface-card);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.cs-lora-card:hover {
+  border-color: var(--cs-border-strong);
+}
+
+.cs-lora-card--warn {
+  border-color: rgba(217, 119, 6, 0.42);
+}
+
+.cs-lora-cover {
+  position: relative;
+  align-self: flex-start;
+  width: 105px;
+  height: 140px;
+  aspect-ratio: 3 / 4;
+  flex-shrink: 0;
+  border-radius: 8px;
+  overflow: hidden;
+  background: linear-gradient(155deg, #2b44b8 0%, #6d28d9 55%, #0f172a 100%);
+  border: 1px solid var(--cs-border-subtle);
+}
+
+.cs-lora-cover--lg {
+  width: 108px;
+  height: 144px;
+}
+
+.cs-lora-cover--illustrious {
+  background: linear-gradient(155deg, #be185d 0%, #7c3aed 58%, #1e1b4b 100%);
+}
+
+.cs-lora-cover-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.cs-lora-cover-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.cs-lora-cover-glyph {
+  font-size: 24px;
+}
+
+.cs-lora-cover-arch {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.cs-lora-source-tag {
+  position: absolute;
+  left: 5px;
+  top: 5px;
+  max-width: calc(100% - 10px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 6px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #ffffff;
+  backdrop-filter: blur(6px);
+}
+
+.cs-lora-source-tag--cn {
+  background: rgba(5, 150, 105, 0.88);
+}
+
+.cs-lora-source-tag--intl {
+  background: rgba(59, 91, 219, 0.88);
+}
+
+.cs-lora-ext-tag {
+  position: absolute;
+  left: 5px;
+  bottom: 5px;
+  max-width: calc(100% - 10px);
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 9px;
+  font-weight: 700;
+  background: rgba(6, 78, 59, 0.92);
+  color: #6ee7b7;
+}
+
+.cs-lora-card-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cs-lora-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cs-lora-card-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--cs-text-primary);
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.cs-lora-size-chip {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--cs-bg-canvas);
+  border: 1px solid var(--cs-border-subtle);
+  color: var(--cs-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.cs-lora-badges-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.cs-lora-arch-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.cs-lora-arch-badge--krea2 {
+  background: rgba(15, 118, 110, 0.14);
+  color: #0f766e;
+  border: 1px solid rgba(15, 118, 110, 0.3);
+}
+
+body[data-ds-dark-theme] .cs-lora-arch-badge--krea2 {
+  background: rgba(20, 184, 166, 0.2);
+  color: #5eead4;
+}
+
+.cs-lora-arch-badge--illustrious {
+  background: rgba(190, 24, 93, 0.13);
+  color: #be185d;
+  border: 1px solid rgba(190, 24, 93, 0.3);
+}
+
+body[data-ds-dark-theme] .cs-lora-arch-badge--illustrious {
+  background: rgba(244, 114, 182, 0.2);
+  color: #f9a8d4;
+}
+
+.cs-lora-arch-badge--universal {
+  background: var(--cs-surface-hover);
+  color: var(--cs-text-secondary);
+  border: 1px solid var(--cs-border-subtle);
+}
+
+.cs-lora-arch-badge--incompat {
+  background: rgba(220, 38, 38, 0.14);
+  color: #b91c1c;
+  border: 1px solid rgba(220, 38, 38, 0.38);
+}
+
+body[data-ds-dark-theme] .cs-lora-arch-badge--incompat {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fca5a5;
+}
+
+.cs-lora-arch-badge--mismatch {
+  background: rgba(217, 119, 6, 0.15);
+  color: #b45309;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+}
+
+body[data-ds-dark-theme] .cs-lora-arch-badge--mismatch {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
+}
+
+.cs-lora-author {
+  font-size: 11px;
+  color: var(--cs-text-tertiary);
+}
+
+.cs-lora-card-desc {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--cs-text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.cs-lora-triggers-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cs-lora-trigger-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.cs-lora-trigger-chip {
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--cs-bg-canvas);
+  border: 1px solid var(--cs-border-subtle);
+  color: var(--cs-text-primary);
+  font-size: 10.5px;
+}
+
+.cs-lora-trigger-more {
+  font-size: 10.5px;
+  color: var(--cs-text-tertiary);
+  align-self: center;
+}
+
+.cs-lora-copy-btn {
+  border: 1px solid var(--cs-border-subtle);
+  background: var(--cs-bg-canvas);
+  color: var(--cs-text-secondary);
+  border-radius: 999px;
+  corner-shape: round;
+  padding: 2px 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cs-lora-copy-btn:hover {
+  background: var(--cs-surface-hover);
+  color: var(--cs-text-primary);
+}
+
+.cs-lora-card-footer {
+  margin-top: auto;
+  padding-top: 2px;
+}
+
+.cs-lora-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cs-lora-inline-err {
+  flex: 1;
+  font-size: 11px;
+  color: var(--cs-state-error);
+}
+
+.cs-lora-confirm-open-btn {
+  border: 0;
+  border-radius: 8px;
+  padding: 6px 12px;
+  background: var(--cs-mod-lora-fill);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.cs-lora-confirm-open-btn:hover {
+  filter: brightness(1.06);
+}
+
+.cs-lora-confirm-open-btn--secondary {
+  background: var(--cs-surface-elevated);
+  color: var(--cs-text-primary);
+  border: 1px solid var(--cs-border-strong);
+}
+
+.cs-lora-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cs-lora-progress-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--cs-text-secondary);
+}
+
+.cs-lora-progress-track {
+  height: 6px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--cs-border-subtle);
+  overflow: hidden;
+}
+
+.cs-lora-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  corner-shape: round;
+  background: linear-gradient(90deg, var(--cs-mod-lora-fill), #059669);
+  transition: width 160ms ease;
+}
+
+.cs-lora-installed-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cs-lora-installed-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: rgba(5, 150, 105, 0.16);
+  color: #047857;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+body[data-ds-dark-theme] .cs-lora-installed-badge {
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+}
+
+.cs-lora-installed-path {
+  font-size: 11px;
+  color: var(--cs-text-secondary);
+}
+
+.cs-lora-mounted-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: rgba(124, 58, 237, 0.14);
+  color: #6d28d9;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+body[data-ds-dark-theme] .cs-lora-mounted-tag {
+  background: rgba(167, 139, 250, 0.2);
+  color: #ddd6fe;
+}
+
+/* Confirmation Ticket Modal inside Drawer */
+.cs-lora-ticket-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+  background: rgba(15, 23, 42, 0.56);
+  backdrop-filter: blur(4px);
+}
+
+body[data-ds-dark-theme] .cs-lora-ticket-overlay {
+  background: rgba(0, 0, 0, 0.72);
+}
+
+.cs-lora-ticket-card {
+  width: min(490px, 100%);
+  max-height: 92%;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 14px;
+  background: var(--cs-surface-elevated);
+  color: var(--cs-text-primary);
+  border: 1px solid var(--cs-border-strong);
+  box-shadow: var(--cs-shadow-panel);
+}
+
+.cs-lora-ticket-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.cs-lora-ticket-title {
+  margin: 6px 0 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--cs-text-primary);
+}
+
+.cs-lora-ticket-preview {
+  display: flex;
+  gap: 12px;
+  align-items: stretch;
+}
+
+.cs-lora-ticket-grid {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.cs-lora-ticket-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--cs-border-subtle);
+  background: var(--cs-surface-card);
+  font-size: 12px;
+}
+
+.cs-lora-ticket-label {
+  font-size: 10.5px;
+  color: var(--cs-text-tertiary);
+}
+
+.cs-lora-text-ok {
+  color: var(--cs-state-ok);
+}
+
+.cs-lora-text-err {
+  color: var(--cs-state-error);
+}
+
+.cs-lora-ticket-path-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--cs-border-subtle);
+  background: var(--cs-surface-card);
+  font-size: 11.5px;
+  word-break: break-all;
+}
+
+.cs-lora-ticket-triggers {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cs-lora-ticket-triggers-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.cs-lora-ticket-mount-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(124, 58, 237, 0.34);
+  background: rgba(124, 58, 237, 0.08);
+  font-size: 12px;
+}
+
+body[data-ds-dark-theme] .cs-lora-ticket-mount-opts {
+  background: rgba(124, 58, 237, 0.18);
+}
+
+.cs-lora-ticket-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.cs-lora-ticket-weight {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--cs-text-secondary);
+}
+
+.cs-lora-ticket-weight input[type="range"] {
+  flex: 1;
+}
+
+.cs-lora-ticket-incompat-warn {
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(217, 119, 6, 0.42);
+  background: rgba(254, 243, 199, 0.72);
+  color: #78350f;
+  font-size: 12px;
+}
+
+body[data-ds-dark-theme] .cs-lora-ticket-incompat-warn {
+  background: rgba(120, 53, 15, 0.34);
+  color: #fef3c7;
+}
+
+.cs-lora-ticket-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.cs-lora-ticket-cancel {
+  border: 1px solid var(--cs-border-strong);
+  background: var(--cs-surface-card);
+  color: var(--cs-text-primary);
+  border-radius: 8px;
+  padding: 7px 14px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cs-lora-ticket-submit {
+  border: 0;
+  border-radius: 8px;
+  padding: 7px 16px;
+  background: #059669;
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.cs-lora-ticket-submit:hover {
+  background: #047857;
+}
+
+.cs-lora-ticket-submit:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+@container (max-width: 520px) {
+  .cs-lora-card {
+    flex-direction: column;
+  }
+  .cs-lora-cover {
+    width: 120px;
+    height: 160px;
+  }
+  .cs-lora-ticket-card {
+    padding: 12px;
+    gap: 9px;
+  }
+  .cs-lora-ticket-preview {
+    flex-direction: row;
+    gap: 10px;
+    align-items: flex-start;
+  }
+  .cs-lora-cover--lg {
+    width: 92px;
+    height: 123px;
+  }
+  .cs-lora-cover--lg .cs-lora-ext-tag {
+    font-size: 8.5px;
+    padding: 1px 4px;
+    left: 4px;
+  }
+  .cs-lora-ticket-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .cs-lora-ticket-cell {
+    padding: 6px 8px;
+    font-size: 11px;
+  }
 }
 `;

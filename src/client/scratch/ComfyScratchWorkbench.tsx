@@ -9,6 +9,7 @@ import {
   type HardwareTierId,
   type QuickStylePresetId,
 } from '../../shared/index.js';
+import { LoraSearchDrawer } from '../drawers/index.js';
 import {
   createStageBroadcastBridge,
   detectCurrentDarkTheme,
@@ -305,6 +306,18 @@ export function ComfyScratchWorkbench({
             </span>
             <button
               type="button"
+              className={`cs-pill cs-pill--action cs-pill--lora ${snapshot.lora.open ? 'cs-pill--lora-open' : ''}`}
+              data-action="open-lora-drawer"
+              title="多源搜 LoRA（1500ms 代理探测 + 国内源切换 + 封面人工确认 .safetensors）"
+              onClick={() => store.openLoraDrawer()}
+            >
+              ◈ 搜 LoRA
+              {snapshot.lora.unreadAgentPushCount > 0 && (
+                <span className="cs-lora-unread-badge">{snapshot.lora.unreadAgentPushCount}</span>
+              )}
+            </button>
+            <button
+              type="button"
               className="cs-pill cs-pill--action"
               title="发送 POST /free 卸载模型并释放显存/页文件"
               onClick={() => void store.purgeVramNow()}
@@ -511,6 +524,9 @@ export function ComfyScratchWorkbench({
         onPopoutWindow={handlePopoutStage}
         onSelectJobBroadcast={(jobId) => broadcastRef.current?.selectJob(jobId)}
       />
+
+      {/* T006: Multi-Source LoRA Discovery & Manual Confirmation Drawer */}
+      <LoraSearchDrawer store={store} snapshot={snapshot} />
     </div>
   );
 }

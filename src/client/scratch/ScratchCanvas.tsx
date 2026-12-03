@@ -426,6 +426,12 @@ export function ScratchCanvas({
                     onToggleDisabled={(id) => store.toggleBlockDisabled(id)}
                     onDetach={(id) => store.detachBlock(id)}
                     onRemove={(id) => store.removeBlock(id)}
+                    localLoras={[...new Set([...snapshot.lora.allLocalLoras, ...snapshot.lora.localMatches])]}
+                    onOpenLoraDrawer={(arch) =>
+                      store.openLoraDrawer({
+                        archFilter: arch === 'krea2' || arch === 'illustrious' ? arch : 'auto',
+                      })
+                    }
                   />
 
                   {/* Magnetic Stack Drop Zone below each block */}
@@ -501,6 +507,12 @@ export function ScratchCanvas({
                       onDetach={(id) => store.detachBlock(id)}
                       onRemove={(id) => store.removeBlock(id)}
                       onQuickSnapDetached={handleQuickSnapDetached}
+                      localLoras={[...new Set([...snapshot.lora.allLocalLoras, ...snapshot.lora.localMatches])]}
+                      onOpenLoraDrawer={(arch) =>
+                        store.openLoraDrawer({
+                          archFilter: arch === 'krea2' || arch === 'illustrious' ? arch : 'auto',
+                        })
+                      }
                     />
                   );
                 })}

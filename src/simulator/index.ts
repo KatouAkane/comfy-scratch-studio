@@ -12,3 +12,12 @@ export {
   DEFAULT_RX9070XT_ENV_SNAPSHOT,
   readEnvSnapshotFile,
 } from './fixtures/index.js';
+export {
+  createValidSafetensorsBuffer,
+  DEFAULT_SIMULATED_LORA_ITEMS,
+  LoraHubSimulator,
+} from './lora-hub-simulator.js';
+export type {
+  LoraHubSimulatorOptions,
+  SimulatedLoraItem,
+} from './lora-hub-simulator.js';

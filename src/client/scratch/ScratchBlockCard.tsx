@@ -56,6 +56,8 @@ export interface ScratchBlockCardProps {
   readonly onDetach: (blockId: string) => void;
   readonly onRemove: (blockId: string) => void;
   readonly onQuickSnapDetached?: (blockId: string) => void;
+  readonly localLoras?: readonly string[];
+  readonly onOpenLoraDrawer?: (arch: ModelArch) => void;
 }
 
 const SAMPLE_LORA_SUGGESTIONS: Readonly<Record<ModelArch, readonly string[]>> = {
@@ -125,6 +127,8 @@ export function ScratchBlockCard({
   onDetach,
   onRemove,
   onQuickSnapDetached,
+  localLoras = [],
+  onOpenLoraDrawer,
 }: ScratchBlockCardProps): React.ReactElement {
   const spec = BLOCK_CATALOG[block.kind];
   const variant = getBlockShapeVariant(block.kind);
@@ -453,6 +457,8 @@ export function ScratchBlockCard({
               onPromptFocused,
               onUpdateParam,
               onSwitchTier,
+              localLoras,
+              ...(onOpenLoraDrawer ? { onOpenLoraDrawer } : {}),
             })}
 
             {/* Typed Output Port Pills */}
@@ -513,6 +519,8 @@ interface RenderControlsArgs {
   readonly onPromptFocused: () => void;
   readonly onUpdateParam: (blockId: string, key: string, value: BlockParamValue) => void;
   readonly onSwitchTier: (tier: HardwareTierId) => void;
+  readonly localLoras: readonly string[];
+  readonly onOpenLoraDrawer?: (arch: ModelArch) => void;
 }
 
 function renderBlockControls({
@@ -525,6 +533,8 @@ function renderBlockControls({
   onPromptFocused,
   onUpdateParam,
   onSwitchTier,
+  localLoras,
+  onOpenLoraDrawer,
 }: RenderControlsArgs): React.ReactElement | null {
   switch (block.kind) {
     case 'hat_workflow_entry': {
@@ -625,7 +635,12 @@ function renderBlockControls({
       const loraName = String(block.params.loraName ?? '');
       const strengthModel = Number(block.params.strengthModel ?? 0.75);
       const autoInject = block.params.autoInjectTriggers !== false;
-      const suggestions = SAMPLE_LORA_SUGGESTIONS[block.arch];
+      const triggerWords = Array.isArray(block.params.triggerWords)
+        ? block.params.triggerWords.map(String).filter(Boolean)
+        : [];
+      const suggestions = [
+        ...new Set([...localLoras, ...SAMPLE_LORA_SUGGESTIONS[block.arch]]),
+      ];
       return (
         <div className="cs-ctrl-stack">
           <div className="cs-ctrl-row">
@@ -637,7 +652,7 @@ function renderBlockControls({
                 type="text"
                 className="cs-well-input cs-mono"
                 list={`lora-list-${block.id}`}
-                placeholder="空置待选 · 可输入或从下方推荐选择"
+                placeholder="空置待选 · 可输入或点击右侧多源搜 LoRA"
                 value={loraName}
                 onChange={(e) => onUpdateParam(block.id, 'loraName', e.target.value)}
               />
@@ -666,16 +681,33 @@ function renderBlockControls({
               />
             </label>
           </div>
-          <label className="cs-well-check">
-            <input
-              id={`cs-${block.id}-autoInjectTriggers`}
-              name={`cs-${block.id}-autoInjectTriggers`}
-              type="checkbox"
-              checked={autoInject}
-              onChange={(e) => onUpdateParam(block.id, 'autoInjectTriggers', e.target.checked)}
-            />
-            <span>自动前置注入 LoRA 触发词</span>
-          </label>
+          {triggerWords.length > 0 && (
+            <div className="cs-inline-note cs-mono">
+              触发词：{triggerWords.join(', ')}
+            </div>
+          )}
+          <div className="cs-ctrl-row">
+            <label className="cs-well-check">
+              <input
+                id={`cs-${block.id}-autoInjectTriggers`}
+                name={`cs-${block.id}-autoInjectTriggers`}
+                type="checkbox"
+                checked={autoInject}
+                onChange={(e) => onUpdateParam(block.id, 'autoInjectTriggers', e.target.checked)}
+              />
+              <span>自动前置注入 LoRA 触发词</span>
+            </label>
+            {onOpenLoraDrawer && (
+              <button
+                type="button"
+                className="cs-lora-block-search-btn"
+                data-action="block-open-lora-drawer"
+                onClick={() => onOpenLoraDrawer(effectiveArch)}
+              >
+                ◈ 多源搜 LoRA
+              </button>
+            )}
+          </div>
         </div>
       );
     }
