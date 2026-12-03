@@ -957,30 +957,54 @@ function renderBlockControls({
       );
 
     case 'image_load_inpaint_mask': {
-      const ratio = Number(block.params.maskAreaRatio ?? 0.15);
+      const maskKnown = block.params.maskAreaKnown === true;
+      const ratio = Number(block.params.maskAreaRatio ?? 0);
       const pct = Math.round(ratio * 100);
+      const maskPath = String(block.params.maskPath ?? '');
+      const imagePath = String(block.params.imagePath ?? '');
+      const fingerprint = String(block.params.maskFingerprint ?? '');
       return (
         <div className="cs-ctrl-stack">
-          <div className="cs-ctrl-row">
+          <div className="cs-ctrl-row cs-ctrl-row--wrap">
             <label className="cs-ctrl-label cs-ctrl-label--grow">
-              <span>遮罩面积占比 {pct}% {ratio >= 0.25 ? '⚠ 大遮罩' : ''}</span>
+              <span>参考图 (ComfyUI-Shared/input)</span>
               <input
-                id={`cs-${block.id}-maskAreaRatio`}
-                name={`cs-${block.id}-maskAreaRatio`}
-                type="range"
-                min={0.05}
-                max={0.85}
-                step={0.05}
-                className="cs-well-range"
-                value={ratio}
-                onChange={(e) => onUpdateParam(block.id, 'maskAreaRatio', Number(e.target.value))}
+                id={`cs-${block.id}-imagePath`}
+                name={`cs-${block.id}-imagePath`}
+                type="text"
+                className="cs-well-input"
+                placeholder="subject_ref.png"
+                value={imagePath}
+                onChange={(e) => {
+                  onUpdateParam(block.id, 'imagePath', e.target.value);
+                  onUpdateParam(block.id, 'maskAreaKnown', false);
+                  onUpdateParam(block.id, 'maskFingerprint', '');
+                }}
+              />
+            </label>
+            <label className="cs-ctrl-label cs-ctrl-label--grow">
+              <span>遮罩 PNG (Alpha)</span>
+              <input
+                id={`cs-${block.id}-maskPath`}
+                name={`cs-${block.id}-maskPath`}
+                type="text"
+                className="cs-well-input"
+                placeholder="subject_mask.png"
+                value={maskPath}
+                onChange={(e) => {
+                  onUpdateParam(block.id, 'maskPath', e.target.value);
+                  onUpdateParam(block.id, 'maskAreaKnown', false);
+                  onUpdateParam(block.id, 'maskFingerprint', '');
+                }}
               />
             </label>
           </div>
           <div className="cs-inline-note">
-            {ratio >= 0.25
-              ? '⚠ 遮罩 >= 25%：Krea 2 Turbo 下若 CFG > 1.0 将触发红线 3 静态阻断'
-              : '安全小遮罩区间，支持标准局部重绘'}
+            {maskKnown
+              ? ratio >= 0.25
+                ? `⚠ Host 实测大遮罩 ${pct}%（${fingerprint.slice(0, 14)}…）：Krea 2 Turbo 下若 CFG > 1.0 将触发红线 3 静态阻断`
+                : `✓ Host 实测安全小遮罩 ${pct}%（${fingerprint.slice(0, 14)}…）`
+              : '⚠ 遮罩面积未知（待 Host 实测 ComfyUI-Shared/input 下 PNG）：Krea 2 Turbo 下若 CFG > 1.0 将按未知面积静态阻断'}
           </div>
         </div>
       );

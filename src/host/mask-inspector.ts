@@ -1,0 +1,466 @@
+import { createHash } from 'node:crypto';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { inflateSync } from 'node:zlib';
+import type {
+  MeasuredInpaintMaskInfo,
+  ScratchBlockNode,
+  ScratchWorkspaceAst,
+} from '../shared/index.js';
+import {
+  isPathInsideRoot,
+  PathBoundaryViolationError,
+  readFileWithinRealRoot,
+} from './network-security.js';
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const MAX_DECOMPRESSED_PNG_BYTES = 128 * 1024 * 1024; // 128 MiB cap against PNG zip bombs
+const MAX_MASK_DIMENSION = 16384;
+
+function paethPredictor(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function unfilterScanlines(
+  raw: Buffer,
+  width: number,
+  height: number,
+  bytesPerPixel: number,
+  strideBytes: number,
+): Uint8Array | null {
+  const expectedRowBytes = 1 + strideBytes;
+  if (raw.length < expectedRowBytes * height) return null;
+  const out = new Uint8Array(strideBytes * height);
+
+  for (let y = 0; y < height; y += 1) {
+    const srcRowStart = y * expectedRowBytes;
+    const dstRowStart = y * strideBytes;
+    const filterType = raw[srcRowStart]!;
+
+    for (let x = 0; x < strideBytes; x += 1) {
+      const filt = raw[srcRowStart + 1 + x]!;
+      const left = x >= bytesPerPixel ? out[dstRowStart + x - bytesPerPixel]! : 0;
+      const up = y > 0 ? out[dstRowStart - strideBytes + x]! : 0;
+      const upLeft =
+        y > 0 && x >= bytesPerPixel ? out[dstRowStart - strideBytes + x - bytesPerPixel]! : 0;
+
+      let recon: number;
+      switch (filterType) {
+        case 0:
+          recon = filt;
+          break;
+        case 1:
+          recon = (filt + left) & 0xff;
+          break;
+        case 2:
+          recon = (filt + up) & 0xff;
+          break;
+        case 3:
+          recon = (filt + ((left + up) >>> 1)) & 0xff;
+          break;
+        case 4:
+          recon = (filt + paethPredictor(left, up, upLeft)) & 0xff;
+          break;
+        default:
+          return null;
+      }
+      out[dstRowStart + x] = recon;
+    }
+  }
+  return out;
+}
+
+export interface AnalyzedPngMaskResult {
+  readonly maskAreaKnown: boolean;
+  readonly maskAreaRatio?: number;
+  readonly width?: number;
+  readonly height?: number;
+  readonly reasonZh?: string;
+}
+
+/**
+ * Decodes a PNG buffer and measures the real masked area ratio according to ComfyUI's
+ * `LoadImage` / `LoadImageMask(channel='alpha')` semantics (`mask = 1 - alpha / maxAlpha`).
+ *
+ * Fails closed (`maskAreaKnown: false`) when the file is not a valid PNG, is interlaced/unsupported,
+ * or carries no alpha channel (so an unverified image can never bypass Redline 3).
+ */
+export function analyzePngMaskAreaRatio(bytes: Buffer): AnalyzedPngMaskResult {
+  if (bytes.length < 33 || !bytes.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    return { maskAreaKnown: false, reasonZh: '遮罩文件不是合法 PNG，按未知面积阻断。' };
+  }
+
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = -1;
+  let interlace = -1;
+  let trnsChunk: Buffer | null = null;
+  const idatChunks: Buffer[] = [];
+  let sawIhdr = false;
+
+  while (offset + 12 <= bytes.length) {
+    const length = bytes.readUInt32BE(offset);
+    const type = bytes.subarray(offset + 4, offset + 8).toString('ascii');
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd + 4 > bytes.length) {
+      return { maskAreaKnown: false, reasonZh: '遮罩 PNG 块结构截断，无法测量面积。' };
+    }
+    const data = bytes.subarray(dataStart, dataEnd);
+
+    if (type === 'IHDR') {
+      if (length < 13) {
+        return { maskAreaKnown: false, reasonZh: '遮罩 PNG IHDR 长度非法。' };
+      }
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8]!;
+      colorType = data[9]!;
+      const compression = data[10]!;
+      const filterMethod = data[11]!;
+      interlace = data[12]!;
+      if (
+        width <= 0 ||
+        height <= 0 ||
+        width > MAX_MASK_DIMENSION ||
+        height > MAX_MASK_DIMENSION ||
+        compression !== 0 ||
+        filterMethod !== 0
+      ) {
+        return { maskAreaKnown: false, reasonZh: '遮罩 PNG 分辨率或头参数不受支持。' };
+      }
+      sawIhdr = true;
+    } else if (type === 'tRNS') {
+      trnsChunk = data;
+    } else if (type === 'IDAT') {
+      idatChunks.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+
+    offset = dataEnd + 4;
+  }
+
+  if (!sawIhdr || idatChunks.length === 0) {
+    return { maskAreaKnown: false, reasonZh: '遮罩 PNG 缺少 IHDR 或 IDAT 数据。' };
+  }
+
+  if (interlace !== 0) {
+    return { maskAreaKnown: false, reasonZh: '暂不支持隔行交错 PNG 遮罩解析，按未知面积阻断。' };
+  }
+
+  const hasExplicitAlpha = colorType === 4 || colorType === 6;
+  const hasIndexedAlpha = colorType === 3 && trnsChunk !== null && trnsChunk.length > 0;
+  if (!hasExplicitAlpha && !hasIndexedAlpha) {
+    return {
+      maskAreaKnown: false,
+      width,
+      height,
+      reasonZh: '遮罩 PNG 不包含 Alpha 通道，无法确认 ComfyUI LoadImageMask 真实占比。',
+    };
+  }
+
+  if (
+    (hasExplicitAlpha && bitDepth !== 8 && bitDepth !== 16) ||
+    (hasIndexedAlpha && bitDepth !== 1 && bitDepth !== 2 && bitDepth !== 4 && bitDepth !== 8)
+  ) {
+    return {
+      maskAreaKnown: false,
+      width,
+      height,
+      reasonZh: `不支持的遮罩 PNG 位深（${bitDepth}-bit），按未知面积阻断。`,
+    };
+  }
+
+  const channels = colorType === 6 ? 4 : colorType === 4 ? 2 : 1;
+  const strideBytes = Math.ceil((width * channels * bitDepth) / 8);
+  const bpp = Math.max(1, Math.ceil((channels * bitDepth) / 8));
+  const expectedInflated = (1 + strideBytes) * height;
+  if (expectedInflated > MAX_DECOMPRESSED_PNG_BYTES) {
+    return { maskAreaKnown: false, width, height, reasonZh: '遮罩 PNG 解压尺寸超限，按未知面积阻断。' };
+  }
+
+  let inflated: Buffer;
+  try {
+    inflated = inflateSync(Buffer.concat(idatChunks), {
+      maxOutputLength: Math.min(MAX_DECOMPRESSED_PNG_BYTES, expectedInflated + 4096),
+    });
+  } catch {
+    return { maskAreaKnown: false, width, height, reasonZh: '遮罩 PNG 压缩流损坏，无法测量面积。' };
+  }
+
+  const pixels = unfilterScanlines(inflated, width, height, bpp, strideBytes);
+  if (!pixels) {
+    return { maskAreaKnown: false, width, height, reasonZh: '遮罩 PNG 滤镜解码失败，按未知面积阻断。' };
+  }
+
+  let maskSum = 0;
+  const totalPixels = width * height;
+
+  if (colorType === 6 || colorType === 4) {
+    const bytesPerSample = bitDepth === 16 ? 2 : 1;
+    const alphaOffsetInPixel = (channels - 1) * bytesPerSample;
+    const maxAlpha = bitDepth === 16 ? 65535 : 255;
+
+    for (let y = 0; y < height; y += 1) {
+      const rowBase = y * strideBytes;
+      for (let x = 0; x < width; x += 1) {
+        const pIdx = rowBase + x * bpp + alphaOffsetInPixel;
+        const alpha =
+          bitDepth === 16
+            ? ((pixels[pIdx]! << 8) | pixels[pIdx + 1]!)
+            : pixels[pIdx]!;
+        maskSum += 1 - alpha / maxAlpha;
+      }
+    }
+  } else if (colorType === 3 && trnsChunk) {
+    const maskBits = (1 << bitDepth) - 1;
+    const samplesPerByte = 8 / bitDepth;
+    for (let y = 0; y < height; y += 1) {
+      const rowBase = y * strideBytes;
+      for (let x = 0; x < width; x += 1) {
+        const byteIdx = rowBase + Math.floor(x / samplesPerByte);
+        const shift = 8 - bitDepth * ((x % samplesPerByte) + 1);
+        const paletteIdx = (pixels[byteIdx]! >>> shift) & maskBits;
+        const alpha = paletteIdx < trnsChunk.length ? trnsChunk[paletteIdx]! : 255;
+        maskSum += 1 - alpha / 255;
+      }
+    }
+  }
+
+  const ratio = Math.max(0, Math.min(1, Number((maskSum / totalPixels).toFixed(6))));
+  return {
+    maskAreaKnown: true,
+    maskAreaRatio: ratio,
+    width,
+    height,
+  };
+}
+
+export function resolveEffectiveInpaintMaskSource(block: ScratchBlockNode): string {
+  const maskPath = typeof block.params.maskPath === 'string' ? block.params.maskPath.trim() : '';
+  if (maskPath.length > 0) return maskPath;
+  const imagePath = typeof block.params.imagePath === 'string' ? block.params.imagePath.trim() : '';
+  return imagePath;
+}
+
+function inspectMaskBuffer(sourcePath: string, bytes: Buffer): MeasuredInpaintMaskInfo {
+  const fingerprint = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  const analyzed = analyzePngMaskAreaRatio(bytes);
+  if (!analyzed.maskAreaKnown || typeof analyzed.maskAreaRatio !== 'number') {
+    return {
+      sourcePath,
+      fingerprint,
+      maskAreaKnown: false,
+      ...(analyzed.reasonZh ? { reasonZh: analyzed.reasonZh } : {}),
+    };
+  }
+  return {
+    sourcePath,
+    fingerprint,
+    maskAreaKnown: true,
+    maskAreaRatio: analyzed.maskAreaRatio,
+  };
+}
+
+export async function measureMaskFileInInputDir(
+  inputDir: string,
+  relPath: string,
+): Promise<MeasuredInpaintMaskInfo> {
+  const cleaned = relPath.trim();
+  if (!cleaned) {
+    return {
+      sourcePath: '',
+      fingerprint: '',
+      maskAreaKnown: false,
+      reasonZh: '未指定遮罩 PNG 文件路径，按未知面积静态阻断。',
+    };
+  }
+
+  const candidatePath = path.resolve(inputDir, cleaned);
+  try {
+    const read = await readFileWithinRealRoot(inputDir, candidatePath);
+    if (!read) {
+      return {
+        sourcePath: cleaned,
+        fingerprint: '',
+        maskAreaKnown: false,
+        reasonZh: `ComfyUI-Shared/input 下未找到遮罩文件「${cleaned}」，按未知面积静态阻断。`,
+      };
+    }
+    return inspectMaskBuffer(cleaned, read.bytes);
+  } catch (err) {
+    if (err instanceof PathBoundaryViolationError) {
+      return {
+        sourcePath: cleaned,
+        fingerprint: '',
+        maskAreaKnown: false,
+        reasonZh: `遮罩路径「${cleaned}」超出 ComfyUI-Shared/input 安全边界，按未知面积静态阻断。`,
+      };
+    }
+    return {
+      sourcePath: cleaned,
+      fingerprint: '',
+      maskAreaKnown: false,
+      reasonZh: `无法读取遮罩文件「${cleaned}」：${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+export function measureMaskFileInInputDirSync(
+  inputDir: string,
+  relPath: string,
+): MeasuredInpaintMaskInfo {
+  const cleaned = relPath.trim();
+  if (!cleaned) {
+    return {
+      sourcePath: '',
+      fingerprint: '',
+      maskAreaKnown: false,
+      reasonZh: '未指定遮罩 PNG 文件路径，按未知面积静态阻断。',
+    };
+  }
+  if (cleaned.includes('\0') || inputDir.includes('\0')) {
+    return {
+      sourcePath: cleaned,
+      fingerprint: '',
+      maskAreaKnown: false,
+      reasonZh: '遮罩路径包含非法空字节，按未知面积静态阻断。',
+    };
+  }
+
+  const resolvedRoot = path.resolve(inputDir);
+  const candidatePath = path.resolve(resolvedRoot, cleaned);
+  if (!isPathInsideRoot(resolvedRoot, candidatePath)) {
+    return {
+      sourcePath: cleaned,
+      fingerprint: '',
+      maskAreaKnown: false,
+      reasonZh: `遮罩路径「${cleaned}」超出 ComfyUI-Shared/input 安全边界，按未知面积静态阻断。`,
+    };
+  }
+
+  try {
+    const realRoot = realpathSync(resolvedRoot);
+    const realTarget = realpathSync(candidatePath);
+    if (!isPathInsideRoot(realRoot, realTarget)) {
+      return {
+        sourcePath: cleaned,
+        fingerprint: '',
+        maskAreaKnown: false,
+        reasonZh: `遮罩路径「${cleaned}」通过链接逃逸出 ComfyUI-Shared/input 边界，按未知面积静态阻断。`,
+      };
+    }
+    const st = statSync(realTarget);
+    if (!st.isFile()) {
+      return {
+        sourcePath: cleaned,
+        fingerprint: '',
+        maskAreaKnown: false,
+        reasonZh: `遮罩路径「${cleaned}」不是普通文件，按未知面积静态阻断。`,
+      };
+    }
+    const bytes = readFileSync(realTarget);
+    return inspectMaskBuffer(cleaned, bytes);
+  } catch {
+    return {
+      sourcePath: cleaned,
+      fingerprint: '',
+      maskAreaKnown: false,
+      reasonZh: `ComfyUI-Shared/input 下未找到或无法读取遮罩文件「${cleaned}」，按未知面积静态阻断。`,
+    };
+  }
+}
+
+function hydrateWorkspaceWithMeasuredMasks(
+  workspace: ScratchWorkspaceAst,
+  measuredMasks: Readonly<Record<string, MeasuredInpaintMaskInfo>>,
+): ScratchWorkspaceAst {
+  const keys = Object.keys(measuredMasks);
+  if (keys.length === 0) return workspace;
+
+  let changed = false;
+  const nextBlocks: Record<string, ScratchBlockNode> = { ...workspace.blocks };
+
+  for (const blockId of keys) {
+    const block = workspace.blocks[blockId];
+    const measured = measuredMasks[blockId];
+    if (!block || !measured) continue;
+
+    const nextRatio = measured.maskAreaKnown ? (measured.maskAreaRatio ?? 0) : 0;
+    const nextKnown = measured.maskAreaKnown === true;
+    const nextFingerprint = measured.fingerprint;
+    const nextSource = measured.sourcePath;
+
+    if (
+      block.params.maskAreaKnown !== nextKnown ||
+      block.params.maskAreaRatio !== nextRatio ||
+      block.params.maskFingerprint !== nextFingerprint ||
+      block.params.maskMeasuredSource !== nextSource
+    ) {
+      changed = true;
+      nextBlocks[blockId] = {
+        ...block,
+        params: {
+          ...block.params,
+          maskAreaKnown: nextKnown,
+          maskAreaRatio: nextRatio,
+          maskFingerprint: nextFingerprint,
+          maskMeasuredSource: nextSource,
+        },
+      };
+    }
+  }
+
+  if (!changed) return workspace;
+  return {
+    ...workspace,
+    blocks: nextBlocks,
+  };
+}
+
+export async function measureWorkspaceInpaintMasks(
+  workspace: ScratchWorkspaceAst,
+  inputDir: string,
+): Promise<{
+  readonly measuredMasks: Readonly<Record<string, MeasuredInpaintMaskInfo>>;
+  readonly hydratedWorkspace: ScratchWorkspaceAst;
+}> {
+  const measuredMasks: Record<string, MeasuredInpaintMaskInfo> = {};
+  for (const block of Object.values(workspace.blocks)) {
+    if (block.kind !== 'image_load_inpaint_mask' || block.disabled) continue;
+    const source = resolveEffectiveInpaintMaskSource(block);
+    measuredMasks[block.id] = await measureMaskFileInInputDir(inputDir, source);
+  }
+  return {
+    measuredMasks,
+    hydratedWorkspace: hydrateWorkspaceWithMeasuredMasks(workspace, measuredMasks),
+  };
+}
+
+export function measureWorkspaceInpaintMasksSync(
+  workspace: ScratchWorkspaceAst,
+  inputDir: string,
+): {
+  readonly measuredMasks: Readonly<Record<string, MeasuredInpaintMaskInfo>>;
+  readonly hydratedWorkspace: ScratchWorkspaceAst;
+} {
+  const measuredMasks: Record<string, MeasuredInpaintMaskInfo> = {};
+  for (const block of Object.values(workspace.blocks)) {
+    if (block.kind !== 'image_load_inpaint_mask' || block.disabled) continue;
+    const source = resolveEffectiveInpaintMaskSource(block);
+    measuredMasks[block.id] = measureMaskFileInInputDirSync(inputDir, source);
+  }
+  return {
+    measuredMasks,
+    hydratedWorkspace: hydrateWorkspaceWithMeasuredMasks(workspace, measuredMasks),
+  };
+}

@@ -9,7 +9,9 @@ import type {
   CompileOutput,
   ComfyPromptGraph,
   DeadlockRecoveryOffer,
+  ExecutionGateMode,
   HardwareTierId,
+  MeasuredInpaintMaskInfo,
   QueueJobRecord,
   ScratchBlockNode,
   ScratchWorkspaceAst,
@@ -20,6 +22,7 @@ import type {
   ComfyWsMessageEvent,
   ComfyWsSession,
 } from './comfy-client.js';
+import { measureWorkspaceInpaintMasksSync } from './mask-inspector.js';
 import type { ProcessManager } from './process-manager.js';
 import type { SilentDeadlockWatchdog } from './watchdog.js';
 
@@ -70,6 +73,10 @@ export interface SubmitWorkspaceParams {
   readonly seedOverride?: number;
   /** When false and workspace.gateMode === 'review_first', does NOT enqueue (PROJECT_RULES.md §4.2). */
   readonly userApproved?: boolean;
+  /** Optional pre-measured inpaint mask metrics from Host filesystem inspection (R1-07). */
+  readonly measuredMasks?: Readonly<Record<string, MeasuredInpaintMaskInfo>>;
+  /** When true, unmeasured AST mask claims cannot satisfy maskAreaKnown. */
+  readonly requireHostMaskMeasurement?: boolean;
 }
 
 export type SubmitWorkspaceResult =
@@ -83,6 +90,7 @@ export type SubmitWorkspaceResult =
       readonly accepted: false;
       readonly status: 'awaiting_user_approval';
       readonly compiled: CompileOutput;
+      readonly preparedWorkspace?: ScratchWorkspaceAst;
     }
   | {
       readonly accepted: false;
@@ -94,6 +102,10 @@ export interface RetryDeadlockedJobOptions {
   readonly seed?: number;
   readonly tier?: HardwareTierId;
   readonly targetQueue?: QueueLane;
+  /** Authoritative active canvas gate mode (overrides stale deadlocked job snapshot; R1-08). */
+  readonly currentGateMode?: ExecutionGateMode;
+  /** Explicit human UI confirmation; defaults to false so Agent Tools never bypass review_first (R1-08). */
+  readonly userApproved?: boolean;
 }
 
 export interface QueueSchedulerSettingsView {
@@ -107,13 +119,18 @@ export interface QueueSchedulerOptions {
   readonly processManager: ProcessManager;
   readonly watchdog: SilentDeadlockWatchdog;
   readonly mediaUrlBuilder?: (image: ComfyOutputImageRef) => string;
+  readonly getActiveInputDir?: () => string;
+  readonly getCurrentGateMode?: () => ExecutionGateMode;
   readonly getSystemIdleMs?: () => Promise<number> | number;
   readonly idlePollIntervalMs?: number;
+  readonly cancelConfirmTimeoutMs?: number;
+  readonly cancelPollIntervalMs?: number;
   readonly now?: () => number;
   readonly onJobUpdated?: (job: QueueJobRecord) => void;
   readonly onPreviewFrame?: (frame: PreviewFrameEventPayload) => void;
   readonly onDeadlockTerminated?: (event: WatchdogDeadlockEventPayload) => void;
   readonly onVramPurged?: (event: VramPurgedEventPayload) => void;
+  readonly onBackgroundPurgeError?: (reason: VramPurgeReason, error: Error) => void;
   readonly onIdleStateChanged?: (state: IdleQueuePolicyState) => void;
 }
 
@@ -127,8 +144,12 @@ interface InternalJobEntry {
 interface ActiveRunControl {
   readonly entry: InternalJobEntry;
   readonly clientId: string;
+  readonly promptId: string;
+  readonly donePromise: Promise<void>;
   wsSession: ComfyWsSession | null;
   lastStepTimestampMs: number;
+  submittedToBackend: boolean;
+  cancelRequested: boolean;
   deadlockOwned: boolean;
   settled: boolean;
   finish: (outcome: 'succeeded' | 'failed' | 'cancelled' | 'deadlock', errorMsg?: string) => void;
@@ -250,13 +271,18 @@ export class QueueScheduler {
   private readonly processManager: ProcessManager;
   private readonly watchdog: SilentDeadlockWatchdog;
   private readonly mediaUrlBuilder: (image: ComfyOutputImageRef) => string;
+  private readonly getActiveInputDirFn?: () => string;
+  private readonly getCurrentGateModeFn?: () => ExecutionGateMode;
   private readonly getSystemIdleMs: () => Promise<number> | number;
   private readonly idlePollIntervalMs: number;
+  private readonly cancelConfirmTimeoutMs: number;
+  private readonly cancelPollIntervalMs: number;
   private readonly now: () => number;
   private readonly onJobUpdated?: (job: QueueJobRecord) => void;
   private readonly onPreviewFrame?: (frame: PreviewFrameEventPayload) => void;
   private readonly onDeadlockTerminated?: (event: WatchdogDeadlockEventPayload) => void;
   private readonly onVramPurged?: (event: VramPurgedEventPayload) => void;
+  private readonly onBackgroundPurgeError?: (reason: VramPurgeReason, error: Error) => void;
   private readonly onIdleStateChanged?: (state: IdleQueuePolicyState) => void;
 
   private readonly jobsById = new Map<string, InternalJobEntry>();
@@ -272,6 +298,7 @@ export class QueueScheduler {
   private autoPurgeTimer: ReturnType<typeof setTimeout> | null = null;
   private modelsPotentiallyLoaded = false;
   private purgeCount = 0;
+  private lastPurgeError: string | null = null;
   private pendingImmediatePurgeOnReturn = false;
 
   private awayModeEnabled = false;
@@ -293,13 +320,18 @@ export class QueueScheduler {
     this.processManager = options.processManager;
     this.watchdog = options.watchdog;
     this.mediaUrlBuilder = options.mediaUrlBuilder ?? buildRelativeMediaViewUrl;
+    if (options.getActiveInputDir) this.getActiveInputDirFn = options.getActiveInputDir;
+    if (options.getCurrentGateMode) this.getCurrentGateModeFn = options.getCurrentGateMode;
     this.getSystemIdleMs = options.getSystemIdleMs ?? queryWindowsSystemIdleMs;
     this.idlePollIntervalMs = Math.max(25, options.idlePollIntervalMs ?? 5_000);
+    this.cancelConfirmTimeoutMs = Math.max(100, options.cancelConfirmTimeoutMs ?? 5_000);
+    this.cancelPollIntervalMs = Math.max(10, options.cancelPollIntervalMs ?? 40);
     this.now = options.now ?? (() => Date.now());
     this.onJobUpdated = options.onJobUpdated;
     this.onPreviewFrame = options.onPreviewFrame;
     this.onDeadlockTerminated = options.onDeadlockTerminated;
     this.onVramPurged = options.onVramPurged;
+    this.onBackgroundPurgeError = options.onBackgroundPurgeError;
     this.onIdleStateChanged = options.onIdleStateChanged;
 
     this.unsubscribeStepOutput = this.processManager.onStepOutput((evt) => {
@@ -449,10 +481,55 @@ export class QueueScheduler {
     release?.();
   }
 
+  isModelsPotentiallyLoaded(): boolean {
+    return this.modelsPotentiallyLoaded;
+  }
+
+  getLastPurgeError(): string | null {
+    return this.lastPurgeError;
+  }
+
+  private resolveMaskMetricsForWorkspace(
+    workspace: ScratchWorkspaceAst,
+    explicitMeasured?: Readonly<Record<string, MeasuredInpaintMaskInfo>>,
+  ): {
+    readonly workspace: ScratchWorkspaceAst;
+    readonly measuredMasks?: Readonly<Record<string, MeasuredInpaintMaskInfo>>;
+    readonly requireHostMaskMeasurement: boolean;
+  } {
+    const hasInpaint = Object.values(workspace.blocks).some(
+      (b) => b.kind === 'image_load_inpaint_mask' && !b.disabled,
+    );
+    if (!hasInpaint) {
+      return { workspace, requireHostMaskMeasurement: false };
+    }
+    if (explicitMeasured) {
+      return {
+        workspace,
+        measuredMasks: explicitMeasured,
+        requireHostMaskMeasurement: true,
+      };
+    }
+    const inputDir = this.getActiveInputDirFn
+      ? this.getActiveInputDirFn()
+      : this.processManager.activeInputDir;
+    const measured = measureWorkspaceInpaintMasksSync(workspace, inputDir);
+    return {
+      workspace: measured.hydratedWorkspace,
+      measuredMasks: measured.measuredMasks,
+      requireHostMaskMeasurement: true,
+    };
+  }
+
   submitWorkspace(params: SubmitWorkspaceParams): SubmitWorkspaceResult {
     const targetQueue: QueueLane = params.targetQueue ?? 'normal';
-    const compiled = compileWorkspaceAst(params.workspace, {
+    const maskCheck = this.resolveMaskMetricsForWorkspace(params.workspace, params.measuredMasks);
+    const compiled = compileWorkspaceAst(maskCheck.workspace, {
       ...(params.seedOverride !== undefined ? { seedOverride: params.seedOverride } : {}),
+      ...(maskCheck.measuredMasks ? { measuredMasks: maskCheck.measuredMasks } : {}),
+      ...(params.requireHostMaskMeasurement ?? maskCheck.requireHostMaskMeasurement
+        ? { requireHostMaskMeasurement: true }
+        : {}),
     });
 
     if (!compiled.ok || !compiled.comfyPrompt) {
@@ -463,15 +540,16 @@ export class QueueScheduler {
       };
     }
 
-    if (params.workspace.gateMode === 'review_first' && params.userApproved !== true) {
+    if (maskCheck.workspace.gateMode === 'review_first' && params.userApproved !== true) {
       return {
         accepted: false,
         status: 'awaiting_user_approval',
         compiled,
+        preparedWorkspace: applySeedToWorkspace(maskCheck.workspace, compiled.seed),
       };
     }
 
-    if (this.watchdog.isSeedForbidden(params.workspace.workspaceId, compiled.seed)) {
+    if (this.watchdog.isSeedForbidden(maskCheck.workspace.workspaceId, compiled.seed)) {
       throw new SameSeedForbiddenError(compiled.seed);
     }
 
@@ -483,7 +561,7 @@ export class QueueScheduler {
     );
     const jobRecord: QueueJobRecord = {
       jobId: `job_${randomUUID()}`,
-      workspaceId: params.workspace.workspaceId,
+      workspaceId: maskCheck.workspace.workspaceId,
       arch: compiled.arch,
       tier: compiled.tier,
       seed: compiled.seed,
@@ -498,7 +576,7 @@ export class QueueScheduler {
     const entry: InternalJobEntry = {
       record: jobRecord,
       lane: targetQueue,
-      workspaceSnapshot: applySeedToWorkspace(params.workspace, compiled.seed),
+      workspaceSnapshot: applySeedToWorkspace(maskCheck.workspace, compiled.seed),
       comfyPrompt: compiled.comfyPrompt,
     };
 
@@ -523,8 +601,9 @@ export class QueueScheduler {
   }
 
   /**
-   * Executes the user-initiated "换新 Seed 降档重试" flow for a deadlocked job.
-   * Strictly rejects retrying with the forbidden deadlocked seed!
+   * Executes the "换新 Seed 降档重试" flow for a deadlocked job.
+   * - Strictly rejects retrying with the forbidden deadlocked seed!
+   * - Enforces the CURRENT active canvas `gateMode` (never hardcodes `userApproved: true`; R1-08).
    */
   retryDeadlockedJob(jobId: string, options?: RetryDeadlockedJobOptions): SubmitWorkspaceResult {
     const entry = this.jobsById.get(jobId);
@@ -556,16 +635,25 @@ export class QueueScheduler {
     const targetTier: HardwareTierId =
       options?.tier ?? offer?.downgradedTier ?? entry.record.tier;
 
-    const downgradedWorkspace = applySeedToWorkspace(
-      applyHardwareTierToWorkspace(entry.workspaceSnapshot, targetTier),
-      replacementSeed,
-    );
+    // R1-08: Always enforce CURRENT canvas gate mode rather than stale pre-deadlock job snapshot!
+    const effectiveGateMode: ExecutionGateMode =
+      options?.currentGateMode ??
+      this.getCurrentGateModeFn?.() ??
+      entry.workspaceSnapshot.gateMode;
+
+    const downgradedWorkspace: ScratchWorkspaceAst = {
+      ...applySeedToWorkspace(
+        applyHardwareTierToWorkspace(entry.workspaceSnapshot, targetTier),
+        replacementSeed,
+      ),
+      gateMode: effectiveGateMode,
+    };
 
     const retryResult = this.submitWorkspace({
       workspace: downgradedWorkspace,
       targetQueue: options?.targetQueue ?? entry.lane,
       seedOverride: replacementSeed,
-      userApproved: true,
+      userApproved: options?.userApproved === true,
     });
     if (retryResult.accepted) {
       this.recoveryOffers.delete(jobId);
@@ -598,13 +686,96 @@ export class QueueScheduler {
       }
     }
 
-    if (this.activeRun?.entry.record.jobId === jobId && !this.activeRun.deadlockOwned) {
-      await this.comfyClient.interrupt().catch(() => {});
-      this.activeRun.finish('cancelled');
-      return this.jobsById.get(jobId)?.record ?? null;
+    // R1-10: Bind local run handle BEFORE any await so concurrent completion of A and startup of B
+    // can NEVER cancel or corrupt B, and NEVER release the serial slot before backend confirms terminal state!
+    const targetRun = this.activeRun;
+    if (targetRun && targetRun.entry.record.jobId === jobId && !targetRun.deadlockOwned) {
+      targetRun.cancelRequested = true;
+
+      // If prompt was never submitted to ComfyUI yet (still cold-starting / opening WS), safe to cancel locally
+      if (!targetRun.submittedToBackend) {
+        targetRun.finish('cancelled');
+        return targetRun.entry.record;
+      }
+
+      try {
+        await this.comfyClient.interrupt();
+      } catch (err) {
+        // If WS already finalized targetRun (e.g. finished/interrupted while /interrupt failed), preserve its settled result
+        if (targetRun.settled) {
+          return targetRun.entry.record;
+        }
+        // Interrupt failed while backend is still executing targetRun -> DO NOT settle or free serial slot!
+        targetRun.cancelRequested = false;
+        throw err instanceof Error ? err : new Error(String(err));
+      }
+
+      // If WS already settled targetRun while /interrupt HTTP was in flight (next job B may already be active), return A's record untouched!
+      if (targetRun.settled) {
+        return targetRun.entry.record;
+      }
+
+      // Wait for backend terminal confirmation (WS execution_interrupted/success/error OR /queue empty verification)
+      await this.waitForBackendCancelConfirmation(targetRun);
+      return targetRun.entry.record;
     }
 
     return this.jobsById.get(jobId)?.record ?? null;
+  }
+
+  private async waitForBackendCancelConfirmation(targetRun: ActiveRunControl): Promise<void> {
+    const deadline = this.now() + this.cancelConfirmTimeoutMs;
+    const promptId = targetRun.promptId;
+
+    while (!targetRun.settled && !targetRun.deadlockOwned) {
+      const remaining = deadline - this.now();
+      if (remaining <= 0) {
+        throw new Error(
+          `后端在 ${this.cancelConfirmTimeoutMs}ms 内未确认取消任务 ${targetRun.entry.record.jobId}，已保持串行槽位锁定防止并发重叠。`,
+        );
+      }
+
+      const waitSlice = Math.min(this.cancelPollIntervalMs, remaining);
+      await Promise.race([
+        targetRun.donePromise,
+        new Promise<void>((resolve) => setTimeout(resolve, waitSlice)),
+      ]);
+
+      if (targetRun.settled || targetRun.deadlockOwned) {
+        return;
+      }
+
+      // Fallback check via GET /queue in case WS missed execution_interrupted after /interrupt succeeded
+      const queueInfo = await this.comfyClient.getQueue().catch(() => null);
+      if (targetRun.settled || targetRun.deadlockOwned) {
+        return;
+      }
+      if (queueInfo) {
+        const isStillQueued = (items: readonly unknown[]): boolean =>
+          items.some((item) => Array.isArray(item) && item[1] === promptId);
+        if (!isStillQueued(queueInfo.queueRunning) && !isStillQueued(queueInfo.queuePending)) {
+          const history = await this.comfyClient.getHistory(promptId).catch(() => null);
+          if (targetRun.settled || targetRun.deadlockOwned) {
+            return;
+          }
+          if (history && history.status.completed && history.status.status_str === 'success') {
+            const urls: string[] = [];
+            for (const outVal of Object.values(history.outputs)) {
+              for (const img of outVal.images ?? []) {
+                urls.push(this.mediaUrlBuilder(img));
+              }
+            }
+            if (urls.length > 0) {
+              this.updateJobRecord(targetRun.entry, { outputImageUrls: urls }, false);
+            }
+            targetRun.finish('succeeded');
+          } else {
+            targetRun.finish('cancelled');
+          }
+          return;
+        }
+      }
+    }
   }
 
   /**
@@ -618,6 +789,7 @@ export class QueueScheduler {
 
     if (state === 'cold_stopped' || state === 'error') {
       this.modelsPotentiallyLoaded = false;
+      this.lastPurgeError = null;
       const skippedPayload: VramPurgedEventPayload = {
         reason,
         timestamp,
@@ -629,6 +801,7 @@ export class QueueScheduler {
 
     await this.comfyClient.freeMemory({ unloadModels: true, freeMemory: true });
     this.modelsPotentiallyLoaded = false;
+    this.lastPurgeError = null;
     this.purgeCount += 1;
 
     const payload: VramPurgedEventPayload = {
@@ -639,6 +812,18 @@ export class QueueScheduler {
     };
     this.onVramPurged?.(payload);
     return payload;
+  }
+
+  /**
+   * R1-19: Background Auto-Purge boundary — catches & records rejections so timers/callbacks
+   * NEVER leak `unhandledRejection`, while preserving `modelsPotentiallyLoaded = true`.
+   */
+  private runBackgroundPurge(reason: VramPurgeReason): void {
+    void this.purgeNow(reason).catch((err) => {
+      const errorObj = err instanceof Error ? err : new Error(String(err));
+      this.lastPurgeError = errorObj.message;
+      this.onBackgroundPurgeError?.(reason, errorObj);
+    });
   }
 
   updateIdlePolicy(patch: IdleQueuePolicyPatch): IdleQueuePolicyState {
@@ -660,7 +845,7 @@ export class QueueScheduler {
       if (this.awayModeEnabled) {
         this.pausedByReturn = false;
         this.pendingImmediatePurgeOnReturn = false;
-        void this.processManager.syncPriorityPolicy(true);
+        void this.processManager.syncPriorityPolicy(true).catch(() => {});
       } else if (prevAway && this.pauseOnUserReturn) {
         this.handleReturnWhileIdleQueueActive();
       }
@@ -707,7 +892,7 @@ export class QueueScheduler {
     if (idleMs >= this.systemIdleThresholdMs) {
       if (!this.autoIdleActive && !this.pausedByReturn) {
         this.autoIdleActive = true;
-        void this.processManager.syncPriorityPolicy(true);
+        void this.processManager.syncPriorityPolicy(true).catch(() => {});
         this.onIdleStateChanged?.(this.getIdlePolicyState());
         void this.pump();
       }
@@ -736,7 +921,7 @@ export class QueueScheduler {
     if (this.activeRun && this.activeRun.entry.lane === 'idle' && !this.activeRun.settled) {
       this.pendingImmediatePurgeOnReturn = true;
     } else if (!this.activeRun && this.modelsPotentiallyLoaded) {
-      void this.purgeNow('idle_queue_paused_on_return');
+      this.runBackgroundPurge('idle_queue_paused_on_return');
     }
   }
 
@@ -753,7 +938,7 @@ export class QueueScheduler {
 
     if (shouldPoll && !this.idlePollTimer) {
       this.idlePollTimer = setInterval(() => {
-        void this.evaluateSystemIdleTick();
+        void this.evaluateSystemIdleTick().catch(() => {});
       }, this.idlePollIntervalMs);
     } else if (!shouldPoll && this.idlePollTimer) {
       this.stopIdlePollTimer();
@@ -782,7 +967,7 @@ export class QueueScheduler {
 
     if (this.pendingImmediatePurgeOnReturn) {
       this.pendingImmediatePurgeOnReturn = false;
-      void this.purgeNow('idle_queue_paused_on_return');
+      this.runBackgroundPurge('idle_queue_paused_on_return');
       return;
     }
 
@@ -792,7 +977,7 @@ export class QueueScheduler {
 
     const delayMs = Math.max(0, this.settings.autoPurgeIdleMs);
     if (delayMs === 0) {
-      void this.purgeNow('idle_timeout');
+      this.runBackgroundPurge('idle_timeout');
       return;
     }
 
@@ -801,7 +986,7 @@ export class QueueScheduler {
       if (this.disposed || this.activeRun || this.normalQueue.length > 0) return;
       if (this.idleQueue.length > 0 && this.isIdleQueueRunnable()) return;
       if (this.modelsPotentiallyLoaded && this.processManager.state === 'ready_idle') {
-        void this.purgeNow('idle_timeout');
+        this.runBackgroundPurge('idle_timeout');
       }
     }, delayMs);
   }
@@ -834,6 +1019,19 @@ export class QueueScheduler {
           return;
         }
 
+        // R1-09: Re-verify normalized Seed before submitting to backend so pre-queued duplicates
+        // scheduled prior to a deadlock NEVER re-run with a Watchdog-forbidden seed!
+        const normalizedSeed = Math.trunc(nextEntry.record.seed);
+        if (this.watchdog.isSeedForbidden(nextEntry.record.workspaceId, normalizedSeed)) {
+          this.updateJobRecord(nextEntry, {
+            status: 'failed',
+            retryForbiddenSameSeed: true,
+            finishedAt: new Date(this.now()).toISOString(),
+            errorMessage: `出队前二次核验拦截（E_WATCHDOG_SAME_SEED_FORBIDDEN）：Seed (${normalizedSeed}) 已被 Watchdog 标记为静默死锁禁用种子，已自动终止以避免重复死锁。`,
+          });
+          continue;
+        }
+
         this.clearAutoPurgeTimer();
         await this.executeSingleJob(nextEntry);
       }
@@ -855,8 +1053,12 @@ export class QueueScheduler {
     const runControl: ActiveRunControl = {
       entry,
       clientId,
+      promptId,
+      donePromise,
       wsSession: null,
       lastStepTimestampMs: this.now(),
+      submittedToBackend: false,
+      cancelRequested: false,
       deadlockOwned: false,
       settled: false,
       finish: (outcome, errorMsg) => {
@@ -914,8 +1116,35 @@ export class QueueScheduler {
         );
       }
 
-      if (runControl.settled || this.disposed) {
+      if (runControl.settled || runControl.cancelRequested || this.disposed) {
+        if (!runControl.settled) {
+          runControl.finish('cancelled');
+        }
         return;
+      }
+
+      // Second check for forbidden seed & live mask measurement right before backend submission
+      const normalizedSeed = Math.trunc(entry.record.seed);
+      if (this.watchdog.isSeedForbidden(entry.record.workspaceId, normalizedSeed)) {
+        this.updateJobRecord(entry, { retryForbiddenSameSeed: true }, false);
+        runControl.finish(
+          'failed',
+          `提交后端前二次核验拦截（E_WATCHDOG_SAME_SEED_FORBIDDEN）：Seed (${normalizedSeed}) 已被禁止重试。`,
+        );
+        return;
+      }
+
+      const preSubmitMask = this.resolveMaskMetricsForWorkspace(entry.workspaceSnapshot);
+      if (preSubmitMask.measuredMasks) {
+        const recompiled = compileWorkspaceAst(preSubmitMask.workspace, {
+          seedOverride: entry.record.seed,
+          measuredMasks: preSubmitMask.measuredMasks,
+          requireHostMaskMeasurement: true,
+        });
+        if (!recompiled.ok) {
+          runControl.finish('failed', recompiled.summaryZh);
+          return;
+        }
       }
 
       const handleWsEvent = (ev: ComfyWsMessageEvent): void => {
@@ -935,7 +1164,12 @@ export class QueueScheduler {
               this.watchdog.recordHeartbeat({ source: 'ws_executing', nodeId: ev.nodeId });
             } else if (ev.promptId === promptId) {
               // ComfyUI signals end of prompt graph execution via executing: { node: null }
-              void this.finalizeSuccessWithHistoryFallback(entry, promptId, collectedImages, runControl);
+              void this.finalizeSuccessWithHistoryFallback(
+                entry,
+                promptId,
+                collectedImages,
+                runControl,
+              ).catch(() => {});
             }
             break;
           }
@@ -989,7 +1223,12 @@ export class QueueScheduler {
           }
           case 'execution_success': {
             if (ev.promptId === promptId) {
-              void this.finalizeSuccessWithHistoryFallback(entry, promptId, collectedImages, runControl);
+              void this.finalizeSuccessWithHistoryFallback(
+                entry,
+                promptId,
+                collectedImages,
+                runControl,
+              ).catch(() => {});
             }
             break;
           }
@@ -1021,6 +1260,13 @@ export class QueueScheduler {
       });
       runControl.wsSession = wsSession;
 
+      if (runControl.settled || runControl.cancelRequested || this.disposed) {
+        if (!runControl.settled) {
+          runControl.finish('cancelled');
+        }
+        return;
+      }
+
       this.processManager.markExecuting();
       this.watchdog.startMonitoring({
         jobId: entry.record.jobId,
@@ -1031,6 +1277,7 @@ export class QueueScheduler {
       });
 
       this.modelsPotentiallyLoaded = true;
+      runControl.submittedToBackend = true;
       await this.comfyClient.submitPrompt({
         prompt: entry.comfyPrompt,
         clientId,

@@ -674,8 +674,10 @@ export const BLOCK_CATALOG: Readonly<Record<BlockKind, BlockCatalogEntry>> = {
     defaultParams: {
       imagePath: '',
       maskPath: '',
-      maskAreaRatio: 0.15,
-      maskAreaKnown: true,
+      maskAreaRatio: 0,
+      maskAreaKnown: false,
+      maskFingerprint: '',
+      maskMeasuredSource: '',
     },
   },
   image_pixel_upscale: {

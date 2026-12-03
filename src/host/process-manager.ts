@@ -60,11 +60,13 @@ export interface ProcessManagerOptions {
   readonly simulatorFactory?: (hooks: { readonly onStdoutLine: (line: string) => void }) => Rx9070XtSimulator;
   readonly spawner?: ProcessSpawner;
   readonly processTreeKiller?: ProcessTreeKiller;
+  readonly isPidAlive?: (pid: number) => boolean;
   readonly prioritySetter?: ProcessPrioritySetter;
   readonly resolvePythonExecutable?: (installDir: string) => string;
   readonly runtimeTempDir?: string;
   readonly coldStartTimeoutMs?: number;
   readonly restartReadyTimeoutMs?: number;
+  readonly killVerifyTimeoutMs?: number;
   readonly pollIntervalMs?: number;
   readonly now?: () => number;
   readonly onStateChange?: (state: BackendProcessState) => void;
@@ -179,25 +181,85 @@ function defaultProcessSpawner(spec: ComfyLaunchSpec): ManagedChildProcessHandle
 }
 
 /**
- * Kills the entire ComfyUI Python + ROCm worker process tree (`taskkill /PID <pid> /T /F` on Windows).
+ * Checks whether an OS PID is currently alive (`process.kill(pid, 0)`).
+ * Returns `false` only on `ESRCH`; returns `true` if alive or if `EPERM` (exists but access denied).
  */
-export async function defaultForceKillProcessTree(pid: number): Promise<void> {
+export function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ESRCH') return false;
+    return true;
+  }
+}
+
+/**
+ * Kills the entire ComfyUI Python + ROCm worker process tree (`taskkill /PID <pid> /T /F` on Windows).
+ * Rejects on timeout, permission denial, or if the target PID remains alive after kill (R1-11).
+ */
+export async function defaultForceKillProcessTree(
+  pid: number,
+  options?: {
+    readonly isPidAlive?: (pid: number) => boolean;
+    readonly execFileImpl?: typeof execFile;
+    readonly timeoutMs?: number;
+  },
+): Promise<void> {
   if (!Number.isInteger(pid) || pid <= 0) return;
+  const checkAlive = options?.isPidAlive ?? defaultIsPidAlive;
+  const execFileFn = options?.execFileImpl ?? execFile;
+  const timeoutMs = Math.max(200, options?.timeoutMs ?? 4_000);
+
   if (process.platform === 'win32') {
-    await new Promise<void>((resolve) => {
-      execFile(
+    await new Promise<void>((resolve, reject) => {
+      execFileFn(
         'taskkill',
         ['/PID', String(pid), '/T', '/F'],
-        { windowsHide: true, timeout: 4_000 },
-        () => resolve(),
+        { windowsHide: true, timeout: timeoutMs },
+        (err, stdout, stderr) => {
+          if (!err) {
+            resolve();
+            return;
+          }
+          const errObj = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
+          const detail = `${String(stderr ?? '')} ${String(stdout ?? '')} ${errObj.message}`.trim();
+          const timedOut =
+            errObj.killed === true ||
+            errObj.code === 'ETIMEDOUT' ||
+            /timed?\s*out/i.test(detail);
+          if (timedOut) {
+            reject(new Error(`Windows taskkill 强杀 PID ${pid} 超时（>${timeoutMs}ms），旧进程树可能仍在运行。`));
+            return;
+          }
+          // Only treat non-zero taskkill as benign when the process is actually confirmed dead!
+          if (!checkAlive(pid)) {
+            resolve();
+            return;
+          }
+          reject(
+            new Error(
+              `Windows taskkill 强杀 PID ${pid} 失败且目标进程仍存活（${detail || String(errObj.code ?? 'unknown')}）。`,
+            ),
+          );
+        },
       );
     });
     return;
   }
+
   try {
     process.kill(pid, 'SIGKILL');
-  } catch {
-    // Process already exited
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ESRCH' || !checkAlive(pid)) {
+      return;
+    }
+    throw new Error(
+      `SIGKILL 强杀 PID ${pid} 失败（${err instanceof Error ? err.message : String(err)}）。`,
+    );
   }
 }
 
@@ -254,12 +316,15 @@ export class ProcessManager {
     readonly onStdoutLine: (line: string) => void;
   }) => Rx9070XtSimulator;
   private readonly spawner: ProcessSpawner;
+  private readonly usesDefaultSpawner: boolean;
   private readonly processTreeKiller: ProcessTreeKiller;
+  private readonly isPidAliveFn?: (pid: number) => boolean;
   private readonly prioritySetter: ProcessPrioritySetter;
   private readonly resolvePythonExecutable?: (installDir: string) => string;
   private readonly runtimeTempDir: string;
   private readonly coldStartTimeoutMs: number;
   private readonly restartReadyTimeoutMs: number;
+  private readonly killVerifyTimeoutMs: number;
   private readonly pollIntervalMs: number;
   private readonly now: () => number;
   private readonly stateListeners = new Set<(state: BackendProcessState) => void>();
@@ -271,6 +336,9 @@ export class ProcessManager {
   private currentState: BackendProcessState = 'cold_stopped';
   private ownedSimulator: Rx9070XtSimulator | null = null;
   private childProcess: ManagedChildProcessHandle | null = null;
+  private childExited = false;
+  private childExitPromise: Promise<void> | null = null;
+  private managedExternalInstance = false;
   private lastLaunchSpec: ComfyLaunchSpec | null = null;
   private resolvedBaseUrl = '';
   private currentGeneration = 0;
@@ -284,14 +352,21 @@ export class ProcessManager {
     this.probeReadyFn = options.probeReady;
     this.injectedSimulator = options.simulator;
     this.simulatorFactory = options.simulatorFactory;
+    this.usesDefaultSpawner = !options.spawner;
     this.spawner = options.spawner ?? defaultProcessSpawner;
     this.processTreeKiller = options.processTreeKiller ?? defaultForceKillProcessTree;
+    if (options.isPidAlive) {
+      this.isPidAliveFn = options.isPidAlive;
+    } else if (this.usesDefaultSpawner) {
+      this.isPidAliveFn = defaultIsPidAlive;
+    }
     this.prioritySetter = options.prioritySetter ?? defaultSetProcessPriority;
     this.resolvePythonExecutable = options.resolvePythonExecutable;
     this.runtimeTempDir =
       options.runtimeTempDir ?? path.join(os.tmpdir(), 'comfy-scratch-runtime');
     this.coldStartTimeoutMs = Math.max(200, options.coldStartTimeoutMs ?? 60_000);
     this.restartReadyTimeoutMs = Math.max(100, options.restartReadyTimeoutMs ?? 8_000);
+    this.killVerifyTimeoutMs = Math.max(50, options.killVerifyTimeoutMs ?? 3_000);
     this.pollIntervalMs = Math.max(5, options.pollIntervalMs ?? 80);
     this.now = options.now ?? (() => Date.now());
 
@@ -319,6 +394,14 @@ export class ProcessManager {
       return sim.outputDir;
     }
     return path.join(this.settings.comfySharedDir, 'output');
+  }
+
+  get activeInputDir(): string {
+    return path.join(this.settings.comfySharedDir, 'input');
+  }
+
+  get isExternalUnmanagedInstance(): boolean {
+    return this.managedExternalInstance;
   }
 
   get pid(): number | undefined {
@@ -466,6 +549,18 @@ export class ProcessManager {
         };
       }
 
+      if (this.managedExternalInstance) {
+        throw new Error(
+          `无法自动强杀重启外部非托管 ComfyUI 实例（${this.activeBaseUrl}）：该实例非本插件拉起，缺少受托管 PID；请手动关闭外部 ComfyUI 进程后重新启动以完成死锁恢复。`,
+        );
+      }
+
+      if (!this.childProcess && !this.lastLaunchSpec) {
+        throw new Error(
+          `当前不存在受托管的 ComfyUI 进程句柄，拒绝在未确认旧进程退出的情况下伪造重启（${this.activeBaseUrl}）。`,
+        );
+      }
+
       await this.hardKillCurrentChild();
       await this.spawnManagedComfyProcess(this.restartReadyTimeoutMs);
       this.totalRestarts += 1;
@@ -482,6 +577,10 @@ export class ProcessManager {
       throw err;
     });
     const baseUrlGuard = restartPromise.then((res) => res.baseUrl);
+    baseUrlGuard.catch(() => {
+      // Prevent Node unhandledRejection when no concurrent ensureReady() awaits transitionPromise;
+      // callers awaiting transitionPromise still observe the rejection from baseUrlGuard.
+    });
     this.transitionPromise = baseUrlGuard;
     try {
       return await restartPromise;
@@ -502,7 +601,10 @@ export class ProcessManager {
       } else if (this.injectedSimulator && this.injectedSimulator.getTelemetrySnapshot().running) {
         await this.injectedSimulator.stop();
       }
-      await this.hardKillCurrentChild();
+      if (this.childProcess) {
+        await this.hardKillCurrentChild().catch(() => {});
+      }
+      this.managedExternalInstance = false;
       this.resolvedBaseUrl = '';
       this.isBelowNormalApplied = false;
       this.setState('cold_stopped');
@@ -554,11 +656,13 @@ export class ProcessManager {
 
       this.resolvedBaseUrl = this.settings.comfyBaseUrl.trim().replace(/\/+$/, '');
       if (!this.childProcess && (await this.probeReadyFn(1_000))) {
+        this.managedExternalInstance = true;
         this.currentGeneration += 1;
         this.setState('ready_idle');
         return this.resolvedBaseUrl;
       }
 
+      this.managedExternalInstance = false;
       await this.spawnManagedComfyProcess(this.coldStartTimeoutMs);
       this.setState('ready_idle');
       return this.resolvedBaseUrl;
@@ -580,9 +684,16 @@ export class ProcessManager {
     });
     this.lastLaunchSpec = spec;
     this.resolvedBaseUrl = `http://${spec.listenHost}:${spec.listenPort}`;
+    this.managedExternalInstance = false;
 
     const child = this.spawner(spec);
     this.childProcess = child;
+    this.childExited = false;
+    let resolveChildExit!: () => void;
+    const exitPromise = new Promise<void>((resolve) => {
+      resolveChildExit = resolve;
+    });
+    this.childExitPromise = exitPromise;
     this.currentGeneration += 1;
 
     attachLineReader(child.stdout, (line) => this.feedProcessOutputLine(line, 'stdout'));
@@ -594,9 +705,11 @@ export class ProcessManager {
     });
     child.on('exit', (code, signal) => {
       if (this.childProcess === child) {
+        this.childExited = true;
         this.childProcess = null;
         this.isBelowNormalApplied = false;
       }
+      resolveChildExit();
       if (!this.intentionalKillInFlight) {
         earlyExitError = new Error(
           `ComfyUI child process exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,
@@ -623,19 +736,46 @@ export class ProcessManager {
   private async hardKillCurrentChild(): Promise<void> {
     const child = this.childProcess;
     if (!child) return;
-    this.childProcess = null;
-    this.isBelowNormalApplied = false;
+    const pid = child.pid;
+    const exitPromise = this.childExitPromise;
+
     this.intentionalKillInFlight = true;
     try {
-      if (child.pid) {
-        await this.processTreeKiller(child.pid);
+      if (pid) {
+        await this.processTreeKiller(pid);
       } else {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // ignore
+        child.kill('SIGKILL');
+      }
+
+      // Verify old managed child ACTUALLY exited (both child 'exit' event & OS PID liveness check) before spawning replacement!
+      const deadline = this.now() + this.killVerifyTimeoutMs;
+      while (true) {
+        const eventExited = this.childExited || this.childProcess !== child;
+        const pidDead = !pid || !this.isPidAliveFn || !this.isPidAliveFn(pid);
+        if (eventExited && pidDead) {
+          break;
+        }
+        if (this.now() >= deadline) {
+          throw new Error(
+            `强杀旧 ComfyUI 进程树（PID=${String(pid ?? 'unknown')}）在 ${this.killVerifyTimeoutMs}ms 内未确认退出，拒绝启动重叠实例。`,
+          );
+        }
+        const waitSlice = Math.min(this.pollIntervalMs, Math.max(5, deadline - this.now()));
+        if (!eventExited && exitPromise) {
+          await Promise.race([
+            exitPromise,
+            new Promise<void>((r) => setTimeout(r, waitSlice)),
+          ]);
+        } else {
+          await new Promise<void>((r) => setTimeout(r, waitSlice));
         }
       }
+
+      if (this.childProcess === child) {
+        this.childProcess = null;
+      }
+      this.childExitPromise = null;
+      this.isBelowNormalApplied = false;
     } finally {
       this.intentionalKillInFlight = false;
     }

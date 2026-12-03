@@ -1069,6 +1069,8 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           jobs: { type: 'array', items: { type: 'object' } },
           recoveryOffers: { type: 'array', items: { type: 'object' } },
           retriedJob: { oneOf: [{ type: 'object' }, { type: 'null' }] },
+          status: { type: 'string' },
+          awaitingUserApproval: { type: 'boolean' },
         },
         required: [
           'ok',
@@ -1121,6 +1123,8 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
       let ok = true;
       let messageZh = '已读取队列与 Watchdog 状态';
       let retriedJob: ReturnType<typeof serializeJobSummary> | null = null;
+      let status: string | undefined;
+      let awaitingUserApproval = false;
 
       if (action === 'purge_vram') {
         const purge = await controller.queueScheduler.purgeNow('manual');
@@ -1146,9 +1150,14 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           ok = false;
           messageZh = '取消任务失败：必须提供 jobId';
         } else {
-          const cancelled = await controller.queueScheduler.cancelJob(jobId);
-          ok = Boolean(cancelled);
-          messageZh = cancelled ? `已取消任务 ${jobId}` : `未找到可取消的任务 ${jobId}`;
+          try {
+            const cancelled = await controller.queueScheduler.cancelJob(jobId);
+            ok = Boolean(cancelled);
+            messageZh = cancelled ? `已取消任务 ${jobId}` : `未找到可取消的任务 ${jobId}`;
+          } catch (err) {
+            ok = false;
+            messageZh = err instanceof Error ? err.message : `取消任务 ${jobId} 失败`;
+          }
         }
       } else if (action === 'retry_deadlock') {
         const offers = controller.queueScheduler.getRecoveryOffersSnapshot();
@@ -1161,17 +1170,38 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           messageZh = '当前没有处于静默死锁待恢复状态的任务';
         } else {
           try {
+            const currentWorkspace = controller.getWorkspace();
+            // R1-08: Agent Tool NEVER hardcodes userApproved=true; must obey current canvas gateMode!
             const retryRes = controller.queueScheduler.retryDeadlockedJob(jobId, {
               ...(typeof args.seed === 'number' && Number.isFinite(args.seed)
                 ? { seed: args.seed }
                 : {}),
               ...(isHardwareTierId(args.tier) ? { tier: args.tier } : {}),
+              currentGateMode: currentWorkspace.gateMode,
+              userApproved: false,
             });
             if (retryRes.accepted) {
+              status = 'enqueued';
               retriedJob = serializeJobSummary(retryRes.job);
               messageZh = `已使用新 Seed #${retryRes.job.seed}（${HARDWARE_TIER_PRESETS[retryRes.job.tier].labelZh}）重新安全入队`;
+            } else if (retryRes.status === 'awaiting_user_approval') {
+              ok = true;
+              status = 'awaiting_user_approval';
+              awaitingUserApproval = true;
+              const previewWorkspace = retryRes.preparedWorkspace ?? currentWorkspace;
+              const chainIds = getOrderedActiveChain(previewWorkspace).map((b) => b.id);
+              controller.setWorkspace(previewWorkspace, {
+                source: 'agent_approval_request',
+                changedBlockIds: chainIds,
+                actionSummaryZh:
+                  '当前画布处于「先审积木再跑」模式：已准备换新 Seed 降档方案，请用户在画布或死锁恢复条亲自点击确认重试',
+                awaitingUserApproval: true,
+              });
+              messageZh =
+                '已按安全铁律暂停直接入队：当前处于「先审积木再跑」模式，已在画布准备换新 Seed 降档方案，请用户亲自点击确认后运行。';
             } else {
               ok = false;
+              status = retryRes.status;
               messageZh = retryRes.compiled.summaryZh;
             }
           } catch (err) {
@@ -1190,6 +1220,8 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         ok,
         action,
         messageZh,
+        ...(status ? { status } : {}),
+        ...(awaitingUserApproval ? { awaitingUserApproval: true } : {}),
         backendState: controller.processManager.state,
         queueDepth: controller.queueScheduler.getQueueDepth(),
         idleQueueDepth: controller.queueScheduler.getIdleQueueDepth(),

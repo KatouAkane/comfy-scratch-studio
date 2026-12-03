@@ -7,12 +7,14 @@ import {
   type ComfyNodeSpec,
   type ComfyPromptGraph,
   type HardwareTierId,
+  type MeasuredInpaintMaskInfo,
   type ModelArch,
   type ScratchBlockNode,
   type ScratchWorkspaceAst,
 } from '../shared/index.js';
 import {
   deduplicateDiagnostics,
+  resolveEffectiveInpaintMaskMetrics,
   validateAstGuardrails,
   validateComfyPromptGuardrails,
   type ActiveWorkflowTopology,
@@ -34,6 +36,10 @@ import {
 export interface CompileWorkspaceOptions {
   /** Explicit seed override (e.g. Watchdog new-seed retry or explicit run seed); keeps compilation pure. */
   readonly seedOverride?: number;
+  /** Host-measured PNG mask ratios & SHA-256 fingerprints keyed by inpaint block.id (R1-07). */
+  readonly measuredMasks?: Readonly<Record<string, MeasuredInpaintMaskInfo>>;
+  /** When true, unmeasured AST mask claims are treated as unknown area (R1-07). */
+  readonly requireHostMaskMeasurement?: boolean;
 }
 
 type NodeLinkRef = readonly [string, number];
@@ -169,7 +175,7 @@ export function compileWorkspaceAst(
   options?: CompileWorkspaceOptions,
 ): CompileOutput {
   const expandedAst = expandWorkspaceMacros(ast);
-  const preCheck = validateAstGuardrails(expandedAst);
+  const preCheck = validateAstGuardrails(expandedAst, options);
   const { topology } = preCheck;
   const seed = resolveWorkflowSeed(topology, options);
 
@@ -568,6 +574,9 @@ export function compileWorkspaceAst(
 
   // 9. Stage 2 Post-Check over the synthesized ComfyPromptGraph
   const firstInpaint = topology.inpaintBlocks[0];
+  const firstInpaintMetrics = firstInpaint
+    ? resolveEffectiveInpaintMaskMetrics(firstInpaint, options)
+    : null;
   const postDiagnostics = validateComfyPromptGuardrails(promptGraph, {
     arch: concreteArch,
     tier: topology.tier,
@@ -577,11 +586,11 @@ export function compileWorkspaceAst(
       primarySampler.params.cfgExpertUnlocked === true ||
       secondExpertSampler?.params.cfgExpertUnlocked === true,
     hasInpaintMask: Boolean(firstInpaint),
-    ...(firstInpaint
+    ...(firstInpaintMetrics
       ? {
-          maskAreaKnown: firstInpaint.params.maskAreaKnown !== false,
-          ...(typeof firstInpaint.params.maskAreaRatio === 'number'
-            ? { maskAreaRatio: firstInpaint.params.maskAreaRatio }
+          maskAreaKnown: firstInpaintMetrics.maskAreaKnown,
+          ...(typeof firstInpaintMetrics.maskAreaRatio === 'number'
+            ? { maskAreaRatio: firstInpaintMetrics.maskAreaRatio }
             : {}),
         }
       : {}),

@@ -59,6 +59,8 @@ function formatStatusLabelZh(status: TrainingJobStatus): string {
       return '上传图集与配置…';
     case 'training_running':
       return '云端 ai-toolkit 训练中';
+    case 'cancelling':
+      return '取消待远端确认…';
     case 'downloading_artifact':
       return '回传产物权重…';
     case 'verifying_safetensors':
@@ -282,6 +284,7 @@ export function TrainingStudioDrawer({
     session &&
       (session.status === 'uploading_dataset' ||
         session.status === 'training_running' ||
+        session.status === 'cancelling' ||
         session.status === 'downloading_artifact' ||
         session.status === 'verifying_safetensors'),
   );
@@ -1034,13 +1037,25 @@ export function TrainingStudioDrawer({
                   {isRunning && (
                     <button
                       type="button"
+                      data-action="cancel-training-job"
                       className="cs-train-mini-btn cs-train-mini-btn--danger"
                       onClick={() => void store.cancelTrainingJob()}
                     >
-                      中止训练
+                      {session.status === 'cancelling' ? '重试中止训练' : '中止训练'}
                     </button>
                   )}
                 </div>
+
+                {session.status === 'cancelling' && (
+                  <div
+                    className="cs-train-risk-alert cs-train-risk-alert--critical"
+                    role="alert"
+                    data-training-cancel-alert="true"
+                  >
+                    {session.errorZh ??
+                      '⏳ 已向远端发送中止指令，正在持续轮询直至远端确认停止计费（未确认前不标为已取消）。'}
+                  </div>
+                )}
 
                 <div className="cs-train-progress-bar-wrap">
                   <div className="cs-train-progress-track">

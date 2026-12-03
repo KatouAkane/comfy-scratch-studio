@@ -5261,6 +5261,16 @@ body[data-ds-dark-theme] .cs-train-status-pill--failed {
   color: #fca5a5;
 }
 
+.cs-train-status-pill--cancelling {
+  background: rgba(217, 119, 6, 0.18);
+  color: #b45309;
+}
+
+body[data-ds-dark-theme] .cs-train-status-pill--cancelling {
+  background: rgba(245, 158, 11, 0.28);
+  color: #fde68a;
+}
+
 .cs-train-progress-bar-wrap {
   display: flex;
   align-items: center;

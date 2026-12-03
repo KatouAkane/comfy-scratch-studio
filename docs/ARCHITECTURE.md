@@ -80,7 +80,7 @@
        return;
      }
      ```
-     且对所有 `POST` / `PUT` / `DELETE` 请求校验 `req.headers['sec-fetch-site']`（若存在且既非 `'same-origin'` 也非 `'none'`，立即返回 `403`）。
+     且对所有 `POST` / `PUT` / `DELETE` 请求强制校验 `req.headers['sec-fetch-site']`（必须存在且为单值 `'same-origin'` 或 `'none'`，拆分数组与逗号逐项核验；缺失、多值或 `'same-site'` / `'cross-site'` 一律返回 `403`；本机 DSH NEXT 桌面端 `forwardWebRequest` 已实证恒定注入 `sec-fetch-site: same-origin`）。
 4. **动态端口与 `dsh-app://app` 跨端实时推送契约（关键排雷结论）**：
    - `desktop-next-webserver` 默认 `port: 0`（每次启动随机端口），且 Electron 主窗口地址为 `dsh-app://app/index.html`。
    - 实读 `dsh-desktop-next/lib/web-document-BSg-xuBI.js` 确认：Electron 的 `protocol.handle('dsh-app', forwardWebRequest)` 会将所有相对路径请求（如 `fetch('comfy-scratch/api/...')`、`<img src="comfy-scratch/api/media/...">`、以及流式 `Response`）自动附带 `cookie` 与 `x-dsh-desktop-renderer` 令牌转发至 `http://127.0.0.1:<port>/comfy-scratch/api/...`，且保留流式传输与取消信号（即使 Desktop 默认关闭外部浏览器访问 `ordinaryBrowserEnabled = false` 也 100% 放行！）。

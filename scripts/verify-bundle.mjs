@@ -134,19 +134,186 @@ async function main() {
     throw new Error('Expected materialized client export apply function');
   }
 
-  // Enforce zero hardcoded forbidden port across src/ and dist/
+  // R1-21: Execute materialized.apply(mockCtx) + dispose() in a mock host sandbox and assert zero leaked resources!
+  const mountedStyles = new Map();
+  const mockHead = {
+    appendChild(node) {
+      mountedStyles.set(node.id, node);
+      return node;
+    },
+  };
+  const mockDocument = {
+    head: mockHead,
+    getElementById(id) {
+      return mountedStyles.get(id) ?? null;
+    },
+    createElement(tag) {
+      const attrs = new Map();
+      const el = {
+        tagName: String(tag).toUpperCase(),
+        id: '',
+        textContent: '',
+        setAttribute(k, v) {
+          attrs.set(k, String(v));
+        },
+        getAttribute(k) {
+          return attrs.get(k) ?? null;
+        },
+        remove() {
+          if (el.id) mountedStyles.delete(el.id);
+        },
+      };
+      return el;
+    },
+  };
+
+  // Switch sandbox document from zero-DOM-at-load trap to functional mock DOM for apply/dispose verification
+  sandbox.document = mockDocument;
+  // Also run apply inside the VM context where `document` resolves to sandbox.document
+  const effectDisposers = [];
+  let activeLocales = 0;
+  let activeRightTabs = 0;
+  let activeSlots = 0;
+  let activeBetterSidebarTabs = 0;
+
+  const trackDisposer = (dec) => {
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      dec();
+    };
+  };
+
+  const mockCtx = {
+    effect(fn) {
+      const res = fn();
+      if (typeof res === 'function') {
+        effectDisposers.push(res);
+      }
+      return res;
+    },
+    locale: {
+      register() {
+        activeLocales += 1;
+        return trackDisposer(() => {
+          activeLocales -= 1;
+        });
+      },
+      bind() {
+        return (key) => String(key);
+      },
+    },
+    sidebarRightTabs: {
+      register() {
+        activeRightTabs += 1;
+        return trackDisposer(() => {
+          activeRightTabs -= 1;
+        });
+      },
+    },
+    sidebarRight: {
+      float() {},
+      dock() {},
+      openTab() {},
+      toggleFullscreen() {},
+    },
+    layout: {
+      selectPanel() {},
+    },
+    slots: {
+      inject(_name, cb) {
+        return cb();
+      },
+      register() {
+        activeSlots += 1;
+        return trackDisposer(() => {
+          activeSlots -= 1;
+        });
+      },
+    },
+    betterSidebar: {
+      registerTab() {
+        activeBetterSidebarTabs += 1;
+        return trackDisposer(() => {
+          activeBetterSidebarTabs -= 1;
+        });
+      },
+    },
+    inject(deps, cb) {
+      if (Array.isArray(deps) && deps.includes('betterSidebar')) {
+        cb(mockCtx);
+      }
+    },
+  };
+
+  sandbox.__verifyApply = () => materialized.apply(mockCtx);
+  vm.runInNewContext('__verifyApply()', sandbox, { filename: 'verify-apply.js' });
+
+  const appliedCounts = {
+    styles: mountedStyles.size,
+    locales: activeLocales,
+    rightTabs: activeRightTabs,
+    slots: activeSlots,
+    betterSidebarTabs: activeBetterSidebarTabs,
+    effects: effectDisposers.length,
+  };
+  if (
+    appliedCounts.styles !== 1 ||
+    appliedCounts.locales !== 1 ||
+    appliedCounts.rightTabs !== 1 ||
+    appliedCounts.slots < 9 ||
+    appliedCounts.betterSidebarTabs !== 1
+  ) {
+    throw new Error(
+      `Client apply(mockCtx) registered unexpected resource counts: ${JSON.stringify(appliedCounts)}`,
+    );
+  }
+
+  for (const disposeFn of effectDisposers.splice(0)) {
+    disposeFn();
+  }
+
+  const afterDisposeCounts = {
+    styles: mountedStyles.size,
+    locales: activeLocales,
+    rightTabs: activeRightTabs,
+    slots: activeSlots,
+    betterSidebarTabs: activeBetterSidebarTabs,
+  };
+  if (
+    afterDisposeCounts.styles !== 0 ||
+    afterDisposeCounts.locales !== 0 ||
+    afterDisposeCounts.rightTabs !== 0 ||
+    afterDisposeCounts.slots !== 0 ||
+    afterDisposeCounts.betterSidebarTabs !== 0
+  ) {
+    throw new Error(
+      `Client dispose() leaked resources: ${JSON.stringify(afterDisposeCounts)}`,
+    );
+  }
+
+  // Enforce zero forbidden DSH port 3080 across src/ and dist/, plus zero hardcoded loopback host:port URLs in client/stage
+  const CLIENT_HARDCODED_LOOPBACK_RE = /\b(?:https?|wss?):\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+/i;
   for (const scanRoot of ['src', 'dist']) {
     const files = await collectFiles(path.join(rootDir, scanRoot));
     for (const file of files) {
       const content = await readFile(file, 'utf8');
       if (FORBIDDEN_PORT_RE.test(content)) {
-        throw new Error(`Forbidden hardcoded port literal detected in ${path.relative(rootDir, file)}`);
+        throw new Error(`Forbidden port 3080 literal detected in ${path.relative(rootDir, file)}`);
       }
     }
   }
+  if (CLIENT_HARDCODED_LOOPBACK_RE.test(clientBundle)) {
+    throw new Error('Hardcoded loopback host:port URL detected in dist/client.js');
+  }
+  const stagePageSrc = await readFile(path.join(rootDir, 'src', 'host', 'stage-page.ts'), 'utf8');
+  if (CLIENT_HARDCODED_LOOPBACK_RE.test(stagePageSrc)) {
+    throw new Error('Hardcoded loopback host:port URL detected in src/host/stage-page.ts');
+  }
 
   console.log(
-    `[verify:bundle] OK — lazy CJS verified (externals: ${[...requiredModules].join(', ') || 'none'}), zero node:* leaks, zero hardcoded ports.`,
+    `[verify:bundle] OK — lazy CJS verified (externals: ${[...requiredModules].join(', ') || 'none'}), apply/dispose lifecycle zero-leak verified (mounted ${appliedCounts.styles} style, ${appliedCounts.locales} locale, ${appliedCounts.rightTabs} rightTab, ${appliedCounts.slots} slots, ${appliedCounts.betterSidebarTabs} betterSidebarTab -> all 0 on dispose), zero node:* leaks, zero port-3080 literals (src/ & dist/) and zero hardcoded loopback URLs (dist/client.js & stage-page.ts).`,
   );
 }
 

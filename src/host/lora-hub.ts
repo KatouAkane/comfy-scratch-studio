@@ -1,11 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { createWriteStream } from 'node:fs';
-import { mkdir, open, rename, stat, unlink } from 'node:fs/promises';
-import http from 'node:http';
-import https from 'node:https';
+import { mkdir, open, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { Readable } from 'node:stream';
-import tls from 'node:tls';
 import { compileWorkspaceAst } from '../compiler/index.js';
 import {
   areArchitecturesCompatible,
@@ -26,6 +21,23 @@ import {
   type ScratchWorkspaceAst,
 } from '../shared/index.js';
 import { scanSharedModelsDir, type ComfyClient } from './comfy-client.js';
+import {
+  atomicReplaceFileWithBackup,
+  DEFAULT_DOWNLOAD_IDLE_READ_TIMEOUT_MS,
+  DEFAULT_MAX_MODEL_DOWNLOAD_BYTES,
+  DownloadSizeLimitError,
+  DownloadTimeoutError,
+  OutboundAddressBlockedError,
+  PathBoundaryViolationError,
+  performSafeHttpRequest,
+  readSafeStreamToBuffer,
+  resolveRealPathWithinRoot,
+  sniffSafeRasterImage,
+  streamDownloadToPartFile,
+  type AtomicReplaceFsOps,
+  type DnsLookupFn,
+  type OutboundPolicy,
+} from './network-security.js';
 
 export const DEFAULT_PROXY_PROBE_TIMEOUT_MS = 1_500;
 export const DEFAULT_LORA_SEARCH_TIMEOUT_MS = 6_000;
@@ -37,8 +49,21 @@ export const DOMESTIC_LORA_SOURCES: readonly LoraSourceId[] = ['modelscope', 'li
 export const OVERSEAS_LORA_SOURCES: readonly LoraSourceId[] = ['civitai', 'huggingface'];
 
 const MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024;
-const MAX_REDIRECTS = 5;
 const MAX_TICKETS = 256;
+
+const DEFAULT_TRUSTED_LORA_CREDENTIAL_ORIGINS: Readonly<Record<'civitai' | 'huggingface', readonly string[]>> = {
+  civitai: ['https://civitai.com', 'https://www.civitai.com'],
+  huggingface: ['https://huggingface.co', 'https://www.huggingface.co'],
+};
+
+const ALLOWED_COVER_MIME_PREFIXES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+]);
 
 export type LoraHubErrorCode =
   | 'E_LORA_CONFIRMATION_REQUIRED'
@@ -48,6 +73,9 @@ export type LoraHubErrorCode =
   | 'E_LORA_PATH_TRAVERSAL'
   | 'E_LORA_INVALID_HEADER'
   | 'E_LORA_SHA256_MISMATCH'
+  | 'E_LORA_OUTBOUND_BLOCKED'
+  | 'E_LORA_UNSUPPORTED_MEDIA'
+  | 'E_LORA_SIZE_LIMIT'
   | 'E_LORA_DOWNLOAD_FAILED';
 
 export class LoraHubError extends Error {
@@ -99,10 +127,20 @@ export interface LoraHubOptions {
   readonly probeTimeoutMs?: number;
   readonly searchTimeoutMs?: number;
   readonly downloadTimeoutMs?: number;
+  readonly readTimeoutMs?: number;
+  readonly maxDownloadBytes?: number;
   readonly ticketTtlMs?: number;
   readonly endpoints?: Partial<LoraSourceEndpoints>;
   readonly resolveEndpoints?: () => Promise<Partial<LoraSourceEndpoints>> | Partial<LoraSourceEndpoints>;
   readonly fetchImpl?: typeof fetch;
+  /** Optional custom DNS resolver for outbound SSRF isolation testing (R1-03). */
+  readonly dnsLookup?: DnsLookupFn;
+  /** Optional explicitly allowed outbound origins (e.g. injected controlled test endpoints; R1-03). */
+  readonly allowedOutboundOrigins?: readonly string[];
+  /** Optional explicit per-source trusted credential origin overrides (R1-02). */
+  readonly trustedCredentialOrigins?: Partial<Record<'civitai' | 'huggingface', readonly string[]>>;
+  /** Optional atomic replace FS hooks for deterministic failure/rollback testing (R1-18). */
+  readonly fileOps?: AtomicReplaceFsOps;
   readonly onDownloadProgress?: (event: LoraDownloadProgressPayload) => void;
   readonly now?: () => number;
 }
@@ -154,13 +192,6 @@ interface StoredConfirmationTicket {
   readonly issuedAtMs: number;
   readonly expiresAtMs: number;
   inFlight: boolean;
-}
-
-interface HttpResponseLike {
-  readonly status: number;
-  readonly finalUrl: string;
-  readonly headers: Readonly<Record<string, string>>;
-  readonly bodyStream: Readable;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -296,11 +327,31 @@ export function isSafetensorsUrlOrName(downloadUrl: string, explicitFilename?: s
   return candidates.some((name) => name.toLowerCase().endsWith(ALLOWED_LORA_EXTENSION));
 }
 
+const SAFETENSORS_DTYPE_BYTES: Readonly<Record<string, number>> = {
+  BOOL: 1,
+  U8: 1,
+  I8: 1,
+  F8_E5M2: 1,
+  F8_E4M3: 1,
+  I16: 2,
+  U16: 2,
+  F16: 2,
+  BF16: 2,
+  I32: 4,
+  U32: 4,
+  F32: 4,
+  I64: 8,
+  U64: 8,
+  F64: 8,
+};
+
 /**
- * Verifies the HuggingFace safetensors binary specification on a downloaded file:
+ * Verifies the HuggingFace safetensors binary specification on a downloaded file (R1-20):
  * - First 8 bytes: uint64 LE header JSON length `N` (2 <= N <= 100 MiB, 8 + N <= size)
  * - Rejects pickle (`0x80 0x02..0x05`), ZIP/PyTorch (`PK\x03\x04`), and HTML login/error pages
- * - Parses header JSON and validates tensor offset bounds (`0 <= start <= end <= dataLen`)
+ * - Validates `__metadata__` (string-to-string map if present)
+ * - Validates supported `dtype`, non-negative integer `shape`, exact `product(shape) * dtypeBytes === end - start`
+ * - Validates non-overlapping & contiguous tensor byte-interval coverage `[0, dataSectionBytes]`
  */
 export async function verifySafetensorsFile(filePath: string): Promise<{
   readonly sizeBytes: number;
@@ -389,9 +440,30 @@ export async function verifySafetensorsFile(filePath: string): Promise<{
     }
 
     const dataSectionBytes = sizeBytes - 8 - headerLen;
-    let tensorCount = 0;
+    const dataSectionBig = BigInt(dataSectionBytes);
+    const intervals: Array<{ readonly key: string; readonly start: number; readonly end: number }> = [];
+
     for (const [key, entry] of Object.entries(parsed as Record<string, unknown>)) {
-      if (key === '__metadata__') continue;
+      if (key === '__metadata__') {
+        if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+          throw new LoraHubError(
+            'E_LORA_INVALID_HEADER',
+            422,
+            '.safetensors __metadata__ 必须是字符串键值对象。',
+          );
+        }
+        for (const [metaKey, metaVal] of Object.entries(entry as Record<string, unknown>)) {
+          if (typeof metaVal !== 'string') {
+            throw new LoraHubError(
+              'E_LORA_INVALID_HEADER',
+              422,
+              `.safetensors __metadata__.${metaKey} 必须为字符串。`,
+            );
+          }
+        }
+        continue;
+      }
+
       if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
         throw new LoraHubError(
           'E_LORA_INVALID_HEADER',
@@ -399,17 +471,53 @@ export async function verifySafetensorsFile(filePath: string): Promise<{
           `.safetensors 张量元数据格式无效（${key}）。`,
         );
       }
+
       const tensor = entry as Record<string, unknown>;
+      const dtype = tensor.dtype;
+      if (typeof dtype !== 'string' || !Object.prototype.hasOwnProperty.call(SAFETENSORS_DTYPE_BYTES, dtype)) {
+        throw new LoraHubError(
+          'E_LORA_INVALID_HEADER',
+          422,
+          `.safetensors 张量包含不支持的 dtype（${key}: ${String(dtype)}）。`,
+        );
+      }
+      const dtypeBytes = BigInt(SAFETENSORS_DTYPE_BYTES[dtype]!);
+
+      if (!Array.isArray(tensor.shape)) {
+        throw new LoraHubError(
+          'E_LORA_INVALID_HEADER',
+          422,
+          `.safetensors 张量 shape 字段缺失或非数组（${key}）。`,
+        );
+      }
+
+      let elementCount = 1n;
+      for (const dim of tensor.shape) {
+        if (typeof dim !== 'number' || !Number.isSafeInteger(dim) || dim < 0) {
+          throw new LoraHubError(
+            'E_LORA_INVALID_HEADER',
+            422,
+            `.safetensors 张量维度必须为非负整数（${key}: ${String(dim)}）。`,
+          );
+        }
+        elementCount *= BigInt(dim);
+        if (elementCount * dtypeBytes > dataSectionBig) {
+          throw new LoraHubError(
+            'E_LORA_INVALID_HEADER',
+            422,
+            `.safetensors 张量 shape×dtype 字节跨度超出数据区长度（${key}）。`,
+          );
+        }
+      }
+
       const offsets = tensor.data_offsets;
       if (
-        typeof tensor.dtype !== 'string' ||
-        !Array.isArray(tensor.shape) ||
         !Array.isArray(offsets) ||
         offsets.length !== 2 ||
         typeof offsets[0] !== 'number' ||
         typeof offsets[1] !== 'number' ||
-        !Number.isInteger(offsets[0]) ||
-        !Number.isInteger(offsets[1]) ||
+        !Number.isSafeInteger(offsets[0]) ||
+        !Number.isSafeInteger(offsets[1]) ||
         offsets[0] < 0 ||
         offsets[1] < offsets[0] ||
         offsets[1] > dataSectionBytes
@@ -420,10 +528,57 @@ export async function verifySafetensorsFile(filePath: string): Promise<{
           `.safetensors 张量偏移越界或字段缺失（${key}）。`,
         );
       }
-      tensorCount += 1;
+
+      const spanBytes = BigInt(offsets[1] - offsets[0]);
+      const expectedBytes = elementCount * dtypeBytes;
+      if (spanBytes !== expectedBytes) {
+        throw new LoraHubError(
+          'E_LORA_INVALID_HEADER',
+          422,
+          `.safetensors 张量字节跨度与 shape×dtype 不符（${key}: 声明 ${spanBytes.toString()} bytes，期望 ${expectedBytes.toString()} bytes）。`,
+        );
+      }
+
+      intervals.push({ key, start: offsets[0], end: offsets[1] });
     }
 
-    return { sizeBytes, headerBytes: headerLen, tensorCount };
+    if (intervals.length === 0) {
+      throw new LoraHubError(
+        'E_LORA_INVALID_HEADER',
+        422,
+        '.safetensors 文件未包含任何有效张量定义。',
+      );
+    }
+
+    intervals.sort((a, b) => (a.start !== b.start ? a.start - b.start : a.end - b.end));
+    let cursor = 0;
+    for (const seg of intervals) {
+      if (seg.start < cursor) {
+        throw new LoraHubError(
+          'E_LORA_INVALID_HEADER',
+          422,
+          `.safetensors 张量数据区间重叠（${seg.key}: [${seg.start}, ${seg.end}) 与前驱终点 ${cursor} 冲突）。`,
+        );
+      }
+      if (seg.start > cursor) {
+        throw new LoraHubError(
+          'E_LORA_INVALID_HEADER',
+          422,
+          `.safetensors 张量数据区间存在未声明空洞（${seg.key}: 期望起点 ${cursor}，实际 ${seg.start}）。`,
+        );
+      }
+      cursor = seg.end;
+    }
+
+    if (cursor !== dataSectionBytes) {
+      throw new LoraHubError(
+        'E_LORA_INVALID_HEADER',
+        422,
+        `.safetensors 数据区末尾存在未声明字节（已覆盖 ${cursor} / ${dataSectionBytes} bytes）。`,
+      );
+    }
+
+    return { sizeBytes, headerBytes: headerLen, tensorCount: intervals.length };
   } finally {
     await handle.close();
   }
@@ -495,303 +650,14 @@ export function classifyLoraBaseModel(
   };
 }
 
-function normalizeHeadersMap(raw: Headers | http.IncomingHttpHeaders): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (raw instanceof Headers) {
-    raw.forEach((v, k) => {
-      out[k.toLowerCase()] = v;
-    });
-    return out;
+function extractOriginSafe(rawUrl: string | undefined): string | null {
+  if (!rawUrl || !rawUrl.trim()) return null;
+  try {
+    const u = new URL(rawUrl);
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.origin : null;
+  } catch {
+    return null;
   }
-  for (const [k, v] of Object.entries(raw)) {
-    if (typeof v === 'string') {
-      out[k.toLowerCase()] = v;
-    } else if (Array.isArray(v) && v.length > 0) {
-      out[k.toLowerCase()] = v.join(', ');
-    }
-  }
-  return out;
-}
-
-function createCombinedTimeoutSignal(
-  timeoutMs: number,
-  externalSignal?: AbortSignal,
-): { readonly signal: AbortSignal; readonly cleanup: () => void } {
-  const controller = new AbortController();
-  const timer = setTimeout(() => {
-    controller.abort(new Error(`Request timed out after ${timeoutMs}ms`));
-  }, timeoutMs);
-  timer.unref?.();
-
-  const onExternalAbort = () => {
-    controller.abort(externalSignal?.reason ?? new Error('Operation aborted'));
-  };
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      clearTimeout(timer);
-      controller.abort(externalSignal.reason);
-    } else {
-      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-    }
-  }
-
-  return {
-    signal: controller.signal,
-    cleanup: () => {
-      clearTimeout(timer);
-      externalSignal?.removeEventListener('abort', onExternalAbort);
-    },
-  };
-}
-
-async function nodeProxySingleRequest(params: {
-  readonly url: string;
-  readonly method: string;
-  readonly headers: Record<string, string>;
-  readonly body?: string;
-  readonly proxyUrl: string;
-  readonly timeoutMs: number;
-  readonly signal?: AbortSignal;
-}): Promise<HttpResponseLike> {
-  throwIfAborted(params.signal);
-  const target = new URL(params.url);
-  const proxy = new URL(params.proxyUrl);
-  const proxyPort = proxy.port ? Number(proxy.port) : proxy.protocol === 'https:' ? 443 : 80;
-  const proxyAuth =
-    proxy.username || proxy.password
-      ? `Basic ${Buffer.from(
-          `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`,
-        ).toString('base64')}`
-      : undefined;
-
-  return await new Promise<HttpResponseLike>((resolve, reject) => {
-    let settled = false;
-    const finishErr = (err: unknown) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err instanceof Error ? err : new Error(String(err)));
-    };
-    const finishOk = (resp: HttpResponseLike) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(resp);
-    };
-
-    const timer = setTimeout(() => {
-      finishErr(new Error(`Proxy request timed out after ${params.timeoutMs}ms`));
-    }, params.timeoutMs);
-    timer.unref?.();
-
-    let activeReq: http.ClientRequest | null = null;
-    let activeTunnelReq: http.ClientRequest | null = null;
-
-    const onAbort = () => {
-      activeTunnelReq?.destroy();
-      activeReq?.destroy();
-      finishErr(createAbortError(params.signal));
-    };
-
-    const cleanup = () => {
-      clearTimeout(timer);
-      params.signal?.removeEventListener('abort', onAbort);
-    };
-
-    params.signal?.addEventListener('abort', onAbort, { once: true });
-
-    if (target.protocol === 'http:') {
-      const reqHeaders: Record<string, string> = {
-        ...params.headers,
-        host: target.host,
-        ...(proxyAuth ? { 'proxy-authorization': proxyAuth } : {}),
-      };
-      activeReq = http.request(
-        {
-          host: proxy.hostname,
-          port: proxyPort,
-          method: params.method,
-          path: target.href,
-          headers: reqHeaders,
-        },
-        (res) => {
-          finishOk({
-            status: res.statusCode ?? 0,
-            finalUrl: params.url,
-            headers: normalizeHeadersMap(res.headers),
-            bodyStream: res,
-          });
-        },
-      );
-      activeReq.on('error', finishErr);
-      if (params.body) activeReq.write(params.body);
-      activeReq.end();
-      return;
-    }
-
-    // HTTPS over HTTP CONNECT tunnel
-    const targetPort = target.port ? Number(target.port) : 443;
-    const authority = `${target.hostname}:${targetPort}`;
-    activeTunnelReq = http.request({
-      host: proxy.hostname,
-      port: proxyPort,
-      method: 'CONNECT',
-      path: authority,
-      headers: {
-        host: authority,
-        ...(proxyAuth ? { 'proxy-authorization': proxyAuth } : {}),
-      },
-    });
-    activeTunnelReq.on('error', finishErr);
-    activeTunnelReq.on('connect', (connectRes, socket) => {
-      if ((connectRes.statusCode ?? 0) !== 200) {
-        socket.destroy();
-        finishErr(new Error(`Proxy CONNECT failed with HTTP ${connectRes.statusCode ?? 0}`));
-        return;
-      }
-      const tlsSocket = tls.connect({
-        socket,
-        servername: target.hostname,
-      });
-      tlsSocket.on('error', finishErr);
-
-      activeReq = https.request(
-        {
-          hostname: target.hostname,
-          port: targetPort,
-          path: `${target.pathname}${target.search}`,
-          method: params.method,
-          headers: params.headers,
-          createConnection: () => tlsSocket,
-        },
-        (res) => {
-          finishOk({
-            status: res.statusCode ?? 0,
-            finalUrl: params.url,
-            headers: normalizeHeadersMap(res.headers),
-            bodyStream: res,
-          });
-        },
-      );
-      activeReq.on('error', finishErr);
-      if (params.body) activeReq.write(params.body);
-      activeReq.end();
-    });
-    activeTunnelReq.end();
-  });
-}
-
-async function performHttpRequest(params: {
-  readonly url: string;
-  readonly method?: string;
-  readonly headers?: Record<string, string>;
-  readonly body?: string;
-  readonly proxyUrl?: string;
-  readonly timeoutMs: number;
-  readonly signal?: AbortSignal;
-  readonly fetchImpl?: typeof fetch;
-}): Promise<HttpResponseLike> {
-  const method = params.method ?? 'GET';
-  let currentUrl = params.url;
-  let currentHeaders = { ...(params.headers ?? {}) };
-  const initialOrigin = (() => {
-    try {
-      return new URL(params.url).origin;
-    } catch {
-      return '';
-    }
-  })();
-
-  const useNodeProxy = Boolean(params.proxyUrl && params.proxyUrl.trim() && !params.fetchImpl);
-
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    throwIfAborted(params.signal);
-
-    let response: HttpResponseLike;
-    if (useNodeProxy) {
-      response = await nodeProxySingleRequest({
-        url: currentUrl,
-        method,
-        headers: currentHeaders,
-        ...(params.body !== undefined ? { body: params.body } : {}),
-        proxyUrl: params.proxyUrl!.trim(),
-        timeoutMs: params.timeoutMs,
-        ...(params.signal ? { signal: params.signal } : {}),
-      });
-    } else {
-      const fetchFn = params.fetchImpl ?? globalThis.fetch;
-      if (typeof fetchFn !== 'function') {
-        throw new Error('Fetch API is unavailable in this runtime');
-      }
-      const { signal, cleanup } = createCombinedTimeoutSignal(params.timeoutMs, params.signal);
-      try {
-        const res = await fetchFn(currentUrl, {
-          method,
-          headers: currentHeaders,
-          ...(params.body !== undefined ? { body: params.body } : {}),
-          redirect: 'manual',
-          signal,
-        });
-        const bodyStream = res.body
-          ? Readable.fromWeb(res.body as unknown as Parameters<typeof Readable.fromWeb>[0])
-          : Readable.from([]);
-        response = {
-          status: res.status,
-          finalUrl: res.url || currentUrl,
-          headers: normalizeHeadersMap(res.headers),
-          bodyStream,
-        };
-      } finally {
-        cleanup();
-      }
-    }
-
-    if (
-      response.status === 301 ||
-      response.status === 302 ||
-      response.status === 303 ||
-      response.status === 307 ||
-      response.status === 308
-    ) {
-      const location = response.headers.location;
-      response.bodyStream.destroy();
-      if (!location || hop === MAX_REDIRECTS) {
-        return response;
-      }
-      const nextUrl = new URL(location, currentUrl).href;
-      // Strip authorization header across origins to prevent credential leaks
-      if (new URL(nextUrl).origin !== initialOrigin) {
-        const sanitized: Record<string, string> = {};
-        for (const [k, v] of Object.entries(currentHeaders)) {
-          if (k.toLowerCase() !== 'authorization') {
-            sanitized[k] = v;
-          }
-        }
-        currentHeaders = sanitized;
-      }
-      currentUrl = nextUrl;
-      continue;
-    }
-
-    return response;
-  }
-
-  throw new Error('Too many redirects');
-}
-
-async function readStreamToBuffer(stream: Readable, maxBytes = 8 * 1024 * 1024): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of stream) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > maxBytes) {
-      stream.destroy();
-      throw new Error(`Response exceeded limit of ${maxBytes} bytes`);
-    }
-    chunks.push(buf);
-  }
-  return Buffer.concat(chunks);
 }
 
 function buildSearchUrl(base: string, params: Record<string, string>): string {
@@ -1275,10 +1141,17 @@ export class LoraHub {
   private readonly probeTimeoutMs: number;
   private readonly searchTimeoutMs: number;
   private readonly downloadTimeoutMs: number;
+  private readonly readTimeoutMs: number;
+  private readonly maxDownloadBytes: number;
   private readonly ticketTtlMs: number;
   private readonly staticEndpoints: LoraSourceEndpoints;
+  private readonly injectedStaticEndpoints: Partial<LoraSourceEndpoints>;
   private readonly resolveEndpointsFn?: () => Promise<Partial<LoraSourceEndpoints>> | Partial<LoraSourceEndpoints>;
   private readonly fetchImpl?: typeof fetch;
+  private readonly dnsLookup?: DnsLookupFn;
+  private readonly explicitAllowedOrigins: ReadonlySet<string>;
+  private readonly explicitTrustedCredentials?: Partial<Record<'civitai' | 'huggingface', readonly string[]>>;
+  private readonly fileOps?: AtomicReplaceFsOps;
   private readonly onDownloadProgress?: (event: LoraDownloadProgressPayload) => void;
   private readonly now: () => number;
 
@@ -1295,26 +1168,98 @@ export class LoraHub {
     this.probeTimeoutMs = Math.max(100, options.probeTimeoutMs ?? DEFAULT_PROXY_PROBE_TIMEOUT_MS);
     this.searchTimeoutMs = Math.max(500, options.searchTimeoutMs ?? DEFAULT_LORA_SEARCH_TIMEOUT_MS);
     this.downloadTimeoutMs = Math.max(
-      1_000,
+      100,
       options.downloadTimeoutMs ?? DEFAULT_LORA_DOWNLOAD_TIMEOUT_MS,
     );
+    this.readTimeoutMs = Math.max(
+      50,
+      options.readTimeoutMs ?? Math.min(DEFAULT_DOWNLOAD_IDLE_READ_TIMEOUT_MS, this.downloadTimeoutMs),
+    );
+    this.maxDownloadBytes = Math.max(
+      1,
+      options.maxDownloadBytes ?? DEFAULT_MAX_MODEL_DOWNLOAD_BYTES,
+    );
     this.ticketTtlMs = Math.max(10_000, options.ticketTtlMs ?? DEFAULT_CONFIRMATION_TICKET_TTL_MS);
+    this.injectedStaticEndpoints = { ...(options.endpoints ?? {}) };
     this.staticEndpoints = {
       ...DEFAULT_LORA_SOURCE_ENDPOINTS,
-      ...(options.endpoints ?? {}),
+      ...this.injectedStaticEndpoints,
     };
     if (options.resolveEndpoints) this.resolveEndpointsFn = options.resolveEndpoints;
     if (options.fetchImpl) this.fetchImpl = options.fetchImpl;
+    if (options.dnsLookup) this.dnsLookup = options.dnsLookup;
+    const allowedSet = new Set<string>();
+    for (const rawOrigin of options.allowedOutboundOrigins ?? []) {
+      const normalized = extractOriginSafe(rawOrigin);
+      if (normalized) allowedSet.add(normalized);
+    }
+    this.explicitAllowedOrigins = allowedSet;
+    if (options.trustedCredentialOrigins) {
+      this.explicitTrustedCredentials = options.trustedCredentialOrigins;
+    }
+    if (options.fileOps) this.fileOps = options.fileOps;
     if (options.onDownloadProgress) this.onDownloadProgress = options.onDownloadProgress;
     this.now = options.now ?? (() => Date.now());
   }
 
-  private async getActiveEndpoints(): Promise<LoraSourceEndpoints> {
-    if (!this.resolveEndpointsFn) return this.staticEndpoints;
-    const dynamic = await this.resolveEndpointsFn();
-    return {
+  private async getActiveEndpointsAndPolicy(): Promise<{
+    readonly endpoints: LoraSourceEndpoints;
+    readonly policy: OutboundPolicy;
+    readonly trustedOrigins: Readonly<Record<'civitai' | 'huggingface', ReadonlySet<string>>>;
+  }> {
+    const dynamicInjected = this.resolveEndpointsFn ? await this.resolveEndpointsFn() : {};
+    const endpoints: LoraSourceEndpoints = {
       ...this.staticEndpoints,
-      ...dynamic,
+      ...dynamicInjected,
+    };
+
+    const allowedOrigins = new Set<string>(this.explicitAllowedOrigins);
+    const collectInjectedOrigins = (partial: Partial<LoraSourceEndpoints>) => {
+      for (const value of Object.values(partial)) {
+        const origin = extractOriginSafe(value);
+        if (origin) allowedOrigins.add(origin);
+      }
+    };
+    collectInjectedOrigins(this.injectedStaticEndpoints);
+    collectInjectedOrigins(dynamicInjected);
+
+    const buildTrustedSet = (
+      source: 'civitai' | 'huggingface',
+      probeKey: keyof LoraSourceEndpoints,
+      searchKey: keyof LoraSourceEndpoints,
+    ): ReadonlySet<string> => {
+      const explicit = this.explicitTrustedCredentials?.[source];
+      if (explicit) {
+        const set = new Set<string>();
+        for (const item of explicit) {
+          const orig = extractOriginSafe(item);
+          if (orig) set.add(orig);
+        }
+        return set;
+      }
+      const set = new Set<string>(DEFAULT_TRUSTED_LORA_CREDENTIAL_ORIGINS[source]);
+      for (const injected of [
+        this.injectedStaticEndpoints[probeKey],
+        this.injectedStaticEndpoints[searchKey],
+        dynamicInjected[probeKey],
+        dynamicInjected[searchKey],
+      ]) {
+        const orig = extractOriginSafe(injected);
+        if (orig) set.add(orig);
+      }
+      return set;
+    };
+
+    return {
+      endpoints,
+      policy: {
+        allowedOrigins,
+        ...(this.dnsLookup ? { dnsLookup: this.dnsLookup } : {}),
+      },
+      trustedOrigins: {
+        civitai: buildTrustedSet('civitai', 'civitaiProbeUrl', 'civitaiSearchUrl'),
+        huggingface: buildTrustedSet('huggingface', 'huggingfaceProbeUrl', 'huggingfaceSearchUrl'),
+      },
     };
   }
 
@@ -1355,15 +1300,32 @@ export class LoraHub {
     return raw.length > 0 ? raw : undefined;
   }
 
-  private buildSourceHeaders(source: LoraSourceId): Record<string, string> {
+  /**
+   * R1-02: Per-hop origin-scoped credential selection.
+   * Never attaches Civitai/HF credentials based solely on candidate source tag;
+   * strictly checks the actual destination `hopUrl.origin` against the trusted origin whitelist!
+   */
+  private buildHeadersForHop(
+    source: LoraSourceId,
+    hopUrl: URL,
+    accept: string,
+    trustedOrigins: Readonly<Record<'civitai' | 'huggingface', ReadonlySet<string>>>,
+  ): Record<string, string> {
     const headers: Record<string, string> = {
       'user-agent': 'dsh-plugin-comfy-scratch/0.1.0',
-      accept: 'application/json',
+      accept,
     };
-    if (source === 'civitai' && this.settings.civitaiApiKey.trim()) {
+    if (
+      source === 'civitai' &&
+      this.settings.civitaiApiKey.trim() &&
+      trustedOrigins.civitai.has(hopUrl.origin)
+    ) {
       headers.authorization = `Bearer ${this.settings.civitaiApiKey.trim()}`;
-    }
-    if (source === 'huggingface' && this.settings.hfToken.trim()) {
+    } else if (
+      source === 'huggingface' &&
+      this.settings.hfToken.trim() &&
+      trustedOrigins.huggingface.has(hopUrl.origin)
+    ) {
       headers.authorization = `Bearer ${this.settings.hfToken.trim()}`;
     }
     return headers;
@@ -1372,6 +1334,8 @@ export class LoraHub {
   private async probeSingleSource(
     source: LoraSourceId,
     url: string,
+    policy: OutboundPolicy,
+    trustedOrigins: Readonly<Record<'civitai' | 'huggingface', ReadonlySet<string>>>,
     signal?: AbortSignal,
   ): Promise<LoraSourceProbeDetail> {
     const region = getLoraSourceRegion(source);
@@ -1379,16 +1343,19 @@ export class LoraHub {
     const started = this.now();
 
     try {
-      const resp = await performHttpRequest({
+      const resp = await performSafeHttpRequest({
         url,
         method: 'HEAD',
-        headers: this.buildSourceHeaders(source),
+        resolveHeaders: (hopUrl) =>
+          this.buildHeadersForHop(source, hopUrl, 'application/json', trustedOrigins),
         ...(proxyUrl ? { proxyUrl } : {}),
         timeoutMs: this.probeTimeoutMs,
         ...(signal ? { signal } : {}),
         ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        policy,
       });
       resp.bodyStream.destroy();
+      resp.dispose();
       const latencyMs = Math.max(0, this.now() - started);
       // Any non-5xx HTTP status proves TLS + network path is open (even 401/403/405).
       const reachable = resp.status > 0 && resp.status < 500;
@@ -1428,7 +1395,7 @@ export class LoraHub {
     throwIfAborted(options?.signal);
     const domesticOnly = options?.domesticOnly === true;
     const proxyConfigured = this.settings.proxyUrl.trim().length > 0;
-    const endpoints = await this.getActiveEndpoints();
+    const { endpoints, policy, trustedOrigins } = await this.getActiveEndpointsAndPolicy();
 
     const probeTargets: Array<{ source: LoraSourceId; url: string }> = [
       { source: 'modelscope', url: endpoints.modelscopeProbeUrl },
@@ -1442,7 +1409,9 @@ export class LoraHub {
     }
 
     const sources = await Promise.all(
-      probeTargets.map((target) => this.probeSingleSource(target.source, target.url, options?.signal)),
+      probeTargets.map((target) =>
+        this.probeSingleSource(target.source, target.url, policy, trustedOrigins, options?.signal),
+      ),
     );
 
     const domesticReachable = sources.some((s) => s.region === 'domestic' && s.reachable);
@@ -1499,12 +1468,13 @@ export class LoraHub {
   private async querySource(
     source: LoraSourceId,
     endpoints: LoraSourceEndpoints,
+    policy: OutboundPolicy,
+    trustedOrigins: Readonly<Record<'civitai' | 'huggingface', ReadonlySet<string>>>,
     query: string,
     arch: ModelArch,
     limit: number,
     signal?: AbortSignal,
   ): Promise<LoraCandidateCard[]> {
-    const headers = this.buildSourceHeaders(source);
     const effectiveQuery =
       query.trim() || (arch === 'krea2' ? 'krea2' : arch === 'illustrious' ? 'illustrious' : 'lora');
 
@@ -1544,22 +1514,28 @@ export class LoraHub {
     }
 
     const proxyUrl = this.getProxyForSource(source, url);
-    const resp = await performHttpRequest({
+    const resp = await performSafeHttpRequest({
       url,
       method: 'GET',
-      headers,
+      resolveHeaders: (hopUrl) =>
+        this.buildHeadersForHop(source, hopUrl, 'application/json', trustedOrigins),
       ...(proxyUrl ? { proxyUrl } : {}),
       timeoutMs: this.searchTimeoutMs,
       ...(signal ? { signal } : {}),
       ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+      policy,
     });
 
     if (resp.status < 200 || resp.status >= 300) {
       resp.bodyStream.destroy();
+      resp.dispose();
       throw new Error(`HTTP ${resp.status}`);
     }
 
-    const buf = await readStreamToBuffer(resp.bodyStream, 4 * 1024 * 1024);
+    const buf = await readSafeStreamToBuffer(resp, 4 * 1024 * 1024, {
+      totalTimeoutMs: this.searchTimeoutMs,
+      ...(signal ? { signal } : {}),
+    });
     const json = JSON.parse(buf.toString('utf8')) as unknown;
 
     switch (source) {
@@ -1654,11 +1630,20 @@ export class LoraHub {
     const sourceErrors: LoraSearchSourceError[] = [];
     const collected: LoraCandidateCard[] = [];
 
-    const endpoints = await this.getActiveEndpoints();
+    const { endpoints, policy, trustedOrigins } = await this.getActiveEndpointsAndPolicy();
     await Promise.all(
       activeSources.map(async (source) => {
         try {
-          const items = await this.querySource(source, endpoints, query, arch, limitPerSource, options.signal);
+          const items = await this.querySource(
+            source,
+            endpoints,
+            policy,
+            trustedOrigins,
+            query,
+            arch,
+            limitPerSource,
+            options.signal,
+          );
           for (const item of items) {
             collected.push(this.issueConfirmationTicket(item));
           }
@@ -1722,7 +1707,9 @@ export class LoraHub {
   }
 
   /**
-   * Fetches cover image bytes strictly for an already-registered candidateId (zero open-proxy SSRF).
+   * Fetches cover image bytes strictly for an already-registered candidateId with:
+   * - Outbound IP/DNS SSRF isolation (R1-03)
+   * - Strict raster-only magic-byte validation rejecting SVG/XML/HTML active content (R1-04)
    */
   async fetchCandidateCover(
     candidateId: string,
@@ -1733,39 +1720,73 @@ export class LoraHub {
     const coverUrl = candidate.coverUrl.trim();
     if (!/^https?:\/\//i.test(coverUrl)) return null;
 
+    const { policy } = await this.getActiveEndpointsAndPolicy();
     const proxyUrl = this.getProxyForSource(candidate.source, coverUrl);
-    const resp = await performHttpRequest({
-      url: coverUrl,
-      method: 'GET',
-      headers: {
-        'user-agent': 'dsh-plugin-comfy-scratch/0.1.0',
-        accept: 'image/avif,image/webp,image/png,image/jpeg,image/svg+xml,*/*;q=0.8',
-      },
-      ...(proxyUrl ? { proxyUrl } : {}),
-      timeoutMs: Math.max(this.probeTimeoutMs, 4_000),
-      ...(signal ? { signal } : {}),
-      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
-    });
+    const coverTimeoutMs = Math.max(this.probeTimeoutMs, 4_000);
+
+    let resp;
+    try {
+      resp = await performSafeHttpRequest({
+        url: coverUrl,
+        method: 'GET',
+        headers: {
+          'user-agent': 'dsh-plugin-comfy-scratch/0.1.0',
+          accept: 'image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.8',
+        },
+        ...(proxyUrl ? { proxyUrl } : {}),
+        timeoutMs: coverTimeoutMs,
+        ...(signal ? { signal } : {}),
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        policy,
+      });
+    } catch (err) {
+      if (err instanceof OutboundAddressBlockedError) {
+        throw new LoraHubError('E_LORA_OUTBOUND_BLOCKED', 403, err.message);
+      }
+      throw err;
+    }
 
     if (resp.status < 200 || resp.status >= 300) {
       resp.bodyStream.destroy();
+      resp.dispose();
       return null;
     }
 
-    const contentType = resp.headers['content-type'] ?? 'image/png';
-    if (!contentType.toLowerCase().startsWith('image/')) {
+    const rawMime = (resp.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase();
+    if (rawMime && (!ALLOWED_COVER_MIME_PREFIXES.has(rawMime) || rawMime.includes('svg'))) {
       resp.bodyStream.destroy();
-      return null;
+      resp.dispose();
+      throw new LoraHubError(
+        'E_LORA_UNSUPPORTED_MEDIA',
+        415,
+        `封面图响应类型不受支持（${rawMime}），仅允许静态栅格图像并禁止 SVG/主动文档。`,
+      );
     }
 
-    const bytes = await readStreamToBuffer(resp.bodyStream, 5 * 1024 * 1024);
-    return { bytes, contentType };
+    const bytes = await readSafeStreamToBuffer(resp, 5 * 1024 * 1024, {
+      totalTimeoutMs: coverTimeoutMs,
+      idleReadTimeoutMs: coverTimeoutMs,
+      ...(signal ? { signal } : {}),
+    });
+
+    const sniffed = sniffSafeRasterImage(bytes);
+    if (!sniffed) {
+      throw new LoraHubError(
+        'E_LORA_UNSUPPORTED_MEDIA',
+        415,
+        '封面图未通过 PNG/JPEG/WebP/GIF/AVIF 栅格魔数校验，已拦截 SVG 或伪装主动文档。',
+      );
+    }
+
+    return { bytes, contentType: sniffed.mime };
   }
 
   /**
-   * Executes user-confirmed `.safetensors` download with strict confirmation ticket verification,
-   * extension whitelist, binary safetensors header validation, optional SHA-256 verification, and
-   * atomic `.part -> rename` persistence into `ComfyUI-Shared/models/loras/<arch>/`.
+   * Executes user-confirmed `.safetensors` download with:
+   * - Synchronous `inFlight` lock BEFORE first `await` (R1-13)
+   * - Per-hop origin-scoped credential whitelist & SSRF isolation (R1-02, R1-03)
+   * - Streaming write to exclusive `.part` with byte cap + total & idle read timeout (R1-16)
+   * - Strict safetensors dtype/shape/interval verification (R1-20) & `.bak` rollback commit (R1-18)
    */
   async downloadConfirmedCandidate(
     request: LoraDownloadConfirmRequest,
@@ -1812,7 +1833,7 @@ export class LoraHub {
     }
 
     const { candidate } = ticket;
-    // Double-check `.safetensors` extension whitelist on both ticket filename & download URL
+    // Double-check `.safetensors` extension whitelist synchronously BEFORE locking / awaiting
     const safeFilename = assertSafetensorsFilename(ticket.filename, '候选文件名');
     const urlFilename = extractFilenameFromUrl(candidate.downloadUrl);
     if (urlFilename && path.extname(urlFilename)) {
@@ -1821,30 +1842,40 @@ export class LoraHub {
 
     const archDir: ModelArch =
       candidate.arch === 'krea2' || candidate.arch === 'illustrious' ? candidate.arch : 'universal';
-    const activeSharedDir = await this.getActiveSharedDir();
-    const lorasBaseDir = path.resolve(activeSharedDir, 'models', 'loras');
-    const targetDir = path.resolve(lorasBaseDir, archDir);
-    const finalPath = path.resolve(targetDir, safeFilename);
-    const relCheck = path.relative(lorasBaseDir, finalPath);
-    if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
-      throw new LoraHubError(
-        'E_LORA_PATH_TRAVERSAL',
-        403,
-        '目标落盘路径超出 ComfyUI-Shared/models/loras 安全边界。',
-      );
-    }
-
     const relativeLoraPath = `${archDir}/${safeFilename}`;
     const downloadId = `lora_dl_${randomBytes(6).toString('hex')}`;
-    const partPath = `${finalPath}.part.${randomBytes(4).toString('hex')}`;
 
+    // R1-13: Occupy confirmation ticket SYNCHRONOUSLY before the very first `await`!
     ticket.inFlight = true;
+    let partPath: string | null = null;
+    let progressStarted = false;
+
     const emitProgress = (progress: LoraDownloadProgressPayload) => {
       this.onDownloadProgress?.(progress);
     };
 
     try {
+      const activeSharedDir = await this.getActiveSharedDir();
+      const lorasBaseDir = path.resolve(activeSharedDir, 'models', 'loras');
+      const targetDir = path.resolve(lorasBaseDir, archDir);
+      const finalPath = path.resolve(targetDir, safeFilename);
+      const relCheck = path.relative(lorasBaseDir, finalPath);
+      if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+        throw new LoraHubError(
+          'E_LORA_PATH_TRAVERSAL',
+          403,
+          '目标落盘路径超出 ComfyUI-Shared/models/loras 安全边界。',
+        );
+      }
+
       await mkdir(targetDir, { recursive: true });
+      await resolveRealPathWithinRoot(lorasBaseDir, targetDir, {
+        requireFile: false,
+        allowRootDir: true,
+      });
+
+      partPath = `${finalPath}.part.${randomBytes(6).toString('hex')}`;
+      progressStarted = true;
       emitProgress({
         downloadId,
         candidateId: candidate.candidateId,
@@ -1856,22 +1887,28 @@ export class LoraHub {
         totalBytes: candidate.sizeBytes,
       });
 
+      const { policy, trustedOrigins } = await this.getActiveEndpointsAndPolicy();
       const proxyUrl = this.getProxyForSource(candidate.source, candidate.downloadUrl);
-      const resp = await performHttpRequest({
+      const resp = await performSafeHttpRequest({
         url: candidate.downloadUrl,
         method: 'GET',
-        headers: {
-          ...this.buildSourceHeaders(candidate.source),
-          accept: 'application/octet-stream,*/*',
-        },
+        resolveHeaders: (hopUrl) =>
+          this.buildHeadersForHop(
+            candidate.source,
+            hopUrl,
+            'application/octet-stream,*/*',
+            trustedOrigins,
+          ),
         ...(proxyUrl ? { proxyUrl } : {}),
         timeoutMs: this.downloadTimeoutMs,
         ...(request.signal ? { signal: request.signal } : {}),
         ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        policy,
       });
 
       if (resp.status < 200 || resp.status >= 300) {
         resp.bodyStream.destroy();
+        resp.dispose();
         throw new LoraHubError(
           'E_LORA_DOWNLOAD_FAILED',
           502,
@@ -1883,6 +1920,7 @@ export class LoraHub {
       const respContentType = (resp.headers['content-type'] ?? '').toLowerCase();
       if (respContentType.includes('text/html')) {
         resp.bodyStream.destroy();
+        resp.dispose();
         throw new LoraHubError(
           'E_LORA_INVALID_HEADER',
           422,
@@ -1892,58 +1930,46 @@ export class LoraHub {
 
       const dispositionName = extractFilenameFromContentDisposition(resp.headers['content-disposition']);
       if (dispositionName) {
-        assertSafetensorsFilename(dispositionName, '响应头 Content-Disposition');
+        try {
+          assertSafetensorsFilename(dispositionName, '响应头 Content-Disposition');
+        } catch (err) {
+          resp.bodyStream.destroy();
+          resp.dispose();
+          throw err;
+        }
       }
       const finalUrlName = extractFilenameFromUrl(resp.finalUrl);
       if (finalUrlName && path.extname(finalUrlName)) {
-        assertSafetensorsFilename(finalUrlName, '重定向后目标文件');
-      }
-
-      const contentLengthHeader = Number.parseInt(resp.headers['content-length'] ?? '', 10);
-      const totalBytes =
-        Number.isFinite(contentLengthHeader) && contentLengthHeader > 0
-          ? contentLengthHeader
-          : candidate.sizeBytes;
-
-      const hash = createHash('sha256');
-      let receivedBytes = 0;
-      let lastEmitBytes = 0;
-      const outStream = createWriteStream(partPath);
-
-      try {
-        for await (const chunk of resp.bodyStream) {
-          throwIfAborted(request.signal);
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          hash.update(buf);
-          receivedBytes += buf.length;
-          if (!outStream.write(buf)) {
-            await new Promise<void>((resolve, reject) => {
-              outStream.once('drain', resolve);
-              outStream.once('error', reject);
-            });
-          }
-          if (receivedBytes - lastEmitBytes >= 64 * 1024 || receivedBytes === totalBytes) {
-            lastEmitBytes = receivedBytes;
-            emitProgress({
-              downloadId,
-              candidateId: candidate.candidateId,
-              title: candidate.title,
-              source: candidate.source,
-              arch: archDir,
-              status: 'downloading',
-              receivedBytes,
-              totalBytes: Math.max(totalBytes, receivedBytes),
-            });
-          }
+        try {
+          assertSafetensorsFilename(finalUrlName, '重定向后目标文件');
+        } catch (err) {
+          resp.bodyStream.destroy();
+          resp.dispose();
+          throw err;
         }
-        await new Promise<void>((resolve, reject) => {
-          outStream.end(() => resolve());
-          outStream.once('error', reject);
-        });
-      } catch (err) {
-        outStream.destroy();
-        throw err;
       }
+
+      const streamed = await streamDownloadToPartFile({
+        response: resp,
+        partPath,
+        maxBytes: this.maxDownloadBytes,
+        expectedTotalBytes: candidate.sizeBytes,
+        totalTimeoutMs: this.downloadTimeoutMs,
+        idleReadTimeoutMs: this.readTimeoutMs,
+        ...(request.signal ? { signal: request.signal } : {}),
+        onProgress: (receivedBytes, totalBytes) => {
+          emitProgress({
+            downloadId,
+            candidateId: candidate.candidateId,
+            title: candidate.title,
+            source: candidate.source,
+            arch: archDir,
+            status: 'downloading',
+            receivedBytes,
+            totalBytes,
+          });
+        },
+      });
 
       emitProgress({
         downloadId,
@@ -1952,11 +1978,11 @@ export class LoraHub {
         source: candidate.source,
         arch: archDir,
         status: 'verifying',
-        receivedBytes,
-        totalBytes: Math.max(totalBytes, receivedBytes),
+        receivedBytes: streamed.receivedBytes,
+        totalBytes: Math.max(candidate.sizeBytes, streamed.receivedBytes),
       });
 
-      const computedSha256 = hash.digest('hex').toLowerCase();
+      const computedSha256 = streamed.sha256;
       if (candidate.sha256 && computedSha256 !== candidate.sha256.toLowerCase()) {
         throw new LoraHubError(
           'E_LORA_SHA256_MISMATCH',
@@ -1967,14 +1993,9 @@ export class LoraHub {
 
       const verified = await verifySafetensorsFile(partPath);
 
-      // Atomic move into ComfyUI-Shared/models/loras/<arch>/<slug>.safetensors
-      try {
-        await rename(partPath, finalPath);
-      } catch {
-        // Windows rename onto existing target fallback after part is already verified
-        await unlink(finalPath).catch(() => {});
-        await rename(partPath, finalPath);
-      }
+      // R1-18: Transactional `.bak` backup & rollback replacement (NEVER unlinks existing weight prior to commit!)
+      await atomicReplaceFileWithBackup(partPath, finalPath, this.fileOps);
+      partPath = null;
 
       // Consume one-time ticket after successful atomic commit
       this.ticketsByToken.delete(token);
@@ -2016,21 +2037,37 @@ export class LoraHub {
         candidate: updatedCandidate,
       };
     } catch (err) {
-      await unlink(partPath).catch(() => {});
+      if (partPath) {
+        await rm(partPath, { force: true }).catch(() => {});
+      }
       ticket.inFlight = false;
       const errorZh = err instanceof Error ? err.message : String(err);
-      emitProgress({
-        downloadId,
-        candidateId: candidate.candidateId,
-        title: candidate.title,
-        source: candidate.source,
-        arch: archDir,
-        status: 'failed',
-        receivedBytes: 0,
-        totalBytes: candidate.sizeBytes,
-        errorZh,
-      });
+      if (progressStarted) {
+        emitProgress({
+          downloadId,
+          candidateId: candidate.candidateId,
+          title: candidate.title,
+          source: candidate.source,
+          arch: archDir,
+          status: 'failed',
+          receivedBytes: 0,
+          totalBytes: candidate.sizeBytes,
+          errorZh,
+        });
+      }
       if (err instanceof LoraHubError) throw err;
+      if (err instanceof OutboundAddressBlockedError) {
+        throw new LoraHubError('E_LORA_OUTBOUND_BLOCKED', 403, err.message);
+      }
+      if (err instanceof PathBoundaryViolationError) {
+        throw new LoraHubError('E_LORA_PATH_TRAVERSAL', 403, err.message);
+      }
+      if (err instanceof DownloadSizeLimitError) {
+        throw new LoraHubError('E_LORA_SIZE_LIMIT', 413, err.message);
+      }
+      if (err instanceof DownloadTimeoutError) {
+        throw new LoraHubError('E_LORA_DOWNLOAD_FAILED', 504, err.message);
+      }
       throw new LoraHubError('E_LORA_DOWNLOAD_FAILED', 502, errorZh);
     }
   }

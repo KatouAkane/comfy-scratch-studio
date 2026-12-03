@@ -1,0 +1,1737 @@
+import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import type { Context } from '@deepseek-ai/cordis';
+import { afterEach, describe, expect, it } from 'vitest';
+import { buildPresetWorkspaceAst } from '../src/compiler/index.js';
+import {
+  ComfyClient,
+  createHostSettingsReader,
+  defaultForceKillProcessTree,
+  LoraHub,
+  LoraHubError,
+  ProcessManager,
+  QueueScheduler,
+  registerComfyAgentTools,
+  SilentDeadlockWatchdog,
+  TrainerHub,
+  TrainerHubError,
+  verifySafetensorsFile,
+  type ComfyWsMessageEvent,
+  type ManagedChildProcessHandle,
+} from '../src/host/index.js';
+import type { ExecutionGateMode, QueueJobRecord, ScratchWorkspaceAst } from '../src/shared/index.js';
+import {
+  createValidSafetensorsBuffer,
+  encodeDeterministicPng,
+  LoraHubSimulator,
+  Rx9070XtSimulator,
+  TrainerCloudSimulator,
+} from '../src/simulator/index.js';
+
+interface Deferred<T = void> {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T | PromiseLike<T>) => void;
+  readonly reject: (reason?: unknown) => void;
+}
+
+function createDeferred<T = void>(): Deferred<T> {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+class FakeChildProcess extends EventEmitter implements ManagedChildProcessHandle {
+  readonly pid: number;
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+  killed = false;
+
+  constructor(pid: number) {
+    super();
+    this.pid = pid;
+  }
+
+  kill(): boolean {
+    this.killed = true;
+    return true;
+  }
+}
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn();
+  }
+});
+
+async function startTempServer(
+  handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>,
+): Promise<{ readonly baseUrl: string; readonly close: () => Promise<void> }> {
+  const server = http.createServer((req, res) => {
+    void handler(req, res);
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  const addr = server.address() as AddressInfo;
+  const close = () =>
+    new Promise<void>((resolve) => {
+      server.closeAllConnections?.();
+      server.close(() => resolve());
+    });
+  cleanups.push(close);
+  return { baseUrl: `http://127.0.0.1:${addr.port}`, close };
+}
+
+async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs = 6_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error(`waitUntil timed out after ${timeoutMs}ms`);
+}
+
+function buildRawSafetensorsBuffer(headerObj: Record<string, unknown>, dataBytes: Buffer): Buffer {
+  const headerBuf = Buffer.from(JSON.stringify(headerObj), 'utf8');
+  const lenPrefix = Buffer.alloc(8);
+  lenPrefix.writeBigUInt64LE(BigInt(headerBuf.length), 0);
+  return Buffer.concat([lenPrefix, headerBuf, dataBytes]);
+}
+
+describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20)', () => {
+  it('R1-08: Agent deadlock retry obeys current review_first gate (for both approved old jobs and auto_run->review_first switches) with zero enqueue side effect', async () => {
+    const sim = new Rx9070XtSimulator({ stepIntervalMs: 12 });
+    const settings = createHostSettingsReader({
+      simulatorMode: 'rx9070xt_twin',
+      watchdogSilentMs: 120,
+      autoPurgeIdleMs: 60_000,
+    });
+    let currentGateMode: ExecutionGateMode = 'auto_run';
+    let workspace: ScratchWorkspaceAst = buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
+      gateMode: currentGateMode,
+      tier: 'high_1080p',
+    });
+
+    let pmRef: ProcessManager | null = null;
+    const comfyClient = new ComfyClient({
+      getBaseUrl: (): string => pmRef?.activeBaseUrl ?? 'http://127.0.0.1:8188',
+    });
+    const pm = new ProcessManager({
+      settings,
+      simulator: sim,
+      probeReady: (t) => comfyClient.probeReady(t),
+      pollIntervalMs: 10,
+    });
+    pmRef = pm;
+    let schedulerRef: QueueScheduler | null = null;
+    const watchdog = new SilentDeadlockWatchdog({
+      getSilentThresholdMs: () => 120,
+      checkIntervalMs: 25,
+      forceKillAndRestart: () => pm.forceKillAndRestart(),
+      onDeadlockDetected: (info) => schedulerRef?.notifyWatchdogDeadlockDetected(info.jobId),
+      onDeadlockRecovered: (info) =>
+        schedulerRef?.handleWatchdogDeadlockRecovered({ jobId: info.jobId, offer: info.offer }),
+    });
+    const scheduler = new QueueScheduler({
+      settings,
+      comfyClient,
+      processManager: pm,
+      watchdog,
+      getCurrentGateMode: () => workspace.gateMode,
+    });
+    schedulerRef = scheduler;
+
+    cleanups.push(async () => {
+      watchdog.dispose();
+      await scheduler.dispose();
+      await pm.stop();
+      await sim.stop();
+    });
+
+    // Register Agent Tools on minimal mock context
+    const tools = new Map<string, { execute: (args: unknown, exec: { signal: AbortSignal }) => Promise<Record<string, unknown>> }>();
+    const mockCtx = {
+      tools: {
+        register(def: { name: string; execute: (args: unknown, exec: { signal: AbortSignal }) => Promise<Record<string, unknown>> }) {
+          tools.set(def.name, def);
+          return () => tools.delete(def.name);
+        },
+      },
+      effect(fn: () => void) {
+        fn();
+      },
+    } as unknown as Context;
+
+    registerComfyAgentTools(mockCtx, {
+      settings,
+      comfyClient,
+      processManager: pm,
+      queueScheduler: scheduler,
+      getWorkspace: () => workspace,
+      setWorkspace: (next) => {
+        workspace = next;
+        return {
+          ok: true,
+          arch: 'krea2',
+          tier: 'balanced_864p',
+          seed: 1,
+          diagnostics: [],
+          summaryZh: 'ok',
+        };
+      },
+      broadcastSse: () => {},
+    });
+
+    // Case 1: Job originally ran under auto_run, deadlocked, then user switched canvas to review_first
+    sim.injectSilentDeadlock({ afterStep: 1 });
+    const submittedAuto = scheduler.submitWorkspace({
+      workspace,
+      seedOverride: 112233,
+      userApproved: false, // allowed in auto_run
+    });
+    expect(submittedAuto.accepted).toBe(true);
+    const deadJob1Id = submittedAuto.accepted ? submittedAuto.job.jobId : '';
+
+    await waitUntil(() => scheduler.getRecoveryOffersSnapshot().some((o) => o.jobId === deadJob1Id));
+    sim.clearFaultInjections();
+
+    // User switches active canvas to review_first AFTER the deadlock!
+    workspace = { ...workspace, gateMode: 'review_first' };
+
+    const queueTool = tools.get('comfy_queue_control')!;
+    const agentRetry1 = await queueTool.execute(
+      { action: 'retry_deadlock', jobId: deadJob1Id },
+      { signal: new AbortController().signal },
+    );
+    expect(agentRetry1.ok).toBe(true);
+    expect(agentRetry1.status).toBe('awaiting_user_approval');
+    expect(agentRetry1.awaitingUserApproval).toBe(true);
+    expect(agentRetry1.retriedJob).toBeNull();
+    // ZERO background side effect: still only the 1 original deadlocked job, queueDepth === 0!
+    expect(scheduler.getQueueDepth()).toBe(0);
+    expect(scheduler.getJobsSnapshot()).toHaveLength(1);
+    expect(scheduler.getRecoveryOffersSnapshot()).toHaveLength(1);
+
+    // Case 2: Job originally ran under review_first (human clicked userApproved=true), then deadlocked
+    sim.injectSilentDeadlock({ afterStep: 1 });
+    const submittedManual = scheduler.submitWorkspace({
+      workspace,
+      seedOverride: 445566,
+      userApproved: true,
+    });
+    expect(submittedManual.accepted).toBe(true);
+    const deadJob2Id = submittedManual.accepted ? submittedManual.job.jobId : '';
+    await waitUntil(() => scheduler.getRecoveryOffersSnapshot().some((o) => o.jobId === deadJob2Id));
+    sim.clearFaultInjections();
+
+    const agentRetry2 = await queueTool.execute(
+      { action: 'retry_deadlock', jobId: deadJob2Id },
+      { signal: new AbortController().signal },
+    );
+    expect(agentRetry2.status).toBe('awaiting_user_approval');
+    expect(agentRetry2.retriedJob).toBeNull();
+    expect(scheduler.getQueueDepth()).toBe(0);
+    expect(scheduler.getJobsSnapshot()).toHaveLength(2);
+  });
+
+  it('R1-09: blocks pre-queued same-Seed duplicates in both normal & idle queues after deadlock while executing subsequent different-Seed jobs', async () => {
+    const sim = new Rx9070XtSimulator({ stepIntervalMs: 12 });
+    const settings = createHostSettingsReader({
+      simulatorMode: 'rx9070xt_twin',
+      watchdogSilentMs: 110,
+      autoPurgeIdleMs: 60_000,
+    });
+    let pmRef: ProcessManager | null = null;
+    const comfyClient = new ComfyClient({
+      getBaseUrl: (): string => pmRef?.activeBaseUrl ?? 'http://127.0.0.1:8188',
+    });
+    const submittedSeeds: number[] = [];
+    const origSubmitPrompt = comfyClient.submitPrompt.bind(comfyClient);
+    comfyClient.submitPrompt = async (params) => {
+      const ksampler = Object.values(params.prompt).find((n) => n.class_type === 'KSampler');
+      if (ksampler && typeof ksampler.inputs.seed === 'number') {
+        submittedSeeds.push(ksampler.inputs.seed);
+      }
+      return origSubmitPrompt(params);
+    };
+
+    const pm = new ProcessManager({
+      settings,
+      simulator: sim,
+      probeReady: (t) => comfyClient.probeReady(t),
+      pollIntervalMs: 10,
+    });
+    pmRef = pm;
+
+    const deadlockRecoveredBarrier = createDeferred<void>();
+    let schedulerRef: QueueScheduler | null = null;
+    const watchdog = new SilentDeadlockWatchdog({
+      getSilentThresholdMs: () => 110,
+      checkIntervalMs: 25,
+      forceKillAndRestart: async () => {
+        sim.clearFaultInjections();
+        return pm.forceKillAndRestart();
+      },
+      onDeadlockDetected: (info) => schedulerRef?.notifyWatchdogDeadlockDetected(info.jobId),
+      onDeadlockRecovered: (info) => {
+        schedulerRef?.handleWatchdogDeadlockRecovered({ jobId: info.jobId, offer: info.offer });
+        deadlockRecoveredBarrier.resolve();
+      },
+    });
+    const scheduler = new QueueScheduler({
+      settings,
+      comfyClient,
+      processManager: pm,
+      watchdog,
+    });
+    schedulerRef = scheduler;
+
+    cleanups.push(async () => {
+      watchdog.dispose();
+      await scheduler.dispose();
+      await pm.stop();
+      await sim.stop();
+    });
+
+    const ws = buildPresetWorkspaceAst('break_dimension_cinema_lighting', { gateMode: 'auto_run' });
+    sim.injectSilentDeadlock({ afterStep: 1 });
+
+    // Pre-queue BEFORE Job 1 deadlocks:
+    // Job 1 (normal, seed 77777) -> will deadlock
+    // Job 2 (normal, SAME seed 77777) -> MUST be rejected on dequeue!
+    // Job 3 (idle, SAME seed 77777) -> MUST be rejected on dequeue when idle lane activates!
+    // Job 4 (normal, DIFFERENT seed 88888) -> MUST execute and succeed!
+    const j1 = scheduler.submitWorkspace({ workspace: ws, targetQueue: 'normal', seedOverride: 77777, userApproved: true });
+    const j2 = scheduler.submitWorkspace({ workspace: ws, targetQueue: 'normal', seedOverride: 77777, userApproved: true });
+    const j3 = scheduler.submitWorkspace({ workspace: ws, targetQueue: 'idle', seedOverride: 77777, userApproved: true });
+    const j4 = scheduler.submitWorkspace({ workspace: ws, targetQueue: 'normal', seedOverride: 88888, userApproved: true });
+    expect(j1.accepted && j2.accepted && j3.accepted && j4.accepted).toBe(true);
+
+    await deadlockRecoveredBarrier.promise;
+    // Enable away mode so idle queue (Job 3) is also drained and verified!
+    scheduler.updateIdlePolicy({ awayModeEnabled: true });
+
+    const job2Id = j2.accepted ? j2.job.jobId : '';
+    const job3Id = j3.accepted ? j3.job.jobId : '';
+    const job4Id = j4.accepted ? j4.job.jobId : '';
+
+    await waitUntil(() => {
+      const snap = scheduler.getJobsSnapshot();
+      const r2 = snap.find((j) => j.jobId === job2Id);
+      const r3 = snap.find((j) => j.jobId === job3Id);
+      const r4 = snap.find((j) => j.jobId === job4Id);
+      return (
+        r2?.status === 'failed' &&
+        r3?.status === 'failed' &&
+        r4?.status === 'succeeded'
+      );
+    });
+
+    const snap = scheduler.getJobsSnapshot();
+    expect(snap.find((j) => j.jobId === job2Id)?.retryForbiddenSameSeed).toBe(true);
+    expect(snap.find((j) => j.jobId === job3Id)?.retryForbiddenSameSeed).toBe(true);
+    // ComfyUI POST /prompt received seed 77777 ONLY ONCE (Job 1), NEVER for Job 2 or Job 3, and DID receive 88888 (Job 4)!
+    expect(submittedSeeds).toEqual([77777, 88888]);
+  });
+
+  it('R1-10: binds cancelJob to local run handle, protects Job B across WS-finish-during-interrupt race, waits for backend terminal state, and keeps slot locked on interrupt failure', async () => {
+    const ws = buildPresetWorkspaceAst('break_dimension_cinema_lighting', { gateMode: 'auto_run' });
+
+    const createControlledScheduler = () => {
+      const wsHandlers: Array<{
+        promptId: string;
+        onEvent: (ev: ComfyWsMessageEvent) => void;
+        closed: boolean;
+      }> = [];
+      let submittedCount = 0;
+      const submittedPromptIds: string[] = [];
+      let runningPromptIds = new Set<string>();
+      let interruptHandler: () => Promise<void> = async () => {};
+      const promptSubmittedDefers: Array<Deferred<string>> = [createDeferred(), createDeferred()];
+
+      const fakeClient = {
+        async probeReady() {
+          return true;
+        },
+        async connectWs(params: { clientId: string; onEvent: (ev: ComfyWsMessageEvent) => void }) {
+          const slot = { promptId: '', onEvent: params.onEvent, closed: false };
+          wsHandlers.push(slot);
+          return {
+            clientId: params.clientId,
+            wsUrl: 'ws://mock',
+            get isOpen() {
+              return !slot.closed;
+            },
+            close() {
+              slot.closed = true;
+            },
+          };
+        },
+        async submitPrompt(params: { promptId?: string }) {
+          const pid = params.promptId ?? `p-${submittedCount + 1}`;
+          submittedPromptIds.push(pid);
+          runningPromptIds.add(pid);
+          wsHandlers[wsHandlers.length - 1]!.promptId = pid;
+          const idx = submittedCount;
+          submittedCount += 1;
+          promptSubmittedDefers[idx]?.resolve(pid);
+          return { promptId: pid, number: submittedCount, nodeErrors: {} };
+        },
+        async interrupt() {
+          await interruptHandler();
+        },
+        async getQueue() {
+          return {
+            queueRunning: [...runningPromptIds].map((id, i) => [i, id]),
+            queuePending: [],
+          };
+        },
+        async getHistory() {
+          return null;
+        },
+        async freeMemory() {},
+      } as unknown as ComfyClient;
+
+      const settings = createHostSettingsReader({
+        simulatorMode: 'disabled',
+        autoPurgeIdleMs: 60_000,
+      });
+      const pm = new ProcessManager({
+        settings,
+        probeReady: async () => true,
+      });
+      const watchdog = new SilentDeadlockWatchdog({
+        getSilentThresholdMs: () => 600_000,
+        forceKillAndRestart: async () => ({ baseUrl: 'http://127.0.0.1:8188', recoveredInMs: 10, generation: 2 }),
+      });
+      const scheduler = new QueueScheduler({
+        settings,
+        comfyClient: fakeClient,
+        processManager: pm,
+        watchdog,
+        cancelConfirmTimeoutMs: 250,
+        cancelPollIntervalMs: 15,
+      });
+      cleanups.push(async () => {
+        watchdog.dispose();
+        await scheduler.dispose();
+      });
+
+      return {
+        scheduler,
+        wsHandlers,
+        submittedPromptIds,
+        runningPromptIds,
+        promptSubmittedDefers,
+        setInterruptHandler(fn: () => Promise<void>) {
+          interruptHandler = fn;
+        },
+      };
+    };
+
+    // --- Race 1: Cancel A starts; /interrupt is delayed on Deferred; WS finishes A AND Job B starts BEFORE /interrupt resolves ---
+    {
+      const env = createControlledScheduler();
+      const interruptEntered = createDeferred<void>();
+      const releaseInterrupt = createDeferred<void>();
+      env.setInterruptHandler(async () => {
+        interruptEntered.resolve();
+        await releaseInterrupt.promise;
+      });
+
+      const a = env.scheduler.submitWorkspace({ workspace: ws, seedOverride: 101, userApproved: true });
+      const b = env.scheduler.submitWorkspace({ workspace: ws, seedOverride: 202, userApproved: true });
+      expect(a.accepted && b.accepted).toBe(true);
+      const jobAId = a.accepted ? a.job.jobId : '';
+      const jobBId = b.accepted ? b.job.jobId : '';
+
+      const promptA = await env.promptSubmittedDefers[0]!.promise;
+      const cancelAPromise = env.scheduler.cancelJob(jobAId);
+      await interruptEntered.promise;
+
+      // While cancel(A) is awaiting /interrupt, WS finishes A -> queue starts B!
+      env.runningPromptIds.delete(promptA);
+      env.wsHandlers[0]!.onEvent({ kind: 'execution_success', promptId: promptA });
+      const promptB = await env.promptSubmittedDefers[1]!.promise;
+
+      // Now /interrupt resolves! B MUST remain untouched ('running')!
+      releaseInterrupt.resolve();
+      const cancelledRecordA = await cancelAPromise;
+      expect(cancelledRecordA?.status).toBe('succeeded');
+      const jobBState = env.scheduler.getJobsSnapshot().find((j) => j.jobId === jobBId);
+      expect(jobBState?.status).toBe('running');
+
+      // Finish B cleanly
+      env.runningPromptIds.delete(promptB);
+      env.wsHandlers[1]!.onEvent({ kind: 'execution_success', promptId: promptB });
+      await waitUntil(() => env.scheduler.getJobsSnapshot().find((j) => j.jobId === jobBId)?.status === 'succeeded');
+    }
+
+    // --- Race 2: /interrupt succeeds immediately, but backend takes time to emit execution_interrupted -> B MUST wait! ---
+    {
+      const env = createControlledScheduler();
+      const a = env.scheduler.submitWorkspace({ workspace: ws, seedOverride: 303, userApproved: true });
+      const b = env.scheduler.submitWorkspace({ workspace: ws, seedOverride: 404, userApproved: true });
+      const jobAId = a.accepted ? a.job.jobId : '';
+      const jobBId = b.accepted ? b.job.jobId : '';
+
+      const promptA = await env.promptSubmittedDefers[0]!.promise;
+      let cancelDone = false;
+      const cancelPromise = env.scheduler.cancelJob(jobAId).then((r) => {
+        cancelDone = true;
+        return r;
+      });
+
+      // Flush microtasks — backend still reports promptA running so B MUST NOT start yet!
+      await new Promise((r) => setTimeout(r, 35));
+      expect(cancelDone).toBe(false);
+      expect(env.submittedPromptIds).toEqual([promptA]);
+
+      // Backend finally emits execution_interrupted -> A settles, cancel resolves, THEN B starts!
+      env.runningPromptIds.delete(promptA);
+      env.wsHandlers[0]!.onEvent({ kind: 'execution_interrupted', promptId: promptA });
+      const resA = await cancelPromise;
+      expect(resA?.status).toBe('cancelled');
+      const promptB = await env.promptSubmittedDefers[1]!.promise;
+      expect(promptB).toBeTruthy();
+      await waitUntil(() => env.scheduler.getJobsSnapshot().find((j) => j.jobId === jobBId)?.status === 'running');
+      expect(env.scheduler.getJobsSnapshot().find((j) => j.jobId === jobBId)?.status).toBe('running');
+    }
+
+    // --- Race 3: /interrupt HTTP fails (500) -> cancel rejects, slot stays locked, B NEVER starts concurrently! ---
+    {
+      const env = createControlledScheduler();
+      env.setInterruptHandler(async () => {
+        throw new Error('POST /interrupt failed with HTTP 500');
+      });
+
+      const a = env.scheduler.submitWorkspace({ workspace: ws, seedOverride: 505, userApproved: true });
+      const b = env.scheduler.submitWorkspace({ workspace: ws, seedOverride: 606, userApproved: true });
+      const jobAId = a.accepted ? a.job.jobId : '';
+      const jobBId = b.accepted ? b.job.jobId : '';
+
+      const promptA = await env.promptSubmittedDefers[0]!.promise;
+      await expect(env.scheduler.cancelJob(jobAId)).rejects.toThrow(/HTTP 500/);
+
+      // Serial slot MUST remain locked while A is still running on GPU!
+      expect(env.submittedPromptIds).toEqual([promptA]);
+      expect(env.scheduler.getJobsSnapshot().find((j) => j.jobId === jobAId)?.status).toBe('running');
+      expect(env.scheduler.getJobsSnapshot().find((j) => j.jobId === jobBId)?.status).toBe('queued');
+    }
+  });
+
+  it('R1-11: verifies managed PID exit on Windows kill failures/timeouts and refuses to fake-restart unmanaged external ComfyUI instances', async () => {
+    // 1. defaultForceKillProcessTree rejects on Access Denied (PID still alive) and on timeout
+    if (process.platform === 'win32') {
+      await expect(
+        defaultForceKillProcessTree(99999, {
+          isPidAlive: () => true,
+          execFileImpl: ((_cmd: string, _args: readonly string[], _opts: unknown, cb: (err: Error | null, stdout: string, stderr: string) => void) => {
+            cb(Object.assign(new Error('Access is denied'), { code: 1 }), '', 'ERROR: Access is denied.');
+          }) as unknown as typeof import('node:child_process').execFile,
+        }),
+      ).rejects.toThrow(/失败且目标进程仍存活/);
+
+      await expect(
+        defaultForceKillProcessTree(99999, {
+          isPidAlive: () => true,
+          timeoutMs: 200,
+          execFileImpl: ((_cmd: string, _args: readonly string[], _opts: unknown, cb: (err: Error | null, stdout: string, stderr: string) => void) => {
+            cb(Object.assign(new Error('Command timed out'), { killed: true, code: 'ETIMEDOUT' }), '', '');
+          }) as unknown as typeof import('node:child_process').execFile,
+        }),
+      ).rejects.toThrow(/超时/);
+    }
+
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'r1-11-'));
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+    const baseSettings = createHostSettingsReader({
+      comfyBaseUrl: 'http://127.0.0.1:18188',
+      comfyInstallDir: path.join(tmpRoot, 'install'),
+      comfySharedDir: path.join(tmpRoot, 'shared'),
+      simulatorMode: 'disabled',
+    });
+
+    // 2. ProcessManager: killer rejects (Access Denied) -> NO replacement process spawned!
+    {
+      let spawnCount = 0;
+      const pm = new ProcessManager({
+        settings: baseSettings,
+        probeReady: async () => true,
+        runtimeTempDir: path.join(tmpRoot, 'rt-1'),
+        pollIntervalMs: 10,
+        spawner: () => {
+          spawnCount += 1;
+          return new FakeChildProcess(5100 + spawnCount);
+        },
+        processTreeKiller: async () => {
+          throw new Error('taskkill access denied');
+        },
+        isPidAlive: () => true,
+      });
+      // First cold start when probeReady returns false once, then true after spawn
+      let ready = false;
+      const pmDeny = new ProcessManager({
+        settings: baseSettings,
+        probeReady: async () => ready,
+        runtimeTempDir: path.join(tmpRoot, 'rt-deny'),
+        pollIntervalMs: 10,
+        spawner: () => {
+          spawnCount += 1;
+          ready = true;
+          return new FakeChildProcess(5200 + spawnCount);
+        },
+        processTreeKiller: async () => {
+          throw new Error('Access denied');
+        },
+        isPidAlive: () => true,
+      });
+      await pmDeny.ensureReady();
+      expect(spawnCount).toBe(1);
+      await expect(pmDeny.forceKillAndRestart()).rejects.toThrow(/Access denied/);
+      expect(spawnCount).toBe(1); // MUST NOT spawn a second overlapping process!
+      expect(pmDeny.state).toBe('error');
+      void pm;
+    }
+
+    // 3. ProcessManager: killer resolves, but old PID refuses to exit within killVerifyTimeoutMs -> rejects & NO new spawn!
+    {
+      let spawnCount = 0;
+      let ready = false;
+      const pmHang = new ProcessManager({
+        settings: baseSettings,
+        probeReady: async () => ready,
+        runtimeTempDir: path.join(tmpRoot, 'rt-hang'),
+        pollIntervalMs: 10,
+        killVerifyTimeoutMs: 80,
+        spawner: () => {
+          spawnCount += 1;
+          ready = true;
+          return new FakeChildProcess(5300 + spawnCount);
+        },
+        processTreeKiller: async () => {
+          // Resolves without terminating child!
+        },
+        isPidAlive: () => true,
+      });
+      await pmHang.ensureReady();
+      expect(spawnCount).toBe(1);
+      await expect(pmHang.forceKillAndRestart()).rejects.toThrow(/未确认退出/);
+      expect(spawnCount).toBe(1);
+      expect(pmHang.state).toBe('error');
+    }
+
+    // 4. ProcessManager attached to an already-online external unmanaged instance -> explicit error, zero fake restart!
+    {
+      let spawnCount = 0;
+      const pmExternal = new ProcessManager({
+        settings: baseSettings,
+        probeReady: async () => true, // External ComfyUI already online before ensureReady()!
+        runtimeTempDir: path.join(tmpRoot, 'rt-ext'),
+        spawner: () => {
+          spawnCount += 1;
+          return new FakeChildProcess(5400);
+        },
+      });
+      await pmExternal.ensureReady();
+      expect(pmExternal.isExternalUnmanagedInstance).toBe(true);
+      expect(spawnCount).toBe(0);
+      await expect(pmExternal.forceKillAndRestart()).rejects.toThrow(/外部非托管/);
+      expect(spawnCount).toBe(0);
+      expect(pmExternal.state).toBe('error');
+    }
+  });
+
+  it('R1-12: binds customWorkerUrl to approval ticket version and synchronously locks & freezes session before first await', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'r1-12-'));
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+
+    const trainerSim = new TrainerCloudSimulator({ stepDelayMs: 15, totalSimTicks: 2 });
+    const simInfo = await trainerSim.start();
+    cleanups.push(() => trainerSim.stop());
+
+    let remoteCallCount = 0;
+    const countingWorker = await startTempServer((_req, res) => {
+      remoteCallCount += 1;
+      res.statusCode = 500;
+      res.end();
+    });
+
+    const sharedDirGate = createDeferred<string>();
+    let gateEnabled = false;
+
+    const hub = new TrainerHub({
+      settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: 'key' },
+      resolveSharedDir: async () => {
+        if (gateEnabled) return await sharedDirGate.promise;
+        return tmpRoot;
+      },
+      cloudWorkerBaseUrl: simInfo.baseUrl,
+      allowedOutboundOrigins: [countingWorker.baseUrl],
+      pollIntervalMs: 20,
+    });
+    cleanups.push(() => hub.dispose());
+
+    const png = encodeDeterministicPng({ width: 32, height: 32, step: 4, totalSteps: 4, seed: 5, arch: 'krea2' });
+    const draft = hub.createOrUpdateSession({
+      baseArch: 'krea2',
+      triggerWord: 'lock_test',
+      cloudProviderId: 'custom_worker',
+      customWorkerUrl: simInfo.baseUrl,
+    });
+    await hub.importDatasetImages({
+      sessionId: draft.sessionId,
+      mode: 'local_drop',
+      files: [{ filename: 'img1.png', base64: png.toString('base64') }],
+    });
+    const confirmed1 = await hub.confirmDatasetGrid(draft.sessionId);
+    expect(confirmed1.ticket.customWorkerUrl).toBe(simInfo.baseUrl);
+
+    // 1. Mutating ONLY customWorkerUrl MUST rotate ticketId & confirmationToken and reject old ticket with zero remote side effect!
+    const mutated = hub.createOrUpdateSession({
+      sessionId: draft.sessionId,
+      customWorkerUrl: countingWorker.baseUrl,
+    });
+    expect(mutated.ticket.ticketId).not.toBe(confirmed1.ticket.ticketId);
+    expect(mutated.ticket.confirmationToken).not.toBe(confirmed1.ticket.confirmationToken);
+    expect(mutated.ticket.customWorkerUrl).toBe(countingWorker.baseUrl);
+
+    await expect(
+      hub.approveAndStartTraining({
+        sessionId: draft.sessionId,
+        ticketId: confirmed1.ticket.ticketId,
+        confirmationToken: confirmed1.ticket.confirmationToken!,
+        userApproved: true,
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID_CONFIRMATION_TOKEN', status: 403 } satisfies Partial<TrainerHubError>);
+    expect(remoteCallCount).toBe(0);
+
+    // Switch back to simulator URL and freeze on first await inside approveAndStartTraining!
+    const readyToApprove = hub.createOrUpdateSession({
+      sessionId: draft.sessionId,
+      customWorkerUrl: simInfo.baseUrl,
+    });
+    gateEnabled = true;
+
+    const approvalPromise = hub.approveAndStartTraining({
+      sessionId: draft.sessionId,
+      ticketId: readyToApprove.ticket.ticketId,
+      confirmationToken: readyToApprove.ticket.confirmationToken!,
+      userApproved: true,
+    });
+
+    // Session MUST ALREADY be locked in `uploading_dataset` synchronously before first await completes!
+    expect(hub.getSession(draft.sessionId)?.status).toBe('uploading_dataset');
+    expect(() =>
+      hub.createOrUpdateSession({ sessionId: draft.sessionId, steps: 9999, customWorkerUrl: countingWorker.baseUrl }),
+    ).toThrowError(TrainerHubError);
+    await expect(
+      hub.curateDataset({
+        sessionId: draft.sessionId,
+        action: 'toggle_include',
+        imageId: readyToApprove.images[0]!.imageId,
+        included: false,
+      }),
+    ).rejects.toMatchObject({ code: 'TRAINING_ALREADY_RUNNING', status: 409 } satisfies Partial<TrainerHubError>);
+
+    sharedDirGate.resolve(tmpRoot);
+    await approvalPromise;
+    const settled = await hub.waitForSessionSettlement(draft.sessionId, 5_000);
+    expect(settled.status).toBe('completed');
+    expect(remoteCallCount).toBe(0);
+  });
+
+  it('R1-13: occupies LoRA confirmation ticket synchronously before first await so concurrent downloads with the same ticket allow only one download', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'r1-13-'));
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+
+    const validLora = createValidSafetensorsBuffer({ tensorByteLength: 256 });
+    let downloadHits = 0;
+    const srcServer = await startTempServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (u.pathname === '/probe') {
+        res.statusCode = 200;
+        res.end();
+        return;
+      }
+      if (u.pathname === '/search') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            items: [
+              {
+                id: 'race-lora',
+                title: 'Race LoRA',
+                baseModel: 'Krea 2 Turbo',
+                filename: 'race_lora.safetensors',
+                sizeBytes: validLora.buffer.length,
+                downloadUrl: `${srcServer.baseUrl}/files/race_lora.safetensors`,
+                sha256: validLora.sha256,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (u.pathname === '/files/race_lora.safetensors') {
+        downloadHits += 1;
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/octet-stream');
+        res.setHeader('content-length', String(validLora.buffer.length));
+        res.end(validLora.buffer);
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+
+    const dirGate = createDeferred<string>();
+    let delayDir = false;
+    let failDirOnce = false;
+
+    const hub = new LoraHub({
+      settings: { comfySharedDir: tmpRoot, proxyUrl: '', civitaiApiKey: '', hfToken: '' },
+      resolveSharedDir: async () => {
+        if (failDirOnce) {
+          failDirOnce = false;
+          throw new Error('transient shared dir error');
+        }
+        if (delayDir) return await dirGate.promise;
+        return tmpRoot;
+      },
+      endpoints: {
+        modelscopeProbeUrl: `${srcServer.baseUrl}/probe`,
+        modelscopeSearchUrl: `${srcServer.baseUrl}/search`,
+        liblibProbeUrl: `${srcServer.baseUrl}/probe`,
+        liblibSearchUrl: `${srcServer.baseUrl}/search`,
+      },
+    });
+
+    const searchRes = await hub.search({ query: 'Race', arch: 'krea2', domesticOnly: true });
+    const cand = searchRes.candidates[0]!;
+
+    // Unconfirmed approval gate MUST reject with 403 and cause ZERO remote download side effect!
+    await expect(
+      hub.downloadConfirmedCandidate({
+        candidateId: cand.candidateId,
+        confirmationToken: cand.confirmationToken!,
+        userConfirmed: false,
+      }),
+    ).rejects.toMatchObject({ code: 'E_LORA_CONFIRMATION_REQUIRED', status: 403 } satisfies Partial<LoraHubError>);
+    expect(downloadHits).toBe(0);
+
+    // Preprocessing failure MUST release ticket.inFlight cleanly
+    failDirOnce = true;
+    await expect(
+      hub.downloadConfirmedCandidate({
+        candidateId: cand.candidateId,
+        confirmationToken: cand.confirmationToken!,
+        userConfirmed: true,
+      }),
+    ).rejects.toThrow(/transient shared dir error/);
+
+    // Now block resolveSharedDir on Deferred and fire TWO concurrent downloads with the exact same ticket!
+    delayDir = true;
+    const dl1 = hub.downloadConfirmedCandidate({
+      candidateId: cand.candidateId,
+      confirmationToken: cand.confirmationToken!,
+      userConfirmed: true,
+    });
+    const dl2 = hub.downloadConfirmedCandidate({
+      candidateId: cand.candidateId,
+      confirmationToken: cand.confirmationToken!,
+      userConfirmed: true,
+    });
+
+    await expect(dl2).rejects.toMatchObject({ code: 'E_LORA_DOWNLOAD_FAILED', status: 409 } satisfies Partial<LoraHubError>);
+    dirGate.resolve(tmpRoot);
+    const res1 = await dl1;
+    expect(res1.ok).toBe(true);
+    expect(downloadHits).toBe(1);
+  });
+
+  it('R1-14: exports immutable curated bundle containing ONLY included images and uploads real pixel bytes + remote datasetId to a worker without host FS access', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'r1-14-'));
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+
+    const trainerSim = new TrainerCloudSimulator({ stepDelayMs: 15, totalSimTicks: 2 });
+    const simInfo = await trainerSim.start();
+    cleanups.push(() => trainerSim.stop());
+
+    const hub = new TrainerHub({
+      settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+      cloudWorkerBaseUrl: simInfo.baseUrl,
+      pollIntervalMs: 20,
+    });
+    cleanups.push(() => hub.dispose());
+
+    const imgA = encodeDeterministicPng({ width: 32, height: 32, step: 4, totalSteps: 4, seed: 11, arch: 'krea2' });
+    const imgB = encodeDeterministicPng({ width: 32, height: 32, step: 4, totalSteps: 4, seed: 22, arch: 'krea2' });
+    const imgC = encodeDeterministicPng({ width: 32, height: 32, step: 4, totalSteps: 4, seed: 33, arch: 'krea2' });
+
+    const draft = hub.createOrUpdateSession({ baseArch: 'krea2', triggerWord: 'bundle_v1' });
+    const imported = await hub.importDatasetImages({
+      sessionId: draft.sessionId,
+      mode: 'local_drop',
+      files: [
+        { filename: 'keep_a.png', base64: imgA.toString('base64'), caption: 'bundle_v1, keep a' },
+        { filename: 'drop_b.png', base64: imgB.toString('base64'), caption: 'bundle_v1, drop b' },
+        { filename: 'keep_c.png', base64: imgC.toString('base64'), caption: 'bundle_v1, keep c' },
+      ],
+    });
+
+    // Uncheck image B (excluded!)
+    const excludedId = imported.session.images[1]!.imageId;
+    await hub.curateDataset({
+      sessionId: draft.sessionId,
+      action: 'toggle_include',
+      imageId: excludedId,
+      included: false,
+    });
+
+    const confirmed = await hub.confirmDatasetGrid(draft.sessionId);
+    expect(confirmed.includedCount).toBe(2);
+
+    const started = await hub.approveAndStartTraining({
+      sessionId: draft.sessionId,
+      ticketId: confirmed.ticket.ticketId,
+      confirmationToken: confirmed.ticket.confirmationToken!,
+      userApproved: true,
+    });
+    const settled = await hub.waitForSessionSettlement(draft.sessionId, 5_000);
+    expect(settled.status).toBe('completed');
+
+    // Inspect remote worker's in-memory uploaded dataset (zero host FS access!)
+    const uploaded = trainerSim.getLastUploadedDataset();
+    expect(uploaded).not.toBeNull();
+    expect(uploaded!.files).toHaveLength(2);
+    expect(uploaded!.files.map((f) => f.filename).some((n) => n.includes('drop_b'))).toBe(false);
+    expect(uploaded!.files[0]!.bytes.equals(imgA)).toBe(true);
+    expect(uploaded!.files[1]!.bytes.equals(imgC)).toBe(true);
+
+    // Submitted remote YAML MUST reference remote dataset path, NOT host local tmpRoot!
+    const remoteJob = trainerSim.getJob(started.remoteJobId!);
+    expect(remoteJob?.aiToolkitYaml).toContain(uploaded!.datasetPath);
+    expect(remoteJob?.aiToolkitYaml).not.toContain(tmpRoot);
+  });
+
+  it('R1-15: preserves cancelling state & polling on remote cancel 500/timeout and reflects real completed state on cancel-vs-complete race', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'r1-15-'));
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+    const png = encodeDeterministicPng({ width: 32, height: 32, step: 4, totalSteps: 4, seed: 4, arch: 'krea2' });
+
+    // Case 1: Remote cancel returns HTTP 500 -> stays `cancelling` with warning, keeps polling until cancel succeeds!
+    {
+      const sim = new TrainerCloudSimulator({ stepDelayMs: 250, totalSimTicks: 10, cancelFaultKind: 'http_500' });
+      const info = await sim.start();
+      cleanups.push(() => sim.stop());
+
+      const hub = new TrainerHub({
+        settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+        cloudWorkerBaseUrl: info.baseUrl,
+        pollIntervalMs: 30,
+      });
+      cleanups.push(() => hub.dispose());
+
+      const s = hub.createOrUpdateSession({ baseArch: 'krea2', triggerWord: 'c500' });
+      await hub.importDatasetImages({ sessionId: s.sessionId, mode: 'local_drop', files: [{ filename: 'a.png', base64: png.toString('base64') }] });
+      const c = await hub.confirmDatasetGrid(s.sessionId);
+      await hub.approveAndStartTraining({
+        sessionId: s.sessionId,
+        ticketId: c.ticket.ticketId,
+        confirmationToken: c.ticket.confirmationToken!,
+        userApproved: true,
+      });
+
+      const afterFailCancel = await hub.cancelTraining(s.sessionId);
+      expect(afterFailCancel.status).toBe('cancelling'); // NEVER fake 'cancelled'!
+      expect(afterFailCancel.errorZh).toContain('HTTP 500');
+
+      // Now remote worker transitions to async cancel confirmation -> retry cancel succeeds
+      sim.setCancelFaultKind('async_pending');
+      const afterAsync = await hub.cancelTraining(s.sessionId);
+      expect(afterAsync.status).toBe('cancelling');
+      const settled = await hub.waitForSessionSettlement(s.sessionId, 5_000);
+      expect(settled.status).toBe('cancelled');
+    }
+
+    // Case 2: Remote cancel times out -> stays `cancelling` with timeout warning, polling remains alive!
+    {
+      const sim = new TrainerCloudSimulator({ stepDelayMs: 300, totalSimTicks: 10, cancelFaultKind: 'timeout' });
+      const info = await sim.start();
+      cleanups.push(() => sim.stop());
+
+      const hub = new TrainerHub({
+        settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+        cloudWorkerBaseUrl: info.baseUrl,
+        pollIntervalMs: 30,
+        cancelTimeoutMs: 120,
+      });
+      cleanups.push(() => hub.dispose());
+
+      const s = hub.createOrUpdateSession({ baseArch: 'krea2', triggerWord: 'ctimeout' });
+      await hub.importDatasetImages({ sessionId: s.sessionId, mode: 'local_drop', files: [{ filename: 'a.png', base64: png.toString('base64') }] });
+      const c = await hub.confirmDatasetGrid(s.sessionId);
+      await hub.approveAndStartTraining({
+        sessionId: s.sessionId,
+        ticketId: c.ticket.ticketId,
+        confirmationToken: c.ticket.confirmationToken!,
+        userApproved: true,
+      });
+
+      const afterTimeout = await hub.cancelTraining(s.sessionId);
+      expect(afterTimeout.status).toBe('cancelling');
+      expect(afterTimeout.errorZh).toContain('超时');
+    }
+
+    // Case 3: Cancel races with completion -> settles truthfully as `completed` with verified artifact!
+    {
+      const sim = new TrainerCloudSimulator({ stepDelayMs: 300, totalSimTicks: 10, cancelFaultKind: 'race_complete' });
+      const info = await sim.start();
+      cleanups.push(() => sim.stop());
+
+      const hub = new TrainerHub({
+        settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+        cloudWorkerBaseUrl: info.baseUrl,
+        pollIntervalMs: 25,
+      });
+      cleanups.push(() => hub.dispose());
+
+      const s = hub.createOrUpdateSession({ baseArch: 'krea2', triggerWord: 'crace' });
+      await hub.importDatasetImages({ sessionId: s.sessionId, mode: 'local_drop', files: [{ filename: 'a.png', base64: png.toString('base64') }] });
+      const c = await hub.confirmDatasetGrid(s.sessionId);
+      await hub.approveAndStartTraining({
+        sessionId: s.sessionId,
+        ticketId: c.ticket.ticketId,
+        confirmationToken: c.ticket.confirmationToken!,
+        userApproved: true,
+      });
+
+      const afterRace = await hub.cancelTraining(s.sessionId);
+      expect(afterRace.status).toBe('completed');
+      expect(afterRace.artifact).not.toBeNull();
+    }
+  });
+
+  it('R1-16: enforces streaming total byte limit (chunked unknown length & lying Content-Length) and body-stall timeout with .part cleanup on both LoRA & Trainer downloads', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'r1-16-'));
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+
+    const hugeChunk = Buffer.alloc(1024, 0x41);
+    const abuseServer = await startTempServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (u.pathname === '/probe') {
+        res.statusCode = 200;
+        res.end();
+        return;
+      }
+      if (u.pathname === '/search') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            items: [
+              {
+                id: 'chunked-big',
+                title: 'Chunked Oversized',
+                baseModel: 'Krea 2 Turbo',
+                filename: 'chunked_big.safetensors',
+                sizeBytes: 512,
+                downloadUrl: `${abuseServer.baseUrl}/dl/chunked-big.safetensors`,
+              },
+              {
+                id: 'lying-len',
+                title: 'Lying Content-Length',
+                baseModel: 'Krea 2 Turbo',
+                filename: 'lying_len.safetensors',
+                sizeBytes: 200,
+                downloadUrl: `${abuseServer.baseUrl}/dl/lying-len.safetensors`,
+              },
+              {
+                id: 'stalled-body',
+                title: 'Stalled Body',
+                baseModel: 'Krea 2 Turbo',
+                filename: 'stalled_body.safetensors',
+                sizeBytes: 512,
+                downloadUrl: `${abuseServer.baseUrl}/dl/stalled-body.safetensors`,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (u.pathname === '/dl/chunked-big.safetensors') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/octet-stream');
+        // No Content-Length (chunked unknown length), writes 4 KiB > 1 KiB limit
+        for (let i = 0; i < 4; i += 1) res.write(hugeChunk);
+        res.end();
+        return;
+      }
+      if (u.pathname === '/dl/lying-len.safetensors') {
+        // Claims Content-Length: 100, streams 2048 bytes (write raw via socket to bypass Node's own Content-Length check!)
+        req.socket.write(
+          'HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n',
+        );
+        const big = Buffer.alloc(2048, 0x42);
+        req.socket.write(`${big.length.toString(16)}\r\n`);
+        req.socket.write(big);
+        req.socket.write('\r\n0\r\n\r\n');
+        req.socket.end();
+        return;
+      }
+      if (u.pathname === '/dl/stalled-body.safetensors') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/octet-stream');
+        res.write(Buffer.alloc(32, 0x43));
+        // Stall forever until client aborts on idle read timeout!
+        req.once('close', () => {
+          if (!res.writableEnded) res.end();
+        });
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+
+    const loraHub = new LoraHub({
+      settings: { comfySharedDir: tmpRoot, proxyUrl: '', civitaiApiKey: '', hfToken: '' },
+      endpoints: {
+        modelscopeProbeUrl: `${abuseServer.baseUrl}/probe`,
+        modelscopeSearchUrl: `${abuseServer.baseUrl}/search`,
+        liblibProbeUrl: `${abuseServer.baseUrl}/probe`,
+        liblibSearchUrl: `${abuseServer.baseUrl}/search`,
+      },
+      maxDownloadBytes: 1024,
+      downloadTimeoutMs: 400,
+      readTimeoutMs: 100,
+    });
+
+    const searched = await loraHub.search({ query: 'Oversized', arch: 'krea2', domesticOnly: true });
+    const chunkedCand = searched.candidates.find((c) => c.filename === 'chunked_big.safetensors')!;
+    const lyingCand = searched.candidates.find((c) => c.filename === 'lying_len.safetensors')!;
+    const stalledCand = searched.candidates.find((c) => c.filename === 'stalled_body.safetensors')!;
+
+    await expect(
+      loraHub.downloadConfirmedCandidate({
+        candidateId: chunkedCand.candidateId,
+        confirmationToken: chunkedCand.confirmationToken!,
+        userConfirmed: true,
+      }),
+    ).rejects.toMatchObject({ code: 'E_LORA_SIZE_LIMIT', status: 413 } satisfies Partial<LoraHubError>);
+
+    await expect(
+      loraHub.downloadConfirmedCandidate({
+        candidateId: lyingCand.candidateId,
+        confirmationToken: lyingCand.confirmationToken!,
+        userConfirmed: true,
+      }),
+    ).rejects.toMatchObject({ code: 'E_LORA_SIZE_LIMIT', status: 413 } satisfies Partial<LoraHubError>);
+
+    await expect(
+      loraHub.downloadConfirmedCandidate({
+        candidateId: stalledCand.candidateId,
+        confirmationToken: stalledCand.confirmationToken!,
+        userConfirmed: true,
+      }),
+    ).rejects.toMatchObject({ status: 504 });
+
+    // Also test under-reported Content-Length via fetchImpl (direct byte-cap bypass attempt)
+    const lyingFetchHub = new LoraHub({
+      settings: { comfySharedDir: tmpRoot, proxyUrl: '', civitaiApiKey: '', hfToken: '' },
+      endpoints: {
+        modelscopeProbeUrl: `${abuseServer.baseUrl}/probe`,
+        modelscopeSearchUrl: `${abuseServer.baseUrl}/search`,
+        liblibProbeUrl: `${abuseServer.baseUrl}/probe`,
+        liblibSearchUrl: `${abuseServer.baseUrl}/search`,
+      },
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes('/dl/')) {
+          return new Response(Buffer.alloc(2048, 0x55), {
+            status: 200,
+            headers: { 'content-type': 'application/octet-stream', 'content-length': '128' },
+          });
+        }
+        return fetch(input);
+      },
+      maxDownloadBytes: 512,
+      downloadTimeoutMs: 500,
+      readTimeoutMs: 150,
+    });
+    const searched2 = await lyingFetchHub.search({ query: 'Lying', arch: 'krea2', domesticOnly: true });
+    const lyingCand2 = searched2.candidates.find((c) => c.filename === 'lying_len.safetensors')!;
+    await expect(
+      lyingFetchHub.downloadConfirmedCandidate({
+        candidateId: lyingCand2.candidateId,
+        confirmationToken: lyingCand2.confirmationToken!,
+        userConfirmed: true,
+      }),
+    ).rejects.toMatchObject({ code: 'E_LORA_SIZE_LIMIT', status: 413 });
+
+    // TrainerHub artifact download ALSO enforces byte limit & cleans up .part!
+    const oversizedTrainerWorker = await startTempServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/upload') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ ok: true, datasetId: 'ds_big', datasetPath: 'remote_datasets/ds_big' }));
+        return;
+      }
+      if (req.method === 'POST' && u.pathname === '/ai-toolkit/jobs') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ ok: true, remoteJobId: 'j_big', status: 'running' }));
+        return;
+      }
+      if (req.method === 'GET' && u.pathname === '/ai-toolkit/jobs/j_big') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            ok: true,
+            remoteJobId: 'j_big',
+            status: 'completed',
+            artifact: {
+              filename: 'krea2_oversized.safetensors',
+              downloadUrl: `${oversizedTrainerWorker.baseUrl}/artifact`,
+            },
+          }),
+        );
+        return;
+      }
+      if (u.pathname === '/artifact') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/octet-stream');
+        for (let i = 0; i < 4; i += 1) res.write(hugeChunk);
+        res.end();
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+
+    const trainerHub = new TrainerHub({
+      settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+      cloudWorkerBaseUrl: oversizedTrainerWorker.baseUrl,
+      maxArtifactBytes: 1024,
+      downloadTimeoutMs: 500,
+      readTimeoutMs: 150,
+      pollIntervalMs: 20,
+    });
+    cleanups.push(() => trainerHub.dispose());
+    const png = encodeDeterministicPng({ width: 24, height: 24, step: 4, totalSteps: 4, seed: 8, arch: 'krea2' });
+    const ts = trainerHub.createOrUpdateSession({ baseArch: 'krea2', triggerWord: 'oversized' });
+    await trainerHub.importDatasetImages({ sessionId: ts.sessionId, mode: 'local_drop', files: [{ filename: 'a.png', base64: png.toString('base64') }] });
+    const tc = await trainerHub.confirmDatasetGrid(ts.sessionId);
+    await trainerHub.approveAndStartTraining({
+      sessionId: ts.sessionId,
+      ticketId: tc.ticket.ticketId,
+      confirmationToken: tc.ticket.confirmationToken!,
+      userApproved: true,
+    });
+    const tSettled = await trainerHub.waitForSessionSettlement(ts.sessionId, 5_000);
+    expect(tSettled.status).toBe('failed');
+    expect(tSettled.errorZh).toContain('上限');
+
+    // ZERO leftover .part files anywhere in loras/krea2!
+    const kreaLoraDir = path.join(tmpRoot, 'models', 'loras', 'krea2');
+    const files = await readdir(kreaLoraDir).catch(() => []);
+    expect(files.filter((f) => f.includes('.part'))).toEqual([]);
+  });
+
+  it('R1-17: isolates concurrent training sessions targeting the same artifact slug using exclusive random .part files & same-stream hashing', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'r1-17-'));
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+
+    const artifactA = createValidSafetensorsBuffer({ metadata: { variant: 'A' }, tensorByteLength: 256 });
+    const artifactB = createValidSafetensorsBuffer({ metadata: { variant: 'B' }, tensorByteLength: 384 });
+    expect(artifactA.sha256).not.toBe(artifactB.sha256);
+
+    const bothDownloading = createDeferred<void>();
+    let startedDownloads = 0;
+    const releaseA = createDeferred<void>();
+    const releaseB = createDeferred<void>();
+
+    let jobSeq = 0;
+    const concurrentWorker = await startTempServer(async (req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/upload') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ ok: true, datasetId: `ds_${++jobSeq}`, datasetPath: 'remote_datasets/ds' }));
+        return;
+      }
+      if (req.method === 'POST' && u.pathname === '/ai-toolkit/jobs') {
+        const jobId = `job_${jobSeq}`;
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ ok: true, remoteJobId: jobId, status: 'running' }));
+        return;
+      }
+      if (req.method === 'GET' && u.pathname.startsWith('/ai-toolkit/jobs/')) {
+        const id = u.pathname.split('/').pop()!;
+        const isFirst = id === 'job_1';
+        const art = isFirst ? artifactA : artifactB;
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            ok: true,
+            remoteJobId: id,
+            status: 'completed',
+            artifact: {
+              filename: 'krea2_shared_slug.safetensors',
+              downloadUrl: `${concurrentWorker.baseUrl}/artifact/${isFirst ? 'A' : 'B'}`,
+              sha256: art.sha256,
+            },
+          }),
+        );
+        return;
+      }
+      if (u.pathname === '/artifact/A' || u.pathname === '/artifact/B') {
+        const isA = u.pathname.endsWith('/A');
+        const buf = isA ? artifactA.buffer : artifactB.buffer;
+        const mid = Math.floor(buf.length / 2);
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/octet-stream');
+        res.setHeader('content-length', String(buf.length));
+        res.write(buf.subarray(0, mid));
+        startedDownloads += 1;
+        if (startedDownloads === 2) bothDownloading.resolve();
+        await (isA ? releaseA.promise : releaseB.promise);
+        res.write(buf.subarray(mid));
+        res.end();
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+
+    const hub = new TrainerHub({
+      settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+      cloudWorkerBaseUrl: concurrentWorker.baseUrl,
+      pollIntervalMs: 20,
+    });
+    cleanups.push(() => hub.dispose());
+
+    const png = encodeDeterministicPng({ width: 24, height: 24, step: 4, totalSteps: 4, seed: 3, arch: 'krea2' });
+    const startSession = async (title: string) => {
+      const s = hub.createOrUpdateSession({ title, baseArch: 'krea2', triggerWord: 'shared_slug' });
+      await hub.importDatasetImages({ sessionId: s.sessionId, mode: 'local_drop', files: [{ filename: 'i.png', base64: png.toString('base64') }] });
+      const c = await hub.confirmDatasetGrid(s.sessionId);
+      await hub.approveAndStartTraining({
+        sessionId: s.sessionId,
+        ticketId: c.ticket.ticketId,
+        confirmationToken: c.ticket.confirmationToken!,
+        userApproved: true,
+      });
+      return s.sessionId;
+    };
+
+    const s1 = await startSession('Session A');
+    const s2 = await startSession('Session B');
+
+    // Wait until BOTH sessions are actively mid-stream with two distinct `.part` files on disk!
+    const kreaDir = path.join(tmpRoot, 'models', 'loras', 'krea2');
+    try {
+      await bothDownloading.promise;
+      await waitUntil(async () => {
+        const entries = await readdir(kreaDir).catch(() => []);
+        return entries.filter((f) => f.includes('.part.')).length === 2;
+      });
+      const midParts = (await readdir(kreaDir)).filter((f) => f.includes('.part.'));
+      expect(midParts).toHaveLength(2); // Two distinct exclusive .part files!
+    } finally {
+      // Always release both streams so sockets finish cleanly
+      releaseA.resolve();
+      releaseB.resolve();
+    }
+    const [res1, res2] = await Promise.all([
+      hub.waitForSessionSettlement(s1, 5_000),
+      hub.waitForSessionSettlement(s2, 5_000),
+    ]);
+    expect(res1.status).toBe('completed');
+    expect(res2.status).toBe('completed');
+
+    // Zero .part or .bak leftovers, and final file on disk matches one valid artifact cleanly (never interleaved!)
+    const finalEntries = await readdir(kreaDir);
+    expect(finalEntries).toEqual(['krea2_shared_slug.safetensors']);
+    const finalBytes = await readFile(path.join(kreaDir, 'krea2_shared_slug.safetensors'));
+    const diskSha = createHash('sha256').update(finalBytes).digest('hex');
+    expect([artifactA.sha256, artifactB.sha256]).toContain(diskSha);
+    await expect(verifySafetensorsFile(path.join(kreaDir, 'krea2_shared_slug.safetensors'))).resolves.toMatchObject({
+      tensorCount: 1,
+    });
+  });
+
+  it('R1-18: preserves existing working .safetensors weight intact via .bak rollback when consecutive renames fail', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'r1-18-'));
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+
+    const existingWeight = createValidSafetensorsBuffer({ metadata: { version: 'original-v1' }, tensorByteLength: 256 });
+    const newWeight = createValidSafetensorsBuffer({ metadata: { version: 'updated-v2' }, tensorByteLength: 384 });
+
+    const kreaDir = path.join(tmpRoot, 'models', 'loras', 'krea2');
+    await mkdir(kreaDir, { recursive: true });
+    const finalPath = path.join(kreaDir, 'rollback_test.safetensors');
+    await writeFile(finalPath, existingWeight.buffer);
+
+    const srcServer = await startTempServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (u.pathname === '/probe') {
+        res.statusCode = 200;
+        res.end();
+        return;
+      }
+      if (u.pathname === '/search') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            items: [
+              {
+                id: 'rb-1',
+                title: 'Rollback LoRA',
+                baseModel: 'Krea 2 Turbo',
+                filename: 'rollback_test.safetensors',
+                sizeBytes: newWeight.buffer.length,
+                downloadUrl: `${srcServer.baseUrl}/files/rollback_test.safetensors`,
+                sha256: newWeight.sha256,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (u.pathname === '/files/rollback_test.safetensors') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/octet-stream');
+        res.end(newWeight.buffer);
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+
+    // Fail Step 2 rename (`partPath -> finalPath`) AFTER Step 1 moved `finalPath -> .bak`, proving rollback restores original!
+    let renameCall = 0;
+    const hub = new LoraHub({
+      settings: { comfySharedDir: tmpRoot, proxyUrl: '', civitaiApiKey: '', hfToken: '' },
+      endpoints: {
+        modelscopeProbeUrl: `${srcServer.baseUrl}/probe`,
+        modelscopeSearchUrl: `${srcServer.baseUrl}/search`,
+        liblibProbeUrl: `${srcServer.baseUrl}/probe`,
+        liblibSearchUrl: `${srcServer.baseUrl}/search`,
+      },
+      fileOps: {
+        rename: async (a, b) => {
+          renameCall += 1;
+          // Attempt 1: fail moving finalPath -> .bak (consecutive failure #1)
+          if (renameCall === 1) {
+            throw Object.assign(new Error('EBUSY simulated failure #1'), { code: 'EBUSY' });
+          }
+          // Attempt 2: allow finalPath -> .bak, then fail partPath -> finalPath (failure #2), allow rollback .bak -> finalPath!
+          if (renameCall === 3) {
+            throw Object.assign(new Error('EPERM simulated failure #2 on replace'), { code: 'EPERM' });
+          }
+          await rename(a, b);
+        },
+      },
+    });
+
+    const searched = await hub.search({ query: 'Rollback', arch: 'krea2', domesticOnly: true });
+    const cand = searched.candidates[0]!;
+
+    // Failure #1 (backup rename fails): existing file untouched!
+    await expect(
+      hub.downloadConfirmedCandidate({
+        candidateId: cand.candidateId,
+        confirmationToken: cand.confirmationToken!,
+        userConfirmed: true,
+      }),
+    ).rejects.toThrow(/EBUSY/);
+
+    const afterFail1Sha = createHash('sha256').update(await readFile(finalPath)).digest('hex');
+    expect(afterFail1Sha).toBe(existingWeight.sha256);
+
+    // Failure #2 (backup rename succeeds, replacement rename fails -> rollback restores .bak!): existing file STILL untouched!
+    await expect(
+      hub.downloadConfirmedCandidate({
+        candidateId: cand.candidateId,
+        confirmationToken: cand.confirmationToken!,
+        userConfirmed: true,
+      }),
+    ).rejects.toThrow(/EPERM/);
+
+    const afterFail2Sha = createHash('sha256').update(await readFile(finalPath)).digest('hex');
+    expect(afterFail2Sha).toBe(existingWeight.sha256);
+    expect(await readdir(kreaDir)).toEqual(['rollback_test.safetensors']);
+  });
+
+  it('R1-19: catches background Auto-Purge failures without unhandledRejection and preserves modelsPotentiallyLoaded=true', async () => {
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    cleanups.push(() => {
+      process.off('unhandledRejection', onUnhandled);
+    });
+
+    const sim = new Rx9070XtSimulator({ stepIntervalMs: 8 });
+    const settings = createHostSettingsReader({
+      simulatorMode: 'rx9070xt_twin',
+      autoPurgeIdleMs: 30,
+    });
+    let pmRef: ProcessManager | null = null;
+    const comfyClient = new ComfyClient({
+      getBaseUrl: (): string => pmRef?.activeBaseUrl ?? 'http://127.0.0.1:8188',
+    });
+    comfyClient.freeMemory = async () => {
+      throw new Error('ECONNREFUSED: backend exited right after state check');
+    };
+
+    const pm = new ProcessManager({
+      settings,
+      simulator: sim,
+      probeReady: (t) => comfyClient.probeReady(t),
+      pollIntervalMs: 10,
+    });
+    pmRef = pm;
+    const watchdog = new SilentDeadlockWatchdog({
+      getSilentThresholdMs: () => 600_000,
+      forceKillAndRestart: () => pm.forceKillAndRestart(),
+    });
+
+    const purgeErrors: Array<{ reason: string; message: string }> = [];
+    const purgeErrorDeferred = createDeferred<void>();
+    const scheduler = new QueueScheduler({
+      settings,
+      comfyClient,
+      processManager: pm,
+      watchdog,
+      onBackgroundPurgeError: (reason, err) => {
+        purgeErrors.push({ reason, message: err.message });
+        purgeErrorDeferred.resolve();
+      },
+    });
+    cleanups.push(async () => {
+      watchdog.dispose();
+      await scheduler.dispose();
+      await pm.stop();
+      await sim.stop();
+    });
+
+    const ws = buildPresetWorkspaceAst('break_dimension_cinema_lighting', { gateMode: 'auto_run' });
+    const sub = scheduler.submitWorkspace({ workspace: ws, seedOverride: 9191, userApproved: true });
+    expect(sub.accepted).toBe(true);
+    const jobId = sub.accepted ? sub.job.jobId : '';
+
+    await waitUntil(() => scheduler.getJobsSnapshot().find((j) => j.jobId === jobId)?.status === 'succeeded');
+    // Wait for timer-triggered idle_timeout background purge failure
+    await purgeErrorDeferred.promise;
+
+    // Also trigger reportUserReturn() background purge failure
+    scheduler.reportUserReturn();
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(unhandledRejections).toEqual([]);
+    expect(purgeErrors.length).toBeGreaterThanOrEqual(2);
+    expect(purgeErrors[0]!.reason).toBe('idle_timeout');
+    expect(scheduler.isModelsPotentiallyLoaded()).toBe(true);
+    expect(scheduler.getLastPurgeError()).toContain('ECONNREFUSED');
+  });
+
+  it('R1-20: rejects invalid safetensors dtype, non-integer/negative shape, shape*dtype span mismatch, overlapping intervals, gaps/trailing bytes, and zero tensors on both LoRA & Trainer paths', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'r1-20-'));
+    cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+
+    const badPayloads: Array<{ readonly name: string; readonly buf: Buffer }> = [
+      {
+        name: 'unknown_dtype.safetensors',
+        buf: buildRawSafetensorsBuffer(
+          { t: { dtype: 'FLOAT99', shape: [2, 2], data_offsets: [0, 8] } },
+          Buffer.alloc(8),
+        ),
+      },
+      {
+        name: 'negative_shape.safetensors',
+        buf: buildRawSafetensorsBuffer(
+          { t: { dtype: 'F16', shape: [-2, 2], data_offsets: [0, 8] } },
+          Buffer.alloc(8),
+        ),
+      },
+      {
+        name: 'float_shape.safetensors',
+        buf: buildRawSafetensorsBuffer(
+          { t: { dtype: 'F16', shape: [1.5, 4], data_offsets: [0, 12] } },
+          Buffer.alloc(12),
+        ),
+      },
+      {
+        name: 'span_mismatch.safetensors',
+        buf: buildRawSafetensorsBuffer(
+          { t: { dtype: 'F16', shape: [2, 2], data_offsets: [0, 16] } }, // F16 2*2 = 8 bytes, NOT 16!
+          Buffer.alloc(16),
+        ),
+      },
+      {
+        name: 'overlapping_intervals.safetensors',
+        buf: buildRawSafetensorsBuffer(
+          {
+            t1: { dtype: 'F16', shape: [4], data_offsets: [0, 8] },
+            t2: { dtype: 'F16', shape: [4], data_offsets: [4, 12] },
+          },
+          Buffer.alloc(12),
+        ),
+      },
+      {
+        name: 'gap_or_trailing_bytes.safetensors',
+        buf: buildRawSafetensorsBuffer(
+          { t1: { dtype: 'F16', shape: [4], data_offsets: [0, 8] } },
+          Buffer.alloc(16), // 8 extra unreferenced trailing bytes!
+        ),
+      },
+      {
+        name: 'empty_no_tensors.safetensors',
+        buf: buildRawSafetensorsBuffer({ __metadata__: { format: 'pt' } }, Buffer.alloc(0)),
+      },
+    ];
+
+    // 1. Direct shared validator assertions
+    for (const item of badPayloads) {
+      const p = path.join(tmpRoot, item.name);
+      await writeFile(p, item.buf);
+      await expect(verifySafetensorsFile(p), `expected ${item.name} to fail`).rejects.toMatchObject({
+        code: 'E_LORA_INVALID_HEADER',
+      });
+    }
+
+    // 2. End-to-end rejection on BOTH LoraHub AND TrainerHub for overlapping tensor payload
+    const overlapBuf = badPayloads.find((b) => b.name === 'overlapping_intervals.safetensors')!.buf;
+    const overlapSha = createHash('sha256').update(overlapBuf).digest('hex');
+
+    const badServer = await startTempServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (u.pathname === '/probe') {
+        res.statusCode = 200;
+        res.end();
+        return;
+      }
+      if (u.pathname === '/search') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            items: [
+              {
+                id: 'bad-overlap',
+                title: 'Overlap Tensor LoRA',
+                baseModel: 'Krea 2 Turbo',
+                filename: 'overlap_bad.safetensors',
+                sizeBytes: overlapBuf.length,
+                downloadUrl: `${badServer.baseUrl}/bad.safetensors`,
+                sha256: overlapSha,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/upload') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ ok: true, datasetId: 'ds_ov', datasetPath: 'remote_datasets/ds_ov' }));
+        return;
+      }
+      if (req.method === 'POST' && u.pathname === '/ai-toolkit/jobs') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ ok: true, remoteJobId: 'j_ov', status: 'running' }));
+        return;
+      }
+      if (req.method === 'GET' && u.pathname === '/ai-toolkit/jobs/j_ov') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            ok: true,
+            remoteJobId: 'j_ov',
+            status: 'completed',
+            artifact: {
+              filename: 'krea2_overlap_bad.safetensors',
+              downloadUrl: `${badServer.baseUrl}/bad.safetensors`,
+              sha256: overlapSha,
+            },
+          }),
+        );
+        return;
+      }
+      if (u.pathname === '/bad.safetensors') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/octet-stream');
+        res.end(overlapBuf);
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+
+    const loraHub = new LoraHub({
+      settings: { comfySharedDir: tmpRoot, proxyUrl: '', civitaiApiKey: '', hfToken: '' },
+      endpoints: {
+        modelscopeProbeUrl: `${badServer.baseUrl}/probe`,
+        modelscopeSearchUrl: `${badServer.baseUrl}/search`,
+        liblibProbeUrl: `${badServer.baseUrl}/probe`,
+        liblibSearchUrl: `${badServer.baseUrl}/search`,
+      },
+    });
+    const sr = await loraHub.search({ query: 'Overlap', arch: 'krea2', domesticOnly: true });
+    await expect(
+      loraHub.downloadConfirmedCandidate({
+        candidateId: sr.candidates[0]!.candidateId,
+        confirmationToken: sr.candidates[0]!.confirmationToken!,
+        userConfirmed: true,
+      }),
+    ).rejects.toMatchObject({ code: 'E_LORA_INVALID_HEADER' });
+
+    const trainerHub = new TrainerHub({
+      settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+      cloudWorkerBaseUrl: badServer.baseUrl,
+      pollIntervalMs: 20,
+    });
+    cleanups.push(() => trainerHub.dispose());
+    const png = encodeDeterministicPng({ width: 24, height: 24, step: 4, totalSteps: 4, seed: 1, arch: 'krea2' });
+    const ts = trainerHub.createOrUpdateSession({ baseArch: 'krea2', triggerWord: 'overlap' });
+    await trainerHub.importDatasetImages({ sessionId: ts.sessionId, mode: 'local_drop', files: [{ filename: 'a.png', base64: png.toString('base64') }] });
+    const tc = await trainerHub.confirmDatasetGrid(ts.sessionId);
+    await trainerHub.approveAndStartTraining({
+      sessionId: ts.sessionId,
+      ticketId: tc.ticket.ticketId,
+      confirmationToken: tc.ticket.confirmationToken!,
+      userApproved: true,
+    });
+    const settled = await trainerHub.waitForSessionSettlement(ts.sessionId, 5_000);
+    expect(settled.status).toBe('failed');
+    expect(settled.errorZh).toContain('重叠');
+  });
+});

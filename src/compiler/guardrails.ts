@@ -8,6 +8,7 @@ import {
   type ComfyNodeSpec,
   type ComfyPromptGraph,
   type HardwareTierId,
+  type MeasuredInpaintMaskInfo,
   type ModelArch,
   type ScratchBlockNode,
   type ScratchWorkspaceAst,
@@ -52,6 +53,13 @@ export interface AstGuardrailResult {
   readonly topology: ActiveWorkflowTopology;
   readonly diagnostics: readonly CompileDiagnostic[];
   readonly hasBlockError: boolean;
+}
+
+export interface ValidateAstGuardrailsOptions {
+  /** Authoritative host-measured PNG alpha mask ratios & SHA-256 fingerprints keyed by block.id. */
+  readonly measuredMasks?: Readonly<Record<string, MeasuredInpaintMaskInfo>>;
+  /** When true (host compile/enqueue), unverified AST maskAreaKnown claims are rejected as unknown. */
+  readonly requireHostMaskMeasurement?: boolean;
 }
 
 export interface ComfyPromptGuardrailContext {
@@ -225,13 +233,70 @@ function hasNonEmptyNegativePrompt(block: ScratchBlockNode): boolean {
   return false;
 }
 
-function isInpaintMaskLargeOrUnknown(inpaintBlocks: readonly ScratchBlockNode[]): boolean {
+export function resolveEffectiveInpaintMaskMetrics(
+  block: ScratchBlockNode,
+  options?: ValidateAstGuardrailsOptions,
+): { readonly maskAreaKnown: boolean; readonly maskAreaRatio?: number } {
+  const maskPath = typeof block.params.maskPath === 'string' ? block.params.maskPath.trim() : '';
+  const imagePath = typeof block.params.imagePath === 'string' ? block.params.imagePath.trim() : '';
+  const currentSource = maskPath.length > 0 ? maskPath : imagePath;
+
+  const measured = options?.measuredMasks?.[block.id];
+  if (measured) {
+    if (
+      measured.maskAreaKnown === true &&
+      measured.sourcePath === currentSource &&
+      measured.fingerprint.length > 0 &&
+      typeof measured.maskAreaRatio === 'number' &&
+      Number.isFinite(measured.maskAreaRatio) &&
+      measured.maskAreaRatio >= 0 &&
+      measured.maskAreaRatio <= 1
+    ) {
+      return { maskAreaKnown: true, maskAreaRatio: measured.maskAreaRatio };
+    }
+    return { maskAreaKnown: false };
+  }
+
+  if (options?.requireHostMaskMeasurement === true) {
+    return { maskAreaKnown: false };
+  }
+
+  if (block.params.maskAreaKnown !== true) {
+    return { maskAreaKnown: false };
+  }
+
+  // Changing imagePath/maskPath immediately invalidates any previously bound measurement
+  if (
+    typeof block.params.maskMeasuredSource === 'string' &&
+    block.params.maskMeasuredSource.length > 0 &&
+    block.params.maskMeasuredSource !== currentSource
+  ) {
+    return { maskAreaKnown: false };
+  }
+  if (
+    typeof block.params.maskFingerprint === 'string' &&
+    block.params.maskFingerprint.length > 0 &&
+    currentSource.length === 0
+  ) {
+    return { maskAreaKnown: false };
+  }
+
+  const ratio = block.params.maskAreaRatio;
+  if (typeof ratio !== 'number' || !Number.isFinite(ratio) || ratio < 0 || ratio > 1) {
+    return { maskAreaKnown: false };
+  }
+
+  return { maskAreaKnown: true, maskAreaRatio: ratio };
+}
+
+function isInpaintMaskLargeOrUnknown(
+  inpaintBlocks: readonly ScratchBlockNode[],
+  options?: ValidateAstGuardrailsOptions,
+): boolean {
   return inpaintBlocks.some((block) => {
-    if (block.params.maskAreaKnown === false) return true;
-    const ratio = block.params.maskAreaRatio;
-    if (typeof ratio !== 'number' || !Number.isFinite(ratio)) return true;
-    if (ratio < 0 || ratio > 1) return true;
-    return ratio >= KREA2_LARGE_MASK_RATIO_THRESHOLD;
+    const metrics = resolveEffectiveInpaintMaskMetrics(block, options);
+    if (!metrics.maskAreaKnown || typeof metrics.maskAreaRatio !== 'number') return true;
+    return metrics.maskAreaRatio >= KREA2_LARGE_MASK_RATIO_THRESHOLD;
   });
 }
 
@@ -332,7 +397,10 @@ function validateEmbeddedBlockPorts(
  * Stage 1 (AST Pre-Check): Validates structural completeness, unified slot/arch isolation,
  * `.safetensors` safety rules, and all 3 RX 9070 XT 16G crash redlines on the workspace AST.
  */
-export function validateAstGuardrails(ast: ScratchWorkspaceAst): AstGuardrailResult {
+export function validateAstGuardrails(
+  ast: ScratchWorkspaceAst,
+  options?: ValidateAstGuardrailsOptions,
+): AstGuardrailResult {
   const topology = collectActiveWorkflowTopology(ast);
   const diagnostics: CompileDiagnostic[] = [];
 
@@ -616,7 +684,8 @@ export function validateAstGuardrails(ast: ScratchWorkspaceAst): AstGuardrailRes
   const allSamplers = [...topology.singleSamplers, ...topology.expertSecondSamplers];
   if (topology.arch === 'krea2') {
     const hasInpaint = topology.inpaintBlocks.length > 0;
-    const largeOrUnknownMask = hasInpaint && isInpaintMaskLargeOrUnknown(topology.inpaintBlocks);
+    const largeOrUnknownMask =
+      hasInpaint && isInpaintMaskLargeOrUnknown(topology.inpaintBlocks, options);
     let allSamplersLockedAtOne = true;
 
     for (const sampler of allSamplers) {

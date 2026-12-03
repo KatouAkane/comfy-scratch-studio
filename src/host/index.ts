@@ -1,4 +1,4 @@
-import { access, readFile } from 'node:fs/promises';
+import { access } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -35,6 +35,16 @@ import {
   mountLoraIntoWorkspace,
   type LoraSourceEndpoints,
 } from './lora-hub.js';
+import { measureWorkspaceInpaintMasks } from './mask-inspector.js';
+import {
+  isAllowedWriteSecFetchSite,
+  PathBoundaryViolationError,
+  readFileWithinRealRoot,
+  SAFE_IMAGE_RESPONSE_HEADERS,
+  sniffSafeRasterImage,
+  type AtomicReplaceFsOps,
+  type DnsLookupFn,
+} from './network-security.js';
 import {
   ProcessManager,
   type ProcessPrioritySetter,
@@ -58,6 +68,8 @@ import { SilentDeadlockWatchdog } from './watchdog.js';
 
 export * from './comfy-client.js';
 export * from './lora-hub.js';
+export * from './mask-inspector.js';
+export * from './network-security.js';
 export * from './process-manager.js';
 export * from './watchdog.js';
 export * from './queue-scheduler.js';
@@ -99,6 +111,7 @@ export const Config = z.object({
   proxyUrl: z.string().default('').volatile(),
   civitaiApiKey: z.string().default('').role('secret').volatile(),
   hfToken: z.string().default('').role('secret').volatile(),
+  cloudTrainerBaseUrl: z.string().default('').volatile(),
   cloudTrainerApiKey: z.string().default('').role('secret').volatile(),
 });
 
@@ -115,6 +128,7 @@ export interface HostPluginRawConfig {
   readonly proxyUrl?: LiveConfigValue<string>;
   readonly civitaiApiKey?: LiveConfigValue<string>;
   readonly hfToken?: LiveConfigValue<string>;
+  readonly cloudTrainerBaseUrl?: LiveConfigValue<string>;
   readonly cloudTrainerApiKey?: LiveConfigValue<string>;
 }
 
@@ -131,6 +145,7 @@ export interface ResolvedHostSettings {
   readonly proxyUrl: string;
   readonly civitaiApiKey: string;
   readonly hfToken: string;
+  readonly cloudTrainerBaseUrl: string;
   readonly cloudTrainerApiKey: string;
 }
 
@@ -141,10 +156,14 @@ export interface HostRuntimeDeps {
   }) => Rx9070XtSimulator;
   readonly spawner?: ProcessSpawner;
   readonly processTreeKiller?: ProcessTreeKiller;
+  readonly isPidAlive?: (pid: number) => boolean;
+  readonly killVerifyTimeoutMs?: number;
   readonly prioritySetter?: ProcessPrioritySetter;
   readonly resolvePythonExecutable?: (installDir: string) => string;
   readonly runtimeTempDir?: string;
   readonly getSystemIdleMs?: () => Promise<number> | number;
+  readonly getCurrentGateMode?: () => ExecutionGateMode;
+  readonly cancelConfirmTimeoutMs?: number;
   readonly watchdogCheckIntervalMs?: number;
   readonly idlePollIntervalMs?: number;
   readonly coldStartTimeoutMs?: number;
@@ -153,17 +172,27 @@ export interface HostRuntimeDeps {
   readonly now?: () => number;
   readonly randomSeedGenerator?: () => number;
   readonly fetchImpl?: typeof fetch;
+  readonly dnsLookup?: DnsLookupFn;
+  readonly allowedOutboundOrigins?: readonly string[];
   readonly loraHub?: LoraHub;
   readonly loraSimulator?: LoraHubSimulator;
   readonly loraEndpoints?: Partial<LoraSourceEndpoints>;
   readonly loraFetchImpl?: typeof fetch;
   readonly loraProbeTimeoutMs?: number;
   readonly loraSearchTimeoutMs?: number;
+  readonly loraMaxDownloadBytes?: number;
+  readonly loraReadTimeoutMs?: number;
+  readonly loraFileOps?: AtomicReplaceFsOps;
   readonly trainerHub?: TrainerHub;
   readonly trainerSimulator?: TrainerCloudSimulator;
   readonly trainerCloudWorkerBaseUrl?: string;
+  readonly trainerTrustedCredentialOrigins?: readonly string[];
   readonly trainerFetchImpl?: typeof fetch;
   readonly trainerPollIntervalMs?: number;
+  readonly trainerCancelTimeoutMs?: number;
+  readonly trainerMaxArtifactBytes?: number;
+  readonly trainerReadTimeoutMs?: number;
+  readonly trainerFileOps?: AtomicReplaceFsOps;
 }
 
 export interface HostRuntimeInstance {
@@ -248,6 +277,9 @@ export function createHostSettingsReader(config?: HostPluginRawConfig): Resolved
     get hfToken() {
       return str(raw.hfToken, '');
     },
+    get cloudTrainerBaseUrl() {
+      return str(raw.cloudTrainerBaseUrl, '');
+    },
     get cloudTrainerApiKey() {
       return str(raw.cloudTrainerApiKey, '');
     },
@@ -276,6 +308,10 @@ export function createHostRuntime(
     ...(deps.simulatorFactory ? { simulatorFactory: deps.simulatorFactory } : {}),
     ...(deps.spawner ? { spawner: deps.spawner } : {}),
     ...(deps.processTreeKiller ? { processTreeKiller: deps.processTreeKiller } : {}),
+    ...(deps.isPidAlive ? { isPidAlive: deps.isPidAlive } : {}),
+    ...(deps.killVerifyTimeoutMs !== undefined
+      ? { killVerifyTimeoutMs: deps.killVerifyTimeoutMs }
+      : {}),
     ...(deps.prioritySetter ? { prioritySetter: deps.prioritySetter } : {}),
     ...(deps.resolvePythonExecutable
       ? { resolvePythonExecutable: deps.resolvePythonExecutable }
@@ -325,6 +361,10 @@ export function createHostRuntime(
     comfyClient,
     processManager,
     watchdog,
+    ...(deps.getCurrentGateMode ? { getCurrentGateMode: deps.getCurrentGateMode } : {}),
+    ...(deps.cancelConfirmTimeoutMs !== undefined
+      ? { cancelConfirmTimeoutMs: deps.cancelConfirmTimeoutMs }
+      : {}),
     ...(deps.getSystemIdleMs ? { getSystemIdleMs: deps.getSystemIdleMs } : {}),
     ...(deps.idlePollIntervalMs !== undefined
       ? { idlePollIntervalMs: deps.idlePollIntervalMs }
@@ -416,9 +456,18 @@ export function createHostRuntime(
       ...(deps.loraSearchTimeoutMs !== undefined
         ? { searchTimeoutMs: deps.loraSearchTimeoutMs }
         : {}),
+      ...(deps.loraMaxDownloadBytes !== undefined
+        ? { maxDownloadBytes: deps.loraMaxDownloadBytes }
+        : {}),
+      ...(deps.loraReadTimeoutMs !== undefined
+        ? { readTimeoutMs: deps.loraReadTimeoutMs }
+        : {}),
       ...(deps.loraEndpoints ? { endpoints: deps.loraEndpoints } : {}),
       ...(resolveLoraEndpoints ? { resolveEndpoints: resolveLoraEndpoints } : {}),
       ...(deps.loraFetchImpl ? { fetchImpl: deps.loraFetchImpl } : {}),
+      ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
+      ...(deps.allowedOutboundOrigins ? { allowedOutboundOrigins: deps.allowedOutboundOrigins } : {}),
+      ...(deps.loraFileOps ? { fileOps: deps.loraFileOps } : {}),
       ...(deps.now ? { now: deps.now } : {}),
       onDownloadProgress: (event) => {
         callbacks?.onSseBroadcast?.('lora_download_progress', event);
@@ -463,12 +512,27 @@ export function createHostRuntime(
       ...(deps.trainerCloudWorkerBaseUrl
         ? { cloudWorkerBaseUrl: deps.trainerCloudWorkerBaseUrl }
         : {}),
+      ...(deps.trainerTrustedCredentialOrigins
+        ? { trustedCredentialOrigins: deps.trainerTrustedCredentialOrigins }
+        : {}),
       ...(resolveTrainerCloudEndpoint
         ? { resolveCloudWorkerBaseUrl: resolveTrainerCloudEndpoint }
         : {}),
       ...(deps.trainerFetchImpl ? { fetchImpl: deps.trainerFetchImpl } : {}),
+      ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
+      ...(deps.allowedOutboundOrigins ? { allowedOutboundOrigins: deps.allowedOutboundOrigins } : {}),
+      ...(deps.trainerFileOps ? { fileOps: deps.trainerFileOps } : {}),
       ...(deps.trainerPollIntervalMs !== undefined
         ? { pollIntervalMs: deps.trainerPollIntervalMs }
+        : {}),
+      ...(deps.trainerCancelTimeoutMs !== undefined
+        ? { cancelTimeoutMs: deps.trainerCancelTimeoutMs }
+        : {}),
+      ...(deps.trainerMaxArtifactBytes !== undefined
+        ? { maxArtifactBytes: deps.trainerMaxArtifactBytes }
+        : {}),
+      ...(deps.trainerReadTimeoutMs !== undefined
+        ? { readTimeoutMs: deps.trainerReadTimeoutMs }
         : {}),
       ...(deps.now ? { now: deps.now } : {}),
       onSessionUpdated: (session) => {
@@ -507,7 +571,8 @@ export function createHostRuntime(
 }
 
 const WRITE_METHODS = new Set(['POST', 'PUT', 'DELETE']);
-const ALLOWED_SEC_FETCH_SITES = new Set(['same-origin', 'none']);
+const ALLOWED_MEDIA_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+const ALLOWED_MEDIA_TYPES = new Set(['output', 'temp', 'input']);
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 const SSE_REPLAY_BUFFER_LIMIT = 64;
 const REPLAYABLE_ALERT_EVENTS = new Set<SseEventType>(['watchdog_deadlock', 'vram_purged']);
@@ -695,14 +760,51 @@ export function apply(
 
   let buildSnapshotPayloadRef: (() => Record<string, unknown>) | null = null;
 
-  const runtime = createHostRuntime(settings, runtimeDeps, {
-    onSseBroadcast: broadcastSse,
-    onStateSnapshotChange: () => {
-      if (buildSnapshotPayloadRef && sseClients.size > 0) {
-        broadcastSse('snapshot', buildSnapshotPayloadRef());
-      }
+  const runtime = createHostRuntime(
+    settings,
+    {
+      ...runtimeDeps,
+      getCurrentGateMode: runtimeDeps?.getCurrentGateMode ?? (() => activeWorkspace.gateMode),
     },
-  });
+    {
+      onSseBroadcast: broadcastSse,
+      onStateSnapshotChange: () => {
+        if (buildSnapshotPayloadRef && sseClients.size > 0) {
+          broadcastSse('snapshot', buildSnapshotPayloadRef());
+        }
+      },
+    },
+  );
+
+  const compileWorkspaceOnHost = async (
+    workspace: ScratchWorkspaceAst,
+    options?: { readonly seedOverride?: number },
+  ) => {
+    const hasInpaint = Object.values(workspace.blocks).some(
+      (b) => b.kind === 'image_load_inpaint_mask' && !b.disabled,
+    );
+    if (!hasInpaint) {
+      return {
+        workspace,
+        compiled: compileWorkspaceAst(workspace, options),
+      };
+    }
+    const inputDir = runtime.processManager.activeInputDir;
+    const { measuredMasks, hydratedWorkspace } = await measureWorkspaceInpaintMasks(
+      workspace,
+      inputDir,
+    );
+    const compiled = compileWorkspaceAst(hydratedWorkspace, {
+      ...options,
+      measuredMasks,
+      requireHostMaskMeasurement: true,
+    });
+    return {
+      workspace: hydratedWorkspace,
+      measuredMasks,
+      compiled,
+    };
+  };
 
   const buildHealthSnapshot = (): HealthSnapshotPayload => ({
     ok: true,
@@ -756,7 +858,7 @@ export function apply(
   });
 
   ctx.on('loader/volatile-update', () => {
-    void runtime.processManager.syncPriorityPolicy();
+    void runtime.processManager.syncPriorityPolicy().catch(() => {});
     broadcastSse('snapshot', buildSnapshotPayload());
   });
 
@@ -772,12 +874,14 @@ export function apply(
           return;
         }
 
+        // R1-06: Strict single-value `sec-fetch-site` ('same-origin' or 'none') required on ALL write methods
         const method = (req.method ?? 'GET').toUpperCase();
         if (WRITE_METHODS.has(method)) {
-          const secFetchSite = req.headers['sec-fetch-site'];
-          const siteValue = Array.isArray(secFetchSite) ? secFetchSite[0] : secFetchSite;
-          if (typeof siteValue === 'string' && !ALLOWED_SEC_FETCH_SITES.has(siteValue.toLowerCase())) {
-            sendJson(res, 403, { ok: false, error: 'Forbidden cross-site write request' });
+          if (!isAllowedWriteSecFetchSite(req.headers['sec-fetch-site'])) {
+            sendJson(res, 403, {
+              ok: false,
+              error: 'Forbidden cross-site or missing Sec-Fetch-Site write request',
+            });
             return;
           }
         }
@@ -808,10 +912,11 @@ export function apply(
           }
 
           if (method === 'GET' && pathname === `${API_PREFIX}/api/workspace`) {
+            const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
             sendJson(res, 200, {
               ok: true,
-              workspace: activeWorkspace,
-              compiled: compileWorkspaceAst(activeWorkspace),
+              workspace: hostCompiled.workspace,
+              compiled: hostCompiled.compiled,
             });
             return;
           }
@@ -823,10 +928,17 @@ export function apply(
               sendJson(res, 400, { ok: false, error: 'Invalid ScratchWorkspaceAst payload' });
               return;
             }
-            activeWorkspace = candidate;
-            const compiled = compileWorkspaceAst(activeWorkspace);
-            broadcastSse('workspace_updated', { workspace: activeWorkspace, compiled });
-            sendJson(res, 200, { ok: true, workspace: activeWorkspace, compiled });
+            const hostCompiled = await compileWorkspaceOnHost(candidate);
+            activeWorkspace = hostCompiled.workspace;
+            broadcastSse('workspace_updated', {
+              workspace: activeWorkspace,
+              compiled: hostCompiled.compiled,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              workspace: activeWorkspace,
+              compiled: hostCompiled.compiled,
+            });
             return;
           }
 
@@ -856,10 +968,14 @@ export function apply(
               typeof body.seedOverride === 'number' && Number.isFinite(body.seedOverride)
                 ? body.seedOverride
                 : undefined;
-            const compiled = compileWorkspaceAst(targetWorkspace, {
+            const hostCompiled = await compileWorkspaceOnHost(targetWorkspace, {
               ...(seedOverride !== undefined ? { seedOverride } : {}),
             });
-            sendJson(res, 200, { ok: true, compiled });
+            sendJson(res, 200, {
+              ok: true,
+              workspace: hostCompiled.workspace,
+              compiled: hostCompiled.compiled,
+            });
             return;
           }
 
@@ -1033,6 +1149,9 @@ export function apply(
             res.setHeader('content-type', cover.contentType);
             res.setHeader('content-length', String(cover.bytes.length));
             res.setHeader('cache-control', 'private, max-age=300');
+            for (const [k, v] of Object.entries(SAFE_IMAGE_RESPONSE_HEADERS)) {
+              res.setHeader(k, v);
+            }
             res.end(cover.bytes);
             return;
           }
@@ -1190,6 +1309,9 @@ export function apply(
             res.setHeader('content-type', image.contentType);
             res.setHeader('content-length', String(image.bytes.length));
             res.setHeader('cache-control', 'private, max-age=120');
+            for (const [k, v] of Object.entries(SAFE_IMAGE_RESPONSE_HEADERS)) {
+              res.setHeader(k, v);
+            }
             res.end(image.bytes);
             return;
           }
@@ -1220,6 +1342,19 @@ export function apply(
                 ? body.sessionId.trim()
                 : undefined,
             );
+            if (session.status === 'cancelling' && session.errorZh) {
+              sendJson(res, 502, {
+                ok: false,
+                code: 'REMOTE_CANCEL_FAILED',
+                error: session.errorZh,
+                session,
+              });
+              return;
+            }
+            if (session.status === 'cancelling') {
+              sendJson(res, 202, { ok: true, session });
+              return;
+            }
             sendJson(res, 200, { ok: true, session });
             return;
           }
@@ -1288,11 +1423,20 @@ export function apply(
                 : undefined;
             const userApproved = body.userApproved === true;
 
+            const hostPrepared = await compileWorkspaceOnHost(workspace, {
+              ...(seedOverride !== undefined ? { seedOverride } : {}),
+            });
             const result = runtime.queueScheduler.submitWorkspace({
-              workspace,
+              workspace: hostPrepared.workspace,
               targetQueue,
               userApproved,
               ...(seedOverride !== undefined ? { seedOverride } : {}),
+              ...(hostPrepared.measuredMasks
+                ? {
+                    measuredMasks: hostPrepared.measuredMasks,
+                    requireHostMaskMeasurement: true,
+                  }
+                : {}),
             });
 
             if (!result.accepted) {
@@ -1325,14 +1469,22 @@ export function apply(
               body.targetQueue === 'idle' || body.targetQueue === 'normal'
                 ? body.targetQueue
                 : undefined;
+            const userApproved = body.userApproved === true;
 
+            // R1-08: Obey current canvas gateMode; require explicit userApproved=true in review_first
             const result = runtime.queueScheduler.retryDeadlockedJob(body.jobId, {
               ...(seed !== undefined ? { seed } : {}),
               ...(tier !== undefined ? { tier } : {}),
               ...(targetQueue !== undefined ? { targetQueue } : {}),
+              currentGateMode: activeWorkspace.gateMode,
+              userApproved,
             });
 
             if (!result.accepted) {
+              if (result.status === 'awaiting_user_approval') {
+                sendJson(res, 202, { ok: true, ...result });
+                return;
+              }
               sendJson(res, 422, { ok: false, ...result });
               return;
             }
@@ -1391,33 +1543,66 @@ export function apply(
           if (method === 'GET' && pathname === `${API_PREFIX}/api/media/view`) {
             const filename = urlObj.searchParams.get('filename') ?? '';
             const subfolder = urlObj.searchParams.get('subfolder') ?? '';
-            const type = urlObj.searchParams.get('type') ?? 'output';
-            if (!filename || filename.includes('..') || subfolder.includes('..')) {
-              sendJson(res, 400, { ok: false, error: 'Invalid media filename' });
+            const type = (urlObj.searchParams.get('type') ?? 'output').trim().toLowerCase();
+            if (
+              !filename ||
+              filename.includes('..') ||
+              filename.includes('/') ||
+              filename.includes('\\') ||
+              filename.includes('\0') ||
+              subfolder.includes('..') ||
+              subfolder.includes('\0') ||
+              !ALLOWED_MEDIA_TYPES.has(type)
+            ) {
+              sendJson(res, 400, { ok: false, error: 'Invalid media parameters' });
               return;
             }
 
-            const baseOutputDir = path.resolve(runtime.processManager.activeOutputDir);
-            const candidatePath = path.resolve(baseOutputDir, subfolder, filename);
-            const rel = path.relative(baseOutputDir, candidatePath);
-            if (rel.startsWith('..') || path.isAbsolute(rel)) {
-              sendJson(res, 403, { ok: false, error: 'Media path traversal denied' });
+            const ext = path.extname(filename).toLowerCase();
+            if (!ALLOWED_MEDIA_EXTENSIONS.has(ext)) {
+              sendJson(res, 403, {
+                ok: false,
+                error: `Unsupported media file format (${ext || 'none'}); only raster images are allowed`,
+              });
               return;
             }
 
+            const baseDir =
+              type === 'input'
+                ? path.resolve(runtime.processManager.activeInputDir)
+                : path.resolve(runtime.processManager.activeOutputDir);
+            const candidatePath = path.resolve(baseDir, subfolder, filename);
+
+            // R1-05: Canonical `realpath` boundary verification (defeats Windows junctions & symlinks!)
+            let localMedia: { readonly bytes: Buffer; readonly realPath: string } | null = null;
             try {
-              const diskBytes = await readFile(candidatePath);
-              const mime = filename.toLowerCase().endsWith('.jpg') || filename.toLowerCase().endsWith('.jpeg')
-                ? 'image/jpeg'
-                : 'image/png';
+              localMedia = await readFileWithinRealRoot(baseDir, candidatePath);
+            } catch (err) {
+              if (err instanceof PathBoundaryViolationError) {
+                sendJson(res, 403, { ok: false, error: err.message });
+                return;
+              }
+              throw err;
+            }
+
+            if (localMedia) {
+              const sniffed = sniffSafeRasterImage(localMedia.bytes);
+              if (!sniffed) {
+                sendJson(res, 415, {
+                  ok: false,
+                  error: 'Output file failed raster image magic-byte validation',
+                });
+                return;
+              }
               res.statusCode = 200;
-              res.setHeader('content-type', mime);
-              res.setHeader('content-length', String(diskBytes.length));
+              res.setHeader('content-type', sniffed.mime);
+              res.setHeader('content-length', String(localMedia.bytes.length));
               res.setHeader('cache-control', 'no-store');
-              res.end(diskBytes);
+              for (const [k, v] of Object.entries(SAFE_IMAGE_RESPONSE_HEADERS)) {
+                res.setHeader(k, v);
+              }
+              res.end(localMedia.bytes);
               return;
-            } catch {
-              // Fallback to live ComfyUI /view if backend is warm
             }
 
             if (
@@ -1430,10 +1615,21 @@ export function apply(
                   subfolder,
                   type,
                 });
+                const sniffed = sniffSafeRasterImage(fetched.bytes);
+                if (!sniffed) {
+                  sendJson(res, 415, {
+                    ok: false,
+                    error: 'ComfyUI media response failed raster image magic-byte validation',
+                  });
+                  return;
+                }
                 res.statusCode = 200;
-                res.setHeader('content-type', fetched.contentType);
+                res.setHeader('content-type', sniffed.mime);
                 res.setHeader('content-length', String(fetched.bytes.length));
                 res.setHeader('cache-control', 'no-store');
+                for (const [k, v] of Object.entries(SAFE_IMAGE_RESPONSE_HEADERS)) {
+                  res.setHeader(k, v);
+                }
                 res.end(fetched.bytes);
                 return;
               } catch {

@@ -13,7 +13,7 @@ export function createValidSafetensorsBuffer(options?: {
   readonly metadata?: Readonly<Record<string, string>>;
   readonly tensorByteLength?: number;
 }): { readonly buffer: Buffer; readonly sha256: string } {
-  const payloadBytes = Math.max(16, options?.tensorByteLength ?? 256);
+  const payloadBytes = Math.max(16, Math.ceil((options?.tensorByteLength ?? 256) / 8) * 8);
   const headerObj: Record<string, unknown> = {
     __metadata__: {
       format: 'pt',

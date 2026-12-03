@@ -12,6 +12,13 @@ export type SimulatedTrainingFaultKind =
   | 'tampered_sha256'
   | 'training_fail';
 
+export type SimulatedCancelFaultKind =
+  | 'none'
+  | 'http_500'
+  | 'timeout'
+  | 'async_pending'
+  | 'race_complete';
+
 export interface TrainerCloudSimulatorOptions {
   /** Milliseconds between simulated ai-toolkit progress ticks (default 45ms). */
   readonly stepDelayMs?: number;
@@ -21,11 +28,35 @@ export interface TrainerCloudSimulatorOptions {
   readonly faultKind?: SimulatedTrainingFaultKind;
   /** Optional dynamic fault selector. */
   readonly getFaultKind?: () => SimulatedTrainingFaultKind;
+  /** Optional remote cancel fault mode for R1-15 verification. */
+  readonly cancelFaultKind?: SimulatedCancelFaultKind;
+  readonly getCancelFaultKind?: () => SimulatedCancelFaultKind;
+}
+
+export interface UploadedSimulatedDatasetFile {
+  readonly filename: string;
+  readonly mimeType: string;
+  readonly width: number;
+  readonly height: number;
+  readonly caption: string;
+  readonly sha256: string;
+  readonly bytes: Buffer;
+}
+
+export interface UploadedSimulatedDataset {
+  readonly datasetId: string;
+  readonly datasetPath: string;
+  readonly sessionId: string;
+  readonly ticketId: string;
+  readonly bundleSha256: string;
+  readonly files: readonly UploadedSimulatedDatasetFile[];
+  readonly totalBytes: number;
 }
 
 interface SimulatedCloudJob {
   readonly remoteJobId: string;
   readonly sessionId: string;
+  readonly datasetId: string;
   readonly providerId: TrainingCloudProviderId;
   readonly baseArch: Exclude<ModelArch, 'universal'>;
   readonly triggerWord: string;
@@ -33,7 +64,7 @@ interface SimulatedCloudJob {
   readonly totalSteps: number;
   readonly loraRank: number;
   readonly aiToolkitYaml: string;
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  status: 'queued' | 'running' | 'cancelling' | 'completed' | 'failed' | 'cancelled';
   progressStep: number;
   currentLoss: number;
   etaSeconds: number;
@@ -79,10 +110,15 @@ export class TrainerCloudSimulator {
   private readonly totalSimTicks: number;
   private faultKind: SimulatedTrainingFaultKind;
   private readonly getFaultKindFn?: () => SimulatedTrainingFaultKind;
+  private cancelFaultKind: SimulatedCancelFaultKind;
+  private readonly getCancelFaultKindFn?: () => SimulatedCancelFaultKind;
   private readonly jobs = new Map<string, SimulatedCloudJob>();
+  private readonly uploadedDatasets = new Map<string, UploadedSimulatedDataset>();
+  private lastUploadedDatasetId: string | null = null;
   private server: http.Server | null = null;
   private boundPort = 0;
   private jobCounter = 0;
+  private datasetCounter = 0;
 
   constructor(options: TrainerCloudSimulatorOptions = {}) {
     this.stepDelayMs = Math.max(10, options.stepDelayMs ?? 45);
@@ -91,14 +127,40 @@ export class TrainerCloudSimulator {
     if (options.getFaultKind) {
       this.getFaultKindFn = options.getFaultKind;
     }
+    this.cancelFaultKind = options.cancelFaultKind ?? 'none';
+    if (options.getCancelFaultKind) {
+      this.getCancelFaultKindFn = options.getCancelFaultKind;
+    }
   }
 
   setFaultKind(faultKind: SimulatedTrainingFaultKind): void {
     this.faultKind = faultKind;
   }
 
+  setCancelFaultKind(cancelFaultKind: SimulatedCancelFaultKind): void {
+    this.cancelFaultKind = cancelFaultKind;
+  }
+
   private resolveFaultKind(): SimulatedTrainingFaultKind {
     return this.getFaultKindFn ? this.getFaultKindFn() : this.faultKind;
+  }
+
+  private resolveCancelFaultKind(): SimulatedCancelFaultKind {
+    return this.getCancelFaultKindFn ? this.getCancelFaultKindFn() : this.cancelFaultKind;
+  }
+
+  getUploadedDataset(datasetId: string): UploadedSimulatedDataset | undefined {
+    return this.uploadedDatasets.get(datasetId);
+  }
+
+  getLastUploadedDataset(): UploadedSimulatedDataset | null {
+    return this.lastUploadedDatasetId
+      ? (this.uploadedDatasets.get(this.lastUploadedDatasetId) ?? null)
+      : null;
+  }
+
+  getJob(remoteJobId: string): Readonly<SimulatedCloudJob> | undefined {
+    return this.jobs.get(remoteJobId);
   }
 
   get baseUrl(): string {
@@ -139,6 +201,8 @@ export class TrainerCloudSimulator {
       }
     }
     this.jobs.clear();
+    this.uploadedDatasets.clear();
+    this.lastUploadedDatasetId = null;
     if (!this.server) return;
     const closing = this.server;
     this.server = null;
@@ -338,11 +402,90 @@ export class TrainerCloudSimulator {
       return;
     }
 
+    if (method === 'POST' && pathname === '/ai-toolkit/datasets/upload') {
+      const body = await this.readJsonBody(req);
+      const rawFiles = Array.isArray(body.files) ? body.files : [];
+      if (rawFiles.length === 0) {
+        this.sendJson(res, 400, { ok: false, error: 'Uploaded dataset bundle must contain at least 1 image' });
+        return;
+      }
+
+      const files: UploadedSimulatedDatasetFile[] = [];
+      let totalBytes = 0;
+      for (const rawEntry of rawFiles) {
+        if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+          this.sendJson(res, 400, { ok: false, error: 'Invalid dataset file entry' });
+          return;
+        }
+        const entry = rawEntry as Record<string, unknown>;
+        const filename = typeof entry.filename === 'string' ? entry.filename.trim() : '';
+        const contentBase64 = typeof entry.contentBase64 === 'string' ? entry.contentBase64 : '';
+        const expectedSha = typeof entry.sha256 === 'string' ? entry.sha256.trim().toLowerCase() : '';
+        if (!filename || !contentBase64) {
+          this.sendJson(res, 400, { ok: false, error: `Missing image bytes for ${filename || 'entry'}` });
+          return;
+        }
+        const bytes = Buffer.from(contentBase64, 'base64');
+        if (bytes.length < 16) {
+          this.sendJson(res, 400, { ok: false, error: `Corrupted image payload for ${filename}` });
+          return;
+        }
+        const actualSha = createHash('sha256').update(bytes).digest('hex');
+        if (expectedSha && expectedSha !== actualSha) {
+          this.sendJson(res, 422, { ok: false, error: `SHA-256 mismatch for uploaded image ${filename}` });
+          return;
+        }
+        totalBytes += bytes.length;
+        files.push({
+          filename,
+          mimeType: typeof entry.mimeType === 'string' ? entry.mimeType : 'image/png',
+          width: typeof entry.width === 'number' ? entry.width : 0,
+          height: typeof entry.height === 'number' ? entry.height : 0,
+          caption: typeof entry.caption === 'string' ? entry.caption : '',
+          sha256: actualSha,
+          bytes,
+        });
+      }
+
+      this.datasetCounter += 1;
+      const datasetId = `ds_${Date.now().toString(36)}_${this.datasetCounter}`;
+      const datasetPath = `remote_datasets/${datasetId}`;
+      const record: UploadedSimulatedDataset = {
+        datasetId,
+        datasetPath,
+        sessionId: typeof body.sessionId === 'string' ? body.sessionId : 'session',
+        ticketId: typeof body.ticketId === 'string' ? body.ticketId : '',
+        bundleSha256: typeof body.bundleSha256 === 'string' ? body.bundleSha256 : '',
+        files,
+        totalBytes,
+      };
+      this.uploadedDatasets.set(datasetId, record);
+      this.lastUploadedDatasetId = datasetId;
+      this.sendJson(res, 200, {
+        ok: true,
+        datasetId,
+        datasetPath,
+        fileCount: files.length,
+        totalBytes,
+      });
+      return;
+    }
+
     if (method === 'POST' && pathname === '/ai-toolkit/jobs') {
       const body = await this.readJsonBody(req);
       const aiToolkitYaml = typeof body.aiToolkitYaml === 'string' ? body.aiToolkitYaml : '';
       if (!aiToolkitYaml.includes('job: extension') || !aiToolkitYaml.includes('sd_trainer')) {
         this.sendJson(res, 400, { ok: false, error: 'Invalid ai-toolkit YAML payload' });
+        return;
+      }
+
+      const datasetId = typeof body.datasetId === 'string' ? body.datasetId.trim() : '';
+      const uploadedDataset = datasetId ? this.uploadedDatasets.get(datasetId) : undefined;
+      if (!uploadedDataset || uploadedDataset.files.length === 0) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: 'Remote cloud worker requires an uploaded datasetId (cannot read host filesystem paths)',
+        });
         return;
       }
 
@@ -376,6 +519,7 @@ export class TrainerCloudSimulator {
       const job: SimulatedCloudJob = {
         remoteJobId,
         sessionId: typeof body.sessionId === 'string' ? body.sessionId : 'session',
+        datasetId,
         providerId,
         baseArch,
         triggerWord,
@@ -389,17 +533,27 @@ export class TrainerCloudSimulator {
         etaSeconds: Math.round((totalSteps / 1200) * 1400),
         logTail: [
           `[ai-toolkit] Provisioned ${providerId.toUpperCase()} worker for arch=${baseArch}, rank=${loraRank}, steps=${totalSteps}`,
-          `[ai-toolkit] Loaded curated dataset & trigger_word="${triggerWord}"`,
+          `[ai-toolkit] Mounted remote immutable dataset ${datasetId} (${uploadedDataset.files.length} images, ${uploadedDataset.totalBytes} bytes) & trigger_word="${triggerWord}"`,
         ],
       };
 
       let tick = 0;
       job.timer = setInterval(() => {
-        if (job.status !== 'running') {
+        if (job.status !== 'running' && job.status !== 'cancelling') {
           if (job.timer) {
             clearInterval(job.timer);
             job.timer = undefined;
           }
+          return;
+        }
+        if (job.status === 'cancelling') {
+          if (job.timer) {
+            clearInterval(job.timer);
+            job.timer = undefined;
+          }
+          job.status = 'cancelled';
+          job.etaSeconds = 0;
+          job.logTail.push('[ai-toolkit] Remote worker drained checkpoint and confirmed cancellation.');
           return;
         }
         tick += 1;
@@ -427,6 +581,7 @@ export class TrainerCloudSimulator {
       this.sendJson(res, 200, {
         ok: true,
         remoteJobId,
+        datasetId,
         status: job.status,
       });
       return;
@@ -443,6 +598,7 @@ export class TrainerCloudSimulator {
       this.sendJson(res, 200, {
         ok: true,
         remoteJobId: job.remoteJobId,
+        datasetId: job.datasetId,
         status: job.status,
         progressStep: job.progressStep,
         totalSteps: job.totalSteps,
@@ -470,6 +626,42 @@ export class TrainerCloudSimulator {
       const job = this.jobs.get(remoteJobId);
       if (!job) {
         this.sendJson(res, 404, { ok: false, error: 'Simulated training job not found' });
+        return;
+      }
+      const cancelFault = this.resolveCancelFaultKind();
+      if (cancelFault === 'http_500') {
+        this.sendJson(res, 500, {
+          ok: false,
+          error: 'Simulated remote GPU worker cancel API failure (HTTP 500 — job still billing)',
+        });
+        return;
+      }
+      if (cancelFault === 'timeout') {
+        // Hold response open until client cancel timeout aborts the connection
+        req.once('close', () => {
+          if (!res.writableEnded) res.end();
+        });
+        return;
+      }
+      if (cancelFault === 'race_complete') {
+        if (job.timer) {
+          clearInterval(job.timer);
+          job.timer = undefined;
+        }
+        if (job.status !== 'completed') {
+          this.finalizeJobArtifact(job);
+        }
+        this.sendJson(res, 200, {
+          ok: true,
+          remoteJobId,
+          status: job.status,
+        });
+        return;
+      }
+      if (cancelFault === 'async_pending') {
+        job.status = 'cancelling';
+        job.logTail.push('[ai-toolkit] Cancel signal accepted; draining worker before confirming cancellation…');
+        this.sendJson(res, 202, { ok: true, remoteJobId, status: 'cancelling' });
         return;
       }
       if (job.timer) {

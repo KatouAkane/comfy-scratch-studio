@@ -176,7 +176,8 @@ export interface StudioTransport {
     readonly jobId: string;
     readonly seed?: number;
     readonly tier?: HardwareTierId;
-  }) => Promise<{ ok: boolean; status?: string; job?: QueueJobRecord; error?: string }>;
+    readonly userApproved?: boolean;
+  }) => Promise<{ ok: boolean; accepted?: boolean; status?: string; job?: QueueJobRecord; error?: string }>;
   readonly cancelJob?: (
     jobId: string,
   ) => Promise<{ ok: boolean; job?: QueueJobRecord; error?: string }>;
@@ -1213,7 +1214,12 @@ export class StudioStore {
         jobId,
         seed: replacementSeed,
         tier: targetTier,
+        userApproved: true,
       });
+      if (result?.ok && result.status === 'awaiting_user_approval') {
+        this.flashStatus('当前处于「先审积木再跑」模式，请在画布确认新 Seed 与档位后再执行');
+        return false;
+      }
       if (result?.ok) {
         this.recoveryOffers = this.recoveryOffers.filter((item) => item.jobId !== jobId);
         if (result.job) {
@@ -1713,6 +1719,7 @@ export class StudioStore {
       options?.tab ??
       (this.training.session &&
       (this.training.session.status === 'training_running' ||
+        this.training.session.status === 'cancelling' ||
         this.training.session.status === 'uploading_dataset' ||
         this.training.session.status === 'downloading_artifact' ||
         this.training.session.status === 'verifying_safetensors' ||
@@ -2047,18 +2054,40 @@ export class StudioStore {
     if (!this.transport.cancelTraining || !this.training.session) return false;
     try {
       const res = await this.transport.cancelTraining(this.training.session.sessionId);
-      if (res.ok && res.session) {
+      if (res.session) {
+        const nextErr =
+          !res.ok
+            ? (res.error ?? res.session.errorZh ?? '远端取消失败，远端 GPU 可能仍在计费，系统将继续轮询直至远端确认终态')
+            : (res.session.errorZh ?? null);
         this.training = {
           ...this.training,
           session: res.session,
-          lastErrorZh: null,
+          lastErrorZh: nextErr,
         };
-        this.flashStatus('已取消云端炼丹任务');
+        if (res.session.status === 'cancelled') {
+          this.flashStatus('远端已确认中止云端炼丹任务');
+        } else if (res.session.status === 'cancelling') {
+          this.flashStatus(
+            nextErr ?? '已发送远端中止指令，正在轮询等待远端确认停止计费…',
+          );
+        } else if (res.session.status === 'completed') {
+          this.flashStatus('取消与远端完成并发，远端已完成训练并产出权重');
+        }
         this.emit();
-        return true;
+        return res.ok;
+      }
+      if (!res.ok) {
+        const errMsg = res.error ?? '远端取消请求失败，请检查云端控制台状态';
+        this.training = { ...this.training, lastErrorZh: errMsg };
+        this.flashStatus(errMsg);
+        this.emit();
       }
       return false;
-    } catch {
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : '远端取消请求网络异常';
+      this.training = { ...this.training, lastErrorZh: errMsg };
+      this.flashStatus(errMsg);
+      this.emit();
       return false;
     }
   }
@@ -2424,6 +2453,7 @@ export class StudioStore {
       const isRunningOrFinished =
         incomingSession.status === 'uploading_dataset' ||
         incomingSession.status === 'training_running' ||
+        incomingSession.status === 'cancelling' ||
         incomingSession.status === 'downloading_artifact' ||
         incomingSession.status === 'verifying_safetensors' ||
         incomingSession.status === 'completed';
@@ -2435,7 +2465,7 @@ export class StudioStore {
           this.training.open && isRunningOrFinished ? 'progress' : this.training.activeTab,
         unreadAgentDraftCount:
           isAgentDraft && !this.training.open ? 1 : this.training.unreadAgentDraftCount,
-        ...(incomingSession.errorZh ? { lastErrorZh: incomingSession.errorZh } : {}),
+        lastErrorZh: incomingSession.errorZh ?? (incomingSession.status === 'cancelled' || incomingSession.status === 'completed' ? null : this.training.lastErrorZh),
       };
 
       if (incomingSession.status === 'completed' && incomingSession.artifact) {

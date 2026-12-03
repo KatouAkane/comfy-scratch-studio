@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { buildPresetWorkspaceAst, compileWorkspaceAst } from '../compiler/index.js';
 import type {
@@ -25,6 +25,25 @@ import {
   mountLoraIntoWorkspace,
   verifySafetensorsFile,
 } from './lora-hub.js';
+import {
+  assertOutboundUrlAllowed,
+  atomicReplaceFileWithBackup,
+  DEFAULT_DOWNLOAD_IDLE_READ_TIMEOUT_MS,
+  DEFAULT_MAX_MODEL_DOWNLOAD_BYTES,
+  DownloadSizeLimitError,
+  DownloadTimeoutError,
+  OutboundAddressBlockedError,
+  PathBoundaryViolationError,
+  performSafeHttpRequest,
+  readFileWithinRealRoot,
+  readSafeStreamToBuffer,
+  resolveRealPathWithinRoot,
+  sniffSafeRasterImage,
+  streamDownloadToPartFile,
+  type AtomicReplaceFsOps,
+  type DnsLookupFn,
+  type OutboundPolicy,
+} from './network-security.js';
 
 export const RX9070XT_VRAM_BYTES = 17_093_969_920; // 15.92 GB measured (gfx1201 Navi 48)
 export const WINDOWS_PAGEFILE_BYTES = 9_341_553_868; // ~8.7 GB measured Windows pagefile
@@ -34,6 +53,9 @@ export const RECOMMENDED_MIN_DATASET_IMAGES = 20;
 export const RECOMMENDED_MAX_DATASET_IMAGES = 40;
 export const DEFAULT_TRAINING_TICKET_TTL_MS = 30 * 60_000;
 export const DEFAULT_CLOUD_POLL_INTERVAL_MS = 350;
+export const DEFAULT_TRAINER_REQUEST_TIMEOUT_MS = 30_000;
+export const DEFAULT_TRAINER_DOWNLOAD_TIMEOUT_MS = 180_000;
+export const DEFAULT_TRAINER_CANCEL_TIMEOUT_MS = 8_000;
 export const MAX_LOCAL_DROP_IMAGE_BYTES = 16 * 1024 * 1024;
 export const MAX_SESSION_DATASET_IMAGES = 80;
 
@@ -50,8 +72,11 @@ export type TrainerHubErrorCode =
   | 'LOCAL_RISK_ACK_REQUIRED'
   | 'TRAINING_ALREADY_RUNNING'
   | 'CLOUD_ENDPOINT_UNAVAILABLE'
+  | 'OUTBOUND_BLOCKED'
+  | 'REMOTE_CANCEL_FAILED'
   | 'UNSUPPORTED_ARTIFACT_FORMAT'
   | 'INVALID_SAFETENSORS_BINARY'
+  | 'ARTIFACT_SIZE_LIMIT'
   | 'CHECKSUM_MISMATCH'
   | 'ARTIFACT_NOT_READY'
   | 'PATH_TRAVERSAL';
@@ -71,6 +96,8 @@ export class TrainerHubError extends Error {
 export interface TrainerHubSettingsView {
   readonly comfySharedDir: string;
   readonly cloudTrainerApiKey: string;
+  /** Optional administrator-configured HTTPS cloud trainer gateway origin (R1-01). */
+  readonly cloudTrainerBaseUrl?: string;
 }
 
 export interface TrainerHubOptions {
@@ -83,7 +110,19 @@ export interface TrainerHubOptions {
   /** Optional lazy resolver for cloud worker endpoint (wired to TrainerCloudSimulator in twin mode). */
   readonly resolveCloudWorkerBaseUrl?: () => Promise<string | null> | string | null;
   readonly fetchImpl?: typeof fetch;
+  /** Optional custom DNS resolver for outbound SSRF isolation testing (R1-03). */
+  readonly dnsLookup?: DnsLookupFn;
+  /** Optional explicitly allowed outbound origins for controlled test/simulator endpoints (R1-03). */
+  readonly allowedOutboundOrigins?: readonly string[];
+  /** Optional explicit trusted credential origin whitelist for `cloudTrainerApiKey` (R1-01). */
+  readonly trustedCredentialOrigins?: readonly string[];
+  /** Optional atomic replace FS hooks for deterministic `.bak` rollback testing (R1-18). */
+  readonly fileOps?: AtomicReplaceFsOps;
   readonly pollIntervalMs?: number;
+  readonly downloadTimeoutMs?: number;
+  readonly readTimeoutMs?: number;
+  readonly cancelTimeoutMs?: number;
+  readonly maxArtifactBytes?: number;
   readonly ticketTtlMs?: number;
   readonly now?: () => number;
   readonly onSessionUpdated?: (session: TrainingSessionSnapshot) => void;
@@ -180,11 +219,15 @@ interface InternalTrainingSession {
   gridConfirmed: boolean;
   gridConfirmedAt: string | null;
   ticketId: string;
+  ticketSeq: number;
   confirmationToken: string | null;
   ticketIssuedAtMs: number;
   ticketExpiresAtMs: number;
   remoteJobId: string | null;
   remoteWorkerBaseUrl: string | null;
+  remoteDatasetId: string | null;
+  cancelRequested: boolean;
+  activeUploadAbort: AbortController | null;
   progressStep: number;
   totalSteps: number;
   currentLoss: number | null;
@@ -744,6 +787,16 @@ function safeTokenCompare(expected: string, actual: string): boolean {
  * - Post-training `.safetensors` filename + binary header + SHA-256 verification & atomic `.part -> rename` into `ComfyUI-Shared`
  * - One-click verification canvas builder with trigger word & balanced safe preset
  */
+function extractOriginSafe(rawUrl: string | undefined): string | null {
+  if (!rawUrl || !rawUrl.trim()) return null;
+  try {
+    const u = new URL(rawUrl.trim());
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.origin : null;
+  } catch {
+    return null;
+  }
+}
+
 export class TrainerHub {
   private readonly settings: TrainerHubSettingsView;
   private readonly resolveSharedDirFn?: () => Promise<string> | string;
@@ -751,8 +804,16 @@ export class TrainerHub {
   private readonly isBackendWarm?: () => boolean;
   private readonly cloudWorkerBaseUrl?: string;
   private readonly resolveCloudWorkerBaseUrlFn?: () => Promise<string | null> | string | null;
-  private readonly fetchImpl: typeof fetch;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly dnsLookup?: DnsLookupFn;
+  private readonly explicitAllowedOrigins: ReadonlySet<string>;
+  private readonly explicitTrustedCredentials: ReadonlySet<string> | null;
+  private readonly fileOps?: AtomicReplaceFsOps;
   private readonly pollIntervalMs: number;
+  private readonly downloadTimeoutMs: number;
+  private readonly readTimeoutMs: number;
+  private readonly cancelTimeoutMs: number;
+  private readonly maxArtifactBytes: number;
   private readonly ticketTtlMs: number;
   private readonly now: () => number;
   private readonly onSessionUpdated?: (session: TrainingSessionSnapshot) => void;
@@ -763,6 +824,7 @@ export class TrainerHub {
     string,
     Array<(session: TrainingSessionSnapshot) => void>
   >();
+  private readonly injectedEndpointOrigins = new Set<string>();
   private activeSessionId: string | null = null;
   private sessionSeq = 0;
   private imageSeq = 0;
@@ -773,12 +835,50 @@ export class TrainerHub {
     if (options.resolveSharedDir) this.resolveSharedDirFn = options.resolveSharedDir;
     if (options.comfyClient) this.comfyClient = options.comfyClient;
     if (options.isBackendWarm) this.isBackendWarm = options.isBackendWarm;
-    if (options.cloudWorkerBaseUrl) this.cloudWorkerBaseUrl = options.cloudWorkerBaseUrl;
+    if (options.cloudWorkerBaseUrl) {
+      this.cloudWorkerBaseUrl = options.cloudWorkerBaseUrl;
+      const orig = extractOriginSafe(options.cloudWorkerBaseUrl);
+      if (orig) this.injectedEndpointOrigins.add(orig);
+    }
     if (options.resolveCloudWorkerBaseUrl) {
       this.resolveCloudWorkerBaseUrlFn = options.resolveCloudWorkerBaseUrl;
     }
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    if (options.fetchImpl) this.fetchImpl = options.fetchImpl;
+    if (options.dnsLookup) this.dnsLookup = options.dnsLookup;
+    const allowedSet = new Set<string>();
+    for (const raw of options.allowedOutboundOrigins ?? []) {
+      const orig = extractOriginSafe(raw);
+      if (orig) allowedSet.add(orig);
+    }
+    this.explicitAllowedOrigins = allowedSet;
+    if (options.trustedCredentialOrigins) {
+      const credSet = new Set<string>();
+      for (const raw of options.trustedCredentialOrigins) {
+        const orig = extractOriginSafe(raw);
+        if (orig) credSet.add(orig);
+      }
+      this.explicitTrustedCredentials = credSet;
+    } else {
+      this.explicitTrustedCredentials = null;
+    }
+    if (options.fileOps) this.fileOps = options.fileOps;
     this.pollIntervalMs = Math.max(25, options.pollIntervalMs ?? DEFAULT_CLOUD_POLL_INTERVAL_MS);
+    this.downloadTimeoutMs = Math.max(
+      100,
+      options.downloadTimeoutMs ?? DEFAULT_TRAINER_DOWNLOAD_TIMEOUT_MS,
+    );
+    this.readTimeoutMs = Math.max(
+      50,
+      options.readTimeoutMs ?? Math.min(DEFAULT_DOWNLOAD_IDLE_READ_TIMEOUT_MS, this.downloadTimeoutMs),
+    );
+    this.cancelTimeoutMs = Math.max(
+      100,
+      options.cancelTimeoutMs ?? DEFAULT_TRAINER_CANCEL_TIMEOUT_MS,
+    );
+    this.maxArtifactBytes = Math.max(
+      1,
+      options.maxArtifactBytes ?? DEFAULT_MAX_MODEL_DOWNLOAD_BYTES,
+    );
     this.ticketTtlMs = Math.max(5_000, options.ticketTtlMs ?? DEFAULT_TRAINING_TICKET_TTL_MS);
     this.now = options.now ?? (() => Date.now());
     if (options.onSessionUpdated) this.onSessionUpdated = options.onSessionUpdated;
@@ -799,15 +899,77 @@ export class TrainerHub {
     return dir;
   }
 
-  private async resolveCloudEndpoint(session: InternalTrainingSession): Promise<string> {
-    if (session.cloudProviderId === 'custom_worker' && session.customWorkerUrl.trim()) {
-      const cleaned = session.customWorkerUrl.trim().replace(/\/+$/, '');
+  private buildOutboundPolicy(): OutboundPolicy {
+    const allowedOrigins = new Set<string>([
+      ...this.explicitAllowedOrigins,
+      ...this.injectedEndpointOrigins,
+    ]);
+    return {
+      allowedOrigins,
+      ...(this.dnsLookup ? { dnsLookup: this.dnsLookup } : {}),
+    };
+  }
+
+  /**
+   * R1-01: Returns the strict origin whitelist allowed to receive `cloudTrainerApiKey`:
+   * - Explicit `trustedCredentialOrigins` option if provided
+   * - Otherwise: admin-configured HTTPS `settings.cloudTrainerBaseUrl` + explicitly injected worker/simulator origins
+   * - NEVER automatically includes session `customWorkerUrl` or third-party object storage origins!
+   */
+  private getTrustedCredentialOrigins(): ReadonlySet<string> {
+    if (this.explicitTrustedCredentials) {
+      return this.explicitTrustedCredentials;
+    }
+    const set = new Set<string>(this.injectedEndpointOrigins);
+    const adminBase = this.settings.cloudTrainerBaseUrl?.trim();
+    if (adminBase) {
+      try {
+        const u = new URL(adminBase);
+        if (u.protocol === 'https:') {
+          set.add(u.origin);
+        }
+      } catch {
+        // ignore invalid admin URL
+      }
+    }
+    return set;
+  }
+
+  private buildSafeHeadersForHop(
+    hopUrl: URL,
+    extraHeaders?: Readonly<Record<string, string>>,
+  ): Record<string, string> {
+    const headers: Record<string, string> = {
+      ...(extraHeaders ?? {}),
+    };
+    const key = this.settings.cloudTrainerApiKey.trim();
+    if (key && this.getTrustedCredentialOrigins().has(hopUrl.origin)) {
+      headers.authorization = `Bearer ${key}`;
+    }
+    return headers;
+  }
+
+  private async resolveCloudEndpoint(target: {
+    readonly cloudProviderId: TrainingCloudProviderId;
+    readonly customWorkerUrl: string;
+  }): Promise<string> {
+    if (target.cloudProviderId === 'custom_worker' && target.customWorkerUrl.trim()) {
+      const cleaned = target.customWorkerUrl.trim().replace(/\/+$/, '');
       if (!/^https?:\/\//i.test(cleaned)) {
         throw new TrainerHubError(
           'INVALID_INPUT',
           '自定义 ai-toolkit Worker 地址必须以 http:// 或 https:// 开头。',
           400,
         );
+      }
+      // R1-03: Enforce outbound SSRF/IP policy on customWorkerUrl before any connection!
+      try {
+        await assertOutboundUrlAllowed(cleaned, this.buildOutboundPolicy());
+      } catch (err) {
+        if (err instanceof OutboundAddressBlockedError) {
+          throw new TrainerHubError('OUTBOUND_BLOCKED', err.message, 403);
+        }
+        throw err;
       }
       return cleaned;
     }
@@ -817,8 +979,23 @@ export class TrainerHub {
     if (this.resolveCloudWorkerBaseUrlFn) {
       const resolved = await this.resolveCloudWorkerBaseUrlFn();
       if (resolved && resolved.trim()) {
-        return resolved.trim().replace(/\/+$/, '');
+        const cleaned = resolved.trim().replace(/\/+$/, '');
+        const orig = extractOriginSafe(cleaned);
+        if (orig) this.injectedEndpointOrigins.add(orig);
+        return cleaned;
       }
+    }
+    if (this.settings.cloudTrainerBaseUrl?.trim()) {
+      const cleaned = this.settings.cloudTrainerBaseUrl.trim().replace(/\/+$/, '');
+      try {
+        await assertOutboundUrlAllowed(cleaned, this.buildOutboundPolicy());
+      } catch (err) {
+        if (err instanceof OutboundAddressBlockedError) {
+          throw new TrainerHubError('OUTBOUND_BLOCKED', err.message, 403);
+        }
+        throw err;
+      }
+      return cleaned;
     }
     throw new TrainerHubError(
       'CLOUD_ENDPOINT_UNAVAILABLE',
@@ -921,6 +1098,8 @@ export class TrainerHub {
       triggerWord: session.triggerWord,
       loraSlug: session.loraSlug,
       targetMode: session.targetMode,
+      cloudProviderId: session.cloudProviderId,
+      ...(session.customWorkerUrl ? { customWorkerUrl: session.customWorkerUrl } : {}),
       baseArch: session.baseArch,
       approvedImageCount: includedImages.length > 0 ? includedImages.length : effectiveImageCount,
       steps: session.steps,
@@ -1020,8 +1199,17 @@ export class TrainerHub {
     return (
       status === 'uploading_dataset' ||
       status === 'training_running' ||
+      status === 'cancelling' ||
       status === 'downloading_artifact' ||
       status === 'verifying_safetensors'
+    );
+  }
+
+  private isSessionTerminal(session: InternalTrainingSession): boolean {
+    return (
+      session.status === 'completed' ||
+      session.status === 'failed' ||
+      session.status === 'cancelled'
     );
   }
 
@@ -1098,12 +1286,16 @@ export class TrainerHub {
       images: [],
       gridConfirmed: false,
       gridConfirmedAt: null,
-      ticketId: `train-${this.now().toString(36)}-${this.sessionSeq}`,
+      ticketId: `train-${this.now().toString(36)}-${this.sessionSeq}-1`,
+      ticketSeq: 1,
       confirmationToken: null,
       ticketIssuedAtMs: 0,
       ticketExpiresAtMs: 0,
       remoteJobId: null,
       remoteWorkerBaseUrl: null,
+      remoteDatasetId: null,
+      cancelRequested: false,
+      activeUploadAbort: null,
       progressStep: 0,
       totalSteps: steps,
       currentLoss: null,
@@ -1194,7 +1386,11 @@ export class TrainerHub {
         }
       }
       if (typeof input.customWorkerUrl === 'string') {
-        session.customWorkerUrl = input.customWorkerUrl.trim();
+        const nextCustomWorkerUrl = input.customWorkerUrl.trim();
+        if (nextCustomWorkerUrl !== session.customWorkerUrl) {
+          session.customWorkerUrl = nextCustomWorkerUrl;
+          mutatedCritical = true;
+        }
       }
       if (typeof input.steps === 'number' && Number.isFinite(input.steps)) {
         const nextSteps = Math.max(100, Math.min(10_000, Math.trunc(input.steps)));
@@ -1227,10 +1423,11 @@ export class TrainerHub {
       }
       session.errorZh = null;
       if (mutatedCritical) {
-        session.ticketId = `train-${this.now().toString(36)}-${this.sessionSeq}`;
-        // Rotate confirmation token if grid already confirmed so user reviews updated cost/risk
         if (session.gridConfirmed) {
           this.issueConfirmationToken(session);
+        } else {
+          session.ticketSeq += 1;
+          session.ticketId = `train-${this.now().toString(36)}-${this.sessionSeq}-${session.ticketSeq}`;
         }
       }
       this.activeSessionId = session.sessionId;
@@ -1467,12 +1664,24 @@ export class TrainerHub {
 
       for (const entry of entries.slice(0, remainingCapacity)) {
         const fullImagePath = path.join(resolvedFolder, entry.name);
-        const buffer = await readFile(fullImagePath);
+        // R1-05: Enforce canonical realpath boundary inside the imported folder (blocks symlink/junction escape)
+        let readImg;
+        try {
+          readImg = await readFileWithinRealRoot(resolvedFolder, fullImagePath);
+        } catch (err) {
+          if (err instanceof PathBoundaryViolationError) {
+            throw new TrainerHubError('PATH_TRAVERSAL', err.message, 403);
+          }
+          throw err;
+        }
+        if (!readImg) continue;
+        const buffer = readImg.bytes;
         const stem = path.basename(entry.name, path.extname(entry.name));
-        const sidecarCaption = await readFile(
-          path.join(resolvedFolder, `${stem}.txt`),
-          'utf8',
-        ).catch(() => '');
+        const sidecarPath = path.join(resolvedFolder, `${stem}.txt`);
+        const sidecarRead = await readFileWithinRealRoot(resolvedFolder, sidecarPath).catch(
+          () => null,
+        );
+        const sidecarCaption = sidecarRead ? sidecarRead.bytes.toString('utf8') : '';
         const starterCaption = sidecarCaption.trim()
           ? sidecarCaption
           : session.baseArch === 'krea2'
@@ -1498,31 +1707,48 @@ export class TrainerHub {
           : Math.min(remainingCapacity, request.mode === 'local_synth_multiview' ? 8 : 12);
 
       session.collectCounter += 1;
-      const resp = await this.fetchImpl(`${endpoint}/ai-toolkit/datasets/collect`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...(this.settings.cloudTrainerApiKey.trim()
-            ? { authorization: `Bearer ${this.settings.cloudTrainerApiKey.trim()}` }
-            : {}),
-        },
-        body: JSON.stringify({
-          source: request.mode,
-          baseArch: session.baseArch,
-          triggerWord: session.triggerWord,
-          query: request.query?.trim() || session.triggerWord,
-          count: requestedCount,
-          seedOffset: session.collectCounter,
-        }),
-      });
-      if (!resp.ok) {
+      let resp;
+      try {
+        resp = await performSafeHttpRequest({
+          url: `${endpoint}/ai-toolkit/datasets/collect`,
+          method: 'POST',
+          resolveHeaders: (hopUrl) =>
+            this.buildSafeHeadersForHop(hopUrl, { 'content-type': 'application/json' }),
+          body: JSON.stringify({
+            source: request.mode,
+            baseArch: session.baseArch,
+            triggerWord: session.triggerWord,
+            query: request.query?.trim() || session.triggerWord,
+            count: requestedCount,
+            seedOffset: session.collectCounter,
+          }),
+          timeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+          ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+          policy: this.buildOutboundPolicy(),
+        });
+      } catch (err) {
+        if (err instanceof OutboundAddressBlockedError) {
+          throw new TrainerHubError('OUTBOUND_BLOCKED', err.message, 403);
+        }
+        throw new TrainerHubError(
+          'CLOUD_ENDPOINT_UNAVAILABLE',
+          err instanceof Error ? err.message : '图集采集服务连接失败',
+          502,
+        );
+      }
+      if (resp.status < 200 || resp.status >= 300) {
+        resp.bodyStream.destroy();
+        resp.dispose();
         throw new TrainerHubError(
           'CLOUD_ENDPOINT_UNAVAILABLE',
           `图集采集服务响应异常 (HTTP ${resp.status})`,
           502,
         );
       }
-      const data = asRecord(await resp.json());
+      const rawBuf = await readSafeStreamToBuffer(resp, 32 * 1024 * 1024, {
+        totalTimeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+      });
+      const data = asRecord(JSON.parse(rawBuf.toString('utf8')) as unknown);
       const items = Array.isArray(data.items) ? data.items : [];
       const sourceLabelZh =
         request.mode === 'local_synth_multiview' ? '多角度合成' : 'AI 联网参考';
@@ -1643,7 +1869,8 @@ export class TrainerHub {
 
   private issueConfirmationToken(session: InternalTrainingSession): void {
     const nowMs = this.now();
-    session.ticketId = `train-${nowMs.toString(36)}-${this.sessionSeq}`;
+    session.ticketSeq += 1;
+    session.ticketId = `train-${nowMs.toString(36)}-${this.sessionSeq}-${session.ticketSeq}`;
     session.confirmationToken = randomBytes(24).toString('hex');
     session.ticketIssuedAtMs = nowMs;
     session.ticketExpiresAtMs = nowMs + this.ticketTtlMs;
@@ -1686,6 +1913,10 @@ export class TrainerHub {
     return this.emitSession(session);
   }
 
+  /**
+   * R1-04 & R1-05: Reads a staged dataset image strictly within `realpath(datasets/<sessionId>)`
+   * and verifies raster magic bytes so symlinks/junctions or active docs can never be served.
+   */
   async readStagedImage(
     sessionId: string,
     imageId: string,
@@ -1694,21 +1925,41 @@ export class TrainerHub {
     if (!session) return null;
     const item = session.images.find((img) => img.imageId === imageId);
     if (!item) return null;
+
+    const sharedDir = await this.resolveSharedDir();
+    const datasetsRoot = path.resolve(sharedDir, 'datasets');
+    const safeSession = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const stagingDir = path.resolve(datasetsRoot, safeSession);
     try {
-      const bytes = await readFile(item.diskPath);
-      return { bytes, contentType: item.mimeType };
-    } catch {
+      // Check canonical realpath against BOTH datasetsRoot (defeats replacing session dir with junction)
+      // and session stagingDir (prevents cross-session access).
+      await resolveRealPathWithinRoot(datasetsRoot, stagingDir, {
+        requireFile: false,
+        allowRootDir: false,
+      });
+      const read = await readFileWithinRealRoot(stagingDir, item.diskPath);
+      if (!read) return null;
+      const sniffed = sniffSafeRasterImage(read.bytes);
+      if (!sniffed) {
+        return null;
+      }
+      return { bytes: read.bytes, contentType: sniffed.mime };
+    } catch (err) {
+      if (err instanceof PathBoundaryViolationError) {
+        throw new TrainerHubError('PATH_TRAVERSAL', err.message, 403);
+      }
       return null;
     }
   }
 
   /**
-   * Mandatory manual approval gate (PROJECT_RULES.md §4.2 & §4.3):
+   * Mandatory manual approval gate (PROJECT_RULES.md §4.2 & §4.3, R1-12 & R1-14):
    * NEVER exempted by `auto_run` mode! Requires:
    * 1. `userApproved === true`
    * 2. Human-confirmed dataset grid (`gridConfirmed === true`, `includedCount >= 1`)
-   * 3. Valid non-expired single-use `confirmationToken` + matching `ticketId`
+   * 3. Valid non-expired single-use `confirmationToken` + matching `ticketId` (bound to `customWorkerUrl` & params)
    * 4. For `local_rocm_reserved`, explicit `acknowledgedLocalRisk === true`
+   * 5. Synchronously locks session (`uploading_dataset`) & freezes config/images BEFORE the very first `await`!
    */
   async approveAndStartTraining(request: ApproveTrainingRequest): Promise<TrainingSessionSnapshot> {
     const session = this.ensureSession(request.sessionId);
@@ -1745,7 +1996,7 @@ export class TrainerHub {
     if (!session.confirmationToken || request.ticketId !== session.ticketId) {
       throw new TrainerHubError(
         'INVALID_CONFIRMATION_TOKEN',
-        '炼丹审批票据编号不匹配或已失效，请重新确认图集与审批单。',
+        '炼丹审批票据编号不匹配或已失效（修改参数或 Worker 地址后需使用最新票据），请重新核对审批单。',
         403,
       );
     }
@@ -1775,89 +2026,304 @@ export class TrainerHub {
       );
     }
 
-    // Consume single-use confirmation token immediately so replay is impossible
+    // R1-12: Consume single-use token, lock session as `uploading_dataset`, AND freeze ALL approved
+    // config/images/workerUrl SYNCHRONOUSLY BEFORE the very first `await`!
     session.confirmationToken = null;
     session.errorZh = null;
     session.artifact = null;
+    session.remoteJobId = null;
+    session.remoteDatasetId = null;
+    session.cancelRequested = false;
     session.progressStep = 0;
     session.totalSteps = session.steps;
     session.currentLoss = null;
     session.etaSeconds = null;
+    session.status = 'uploading_dataset';
+    const uploadAbort = new AbortController();
+    session.activeUploadAbort = uploadAbort;
 
-    // Persist ai-toolkit train_config.yaml alongside staged dataset inside ComfyUI-Shared/datasets/<sessionId>
-    const stagingDir = await this.resolveDatasetStagingDir(session.sessionId);
-    session.datasetDirHint = stagingDir;
-    const yamlContent = buildAiToolkitYamlConfig({
+    const frozen = {
+      sessionId: session.sessionId,
+      ticketId: session.ticketId,
       baseArch: session.baseArch,
       triggerWord: session.triggerWord,
       loraSlug: session.loraSlug,
-      datasetDir: stagingDir,
+      targetMode: session.targetMode,
+      cloudProviderId: session.cloudProviderId,
+      customWorkerUrl: session.customWorkerUrl,
       steps: session.steps,
       loraRank: session.loraRank,
       learningRate: session.learningRate,
-      providerId: session.cloudProviderId,
-    });
-    const yamlPath = path.join(stagingDir, 'train_config.yaml');
-    await writeFile(yamlPath, yamlContent, 'utf8');
+      images: includedImages.map((img) => ({
+        imageId: img.imageId,
+        filename: img.filename,
+        diskPath: img.diskPath,
+        mimeType: img.mimeType,
+        width: img.width,
+        height: img.height,
+        caption: img.caption,
+      })),
+    } as const;
 
-    // Local ROCm reserved mode: honest hardware-safe export (never fakes local GPU training or crashes 8.7GB pagefile)
-    if (session.targetMode === 'local_rocm_reserved') {
-      session.status = 'failed';
-      session.logTail = [
-        `[local-precheck] RX 9070 XT 15.92GB VRAM / Windows 8.7GB pagefile risk acknowledged by user.`,
-        `[local-reserved] 已将筛选图集 (${includedImages.length} 张) 与 ai-toolkit 配置写入：${yamlPath}`,
-        `[local-reserved] 本机未挂载独立 ROCm ai-toolkit 训练运行时；为避免 8.7GB 页文件 OOM，请切回「☁ 云端 ai-toolkit」一键启动，或使用导出配置在外部 ROCm 环境手动运行。`,
-      ];
-      session.errorZh = `本机 ROCm 训练为高级预留模式：已导出图集与配置至 ${yamlPath}，请切回「云端 ai-toolkit」直接完成云端炼丹与自动落盘验收。`;
-      return this.emitSession(session);
-    }
-
-    // Cloud ai-toolkit priority execution
-    const endpoint = await this.resolveCloudEndpoint(session);
-    session.remoteWorkerBaseUrl = endpoint;
-    session.status = 'uploading_dataset';
     session.logTail = [
-      `[trainer-hub] 已通过人工审批（ticket=${session.ticketId}，保留图集=${includedImages.length} 张）`,
-      `[trainer-hub] 正在向 ${session.cloudProviderId.toUpperCase()} ai-toolkit Worker 提交配置与图集清单…`,
+      `[trainer-hub] 已通过人工审批并锁定配置（ticket=${frozen.ticketId}，保留图集=${frozen.images.length} 张）`,
+      `[trainer-hub] 正在导出仅包含入选图片的不可变图集包…`,
     ];
     this.emitSession(session);
 
     try {
-      const submitResp = await this.fetchImpl(`${endpoint}/ai-toolkit/jobs`, {
+      // R1-14: Export an IMMUTABLE curated dataset bundle containing ONLY `included === true` images!
+      const stagingDir = await this.resolveDatasetStagingDir(frozen.sessionId);
+      const safeBundleName = frozen.ticketId.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const bundleDir = path.join(stagingDir, 'bundles', safeBundleName);
+      await mkdir(bundleDir, { recursive: true });
+      await resolveRealPathWithinRoot(stagingDir, bundleDir, {
+        requireFile: false,
+        allowRootDir: true,
+      });
+
+      const bundleHash = createHash('sha256');
+      const uploadedFiles: Array<{
+        readonly filename: string;
+        readonly mimeType: string;
+        readonly width: number;
+        readonly height: number;
+        readonly caption: string;
+        readonly sha256: string;
+        readonly contentBase64: string;
+      }> = [];
+
+      for (const img of frozen.images) {
+        const read = await readFileWithinRealRoot(stagingDir, img.diskPath);
+        if (!read) {
+          throw new TrainerHubError(
+            'DATASET_EMPTY',
+            `已选图集文件缺失或无法读取：${img.filename}`,
+            422,
+          );
+        }
+        const sniffed = sniffSafeRasterImage(read.bytes);
+        if (!sniffed) {
+          throw new TrainerHubError(
+            'INVALID_INPUT',
+            `图集文件「${img.filename}」未通过栅格魔数校验，已中止导出。`,
+            422,
+          );
+        }
+        const fileSha = createHash('sha256').update(read.bytes).digest('hex');
+        bundleHash.update(img.filename);
+        bundleHash.update(fileSha);
+        bundleHash.update(img.caption);
+
+        const safeFileName = path.basename(img.filename).replace(/[^a-zA-Z0-9._-]/g, '_');
+        const bundleImgPath = path.join(bundleDir, safeFileName);
+        const bundleTxtPath = path.join(
+          bundleDir,
+          `${path.basename(safeFileName, path.extname(safeFileName))}.txt`,
+        );
+        await writeFile(bundleImgPath, read.bytes);
+        await writeFile(bundleTxtPath, img.caption, 'utf8');
+
+        uploadedFiles.push({
+          filename: safeFileName,
+          mimeType: sniffed.mime,
+          width: img.width,
+          height: img.height,
+          caption: img.caption,
+          sha256: fileSha,
+          contentBase64: read.bytes.toString('base64'),
+        });
+      }
+
+      const bundleSha256 = bundleHash.digest('hex');
+      await writeFile(
+        path.join(bundleDir, 'manifest.json'),
+        JSON.stringify(
+          {
+            sessionId: frozen.sessionId,
+            ticketId: frozen.ticketId,
+            bundleSha256,
+            fileCount: uploadedFiles.length,
+            files: uploadedFiles.map((f) => ({
+              filename: f.filename,
+              mimeType: f.mimeType,
+              width: f.width,
+              height: f.height,
+              caption: f.caption,
+              sha256: f.sha256,
+            })),
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+      session.datasetDirHint = bundleDir;
+
+      // Local ROCm reserved mode: honest hardware-safe export pointing STRICTLY to immutable bundleDir
+      if (frozen.targetMode === 'local_rocm_reserved') {
+        const localYaml = buildAiToolkitYamlConfig({
+          baseArch: frozen.baseArch,
+          triggerWord: frozen.triggerWord,
+          loraSlug: frozen.loraSlug,
+          datasetDir: bundleDir,
+          steps: frozen.steps,
+          loraRank: frozen.loraRank,
+          learningRate: frozen.learningRate,
+          providerId: frozen.cloudProviderId,
+        });
+        const yamlPath = path.join(bundleDir, 'train_config.yaml');
+        await writeFile(yamlPath, localYaml, 'utf8');
+        session.activeUploadAbort = null;
+        session.status = 'failed';
+        session.logTail = [
+          `[local-precheck] RX 9070 XT 15.92GB VRAM / Windows 8.7GB pagefile risk acknowledged by user.`,
+          `[local-reserved] 已将筛选后的不可变图集包 (${uploadedFiles.length} 张，sha256=${bundleSha256.slice(0, 12)}…) 与 ai-toolkit 配置写入：${yamlPath}`,
+          `[local-reserved] 本机未挂载独立 ROCm ai-toolkit 训练运行时；为避免 8.7GB 页文件 OOM，请切回「☁ 云端 ai-toolkit」一键启动，或使用导出配置在外部 ROCm 环境手动运行。`,
+        ];
+        session.errorZh = `本机 ROCm 训练为高级预留模式：已导出不可变图集与配置至 ${yamlPath}，请切回「云端 ai-toolkit」直接完成云端炼丹与自动落盘验收。`;
+        return this.emitSession(session);
+      }
+
+      if (session.cancelRequested) {
+        session.activeUploadAbort = null;
+        session.status = 'cancelled';
+        session.etaSeconds = 0;
+        session.logTail.push('[trainer-hub] 在上传云端前响应用户取消，未产生远端计费任务。');
+        return this.emitSession(session);
+      }
+
+      // Cloud ai-toolkit priority execution
+      const endpoint = await this.resolveCloudEndpoint({
+        cloudProviderId: frozen.cloudProviderId,
+        customWorkerUrl: frozen.customWorkerUrl,
+      });
+      session.remoteWorkerBaseUrl = endpoint;
+      session.logTail.push(
+        `[trainer-hub] 正在向 ${frozen.cloudProviderId.toUpperCase()} ai-toolkit Worker 上传 ${uploadedFiles.length} 张不可变图集包（sha256=${bundleSha256.slice(0, 12)}…）…`,
+      );
+      this.emitSession(session);
+
+      // Step 1: Upload real image pixel bytes & captions to remote worker -> get remote datasetId & path
+      const uploadResp = await performSafeHttpRequest({
+        url: `${endpoint}/ai-toolkit/datasets/upload`,
         method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...(this.settings.cloudTrainerApiKey.trim()
-            ? { authorization: `Bearer ${this.settings.cloudTrainerApiKey.trim()}` }
-            : {}),
-        },
+        resolveHeaders: (hopUrl) =>
+          this.buildSafeHeadersForHop(hopUrl, { 'content-type': 'application/json' }),
         body: JSON.stringify({
-          sessionId: session.sessionId,
-          providerId: session.cloudProviderId,
-          baseArch: session.baseArch,
-          triggerWord: session.triggerWord,
-          loraSlug: session.loraSlug,
-          steps: session.steps,
-          loraRank: session.loraRank,
-          learningRate: session.learningRate,
-          aiToolkitYaml: yamlContent,
-          dataset: includedImages.map((img) => ({
+          sessionId: frozen.sessionId,
+          ticketId: frozen.ticketId,
+          baseArch: frozen.baseArch,
+          triggerWord: frozen.triggerWord,
+          bundleSha256,
+          files: uploadedFiles,
+        }),
+        timeoutMs: Math.max(DEFAULT_TRAINER_REQUEST_TIMEOUT_MS, this.downloadTimeoutMs),
+        signal: uploadAbort.signal,
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        policy: this.buildOutboundPolicy(),
+      });
+      if (uploadResp.status < 200 || uploadResp.status >= 300) {
+        const errText = (
+          await readSafeStreamToBuffer(uploadResp, 64 * 1024).catch(() => Buffer.alloc(0))
+        ).toString('utf8');
+        throw new TrainerHubError(
+          'CLOUD_ENDPOINT_UNAVAILABLE',
+          `上传不可变图集包至云端 Worker 失败 (HTTP ${uploadResp.status})${errText ? `: ${errText.slice(0, 140)}` : ''}`,
+          502,
+        );
+      }
+      const uploadBodyBuf = await readSafeStreamToBuffer(uploadResp, 1024 * 1024, {
+        totalTimeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+        signal: uploadAbort.signal,
+      });
+      const uploadData = asRecord(JSON.parse(uploadBodyBuf.toString('utf8')) as unknown);
+      const remoteDatasetId =
+        typeof uploadData.datasetId === 'string' && uploadData.datasetId.trim()
+          ? uploadData.datasetId.trim()
+          : '';
+      const remoteDatasetPath =
+        typeof uploadData.datasetPath === 'string' && uploadData.datasetPath.trim()
+          ? uploadData.datasetPath.trim()
+          : remoteDatasetId
+            ? `remote_datasets/${remoteDatasetId}`
+            : '';
+      if (!remoteDatasetId) {
+        throw new TrainerHubError(
+          'CLOUD_ENDPOINT_UNAVAILABLE',
+          '云端 ai-toolkit Worker 未返回有效的远端数据集标识（datasetId）。',
+          502,
+        );
+      }
+      session.remoteDatasetId = remoteDatasetId;
+
+      if (session.cancelRequested) {
+        session.activeUploadAbort = null;
+        session.status = 'cancelled';
+        session.etaSeconds = 0;
+        session.logTail.push('[trainer-hub] 图集上传后检测到取消请求，已中止启动远端训练任务。');
+        return this.emitSession(session);
+      }
+
+      // Build remote YAML pointing strictly to remote dataset path (zero host local path!)
+      const remoteYamlContent = buildAiToolkitYamlConfig({
+        baseArch: frozen.baseArch,
+        triggerWord: frozen.triggerWord,
+        loraSlug: frozen.loraSlug,
+        datasetDir: remoteDatasetPath,
+        steps: frozen.steps,
+        loraRank: frozen.loraRank,
+        learningRate: frozen.learningRate,
+        providerId: frozen.cloudProviderId,
+      });
+      await writeFile(path.join(bundleDir, 'train_config.yaml'), remoteYamlContent, 'utf8');
+
+      // Step 2: Submit cloud training job bound to remoteDatasetId + bundleSha256
+      const submitResp = await performSafeHttpRequest({
+        url: `${endpoint}/ai-toolkit/jobs`,
+        method: 'POST',
+        resolveHeaders: (hopUrl) =>
+          this.buildSafeHeadersForHop(hopUrl, { 'content-type': 'application/json' }),
+        body: JSON.stringify({
+          sessionId: frozen.sessionId,
+          providerId: frozen.cloudProviderId,
+          baseArch: frozen.baseArch,
+          triggerWord: frozen.triggerWord,
+          loraSlug: frozen.loraSlug,
+          steps: frozen.steps,
+          loraRank: frozen.loraRank,
+          learningRate: frozen.learningRate,
+          datasetId: remoteDatasetId,
+          bundleSha256,
+          aiToolkitYaml: remoteYamlContent,
+          dataset: uploadedFiles.map((img) => ({
             filename: img.filename,
             caption: img.caption,
             width: img.width,
             height: img.height,
+            sha256: img.sha256,
           })),
         }),
+        timeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+        signal: uploadAbort.signal,
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        policy: this.buildOutboundPolicy(),
       });
-      if (!submitResp.ok) {
-        const errBody = await submitResp.text().catch(() => '');
+      if (submitResp.status < 200 || submitResp.status >= 300) {
+        const errBody = (
+          await readSafeStreamToBuffer(submitResp, 64 * 1024).catch(() => Buffer.alloc(0))
+        ).toString('utf8');
         throw new TrainerHubError(
           'CLOUD_ENDPOINT_UNAVAILABLE',
           `云端 ai-toolkit Worker 拒绝任务 (HTTP ${submitResp.status})${errBody ? `: ${errBody.slice(0, 140)}` : ''}`,
           502,
         );
       }
-      const submitted = asRecord(await submitResp.json());
+      const submitBuf = await readSafeStreamToBuffer(submitResp, 1024 * 1024, {
+        totalTimeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+        signal: uploadAbort.signal,
+      });
+      const submitted = asRecord(JSON.parse(submitBuf.toString('utf8')) as unknown);
       const remoteJobId =
         typeof submitted.remoteJobId === 'string' && submitted.remoteJobId.trim()
           ? submitted.remoteJobId.trim()
@@ -1870,19 +2336,45 @@ export class TrainerHub {
         );
       }
 
+      session.activeUploadAbort = null;
       session.remoteJobId = remoteJobId;
+      if (session.cancelRequested) {
+        session.status = 'cancelling';
+        session.logTail.push(
+          `[trainer-hub] 远端任务 ${remoteJobId} 创建期间收到取消指令，正在向远端发送中止确认…`,
+        );
+        this.emitSession(session);
+        return await this.cancelTraining(session.sessionId);
+      }
+
       session.status = 'training_running';
-      session.logTail.push(`[trainer-hub] 云端训练任务已启动：remoteJobId=${remoteJobId}`);
+      session.logTail.push(
+        `[trainer-hub] 云端训练任务已启动：remoteJobId=${remoteJobId}，datasetId=${remoteDatasetId}`,
+      );
       const snapshot = this.emitSession(session);
       this.schedulePoll(session.sessionId);
       return snapshot;
     } catch (err) {
+      session.activeUploadAbort = null;
+      if (session.cancelRequested && !session.remoteJobId) {
+        session.status = 'cancelled';
+        session.etaSeconds = 0;
+        session.errorZh = null;
+        session.logTail.push('[trainer-hub] 用户已取消上传，未启动远端训练任务。');
+        return this.emitSession(session);
+      }
       session.status = 'failed';
+      const mapped =
+        err instanceof OutboundAddressBlockedError
+          ? new TrainerHubError('OUTBOUND_BLOCKED', err.message, 403)
+          : err instanceof PathBoundaryViolationError
+            ? new TrainerHubError('PATH_TRAVERSAL', err.message, 403)
+            : err;
       session.errorZh =
-        err instanceof Error ? err.message : '提交云端 ai-toolkit 训练任务失败';
+        mapped instanceof Error ? mapped.message : '提交云端 ai-toolkit 训练任务失败';
       session.logTail.push(`[ERROR] ${session.errorZh}`);
       this.emitSession(session);
-      throw err;
+      throw mapped;
     }
   }
 
@@ -1901,23 +2393,35 @@ export class TrainerHub {
   private async pollCloudJobOnce(sessionId: string): Promise<void> {
     if (this.disposed) return;
     const session = this.sessions.get(sessionId);
-    if (!session || session.status !== 'training_running' || !session.remoteJobId || !session.remoteWorkerBaseUrl) {
+    if (
+      !session ||
+      (session.status !== 'training_running' && session.status !== 'cancelling') ||
+      !session.remoteJobId ||
+      !session.remoteWorkerBaseUrl
+    ) {
       return;
     }
 
+    const wasCancelling = session.status === 'cancelling';
+
     try {
-      const resp = await this.fetchImpl(
-        `${session.remoteWorkerBaseUrl}/ai-toolkit/jobs/${encodeURIComponent(session.remoteJobId)}`,
-        {
-          headers: this.settings.cloudTrainerApiKey.trim()
-            ? { authorization: `Bearer ${this.settings.cloudTrainerApiKey.trim()}` }
-            : {},
-        },
-      );
-      if (!resp.ok) {
+      const resp = await performSafeHttpRequest({
+        url: `${session.remoteWorkerBaseUrl}/ai-toolkit/jobs/${encodeURIComponent(session.remoteJobId)}`,
+        method: 'GET',
+        resolveHeaders: (hopUrl) => this.buildSafeHeadersForHop(hopUrl),
+        timeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        policy: this.buildOutboundPolicy(),
+      });
+      if (resp.status < 200 || resp.status >= 300) {
+        resp.bodyStream.destroy();
+        resp.dispose();
         throw new Error(`轮询云端训练状态失败 (HTTP ${resp.status})`);
       }
-      const data = asRecord(await resp.json());
+      const rawBuf = await readSafeStreamToBuffer(resp, 2 * 1024 * 1024, {
+        totalTimeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+      });
+      const data = asRecord(JSON.parse(rawBuf.toString('utf8')) as unknown);
       const remoteStatus = typeof data.status === 'string' ? data.status : 'running';
       if (typeof data.progressStep === 'number' && Number.isFinite(data.progressStep)) {
         session.progressStep = data.progressStep;
@@ -1939,6 +2443,9 @@ export class TrainerHub {
 
       if (remoteStatus === 'cancelled') {
         session.status = 'cancelled';
+        session.etaSeconds = 0;
+        session.errorZh = null;
+        session.logTail.push('[trainer-hub] 远端已确认训练任务中止，停止计费。');
         this.emitSession(session);
         return;
       }
@@ -1954,6 +2461,12 @@ export class TrainerHub {
       }
 
       if (remoteStatus === 'completed') {
+        if (wasCancelling) {
+          session.errorZh = null;
+          session.logTail.push(
+            '[trainer-hub] 注意：取消请求与远端完成并发，远端在中止生效前已完成训练，正在校验并回收产物权重。',
+          );
+        }
         const artifactObj = asRecord(data.artifact);
         await this.downloadVerifyAndInstallArtifact(session, {
           filename: typeof artifactObj.filename === 'string' ? artifactObj.filename : '',
@@ -1967,6 +2480,15 @@ export class TrainerHub {
       this.emitSession(session);
       this.schedulePoll(sessionId);
     } catch (err) {
+      if (session.status === 'cancelling') {
+        // R1-15: While awaiting remote cancel confirmation, NEVER drop polling or fake cancelled!
+        const msg = err instanceof Error ? err.message : '远端状态轮询异常';
+        session.errorZh = `取消待确认期间轮询异常（${msg}），远端可能仍在计费，正在持续重试轮询…`;
+        session.logTail.push(`[WARN] ${session.errorZh}`);
+        this.emitSession(session);
+        this.schedulePoll(sessionId);
+        return;
+      }
       session.status = 'failed';
       session.errorZh =
         err instanceof Error ? err.message : '云端训练进度轮询中断';
@@ -1976,9 +2498,12 @@ export class TrainerHub {
   }
 
   /**
-   * Downloads trained artifact from cloud worker, enforces `.safetensors` filename whitelist,
-   * writes to `.part`, verifies `.safetensors` binary tensor header + SHA-256, and atomically
-   * renames into `ComfyUI-Shared/models/loras/<baseArch>/`.
+   * Downloads trained artifact from cloud worker or third-party object storage with:
+   * - Per-hop origin-scoped credential isolation (R1-01: third-party storage NEVER receives cloudTrainerApiKey!)
+   * - Outbound SSRF/IP isolation across direct & redirects (R1-03)
+   * - Streaming write to exclusive per-session random `.part` with byte cap & total/idle timeouts (R1-16, R1-17)
+   * - Same-stream SHA-256 + strict shared `verifySafetensorsFile` (R1-17, R1-20)
+   * - Serialized `.bak` transactional commit with rollback on failure (R1-17, R1-18)
    */
   private async downloadVerifyAndInstallArtifact(
     session: InternalTrainingSession,
@@ -1991,7 +2516,7 @@ export class TrainerHub {
     let partPath: string | null = null;
     try {
       session.status = 'downloading_artifact';
-      session.logTail.push(`[trainer-hub] 云端训练完成，开始拉取产物并执行 .safetensors 安全校验…`);
+      session.logTail.push(`[trainer-hub] 云端训练完成，开始流式拉取产物并执行 .safetensors 安全校验…`);
       this.emitSession(session);
 
       // 1. Strict `.safetensors` extension & filename whitelist (rejects .ckpt/.pt/.pickle/traversal)
@@ -2013,22 +2538,9 @@ export class TrainerHub {
         throw new TrainerHubError('ARTIFACT_NOT_READY', '云端未提供训练产物下载链接。', 502);
       }
 
-      const resp = await this.fetchImpl(remoteArtifact.downloadUrl, {
-        headers: this.settings.cloudTrainerApiKey.trim()
-          ? { authorization: `Bearer ${this.settings.cloudTrainerApiKey.trim()}` }
-          : {},
-      });
-      if (!resp.ok) {
-        throw new TrainerHubError(
-          'CLOUD_ENDPOINT_UNAVAILABLE',
-          `下载训练产物失败 (HTTP ${resp.status})`,
-          502,
-        );
-      }
-
-      const bytes = Buffer.from(await resp.arrayBuffer());
       const sharedDir = await this.resolveSharedDir();
-      const targetArchDir = path.resolve(sharedDir, 'models', 'loras', session.baseArch);
+      const lorasBaseDir = path.resolve(sharedDir, 'models', 'loras');
+      const targetArchDir = path.resolve(lorasBaseDir, session.baseArch);
       const safeFinalPath = path.resolve(targetArchDir, safeFilename);
       const relCheck = path.relative(targetArchDir, safeFinalPath);
       if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
@@ -2036,12 +2548,65 @@ export class TrainerHub {
       }
 
       await mkdir(targetArchDir, { recursive: true });
-      partPath = `${safeFinalPath}.part`;
-      await writeFile(partPath, bytes);
+      await resolveRealPathWithinRoot(lorasBaseDir, targetArchDir, {
+        requireFile: false,
+        allowRootDir: true,
+      });
 
-      // 2. Binary `.safetensors` header structure & SHA-256 verification
+      // R1-01 & R1-03: Per-hop origin-scoped auth (third-party presigned object storage gets ZERO Authorization!)
+      let resp;
+      try {
+        resp = await performSafeHttpRequest({
+          url: remoteArtifact.downloadUrl,
+          method: 'GET',
+          resolveHeaders: (hopUrl) => this.buildSafeHeadersForHop(hopUrl),
+          timeoutMs: this.downloadTimeoutMs,
+          ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+          policy: this.buildOutboundPolicy(),
+        });
+      } catch (err) {
+        if (err instanceof OutboundAddressBlockedError) {
+          throw new TrainerHubError('OUTBOUND_BLOCKED', err.message, 403);
+        }
+        throw err;
+      }
+
+      if (resp.status < 200 || resp.status >= 300) {
+        resp.bodyStream.destroy();
+        resp.dispose();
+        throw new TrainerHubError(
+          'CLOUD_ENDPOINT_UNAVAILABLE',
+          `下载训练产物失败 (HTTP ${resp.status})`,
+          502,
+        );
+      }
+
+      // R1-16 & R1-17: Exclusive per-session random `.part` file + streaming byte limit + same-stream SHA-256!
+      const safeSessionTag = session.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+      partPath = `${safeFinalPath}.part.${safeSessionTag}.${randomBytes(8).toString('hex')}`;
+
+      let streamed: { readonly receivedBytes: number; readonly sha256: string };
+      try {
+        streamed = await streamDownloadToPartFile({
+          response: resp,
+          partPath,
+          maxBytes: this.maxArtifactBytes,
+          totalTimeoutMs: this.downloadTimeoutMs,
+          idleReadTimeoutMs: this.readTimeoutMs,
+        });
+      } catch (err) {
+        if (err instanceof DownloadSizeLimitError) {
+          throw new TrainerHubError('ARTIFACT_SIZE_LIMIT', err.message, 413);
+        }
+        if (err instanceof DownloadTimeoutError) {
+          throw new TrainerHubError('CLOUD_ENDPOINT_UNAVAILABLE', err.message, 504);
+        }
+        throw err;
+      }
+
+      // 2. Binary `.safetensors` header structure & same-stream SHA-256 verification (R1-17, R1-20)
       session.status = 'verifying_safetensors';
-      session.logTail.push(`[trainer-hub] 正在校验 .safetensors 二进制张量头与 SHA-256 完整性…`);
+      session.logTail.push(`[trainer-hub] 正在校验 .safetensors 二进制张量头与同流 SHA-256 完整性…`);
       this.emitSession(session);
 
       let verified: { readonly headerBytes: number; readonly tensorCount: number; readonly sizeBytes: number };
@@ -2055,7 +2620,7 @@ export class TrainerHub {
         );
       }
 
-      const actualSha256 = createHash('sha256').update(bytes).digest('hex');
+      const actualSha256 = streamed.sha256;
       if (remoteArtifact.expectedSha256 && remoteArtifact.expectedSha256 !== actualSha256) {
         throw new TrainerHubError(
           'CHECKSUM_MISMATCH',
@@ -2064,8 +2629,8 @@ export class TrainerHub {
         );
       }
 
-      // 3. Atomic `.part -> .safetensors` rename strictly inside ComfyUI-Shared
-      await rename(partPath, safeFinalPath);
+      // 3. R1-17 & R1-18: Per-path serialized transactional `.bak` replace (rollback preserves existing weights!)
+      await atomicReplaceFileWithBackup(partPath, safeFinalPath, this.fileOps);
       partPath = null;
 
       // Refresh local ComfyUI-Shared model index if client available
@@ -2090,6 +2655,7 @@ export class TrainerHub {
       };
       session.status = 'completed';
       session.etaSeconds = 0;
+      session.errorZh = null;
       session.progressStep = session.totalSteps;
       session.logTail.push(
         `[trainer-hub] ✓ .safetensors 校验通过（${verified.tensorCount} 个张量，sha256=${actualSha256.slice(0, 12)}…），已原子落盘 ComfyUI-Shared/models/loras/${relativeLoraPath}`,
@@ -2107,30 +2673,145 @@ export class TrainerHub {
     }
   }
 
+  /**
+   * R1-15: Honest remote cancellation — NEVER fakes `cancelled` on HTTP 500/timeout/network failure.
+   * Transitions to `cancelling`, keeps polling until remote confirms terminal state (`cancelled` / `completed` / `failed`),
+   * and surfaces clear billing-risk alert in `session.errorZh` if remote cancel fails.
+   */
   async cancelTraining(sessionId?: string): Promise<TrainingSessionSnapshot> {
     const session = this.ensureSession(sessionId);
-    const timer = this.pollTimers.get(session.sessionId);
-    if (timer) {
-      clearTimeout(timer);
-      this.pollTimers.delete(session.sessionId);
+
+    // Already terminal -> never overwrite actual final outcome (e.g. completed)!
+    if (
+      session.status === 'completed' ||
+      session.status === 'failed' ||
+      session.status === 'cancelled'
+    ) {
+      return this.buildSnapshot(session);
     }
 
-    if (session.remoteJobId && session.remoteWorkerBaseUrl && this.isSessionRunning(session.status)) {
-      await this.fetchImpl(
-        `${session.remoteWorkerBaseUrl}/ai-toolkit/jobs/${encodeURIComponent(session.remoteJobId)}/cancel`,
-        {
-          method: 'POST',
-          headers: this.settings.cloudTrainerApiKey.trim()
-            ? { authorization: `Bearer ${this.settings.cloudTrainerApiKey.trim()}` }
-            : {},
-        },
-      ).catch(() => {});
+    session.cancelRequested = true;
+
+    // Uploading dataset before remote job created -> abort upload cleanly
+    if (session.status === 'uploading_dataset' && !session.remoteJobId) {
+      session.status = 'cancelling';
+      session.activeUploadAbort?.abort(new Error('用户取消上传'));
+      session.logTail.push('[trainer-hub] 已发送中断上传信号，等待上传协程退出…');
+      return this.emitSession(session);
     }
 
-    session.status = 'cancelled';
-    session.etaSeconds = 0;
-    session.logTail.push('[trainer-hub] 用户已手动取消本次训练任务。');
-    return this.emitSession(session);
+    // Not yet submitted to any remote worker (draft/grid/awaiting_manual_approval) -> safe local cancel
+    if (!session.remoteJobId || !session.remoteWorkerBaseUrl) {
+      const timer = this.pollTimers.get(session.sessionId);
+      if (timer) {
+        clearTimeout(timer);
+        this.pollTimers.delete(session.sessionId);
+      }
+      session.status = 'cancelled';
+      session.etaSeconds = 0;
+      session.errorZh = null;
+      session.logTail.push('[trainer-hub] 已取消本地炼丹草稿会话（未启动远端任务）。');
+      return this.emitSession(session);
+    }
+
+    // Remote job exists -> enter `cancelling` while KEEPING poll loop alive until remote confirms terminal state!
+    session.status = 'cancelling';
+    session.logTail.push(
+      `[trainer-hub] 正在向远端 Worker 发送中止请求（remoteJobId=${session.remoteJobId}），等待远端确认终态…`,
+    );
+    this.emitSession(session);
+
+    try {
+      const resp = await performSafeHttpRequest({
+        url: `${session.remoteWorkerBaseUrl}/ai-toolkit/jobs/${encodeURIComponent(session.remoteJobId)}/cancel`,
+        method: 'POST',
+        resolveHeaders: (hopUrl) => this.buildSafeHeadersForHop(hopUrl),
+        timeoutMs: this.cancelTimeoutMs,
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        policy: this.buildOutboundPolicy(),
+      });
+
+      const bodyBuf = await readSafeStreamToBuffer(resp, 512 * 1024, {
+        totalTimeoutMs: this.cancelTimeoutMs,
+      }).catch(() => Buffer.alloc(0));
+
+      // Check if concurrent poll already settled the session to a real terminal state
+      if (this.isSessionTerminal(session)) {
+        return this.buildSnapshot(session);
+      }
+
+      if (resp.status < 200 || resp.status >= 300) {
+        const detail = bodyBuf.toString('utf8').slice(0, 140);
+        session.status = 'cancelling';
+        session.errorZh = `远端取消请求失败（HTTP ${resp.status}${detail ? `: ${detail}` : ''}），远端 GPU 任务可能仍在运行计费！系统将继续轮询直至远端确认终态，请重试中止或检查云端控制台。`;
+        session.logTail.push(`[WARN] ${session.errorZh}`);
+        this.schedulePoll(session.sessionId);
+        return this.emitSession(session);
+      }
+
+      let remoteStatus = 'cancelling';
+      if (bodyBuf.length > 0) {
+        try {
+          const parsed = asRecord(JSON.parse(bodyBuf.toString('utf8')) as unknown);
+          if (typeof parsed.status === 'string' && parsed.status.trim()) {
+            remoteStatus = parsed.status.trim().toLowerCase();
+          }
+        } catch {
+          // treat non-JSON 2xx as async cancelling pending poll confirmation
+        }
+      }
+
+      if (remoteStatus === 'cancelled') {
+        const timer = this.pollTimers.get(session.sessionId);
+        if (timer) {
+          clearTimeout(timer);
+          this.pollTimers.delete(session.sessionId);
+        }
+        session.status = 'cancelled';
+        session.etaSeconds = 0;
+        session.errorZh = null;
+        session.logTail.push('[trainer-hub] 远端已确认中止训练任务。');
+        return this.emitSession(session);
+      }
+
+      if (remoteStatus === 'completed') {
+        session.errorZh = null;
+        session.logTail.push(
+          '[trainer-hub] 远端报告任务已在取消到达前完成，正在拉取并校验最终训练产物…',
+        );
+        this.emitSession(session);
+        await this.pollCloudJobOnce(session.sessionId);
+        return this.buildSnapshot(session);
+      }
+
+      if (remoteStatus === 'failed') {
+        const timer = this.pollTimers.get(session.sessionId);
+        if (timer) {
+          clearTimeout(timer);
+          this.pollTimers.delete(session.sessionId);
+        }
+        session.status = 'failed';
+        session.errorZh = '远端任务已处于失败终态。';
+        return this.emitSession(session);
+      }
+
+      // Async cancellation accepted (`cancelling` / `running`) -> keep polling until confirmed
+      session.status = 'cancelling';
+      session.errorZh = null;
+      session.logTail.push('[trainer-hub] 远端已受理取消信号，持续轮询直至确认停止计费…');
+      this.schedulePoll(session.sessionId);
+      return this.emitSession(session);
+    } catch (err) {
+      if (this.isSessionTerminal(session)) {
+        return this.buildSnapshot(session);
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      session.status = 'cancelling';
+      session.errorZh = `远端取消请求超时或网络失败（${errMsg}），远端 GPU 可能仍在运行计费！系统将继续轮询直至远端确认终态，请重试中止或检查云端控制台。`;
+      session.logTail.push(`[WARN] ${session.errorZh}`);
+      this.schedulePoll(session.sessionId);
+      return this.emitSession(session);
+    }
   }
 
   /**

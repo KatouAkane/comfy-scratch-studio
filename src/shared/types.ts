@@ -125,6 +125,14 @@ export interface ComfyNodeSpec {
 
 export type ComfyPromptGraph = Record<string, ComfyNodeSpec>;
 
+export interface MeasuredInpaintMaskInfo {
+  readonly sourcePath: string;
+  readonly fingerprint: string;
+  readonly maskAreaKnown: boolean;
+  readonly maskAreaRatio?: number;
+  readonly reasonZh?: string;
+}
+
 export interface CompileOutput {
   readonly ok: boolean;
   readonly arch: ModelArch;
@@ -343,6 +351,7 @@ export type TrainingJobStatus =
   | 'awaiting_manual_approval'
   | 'uploading_dataset'
   | 'training_running'
+  | 'cancelling'
   | 'downloading_artifact'
   | 'verifying_safetensors'
   | 'completed'
@@ -398,6 +407,8 @@ export interface TrainingApprovalTicket {
   readonly triggerWord?: string;
   readonly loraSlug?: string;
   readonly targetMode: TrainingTargetMode;
+  readonly cloudProviderId?: TrainingCloudProviderId;
+  readonly customWorkerUrl?: string;
   readonly baseArch: Exclude<ModelArch, 'universal'>;
   readonly approvedImageCount: number;
   readonly steps: number;
