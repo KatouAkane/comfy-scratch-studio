@@ -491,7 +491,9 @@ export async function verifySafetensorsFile(filePath: string): Promise<{
         );
       }
 
-      let elementCount = 1n;
+      // R1-20: Validate ALL dimensions first (non-negative safe integers), and handle zero-length
+      // dimensions (`[2, 0]` or `[0, 2]`) cleanly without prematurely rejecting on partial products!
+      let hasZeroDim = false;
       for (const dim of tensor.shape) {
         if (typeof dim !== 'number' || !Number.isSafeInteger(dim) || dim < 0) {
           throw new LoraHubError(
@@ -500,13 +502,22 @@ export async function verifySafetensorsFile(filePath: string): Promise<{
             `.safetensors 张量维度必须为非负整数（${key}: ${String(dim)}）。`,
           );
         }
-        elementCount *= BigInt(dim);
-        if (elementCount * dtypeBytes > dataSectionBig) {
-          throw new LoraHubError(
-            'E_LORA_INVALID_HEADER',
-            422,
-            `.safetensors 张量 shape×dtype 字节跨度超出数据区长度（${key}）。`,
-          );
+        if (dim === 0) {
+          hasZeroDim = true;
+        }
+      }
+
+      let elementCount = hasZeroDim ? 0n : 1n;
+      if (!hasZeroDim) {
+        for (const dim of tensor.shape) {
+          elementCount *= BigInt(dim);
+          if (elementCount * dtypeBytes > dataSectionBig) {
+            throw new LoraHubError(
+              'E_LORA_INVALID_HEADER',
+              422,
+              `.safetensors 张量 shape×dtype 字节跨度超出数据区长度（${key}）。`,
+            );
+          }
         }
       }
 
@@ -1889,6 +1900,8 @@ export class LoraHub {
 
       const { policy, trustedOrigins } = await this.getActiveEndpointsAndPolicy();
       const proxyUrl = this.getProxyForSource(candidate.source, candidate.downloadUrl);
+      // R1-16: Single shared absolute deadline spanning DNS, connect, redirects, stream read/write & close!
+      const downloadDeadlineMs = Date.now() + this.downloadTimeoutMs;
       const resp = await performSafeHttpRequest({
         url: candidate.downloadUrl,
         method: 'GET',
@@ -1901,6 +1914,7 @@ export class LoraHub {
           ),
         ...(proxyUrl ? { proxyUrl } : {}),
         timeoutMs: this.downloadTimeoutMs,
+        deadlineMs: downloadDeadlineMs,
         ...(request.signal ? { signal: request.signal } : {}),
         ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
         policy,
@@ -1955,6 +1969,7 @@ export class LoraHub {
         maxBytes: this.maxDownloadBytes,
         expectedTotalBytes: candidate.sizeBytes,
         totalTimeoutMs: this.downloadTimeoutMs,
+        deadlineMs: downloadDeadlineMs,
         idleReadTimeoutMs: this.readTimeoutMs,
         ...(request.signal ? { signal: request.signal } : {}),
         onProgress: (receivedBytes, totalBytes) => {

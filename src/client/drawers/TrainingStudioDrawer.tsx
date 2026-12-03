@@ -1085,9 +1085,18 @@ export function TrainingStudioDrawer({
               {session.status === 'completed' && session.artifact && (
                 <div className="cs-train-artifact-card" data-training-artifact-card="true">
                   <div className="cs-train-artifact-head">
-                    <span className="cs-train-safe-badge cs-mono">
-                      ✓ .safetensors 格式 + 二进制头 + SHA-256 校验通过
-                    </span>
+                    {session.artifact.superseded ? (
+                      <span
+                        className="cs-train-superseded-badge cs-mono"
+                        data-artifact-superseded="true"
+                      >
+                        ⚠ 同名权重已被新会话产物替换（已失效）
+                      </span>
+                    ) : (
+                      <span className="cs-train-safe-badge cs-mono">
+                        ✓ .safetensors 格式 + 二进制头 + SHA-256 校验通过
+                      </span>
+                    )}
                     <span className="cs-train-arch-mini">
                       {session.artifact.baseArch === 'krea2' ? 'KREA 2' : 'ILLUSTRIOUS'}
                     </span>
@@ -1103,16 +1112,24 @@ export function TrainingStudioDrawer({
                     <span>触发词：{session.artifact.triggerWord}</span>
                   </div>
 
+                  {session.artifact.superseded ? (
+                    <div className="cs-train-superseded-note">
+                      磁盘同名路径已由新会话（{session.artifact.supersededBySessionId ?? 'newer'}）覆盖，为防止错挂旧摘要权重，已禁止从此会话生成验收画布。
+                    </div>
+                  ) : null}
+
                   <button
                     type="button"
                     className="cs-train-verify-btn"
                     data-action="build-verification-canvas"
-                    disabled={training.isBuildingCanvas}
+                    disabled={training.isBuildingCanvas || session.artifact.superseded === true}
                     onClick={() => void store.buildTrainingVerificationCanvas(0.8)}
                   >
-                    {training.isBuildingCanvas
-                      ? '正在组装验收画布…'
-                      : '🎨 一键生成含触发词验收画布（中档安全预设）'}
+                    {session.artifact.superseded
+                      ? '⚠ 产物已被同名新权重替换（禁止错挂）'
+                      : training.isBuildingCanvas
+                        ? '正在组装验收画布…'
+                        : '🎨 一键生成含触发词验收画布（中档安全预设）'}
                   </button>
                 </div>
               )}

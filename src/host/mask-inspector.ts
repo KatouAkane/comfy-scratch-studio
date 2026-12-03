@@ -1,5 +1,14 @@
-import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { inflateSync } from 'node:zlib';
 import type {
@@ -11,8 +20,10 @@ import {
   isPathInsideRoot,
   PathBoundaryViolationError,
   readFileWithinRealRoot,
+  resolveRealPathWithinRoot,
 } from './network-security.js';
 
+export const FROZEN_MASKS_SUBDIR = '_frozen_masks';
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MAX_DECOMPRESSED_PNG_BYTES = 128 * 1024 * 1024; // 128 MiB cap against PNG zip bombs
 const MAX_MASK_DIMENSION = 16384;
@@ -252,8 +263,125 @@ export function resolveEffectiveInpaintMaskSource(block: ScratchBlockNode): stri
   return imagePath;
 }
 
-function inspectMaskBuffer(sourcePath: string, bytes: Buffer): MeasuredInpaintMaskInfo {
-  const fingerprint = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+function sanitizeSnapshotExt(sourcePath: string, defaultExt = '.png'): string {
+  const rawExt = path.extname(sourcePath).toLowerCase();
+  if (rawExt === '.png' || rawExt === '.jpg' || rawExt === '.jpeg' || rawExt === '.webp') {
+    return rawExt;
+  }
+  return defaultExt;
+}
+
+/**
+ * R1-07: Persists verified mask/input bytes into an immutable content-addressed snapshot under
+ * `ComfyUI-Shared/input/_frozen_masks/<sha256><ext>` so the backend consumes the EXACT bytes
+ * verified by the host guardrails even if the mutable source filename is overwritten concurrently.
+ */
+async function persistImmutableInputSnapshot(
+  inputDir: string,
+  bytes: Buffer,
+  sha256Hex: string,
+  ext = '.png',
+): Promise<string> {
+  const realRoot = await realpath(path.resolve(inputDir));
+  const frozenDir = path.join(realRoot, FROZEN_MASKS_SUBDIR);
+  await mkdir(frozenDir, { recursive: true });
+  await resolveRealPathWithinRoot(realRoot, frozenDir, {
+    requireFile: false,
+    allowRootDir: true,
+  });
+
+  const fileName = `${sha256Hex}${ext}`;
+  const targetPath = path.join(frozenDir, fileName);
+  const relPath = `${FROZEN_MASKS_SUBDIR}/${fileName}`;
+
+  try {
+    const existing = await readFile(targetPath);
+    const existingSha = createHash('sha256').update(existing).digest('hex');
+    if (existingSha === sha256Hex) {
+      return relPath;
+    }
+  } catch {
+    // Snapshot does not exist yet
+  }
+
+  const tmpPath = path.join(frozenDir, `.${fileName}.tmp.${randomBytes(6).toString('hex')}`);
+  try {
+    await writeFile(tmpPath, bytes, { flag: 'wx' });
+    await rename(tmpPath, targetPath);
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    // If a concurrent writer already created the identical content-addressed file, accept if SHA matches
+    try {
+      const existing = await readFile(targetPath);
+      if (createHash('sha256').update(existing).digest('hex') === sha256Hex) {
+        return relPath;
+      }
+    } catch {
+      // fall through
+    }
+    throw err;
+  }
+  return relPath;
+}
+
+function persistImmutableInputSnapshotSync(
+  inputDir: string,
+  bytes: Buffer,
+  sha256Hex: string,
+  ext = '.png',
+): string {
+  const realRoot = realpathSync(path.resolve(inputDir));
+  const frozenDir = path.join(realRoot, FROZEN_MASKS_SUBDIR);
+  mkdirSync(frozenDir, { recursive: true });
+  const realFrozenDir = realpathSync(frozenDir);
+  if (!isPathInsideRoot(realRoot, realFrozenDir, { allowEqual: false })) {
+    throw new PathBoundaryViolationError('_frozen_masks 目录逃逸出 ComfyUI-Shared/input 边界。');
+  }
+
+  const fileName = `${sha256Hex}${ext}`;
+  const targetPath = path.join(realFrozenDir, fileName);
+  const relPath = `${FROZEN_MASKS_SUBDIR}/${fileName}`;
+
+  try {
+    const existing = readFileSync(targetPath);
+    if (createHash('sha256').update(existing).digest('hex') === sha256Hex) {
+      return relPath;
+    }
+  } catch {
+    // Snapshot does not exist yet
+  }
+
+  const tmpPath = path.join(realFrozenDir, `.${fileName}.tmp.${randomBytes(6).toString('hex')}`);
+  try {
+    writeFileSync(tmpPath, bytes, { flag: 'wx' });
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    try {
+      const existing = readFileSync(targetPath);
+      if (createHash('sha256').update(existing).digest('hex') === sha256Hex) {
+        return relPath;
+      }
+    } catch {
+      // fall through
+    }
+    throw err;
+  }
+  return relPath;
+}
+
+function inspectMaskBuffer(
+  sourcePath: string,
+  bytes: Buffer,
+  frozenRelPath?: string,
+  frozenImageRelPath?: string,
+): MeasuredInpaintMaskInfo {
+  const sha256Hex = createHash('sha256').update(bytes).digest('hex');
+  const fingerprint = `sha256:${sha256Hex}`;
   const analyzed = analyzePngMaskAreaRatio(bytes);
   if (!analyzed.maskAreaKnown || typeof analyzed.maskAreaRatio !== 'number') {
     return {
@@ -268,12 +396,15 @@ function inspectMaskBuffer(sourcePath: string, bytes: Buffer): MeasuredInpaintMa
     fingerprint,
     maskAreaKnown: true,
     maskAreaRatio: analyzed.maskAreaRatio,
+    ...(frozenRelPath ? { frozenRelPath } : {}),
+    ...(frozenImageRelPath ? { frozenImageRelPath } : {}),
   };
 }
 
 export async function measureMaskFileInInputDir(
   inputDir: string,
   relPath: string,
+  separateImageRelPath?: string,
 ): Promise<MeasuredInpaintMaskInfo> {
   const cleaned = relPath.trim();
   if (!cleaned) {
@@ -296,7 +427,30 @@ export async function measureMaskFileInInputDir(
         reasonZh: `ComfyUI-Shared/input 下未找到遮罩文件「${cleaned}」，按未知面积静态阻断。`,
       };
     }
-    return inspectMaskBuffer(cleaned, read.bytes);
+    const sha256Hex = createHash('sha256').update(read.bytes).digest('hex');
+    const analyzed = analyzePngMaskAreaRatio(read.bytes);
+    if (!analyzed.maskAreaKnown || typeof analyzed.maskAreaRatio !== 'number') {
+      return inspectMaskBuffer(cleaned, read.bytes);
+    }
+
+    const frozenRelPath = await persistImmutableInputSnapshot(inputDir, read.bytes, sha256Hex, '.png');
+    let frozenImageRelPath: string | undefined;
+    const cleanedImg = separateImageRelPath?.trim() ?? '';
+    if (cleanedImg && cleanedImg !== cleaned) {
+      const imgCandidate = path.resolve(inputDir, cleanedImg);
+      const imgRead = await readFileWithinRealRoot(inputDir, imgCandidate).catch(() => null);
+      if (imgRead) {
+        const imgSha = createHash('sha256').update(imgRead.bytes).digest('hex');
+        frozenImageRelPath = await persistImmutableInputSnapshot(
+          inputDir,
+          imgRead.bytes,
+          imgSha,
+          sanitizeSnapshotExt(cleanedImg, '.png'),
+        ).catch(() => undefined);
+      }
+    }
+
+    return inspectMaskBuffer(cleaned, read.bytes, frozenRelPath, frozenImageRelPath);
   } catch (err) {
     if (err instanceof PathBoundaryViolationError) {
       return {
@@ -318,6 +472,7 @@ export async function measureMaskFileInInputDir(
 export function measureMaskFileInInputDirSync(
   inputDir: string,
   relPath: string,
+  separateImageRelPath?: string,
 ): MeasuredInpaintMaskInfo {
   const cleaned = relPath.trim();
   if (!cleaned) {
@@ -369,7 +524,37 @@ export function measureMaskFileInInputDirSync(
       };
     }
     const bytes = readFileSync(realTarget);
-    return inspectMaskBuffer(cleaned, bytes);
+    const analyzed = analyzePngMaskAreaRatio(bytes);
+    if (!analyzed.maskAreaKnown || typeof analyzed.maskAreaRatio !== 'number') {
+      return inspectMaskBuffer(cleaned, bytes);
+    }
+    const sha256Hex = createHash('sha256').update(bytes).digest('hex');
+    const frozenRelPath = persistImmutableInputSnapshotSync(inputDir, bytes, sha256Hex, '.png');
+
+    let frozenImageRelPath: string | undefined;
+    const cleanedImg = separateImageRelPath?.trim() ?? '';
+    if (cleanedImg && cleanedImg !== cleaned && !cleanedImg.includes('\0')) {
+      const imgCandidate = path.resolve(resolvedRoot, cleanedImg);
+      if (isPathInsideRoot(resolvedRoot, imgCandidate)) {
+        try {
+          const realImg = realpathSync(imgCandidate);
+          if (isPathInsideRoot(realRoot, realImg) && statSync(realImg).isFile()) {
+            const imgBytes = readFileSync(realImg);
+            const imgSha = createHash('sha256').update(imgBytes).digest('hex');
+            frozenImageRelPath = persistImmutableInputSnapshotSync(
+              inputDir,
+              imgBytes,
+              imgSha,
+              sanitizeSnapshotExt(cleanedImg, '.png'),
+            );
+          }
+        } catch {
+          // ignore missing optional reference image
+        }
+      }
+    }
+
+    return inspectMaskBuffer(cleaned, bytes, frozenRelPath, frozenImageRelPath);
   } catch {
     return {
       sourcePath: cleaned,
@@ -399,12 +584,16 @@ function hydrateWorkspaceWithMeasuredMasks(
     const nextKnown = measured.maskAreaKnown === true;
     const nextFingerprint = measured.fingerprint;
     const nextSource = measured.sourcePath;
+    const nextFrozenPath = measured.frozenRelPath ?? '';
+    const nextFrozenImagePath = measured.frozenImageRelPath ?? '';
 
     if (
       block.params.maskAreaKnown !== nextKnown ||
       block.params.maskAreaRatio !== nextRatio ||
       block.params.maskFingerprint !== nextFingerprint ||
-      block.params.maskMeasuredSource !== nextSource
+      block.params.maskMeasuredSource !== nextSource ||
+      block.params.maskFrozenPath !== nextFrozenPath ||
+      block.params.imageFrozenPath !== nextFrozenImagePath
     ) {
       changed = true;
       nextBlocks[blockId] = {
@@ -415,6 +604,8 @@ function hydrateWorkspaceWithMeasuredMasks(
           maskAreaRatio: nextRatio,
           maskFingerprint: nextFingerprint,
           maskMeasuredSource: nextSource,
+          maskFrozenPath: nextFrozenPath,
+          imageFrozenPath: nextFrozenImagePath,
         },
       };
     }
@@ -438,7 +629,8 @@ export async function measureWorkspaceInpaintMasks(
   for (const block of Object.values(workspace.blocks)) {
     if (block.kind !== 'image_load_inpaint_mask' || block.disabled) continue;
     const source = resolveEffectiveInpaintMaskSource(block);
-    measuredMasks[block.id] = await measureMaskFileInInputDir(inputDir, source);
+    const imagePath = typeof block.params.imagePath === 'string' ? block.params.imagePath.trim() : '';
+    measuredMasks[block.id] = await measureMaskFileInInputDir(inputDir, source, imagePath);
   }
   return {
     measuredMasks,
@@ -457,7 +649,8 @@ export function measureWorkspaceInpaintMasksSync(
   for (const block of Object.values(workspace.blocks)) {
     if (block.kind !== 'image_load_inpaint_mask' || block.disabled) continue;
     const source = resolveEffectiveInpaintMaskSource(block);
-    measuredMasks[block.id] = measureMaskFileInInputDirSync(inputDir, source);
+    const imagePath = typeof block.params.imagePath === 'string' ? block.params.imagePath.trim() : '';
+    measuredMasks[block.id] = measureMaskFileInInputDirSync(inputDir, source, imagePath);
   }
   return {
     measuredMasks,

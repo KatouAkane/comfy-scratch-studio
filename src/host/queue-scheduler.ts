@@ -22,7 +22,10 @@ import type {
   ComfyWsMessageEvent,
   ComfyWsSession,
 } from './comfy-client.js';
-import { measureWorkspaceInpaintMasksSync } from './mask-inspector.js';
+import {
+  measureWorkspaceInpaintMasks,
+  measureWorkspaceInpaintMasksSync,
+} from './mask-inspector.js';
 import type { ProcessManager } from './process-manager.js';
 import type { SilentDeadlockWatchdog } from './watchdog.js';
 
@@ -134,11 +137,13 @@ export interface QueueSchedulerOptions {
   readonly onIdleStateChanged?: (state: IdleQueuePolicyState) => void;
 }
 
+type BackendSubmitPhase = 'not_submitted' | 'submitting' | 'accepted';
+
 interface InternalJobEntry {
   record: QueueJobRecord;
   readonly lane: QueueLane;
   readonly workspaceSnapshot: ScratchWorkspaceAst;
-  readonly comfyPrompt: ComfyPromptGraph;
+  comfyPrompt: ComfyPromptGraph;
 }
 
 interface ActiveRunControl {
@@ -148,7 +153,11 @@ interface ActiveRunControl {
   readonly donePromise: Promise<void>;
   wsSession: ComfyWsSession | null;
   lastStepTimestampMs: number;
-  submittedToBackend: boolean;
+  /** R1-10: Strict 3-state backend submission phase (never settles cancelled on empty /queue during 'submitting'). */
+  submitPhase: BackendSubmitPhase;
+  submitPromise: Promise<void> | null;
+  /** R1-10: Cancel fence — Job B MUST NOT start until both A's terminal state AND A's cancel/interrupt request finish. */
+  cancelOperationPromise: Promise<void> | null;
   cancelRequested: boolean;
   deadlockOwned: boolean;
   settled: boolean;
@@ -297,6 +306,8 @@ export class QueueScheduler {
 
   private autoPurgeTimer: ReturnType<typeof setTimeout> | null = null;
   private modelsPotentiallyLoaded = false;
+  /** R1-19: Monotonic generation incremented whenever a job begins loading models so late /free responses cannot clear a newer job's flag. */
+  private modelLoadGeneration = 0;
   private purgeCount = 0;
   private lastPurgeError: string | null = null;
   private pendingImmediatePurgeOnReturn = false;
@@ -487,6 +498,30 @@ export class QueueScheduler {
 
   getLastPurgeError(): string | null {
     return this.lastPurgeError;
+  }
+
+  private async resolveMaskMetricsForWorkspaceAsync(
+    workspace: ScratchWorkspaceAst,
+  ): Promise<{
+    readonly workspace: ScratchWorkspaceAst;
+    readonly measuredMasks?: Readonly<Record<string, MeasuredInpaintMaskInfo>>;
+    readonly requireHostMaskMeasurement: boolean;
+  }> {
+    const hasInpaint = Object.values(workspace.blocks).some(
+      (b) => b.kind === 'image_load_inpaint_mask' && !b.disabled,
+    );
+    if (!hasInpaint) {
+      return { workspace, requireHostMaskMeasurement: false };
+    }
+    const inputDir = this.getActiveInputDirFn
+      ? this.getActiveInputDirFn()
+      : this.processManager.activeInputDir;
+    const measured = await measureWorkspaceInpaintMasks(workspace, inputDir);
+    return {
+      workspace: measured.hydratedWorkspace,
+      measuredMasks: measured.measuredMasks,
+      requireHostMaskMeasurement: true,
+    };
   }
 
   private resolveMaskMetricsForWorkspace(
@@ -686,38 +721,68 @@ export class QueueScheduler {
       }
     }
 
-    // R1-10: Bind local run handle BEFORE any await so concurrent completion of A and startup of B
-    // can NEVER cancel or corrupt B, and NEVER release the serial slot before backend confirms terminal state!
+    // R1-10: Bind local run handle + register cancel fence BEFORE any await so:
+    // 1. Job B NEVER starts before A's /interrupt request AND A's terminal state have BOTH settled;
+    // 2. `POST /interrupt` carries `{ prompt_id: targetRun.promptId }`;
+    // 3. While `submitPhase === 'submitting'`, cancellation waits for submit settlement and NEVER settles
+    //    `cancelled` prematurely on a transiently empty `/queue`.
     const targetRun = this.activeRun;
     if (targetRun && targetRun.entry.record.jobId === jobId && !targetRun.deadlockOwned) {
       targetRun.cancelRequested = true;
 
-      // If prompt was never submitted to ComfyUI yet (still cold-starting / opening WS), safe to cancel locally
-      if (!targetRun.submittedToBackend) {
-        targetRun.finish('cancelled');
-        return targetRun.entry.record;
-      }
+      let releaseCancelFence!: () => void;
+      const myCancelFence = new Promise<void>((resolve) => {
+        releaseCancelFence = resolve;
+      });
+      const prevFence = targetRun.cancelOperationPromise;
+      targetRun.cancelOperationPromise = prevFence
+        ? Promise.all([prevFence, myCancelFence]).then(() => {})
+        : myCancelFence;
 
       try {
-        await this.comfyClient.interrupt();
-      } catch (err) {
-        // If WS already finalized targetRun (e.g. finished/interrupted while /interrupt failed), preserve its settled result
+        // Phase 1: If prompt was never submitted yet (still cold-starting / opening WS), safe to cancel locally
+        if (targetRun.submitPhase === 'not_submitted') {
+          targetRun.finish('cancelled');
+          return targetRun.entry.record;
+        }
+
+        // Phase 2: If `POST /prompt` is currently in flight (`submitting`), wait for submission outcome FIRST
+        // so we NEVER judge cancelled from an empty `/queue` before knowing whether backend accepted A!
+        if (targetRun.submitPhase === 'submitting' && targetRun.submitPromise) {
+          await targetRun.submitPromise.catch(() => {});
+          if (targetRun.settled || targetRun.deadlockOwned) {
+            return targetRun.entry.record;
+          }
+          if ((targetRun.submitPhase as BackendSubmitPhase) !== 'accepted') {
+            targetRun.finish('cancelled');
+            return targetRun.entry.record;
+          }
+        }
+
+        // Phase 3: Prompt was accepted by backend -> send prompt-scoped `POST /interrupt { prompt_id }`
+        try {
+          await this.comfyClient.interrupt({ promptId: targetRun.promptId });
+        } catch (err) {
+          // If WS already finalized targetRun (e.g. finished/interrupted while /interrupt failed), preserve its settled result
+          if (targetRun.settled) {
+            return targetRun.entry.record;
+          }
+          // Interrupt failed while backend is still executing targetRun -> DO NOT settle or free serial slot!
+          targetRun.cancelRequested = false;
+          throw err instanceof Error ? err : new Error(String(err));
+        }
+
+        // If WS already settled targetRun while /interrupt HTTP was in flight, return A's record untouched!
         if (targetRun.settled) {
           return targetRun.entry.record;
         }
-        // Interrupt failed while backend is still executing targetRun -> DO NOT settle or free serial slot!
-        targetRun.cancelRequested = false;
-        throw err instanceof Error ? err : new Error(String(err));
-      }
 
-      // If WS already settled targetRun while /interrupt HTTP was in flight (next job B may already be active), return A's record untouched!
-      if (targetRun.settled) {
+        // Wait for backend terminal confirmation (WS execution_interrupted/success/error OR /queue empty verification)
+        await this.waitForBackendCancelConfirmation(targetRun);
         return targetRun.entry.record;
+      } finally {
+        releaseCancelFence();
       }
-
-      // Wait for backend terminal confirmation (WS execution_interrupted/success/error OR /queue empty verification)
-      await this.waitForBackendCancelConfirmation(targetRun);
-      return targetRun.entry.record;
     }
 
     return this.jobsById.get(jobId)?.record ?? null;
@@ -743,6 +808,11 @@ export class QueueScheduler {
 
       if (targetRun.settled || targetRun.deadlockOwned) {
         return;
+      }
+
+      // R1-10: Never interpret an empty `/queue` as cancelled unless backend submission was confirmed accepted!
+      if (targetRun.submitPhase !== 'accepted') {
+        continue;
       }
 
       // Fallback check via GET /queue in case WS missed execution_interrupted after /interrupt succeeded
@@ -781,14 +851,19 @@ export class QueueScheduler {
   /**
    * Manually or automatically runs `POST /free` (`{"unload_models": true, "free_memory": true}`).
    * Never cold-starts a stopped ComfyUI backend!
+   * R1-19: Binds `modelLoadGeneration` before awaiting `/free` so a late purge response NEVER
+   * clears `modelsPotentiallyLoaded` for a newer job that started in the meantime.
    */
   async purgeNow(reason: VramPurgeReason = 'manual'): Promise<VramPurgedEventPayload> {
     this.clearAutoPurgeTimer();
+    const observedGeneration = this.modelLoadGeneration;
     const state = this.processManager.state;
     const timestamp = new Date(this.now()).toISOString();
 
     if (state === 'cold_stopped' || state === 'error') {
-      this.modelsPotentiallyLoaded = false;
+      if (this.modelLoadGeneration === observedGeneration && !this.activeRun) {
+        this.modelsPotentiallyLoaded = false;
+      }
       this.lastPurgeError = null;
       const skippedPayload: VramPurgedEventPayload = {
         reason,
@@ -800,7 +875,9 @@ export class QueueScheduler {
     }
 
     await this.comfyClient.freeMemory({ unloadModels: true, freeMemory: true });
-    this.modelsPotentiallyLoaded = false;
+    if (this.modelLoadGeneration === observedGeneration && !this.activeRun) {
+      this.modelsPotentiallyLoaded = false;
+    }
     this.lastPurgeError = null;
     this.purgeCount += 1;
 
@@ -1057,7 +1134,9 @@ export class QueueScheduler {
       donePromise,
       wsSession: null,
       lastStepTimestampMs: this.now(),
-      submittedToBackend: false,
+      submitPhase: 'not_submitted',
+      submitPromise: null,
+      cancelOperationPromise: null,
       cancelRequested: false,
       deadlockOwned: false,
       settled: false,
@@ -1123,7 +1202,7 @@ export class QueueScheduler {
         return;
       }
 
-      // Second check for forbidden seed & live mask measurement right before backend submission
+      // Second check for forbidden seed & live mask measurement + immutable `_frozen_masks/` snapshot right before submission (R1-07)
       const normalizedSeed = Math.trunc(entry.record.seed);
       if (this.watchdog.isSeedForbidden(entry.record.workspaceId, normalizedSeed)) {
         this.updateJobRecord(entry, { retryForbiddenSameSeed: true }, false);
@@ -1134,17 +1213,19 @@ export class QueueScheduler {
         return;
       }
 
-      const preSubmitMask = this.resolveMaskMetricsForWorkspace(entry.workspaceSnapshot);
+      const preSubmitMask = await this.resolveMaskMetricsForWorkspaceAsync(entry.workspaceSnapshot);
       if (preSubmitMask.measuredMasks) {
         const recompiled = compileWorkspaceAst(preSubmitMask.workspace, {
           seedOverride: entry.record.seed,
           measuredMasks: preSubmitMask.measuredMasks,
           requireHostMaskMeasurement: true,
         });
-        if (!recompiled.ok) {
+        if (!recompiled.ok || !recompiled.comfyPrompt) {
           runControl.finish('failed', recompiled.summaryZh);
           return;
         }
+        // R1-07: Bind `entry.comfyPrompt` directly to the recompiled prompt referencing immutable `_frozen_masks/<sha256>.png`!
+        entry.comfyPrompt = recompiled.comfyPrompt;
       }
 
       const handleWsEvent = (ev: ComfyWsMessageEvent): void => {
@@ -1277,12 +1358,26 @@ export class QueueScheduler {
       });
 
       this.modelsPotentiallyLoaded = true;
-      runControl.submittedToBackend = true;
-      await this.comfyClient.submitPrompt({
+      this.modelLoadGeneration += 1;
+      runControl.submitPhase = 'submitting';
+      const submitReqPromise = this.comfyClient.submitPrompt({
         prompt: entry.comfyPrompt,
         clientId,
         promptId,
       });
+      const trackedSubmit = submitReqPromise.then(
+        () => {
+          runControl.submitPhase = 'accepted';
+        },
+        () => {
+          if (runControl.submitPhase === 'submitting') {
+            runControl.submitPhase = 'not_submitted';
+          }
+        },
+      );
+      runControl.submitPromise = trackedSubmit;
+      await submitReqPromise;
+      runControl.submitPhase = 'accepted';
 
       if (!runControl.settled && !runControl.deadlockOwned) {
         this.watchdog.recordHeartbeat({ source: 'job_submitted' });
@@ -1295,12 +1390,21 @@ export class QueueScheduler {
       await donePromise;
     } catch (err) {
       if (!runControl.deadlockOwned) {
-        runControl.finish(
-          'failed',
-          err instanceof Error ? err.message : '提交或执行 ComfyUI 任务失败',
-        );
+        if (runControl.cancelRequested && runControl.submitPhase !== 'accepted') {
+          runControl.finish('cancelled');
+        } else {
+          runControl.finish(
+            'failed',
+            err instanceof Error ? err.message : '提交或执行 ComfyUI 任务失败',
+          );
+        }
       } else {
         await donePromise;
+      }
+    } finally {
+      // R1-10: Cancel fence — NEVER release the serial slot to Job B while A's `/interrupt` or cancel confirmation is still in flight!
+      if (runControl.cancelOperationPromise) {
+        await runControl.cancelOperationPromise.catch(() => {});
       }
     }
   }

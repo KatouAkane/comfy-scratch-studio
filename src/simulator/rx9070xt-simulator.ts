@@ -734,11 +734,34 @@ export class Rx9070XtSimulator {
       }
 
       if (method === 'POST' && pathname === '/interrupt') {
+        const body = await readJsonBody(req).catch(() => ({} as Record<string, unknown>));
+        const targetPromptId =
+          typeof body.prompt_id === 'string' && body.prompt_id.trim()
+            ? body.prompt_id.trim()
+            : null;
         this.interruptCallCount += 1;
         // Authentic RX 9070 XT behavior: when wedged in ROCm HIP silent deadlock,
         // HTTP /interrupt returns 200 OK but fails to unblock the hung GPU stream!
-        if (!this.deadlocked && this.runningEntry) {
-          this.interruptRequested = true;
+        if (!this.deadlocked) {
+          if (targetPromptId) {
+            if (this.runningEntry && this.runningEntry.promptId === targetPromptId) {
+              this.interruptRequested = true;
+            } else {
+              const pendingIdx = this.pendingQueue.findIndex((e) => e.promptId === targetPromptId);
+              if (pendingIdx >= 0) {
+                const [removed] = this.pendingQueue.splice(pendingIdx, 1);
+                if (removed) {
+                  this.broadcastJson({
+                    type: 'execution_interrupted',
+                    data: { prompt_id: removed.promptId },
+                  });
+                  this.broadcastStatus();
+                }
+              }
+            }
+          } else if (this.runningEntry) {
+            this.interruptRequested = true;
+          }
         }
         res.statusCode = 200;
         res.end();

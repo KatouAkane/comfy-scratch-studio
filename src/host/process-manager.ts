@@ -336,6 +336,7 @@ export class ProcessManager {
   private currentState: BackendProcessState = 'cold_stopped';
   private ownedSimulator: Rx9070XtSimulator | null = null;
   private childProcess: ManagedChildProcessHandle | null = null;
+  private lastManagedPid: number | null = null;
   private childExited = false;
   private childExitPromise: Promise<void> | null = null;
   private managedExternalInstance = false;
@@ -572,6 +573,10 @@ export class ProcessManager {
       };
     };
 
+    if (this.transitionPromise) {
+      await this.transitionPromise.catch(() => {});
+    }
+
     const restartPromise = runRestart().catch((err) => {
       this.setState('error');
       throw err;
@@ -601,7 +606,7 @@ export class ProcessManager {
       } else if (this.injectedSimulator && this.injectedSimulator.getTelemetrySnapshot().running) {
         await this.injectedSimulator.stop();
       }
-      if (this.childProcess) {
+      if (this.childProcess || this.lastManagedPid !== null) {
         await this.hardKillCurrentChild().catch(() => {});
       }
       this.managedExternalInstance = false;
@@ -640,6 +645,30 @@ export class ProcessManager {
     return this.ownedSimulator;
   }
 
+  /**
+   * R1-11: Shared single-instance guard enforced by EVERY start entry point (`performColdStart`
+   * AND `spawnManagedComfyProcess`, including after `error` state). Refuses to spawn a second
+   * process while a previously managed child handle or residual OS PID has not confirmed exit!
+   */
+  private assertNoLiveManagedProcess(): void {
+    const child = this.childProcess;
+    const pid = child?.pid ?? this.lastManagedPid;
+    const eventStillRunning = Boolean(child && !this.childExited);
+    const pidStillAlive = Boolean(pid && this.isPidAliveFn && this.isPidAliveFn(pid));
+
+    if (!eventStillRunning && !pidStillAlive) {
+      if (child && this.childExited) {
+        this.childProcess = null;
+      }
+      this.lastManagedPid = null;
+      return;
+    }
+
+    throw new Error(
+      `检测到旧受管 ComfyUI 进程（PID=${String(pid ?? 'unknown')}）尚未确认退出，严禁启动重叠的第二个实例；请先确认旧进程终止后再试。`,
+    );
+  }
+
   private async performColdStart(): Promise<string> {
     this.setState('starting');
     try {
@@ -654,8 +683,11 @@ export class ProcessManager {
         return this.resolvedBaseUrl;
       }
 
+      // R1-11: Always check for lingering managed child / residual PID BEFORE probing or spawning!
+      this.assertNoLiveManagedProcess();
+
       this.resolvedBaseUrl = this.settings.comfyBaseUrl.trim().replace(/\/+$/, '');
-      if (!this.childProcess && (await this.probeReadyFn(1_000))) {
+      if (await this.probeReadyFn(1_000)) {
         this.managedExternalInstance = true;
         this.currentGeneration += 1;
         this.setState('ready_idle');
@@ -673,6 +705,9 @@ export class ProcessManager {
   }
 
   private async spawnManagedComfyProcess(readyTimeoutMs: number): Promise<void> {
+    // R1-11: Hard single-instance invariant right before spawn
+    this.assertNoLiveManagedProcess();
+
     const spec = await prepareComfyLaunchSpec({
       comfyBaseUrl: this.settings.comfyBaseUrl,
       comfyInstallDir: this.settings.comfyInstallDir,
@@ -688,6 +723,7 @@ export class ProcessManager {
 
     const child = this.spawner(spec);
     this.childProcess = child;
+    this.lastManagedPid = typeof child.pid === 'number' ? child.pid : null;
     this.childExited = false;
     let resolveChildExit!: () => void;
     const exitPromise = new Promise<void>((resolve) => {
@@ -708,6 +744,10 @@ export class ProcessManager {
         this.childExited = true;
         this.childProcess = null;
         this.isBelowNormalApplied = false;
+        const exitedPid = child.pid ?? this.lastManagedPid;
+        if (!exitedPid || !this.isPidAliveFn || !this.isPidAliveFn(exitedPid)) {
+          this.lastManagedPid = null;
+        }
       }
       resolveChildExit();
       if (!this.intentionalKillInFlight) {
@@ -735,22 +775,22 @@ export class ProcessManager {
 
   private async hardKillCurrentChild(): Promise<void> {
     const child = this.childProcess;
-    if (!child) return;
-    const pid = child.pid;
+    const pid = child?.pid ?? this.lastManagedPid ?? undefined;
+    if (!child && !pid) return;
     const exitPromise = this.childExitPromise;
 
     this.intentionalKillInFlight = true;
     try {
       if (pid) {
         await this.processTreeKiller(pid);
-      } else {
+      } else if (child) {
         child.kill('SIGKILL');
       }
 
       // Verify old managed child ACTUALLY exited (both child 'exit' event & OS PID liveness check) before spawning replacement!
       const deadline = this.now() + this.killVerifyTimeoutMs;
       while (true) {
-        const eventExited = this.childExited || this.childProcess !== child;
+        const eventExited = !child || this.childExited || this.childProcess !== child;
         const pidDead = !pid || !this.isPidAliveFn || !this.isPidAliveFn(pid);
         if (eventExited && pidDead) {
           break;
@@ -774,6 +814,7 @@ export class ProcessManager {
       if (this.childProcess === child) {
         this.childProcess = null;
       }
+      this.lastManagedPid = null;
       this.childExitPromise = null;
       this.isBelowNormalApplied = false;
     } finally {

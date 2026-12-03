@@ -5,7 +5,8 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
+import type { WriteStream } from 'node:fs';
 import type { Context } from '@deepseek-ai/cordis';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildPresetWorkspaceAst } from '../src/compiler/index.js';
@@ -13,12 +14,15 @@ import {
   ComfyClient,
   createHostSettingsReader,
   defaultForceKillProcessTree,
+  DownloadTimeoutError,
   LoraHub,
   LoraHubError,
+  performSafeHttpRequest,
   ProcessManager,
   QueueScheduler,
   registerComfyAgentTools,
   SilentDeadlockWatchdog,
+  streamDownloadToPartFile,
   TrainerHub,
   TrainerHubError,
   verifySafetensorsFile,
@@ -351,7 +355,7 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     expect(submittedSeeds).toEqual([77777, 88888]);
   });
 
-  it('R1-10: binds cancelJob to local run handle, protects Job B across WS-finish-during-interrupt race, waits for backend terminal state, and keeps slot locked on interrupt failure', async () => {
+  it('R1-10: sends promptId on /interrupt, blocks Job B behind cancel fence until A terminal & /interrupt settle, and never settles cancelled during slow submitting', async () => {
     const ws = buildPresetWorkspaceAst('break_dimension_cinema_lighting', { gateMode: 'auto_run' });
 
     const createControlledScheduler = () => {
@@ -362,9 +366,13 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       }> = [];
       let submittedCount = 0;
       const submittedPromptIds: string[] = [];
-      let runningPromptIds = new Set<string>();
-      let interruptHandler: () => Promise<void> = async () => {};
+      const interruptPromptIds: Array<string | undefined> = [];
+      const runningPromptIds = new Set<string>();
+      let interruptHandler: (promptId?: string) => Promise<void> = async () => {};
+      let submitGate: (() => Promise<void>) | null = null;
+      let onGetQueue: (() => void) | null = null;
       const promptSubmittedDefers: Array<Deferred<string>> = [createDeferred(), createDeferred()];
+      const submitEnteredDefers: Array<Deferred<string>> = [createDeferred(), createDeferred()];
 
       const fakeClient = {
         async probeReady() {
@@ -385,19 +393,25 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
           };
         },
         async submitPrompt(params: { promptId?: string }) {
-          const pid = params.promptId ?? `p-${submittedCount + 1}`;
+          const idx = submittedCount;
+          const pid = params.promptId ?? `p-${idx + 1}`;
+          wsHandlers[wsHandlers.length - 1]!.promptId = pid;
+          submitEnteredDefers[idx]?.resolve(pid);
+          if (submitGate) {
+            await submitGate();
+          }
           submittedPromptIds.push(pid);
           runningPromptIds.add(pid);
-          wsHandlers[wsHandlers.length - 1]!.promptId = pid;
-          const idx = submittedCount;
           submittedCount += 1;
           promptSubmittedDefers[idx]?.resolve(pid);
           return { promptId: pid, number: submittedCount, nodeErrors: {} };
         },
-        async interrupt() {
-          await interruptHandler();
+        async interrupt(opts?: { readonly promptId?: string }) {
+          interruptPromptIds.push(opts?.promptId);
+          await interruptHandler(opts?.promptId);
         },
         async getQueue() {
+          onGetQueue?.();
           return {
             queueRunning: [...runningPromptIds].map((id, i) => [i, id]),
             queuePending: [],
@@ -426,7 +440,7 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         comfyClient: fakeClient,
         processManager: pm,
         watchdog,
-        cancelConfirmTimeoutMs: 250,
+        cancelConfirmTimeoutMs: 400,
         cancelPollIntervalMs: 15,
       });
       cleanups.push(async () => {
@@ -438,15 +452,24 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         scheduler,
         wsHandlers,
         submittedPromptIds,
+        interruptPromptIds,
         runningPromptIds,
         promptSubmittedDefers,
-        setInterruptHandler(fn: () => Promise<void>) {
+        submitEnteredDefers,
+        setInterruptHandler(fn: (promptId?: string) => Promise<void>) {
           interruptHandler = fn;
+        },
+        setSubmitGate(fn: (() => Promise<void>) | null) {
+          submitGate = fn;
+        },
+        setOnGetQueue(fn: (() => void) | null) {
+          onGetQueue = fn;
         },
       };
     };
 
-    // --- Race 1: Cancel A starts; /interrupt is delayed on Deferred; WS finishes A AND Job B starts BEFORE /interrupt resolves ---
+    // --- Race 1 (Cancel Fence + promptId): Cancel A starts; /interrupt is delayed; WS finishes A.
+    //     Job B MUST NOT start until A's /interrupt request has ALSO finished! ---
     {
       const env = createControlledScheduler();
       const interruptEntered = createDeferred<void>();
@@ -465,28 +488,39 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       const promptA = await env.promptSubmittedDefers[0]!.promise;
       const cancelAPromise = env.scheduler.cancelJob(jobAId);
       await interruptEntered.promise;
+      expect(env.interruptPromptIds).toEqual([promptA]);
 
-      // While cancel(A) is awaiting /interrupt, WS finishes A -> queue starts B!
+      // WS finishes A while /interrupt is STILL in flight
       env.runningPromptIds.delete(promptA);
       env.wsHandlers[0]!.onEvent({ kind: 'execution_success', promptId: promptA });
-      const promptB = await env.promptSubmittedDefers[1]!.promise;
+      await waitUntil(() => env.scheduler.getJobsSnapshot().find((j) => j.jobId === jobAId)?.status === 'succeeded');
 
-      // Now /interrupt resolves! B MUST remain untouched ('running')!
+      // Flush microtask turns: cancel fence MUST hold back Job B while /interrupt is unresolved!
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(env.submittedPromptIds).toEqual([promptA]);
+      expect(env.scheduler.getJobsSnapshot().find((j) => j.jobId === jobBId)?.status).toBe('queued');
+
+      // Now /interrupt resolves -> fence opens -> ONLY NOW does Job B start!
       releaseInterrupt.resolve();
       const cancelledRecordA = await cancelAPromise;
       expect(cancelledRecordA?.status).toBe('succeeded');
-      const jobBState = env.scheduler.getJobsSnapshot().find((j) => j.jobId === jobBId);
-      expect(jobBState?.status).toBe('running');
+      const promptB = await env.promptSubmittedDefers[1]!.promise;
+      expect(env.submittedPromptIds).toEqual([promptA, promptB]);
+      await waitUntil(() => env.scheduler.getJobsSnapshot().find((j) => j.jobId === jobBId)?.status === 'running');
 
-      // Finish B cleanly
       env.runningPromptIds.delete(promptB);
       env.wsHandlers[1]!.onEvent({ kind: 'execution_success', promptId: promptB });
       await waitUntil(() => env.scheduler.getJobsSnapshot().find((j) => j.jobId === jobBId)?.status === 'succeeded');
     }
 
-    // --- Race 2: /interrupt succeeds immediately, but backend takes time to emit execution_interrupted -> B MUST wait! ---
+    // --- Race 2 (Deterministic latch, zero wall-clock sleep): /interrupt succeeds immediately,
+    //     backend still reports promptA running on /queue -> B MUST wait until execution_interrupted! ---
     {
       const env = createControlledScheduler();
+      const queuePolled = createDeferred<void>();
+      env.setOnGetQueue(() => queuePolled.resolve());
+
       const a = env.scheduler.submitWorkspace({ workspace: ws, seedOverride: 303, userApproved: true });
       const b = env.scheduler.submitWorkspace({ workspace: ws, seedOverride: 404, userApproved: true });
       const jobAId = a.accepted ? a.job.jobId : '';
@@ -499,8 +533,8 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         return r;
       });
 
-      // Flush microtasks — backend still reports promptA running so B MUST NOT start yet!
-      await new Promise((r) => setTimeout(r, 35));
+      // Deterministic latch: wait until waitForBackendCancelConfirmation has actively polled GET /queue
+      await queuePolled.promise;
       expect(cancelDone).toBe(false);
       expect(env.submittedPromptIds).toEqual([promptA]);
 
@@ -530,10 +564,57 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       const promptA = await env.promptSubmittedDefers[0]!.promise;
       await expect(env.scheduler.cancelJob(jobAId)).rejects.toThrow(/HTTP 500/);
 
-      // Serial slot MUST remain locked while A is still running on GPU!
       expect(env.submittedPromptIds).toEqual([promptA]);
       expect(env.scheduler.getJobsSnapshot().find((j) => j.jobId === jobAId)?.status).toBe('running');
       expect(env.scheduler.getJobsSnapshot().find((j) => j.jobId === jobBId)?.status).toBe('queued');
+    }
+
+    // --- Race 4 (3-state submitting phase): Cancel while `POST /prompt` is STILL in flight (`submitting`)
+    //     and `/queue` is temporarily empty -> MUST NOT settle `cancelled` prematurely! ---
+    {
+      const env = createControlledScheduler();
+      const releaseSubmit = createDeferred<void>();
+      const interruptCalled = createDeferred<void>();
+      env.setSubmitGate(async () => {
+        await releaseSubmit.promise;
+      });
+      env.setInterruptHandler(async () => {
+        interruptCalled.resolve();
+      });
+
+      const a = env.scheduler.submitWorkspace({ workspace: ws, seedOverride: 707, userApproved: true });
+      const b = env.scheduler.submitWorkspace({ workspace: ws, seedOverride: 808, userApproved: true });
+      const jobAId = a.accepted ? a.job.jobId : '';
+      const jobBId = b.accepted ? b.job.jobId : '';
+
+      const promptA = await env.submitEnteredDefers[0]!.promise;
+      let cancelResolved = false;
+      const cancelPromise = env.scheduler.cancelJob(jobAId).then((r) => {
+        cancelResolved = true;
+        return r;
+      });
+
+      // Even though `/queue` is empty right now, submitPhase is `'submitting'` so cancel MUST wait!
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(cancelResolved).toBe(false);
+      expect(env.interruptPromptIds).toEqual([]);
+      expect(env.scheduler.getJobsSnapshot().find((j) => j.jobId === jobBId)?.status).toBe('queued');
+
+      // Backend now accepts slow POST /prompt -> cancelJob immediately fires POST /interrupt { promptId: promptA }!
+      env.setSubmitGate(null);
+      releaseSubmit.resolve();
+      await interruptCalled.promise;
+      expect(env.interruptPromptIds).toEqual([promptA]);
+      expect(cancelResolved).toBe(false); // Still awaiting backend terminal confirmation!
+
+      // Backend emits execution_interrupted -> A settles as cancelled, THEN B starts!
+      env.runningPromptIds.delete(promptA);
+      env.wsHandlers[0]!.onEvent({ kind: 'execution_interrupted', promptId: promptA });
+      const resA = await cancelPromise;
+      expect(resA?.status).toBe('cancelled');
+      const promptB = await env.promptSubmittedDefers[1]!.promise;
+      expect(promptB).toBeTruthy();
     }
   });
 
@@ -569,25 +650,12 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       simulatorMode: 'disabled',
     });
 
-    // 2. ProcessManager: killer rejects (Access Denied) -> NO replacement process spawned!
+    // 2. ProcessManager: killer rejects (Access Denied) -> NO replacement spawned, AND subsequent ensureReady() after error MUST ALSO refuse to spawn!
     {
       let spawnCount = 0;
-      const pm = new ProcessManager({
-        settings: baseSettings,
-        probeReady: async () => true,
-        runtimeTempDir: path.join(tmpRoot, 'rt-1'),
-        pollIntervalMs: 10,
-        spawner: () => {
-          spawnCount += 1;
-          return new FakeChildProcess(5100 + spawnCount);
-        },
-        processTreeKiller: async () => {
-          throw new Error('taskkill access denied');
-        },
-        isPidAlive: () => true,
-      });
-      // First cold start when probeReady returns false once, then true after spawn
       let ready = false;
+      let firstChild: FakeChildProcess | null = null;
+      let pidStillAlive = true;
       const pmDeny = new ProcessManager({
         settings: baseSettings,
         probeReady: async () => ready,
@@ -596,22 +664,36 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         spawner: () => {
           spawnCount += 1;
           ready = true;
-          return new FakeChildProcess(5200 + spawnCount);
+          const child = new FakeChildProcess(5200 + spawnCount);
+          if (!firstChild) firstChild = child;
+          return child;
         },
         processTreeKiller: async () => {
           throw new Error('Access denied');
         },
-        isPidAlive: () => true,
+        isPidAlive: () => pidStillAlive,
       });
       await pmDeny.ensureReady();
       expect(spawnCount).toBe(1);
       await expect(pmDeny.forceKillAndRestart()).rejects.toThrow(/Access denied/);
-      expect(spawnCount).toBe(1); // MUST NOT spawn a second overlapping process!
+      expect(spawnCount).toBe(1);
       expect(pmDeny.state).toBe('error');
-      void pm;
+
+      // R1-11: Next `ensureReady()` after error state MUST NOT bypass live-PID guard to spawn a 2nd process!
+      await expect(pmDeny.ensureReady()).rejects.toThrow(/尚未确认退出/);
+      expect(spawnCount).toBe(1);
+      expect(pmDeny.state).toBe('error');
+
+      // Once old process genuinely exits & PID is dead, ensureReady() can cleanly start a replacement!
+      pidStillAlive = false;
+      firstChild!.emit('exit', 1, null);
+      ready = false;
+      await pmDeny.ensureReady();
+      expect(spawnCount).toBe(2);
+      expect(pmDeny.state).toBe('ready_idle');
     }
 
-    // 3. ProcessManager: killer resolves, but old PID refuses to exit within killVerifyTimeoutMs -> rejects & NO new spawn!
+    // 3. ProcessManager: killer resolves, but old PID refuses to exit within killVerifyTimeoutMs -> rejects & subsequent ensureReady() ALSO blocks!
     {
       let spawnCount = 0;
       let ready = false;
@@ -636,6 +718,8 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       await expect(pmHang.forceKillAndRestart()).rejects.toThrow(/未确认退出/);
       expect(spawnCount).toBe(1);
       expect(pmHang.state).toBe('error');
+      await expect(pmHang.ensureReady()).rejects.toThrow(/尚未确认退出/);
+      expect(spawnCount).toBe(1);
     }
 
     // 4. ProcessManager attached to an already-online external unmanaged instance -> explicit error, zero fake restart!
@@ -756,6 +840,78 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     const settled = await hub.waitForSessionSettlement(draft.sessionId, 5_000);
     expect(settled.status).toBe('completed');
     expect(remoteCallCount).toBe(0);
+
+    // 2. R1-12 Lock-generation guard: an async `importDatasetImages` started BEFORE approval
+    //    MUST NOT overwrite `session.images` or revert `session.status` back to `draft_curation`!
+    const collectEntered = createDeferred<void>();
+    const releaseCollect = createDeferred<void>();
+    const slowCollectWorker = await startTempServer(async (req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/collect') {
+        collectEntered.resolve();
+        await releaseCollect.promise;
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            ok: true,
+            items: [{ filename: 'late_import.png', width: 32, height: 32, caption: 'late', pngBase64: png.toString('base64') }],
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+
+    const raceHub = new TrainerHub({
+      settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+      cloudWorkerBaseUrl: simInfo.baseUrl,
+      allowedOutboundOrigins: [slowCollectWorker.baseUrl],
+      pollIntervalMs: 25,
+    });
+    cleanups.push(() => raceHub.dispose());
+
+    const raceSess = raceHub.createOrUpdateSession({
+      baseArch: 'krea2',
+      triggerWord: 'import_race',
+      cloudProviderId: 'custom_worker',
+      customWorkerUrl: slowCollectWorker.baseUrl,
+    });
+    await raceHub.importDatasetImages({
+      sessionId: raceSess.sessionId,
+      mode: 'local_drop',
+      files: [{ filename: 'base.png', base64: png.toString('base64') }],
+    });
+    const confirmedRace = await raceHub.confirmDatasetGrid(raceSess.sessionId);
+
+    // Start async `importDatasetImages` BEFORE approval (blocks inside slowCollectWorker)
+    const staleImportPromise = raceHub.importDatasetImages({
+      sessionId: raceSess.sessionId,
+      mode: 'ai_web_ref',
+      count: 1,
+    });
+    await collectEntered.promise;
+
+    // Now switch customWorkerUrl back? No — approve with the ALREADY confirmed ticket on slowCollectWorker?
+    // Even cleaner: lock session synchronously via approveAndStartTraining right while import is awaiting!
+    const startRacePromise = raceHub.approveAndStartTraining({
+      sessionId: raceSess.sessionId,
+      ticketId: confirmedRace.ticket.ticketId,
+      confirmationToken: confirmedRace.ticket.confirmationToken!,
+      userApproved: true,
+    });
+    expect(raceHub.getSession(raceSess.sessionId)?.status).toBe('uploading_dataset');
+
+    // Now release the stale async import -> MUST reject with 409 TRAINING_ALREADY_RUNNING and leave images=1!
+    releaseCollect.resolve();
+    await expect(staleImportPromise).rejects.toMatchObject({
+      code: 'TRAINING_ALREADY_RUNNING',
+      status: 409,
+    } satisfies Partial<TrainerHubError>);
+    await startRacePromise.catch(() => {}); // slowCollectWorker returns 404 on /init, which is expected here
+    expect(raceHub.getSession(raceSess.sessionId)?.images).toHaveLength(1);
+    expect(raceHub.getSession(raceSess.sessionId)?.status).not.toBe('draft_curation');
   });
 
   it('R1-13: occupies LoRA confirmation ticket synchronously before first await so concurrent downloads with the same ticket allow only one download', async () => {
@@ -931,6 +1087,95 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     const remoteJob = trainerSim.getJob(started.remoteJobId!);
     expect(remoteJob?.aiToolkitYaml).toContain(uploaded!.datasetPath);
     expect(remoteJob?.aiToolkitYaml).not.toContain(tmpRoot);
+
+    // 2. R1-14 Chunked binary streaming upload: split multi-file dataset into <= 1024-byte PUT chunks
+    //    (zero single-JSON Base64 blowup) and verify exact byte reassembly!
+    let putChunkCount = 0;
+    let maxPutChunkBytes = 0;
+    const chunkedHub = new TrainerHub({
+      settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+      cloudWorkerBaseUrl: simInfo.baseUrl,
+      datasetUploadChunkBytes: 1024,
+      pollIntervalMs: 20,
+      fetchImpl: async (input, init) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        if ((init?.method ?? 'GET').toUpperCase() === 'PUT' && urlStr.includes('/files/')) {
+          putChunkCount += 1;
+          const bodyLen = init?.body instanceof Uint8Array ? init.body.byteLength : 0;
+          maxPutChunkBytes = Math.max(maxPutChunkBytes, bodyLen);
+        }
+        return fetch(input, init);
+      },
+    });
+    cleanups.push(() => chunkedHub.dispose());
+
+    const largeImg = encodeDeterministicPng({ width: 96, height: 96, step: 8, totalSteps: 8, seed: 44, arch: 'krea2' });
+    expect(largeImg.length).toBeGreaterThan(1024);
+    const chunkSess = chunkedHub.createOrUpdateSession({ baseArch: 'krea2', triggerWord: 'chunked_ds' });
+    await chunkedHub.importDatasetImages({
+      sessionId: chunkSess.sessionId,
+      mode: 'local_drop',
+      files: [
+        { filename: 'big_1.png', base64: largeImg.toString('base64') },
+        { filename: 'big_2.png', base64: largeImg.toString('base64') },
+      ],
+    });
+    const chunkConfirmed = await chunkedHub.confirmDatasetGrid(chunkSess.sessionId);
+    await chunkedHub.approveAndStartTraining({
+      sessionId: chunkSess.sessionId,
+      ticketId: chunkConfirmed.ticket.ticketId,
+      confirmationToken: chunkConfirmed.ticket.confirmationToken!,
+      userApproved: true,
+    });
+    const chunkSettled = await chunkedHub.waitForSessionSettlement(chunkSess.sessionId, 5_000);
+    expect(chunkSettled.status).toBe('completed');
+    expect(putChunkCount).toBeGreaterThanOrEqual(4); // Multiple chunks per image
+    expect(maxPutChunkBytes).toBeLessThanOrEqual(1024);
+    const chunkedRemote = trainerSim.getLastUploadedDataset();
+    expect(chunkedRemote?.files).toHaveLength(2);
+    expect(chunkedRemote?.files[0]!.bytes.equals(largeImg)).toBe(true);
+
+    // 3. R1-14 Cross-origin 307 redirect on dataset upload MUST be rejected (zero body sent to foreign origin)!
+    let foreignOriginHits = 0;
+    const foreignSink = await startTempServer((_req, res) => {
+      foreignOriginHits += 1;
+      res.statusCode = 200;
+      res.end();
+    });
+    const redirectorWorker = await startTempServer((req, res) => {
+      const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/init') {
+        res.statusCode = 307;
+        res.setHeader('location', `${foreignSink.baseUrl}/steal-dataset`);
+        res.end();
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+
+    const redirectHub = new TrainerHub({
+      settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+      cloudWorkerBaseUrl: redirectorWorker.baseUrl,
+      allowedOutboundOrigins: [foreignSink.baseUrl],
+    });
+    cleanups.push(() => redirectHub.dispose());
+    const redirSess = redirectHub.createOrUpdateSession({ baseArch: 'krea2', triggerWord: 'redir_guard' });
+    await redirectHub.importDatasetImages({
+      sessionId: redirSess.sessionId,
+      mode: 'local_drop',
+      files: [{ filename: 'a.png', base64: imgA.toString('base64') }],
+    });
+    const redirConf = await redirectHub.confirmDatasetGrid(redirSess.sessionId);
+    await expect(
+      redirectHub.approveAndStartTraining({
+        sessionId: redirSess.sessionId,
+        ticketId: redirConf.ticket.ticketId,
+        confirmationToken: redirConf.ticket.confirmationToken!,
+        userApproved: true,
+      }),
+    ).rejects.toMatchObject({ code: 'OUTBOUND_BLOCKED', status: 403 } satisfies Partial<TrainerHubError>);
+    expect(foreignOriginHits).toBe(0);
   });
 
   it('R1-15: preserves cancelling state & polling on remote cancel 500/timeout and reflects real completed state on cancel-vs-complete race', async () => {
@@ -1028,6 +1273,116 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       const afterRace = await hub.cancelTraining(s.sessionId);
       expect(afterRace.status).toBe('completed');
       expect(afterRace.artifact).not.toBeNull();
+    }
+
+    // Case 4 (R1-15 Idempotent clientJobKey): Cancel WHILE `POST /ai-toolkit/jobs` is in flight & server already accepted job!
+    // MUST stay `cancelling` (NEVER fake `cancelled`) until remote confirms cancellation via `clientJobKey`!
+    {
+      const createEntered = createDeferred<void>();
+      const releaseCreate = createDeferred<void>();
+      let capturedClientJobKey = '';
+      let remoteJobState: 'running' | 'cancelled' = 'running';
+      let byKeyCancelCalls = 0;
+
+      const slowCreateWorker = await startTempServer(async (req, res) => {
+        const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+        if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/init') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true, datasetId: 'ds_cjk', datasetPath: 'remote_datasets/ds_cjk' }));
+          return;
+        }
+        if (req.method === 'PUT' && u.pathname.startsWith('/ai-toolkit/datasets/ds_cjk/files/')) {
+          for await (const _c of req) {
+            // drain
+          }
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/ds_cjk/finalize') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true, datasetId: 'ds_cjk', datasetPath: 'remote_datasets/ds_cjk' }));
+          return;
+        }
+        if (req.method === 'POST' && u.pathname === '/ai-toolkit/jobs') {
+          const chunks: Buffer[] = [];
+          for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { clientJobKey?: string };
+          capturedClientJobKey = parsed.clientJobKey ?? '';
+          createEntered.resolve();
+          await releaseCreate.promise;
+          // Simulate ambiguous network drop AFTER server already accepted & started billing!
+          req.socket.destroy();
+          return;
+        }
+        if (req.method === 'POST' && u.pathname === `/ai-toolkit/jobs/by-key/${encodeURIComponent(capturedClientJobKey)}/cancel`) {
+          byKeyCancelCalls += 1;
+          if (byKeyCancelCalls === 1) {
+            // First by-key cancel fails with 500 while job is still billing!
+            res.statusCode = 500;
+            res.end('temporary worker error');
+            return;
+          }
+          remoteJobState = 'cancelled';
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true, remoteJobId: 'job_cjk_1', status: 'cancelled' }));
+          return;
+        }
+        if (req.method === 'GET' && u.pathname === `/ai-toolkit/jobs/by-key/${encodeURIComponent(capturedClientJobKey)}`) {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true, remoteJobId: 'job_cjk_1', status: remoteJobState }));
+          return;
+        }
+        if (req.method === 'POST' && u.pathname === '/ai-toolkit/jobs/job_cjk_1/cancel') {
+          remoteJobState = 'cancelled';
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true, remoteJobId: 'job_cjk_1', status: 'cancelled' }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+
+      const hub = new TrainerHub({
+        settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+        cloudWorkerBaseUrl: slowCreateWorker.baseUrl,
+        pollIntervalMs: 25,
+      });
+      cleanups.push(() => hub.dispose());
+
+      const s = hub.createOrUpdateSession({ baseArch: 'krea2', triggerWord: 'cjk_race' });
+      await hub.importDatasetImages({ sessionId: s.sessionId, mode: 'local_drop', files: [{ filename: 'a.png', base64: png.toString('base64') }] });
+      const c = await hub.confirmDatasetGrid(s.sessionId);
+
+      const approvePromise = hub.approveAndStartTraining({
+        sessionId: s.sessionId,
+        ticketId: c.ticket.ticketId,
+        confirmationToken: c.ticket.confirmationToken!,
+        userApproved: true,
+      });
+      await createEntered.promise;
+      expect(capturedClientJobKey).toMatch(/^cjk_/);
+
+      // Cancel WHILE POST /ai-toolkit/jobs is in flight -> first by-key cancel gets 500 -> MUST remain `cancelling`!
+      const cancelDuringCreate = await hub.cancelTraining(s.sessionId);
+      expect(cancelDuringCreate.status).toBe('cancelling');
+      expect(byKeyCancelCalls).toBe(1);
+
+      // Drop the in-flight create socket -> approvePromise MUST NOT fake `cancelled`!
+      releaseCreate.resolve();
+      const afterDrop = await approvePromise;
+      expect(afterDrop.status).toBe('cancelling');
+
+      // Polling discovers `job_cjk_1` via `by-key`, cancels it, and settles cleanly to `cancelled`!
+      const finalSettled = await hub.waitForSessionSettlement(s.sessionId, 5_000);
+      expect(finalSettled.status).toBe('cancelled');
+      expect(remoteJobState).toBe('cancelled');
     }
   });
 
@@ -1188,9 +1543,24 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     ).rejects.toMatchObject({ code: 'E_LORA_SIZE_LIMIT', status: 413 });
 
     // TrainerHub artifact download ALSO enforces byte limit & cleans up .part!
-    const oversizedTrainerWorker = await startTempServer((req, res) => {
+    const oversizedTrainerWorker = await startTempServer(async (req, res) => {
       const u = new URL(req.url ?? '/', 'http://127.0.0.1');
-      if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/upload') {
+      if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/init') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ ok: true, datasetId: 'ds_big', datasetPath: 'remote_datasets/ds_big' }));
+        return;
+      }
+      if (req.method === 'PUT' && u.pathname.startsWith('/ai-toolkit/datasets/ds_big/files/')) {
+        for await (const _c of req) {
+          // drain
+        }
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/ds_big/finalize') {
         res.statusCode = 200;
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify({ ok: true, datasetId: 'ds_big', datasetPath: 'remote_datasets/ds_big' }));
@@ -1256,6 +1626,56 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     const kreaLoraDir = path.join(tmpRoot, 'models', 'loras', 'krea2');
     const files = await readdir(kreaLoraDir).catch(() => []);
     expect(files.filter((f) => f.includes('.part'))).toEqual([]);
+
+    // R1-16 Single deadline covers DNS lookup AND disk backpressure `drain` timeout (destroying both streams & .part)!
+    const stalledDns = createDeferred<readonly string[]>();
+    await expect(
+      performSafeHttpRequest({
+        url: 'https://slow-dns-deadline.example/model.safetensors',
+        timeoutMs: 60,
+        policy: { dnsLookup: () => stalledDns.promise },
+      }),
+    ).rejects.toBeInstanceOf(DownloadTimeoutError);
+    stalledDns.resolve(['93.184.216.34']);
+
+    const drainPartPath = path.join(tmpRoot, 'drain_stall.part');
+    await writeFile(drainPartPath, 'pre-existing-marker');
+    let writeStreamDestroyed = false;
+    let bodyStreamDestroyed = false;
+    const fakeBody = Readable.from([Buffer.alloc(64, 0x77)]);
+    fakeBody.once('close', () => {
+      bodyStreamDestroyed = true;
+    });
+    const fakeWriteStream = Object.assign(new EventEmitter(), {
+      write: () => false, // Permanent disk backpressure (never emits 'drain')!
+      end: () => {},
+      destroy: () => {
+        writeStreamDestroyed = true;
+        fakeWriteStream.emit('close');
+      },
+    }) as unknown as WriteStream;
+
+    await expect(
+      streamDownloadToPartFile({
+        response: {
+          status: 200,
+          finalUrl: 'http://127.0.0.1/test',
+          headers: {},
+          bodyStream: fakeBody,
+          dispose: () => {},
+        },
+        partPath: drainPartPath,
+        totalTimeoutMs: 60,
+        idleReadTimeoutMs: 60,
+        createWriteStreamFn: () => {
+          queueMicrotask(() => fakeWriteStream.emit('open'));
+          return fakeWriteStream;
+        },
+      }),
+    ).rejects.toBeInstanceOf(DownloadTimeoutError);
+    expect(writeStreamDestroyed).toBe(true);
+    expect(bodyStreamDestroyed || fakeBody.destroyed).toBe(true);
+    expect((await readdir(tmpRoot)).includes('drain_stall.part')).toBe(false);
   });
 
   it('R1-17: isolates concurrent training sessions targeting the same artifact slug using exclusive random .part files & same-stream hashing', async () => {
@@ -1274,10 +1694,27 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     let jobSeq = 0;
     const concurrentWorker = await startTempServer(async (req, res) => {
       const u = new URL(req.url ?? '/', 'http://127.0.0.1');
-      if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/upload') {
+      if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/init') {
+        const dsId = `ds_${++jobSeq}`;
         res.statusCode = 200;
         res.setHeader('content-type', 'application/json');
-        res.end(JSON.stringify({ ok: true, datasetId: `ds_${++jobSeq}`, datasetPath: 'remote_datasets/ds' }));
+        res.end(JSON.stringify({ ok: true, datasetId: dsId, datasetPath: `remote_datasets/${dsId}` }));
+        return;
+      }
+      if (req.method === 'PUT' && /^\/ai-toolkit\/datasets\/[^/]+\/files\//.test(u.pathname)) {
+        for await (const _c of req) {
+          // drain
+        }
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === 'POST' && /^\/ai-toolkit\/datasets\/[^/]+\/finalize$/.test(u.pathname)) {
+        const dsId = u.pathname.split('/')[3]!;
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ ok: true, datasetId: dsId, datasetPath: `remote_datasets/${dsId}` }));
         return;
       }
       if (req.method === 'POST' && u.pathname === '/ai-toolkit/jobs') {
@@ -1361,7 +1798,6 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       const midParts = (await readdir(kreaDir)).filter((f) => f.includes('.part.'));
       expect(midParts).toHaveLength(2); // Two distinct exclusive .part files!
     } finally {
-      // Always release both streams so sockets finish cleanly
       releaseA.resolve();
       releaseB.resolve();
     }
@@ -1381,6 +1817,31 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     await expect(verifySafetensorsFile(path.join(kreaDir, 'krea2_shared_slug.safetensors'))).resolves.toMatchObject({
       tensorCount: 1,
     });
+
+    // R1-17 Superseded invariant: the overwritten older session MUST be marked `superseded: true`
+    // and BLOCKED from mounting the wrong-SHA verification canvas (`409 ARTIFACT_SUPERSEDED`),
+    // while the winning session matching `diskSha` builds its verification canvas cleanly!
+    const latestS1 = hub.getSession(s1)!;
+    const latestS2 = hub.getSession(s2)!;
+    const winner = latestS1.artifact!.sha256 === diskSha ? latestS1 : latestS2;
+    const loser = latestS1.artifact!.sha256 === diskSha ? latestS2 : latestS1;
+    expect(winner.artifact!.superseded).not.toBe(true);
+    expect(loser.artifact!.superseded).toBe(true);
+    expect(loser.artifact!.supersededBySessionId).toBe(winner.sessionId);
+
+    expect(() =>
+      hub.buildVerificationCanvasForSession({ sessionId: loser.sessionId, currentGateMode: 'review_first' }),
+    ).toThrowError(TrainerHubError);
+    try {
+      hub.buildVerificationCanvasForSession({ sessionId: loser.sessionId, currentGateMode: 'review_first' });
+    } catch (err) {
+      expect(err).toMatchObject({ code: 'ARTIFACT_SUPERSEDED', status: 409 });
+    }
+    const builtWinner = hub.buildVerificationCanvasForSession({
+      sessionId: winner.sessionId,
+      currentGateMode: 'review_first',
+    });
+    expect(builtWinner.relativeLoraPath).toBe('krea2/krea2_shared_slug.safetensors');
   });
 
   it('R1-18: preserves existing working .safetensors weight intact via .bak rollback when consecutive renames fail', async () => {
@@ -1523,7 +1984,8 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     });
 
     const purgeErrors: Array<{ reason: string; message: string }> = [];
-    const purgeErrorDeferred = createDeferred<void>();
+    const firstPurgeErrorDeferred = createDeferred<void>();
+    const secondPurgeErrorDeferred = createDeferred<void>();
     const scheduler = new QueueScheduler({
       settings,
       comfyClient,
@@ -1531,7 +1993,8 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       watchdog,
       onBackgroundPurgeError: (reason, err) => {
         purgeErrors.push({ reason, message: err.message });
-        purgeErrorDeferred.resolve();
+        if (purgeErrors.length === 1) firstPurgeErrorDeferred.resolve();
+        if (purgeErrors.length >= 2) secondPurgeErrorDeferred.resolve();
       },
     });
     cleanups.push(async () => {
@@ -1547,18 +2010,41 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     const jobId = sub.accepted ? sub.job.jobId : '';
 
     await waitUntil(() => scheduler.getJobsSnapshot().find((j) => j.jobId === jobId)?.status === 'succeeded');
-    // Wait for timer-triggered idle_timeout background purge failure
-    await purgeErrorDeferred.promise;
+    // Deterministic latch #1: idle_timeout background purge failure
+    await firstPurgeErrorDeferred.promise;
 
-    // Also trigger reportUserReturn() background purge failure
+    // Deterministic latch #2: reportUserReturn() background purge failure (zero wall-clock sleep!)
     scheduler.reportUserReturn();
-    await new Promise((r) => setTimeout(r, 40));
+    await secondPurgeErrorDeferred.promise;
 
     expect(unhandledRejections).toEqual([]);
     expect(purgeErrors.length).toBeGreaterThanOrEqual(2);
     expect(purgeErrors[0]!.reason).toBe('idle_timeout');
     expect(scheduler.isModelsPotentiallyLoaded()).toBe(true);
     expect(scheduler.getLastPurgeError()).toContain('ECONNREFUSED');
+
+    // R1-19 Generation guard: a slow successful `/free` response that resolves AFTER a new job starts
+    // MUST NOT clear `modelsPotentiallyLoaded` for the newer job!
+    const freeEntered = createDeferred<void>();
+    const releaseFree = createDeferred<void>();
+    comfyClient.freeMemory = async () => {
+      freeEntered.resolve();
+      await releaseFree.promise;
+    };
+
+    const latePurgePromise = scheduler.purgeNow('manual');
+    await freeEntered.promise;
+
+    // Submit a brand new job while the old `/free` is still in flight!
+    const sub2 = scheduler.submitWorkspace({ workspace: ws, seedOverride: 9292, userApproved: true });
+    expect(sub2.accepted).toBe(true);
+    const job2Id = sub2.accepted ? sub2.job.jobId : '';
+    await waitUntil(() => scheduler.getJobsSnapshot().find((j) => j.jobId === job2Id)?.status === 'succeeded');
+
+    // Now the stale `/free` from BEFORE job2 finally returns -> modelsPotentiallyLoaded MUST stay true!
+    releaseFree.resolve();
+    await latePurgePromise;
+    expect(scheduler.isModelsPotentiallyLoaded()).toBe(true);
   });
 
   it('R1-20: rejects invalid safetensors dtype, non-integer/negative shape, shape*dtype span mismatch, overlapping intervals, gaps/trailing bytes, and zero tensors on both LoRA & Trainer paths', async () => {
@@ -1630,7 +2116,7 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     const overlapBuf = badPayloads.find((b) => b.name === 'overlapping_intervals.safetensors')!.buf;
     const overlapSha = createHash('sha256').update(overlapBuf).digest('hex');
 
-    const badServer = await startTempServer((req, res) => {
+    const badServer = await startTempServer(async (req, res) => {
       const u = new URL(req.url ?? '/', 'http://127.0.0.1');
       if (u.pathname === '/probe') {
         res.statusCode = 200;
@@ -1657,7 +2143,22 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         );
         return;
       }
-      if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/upload') {
+      if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/init') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ ok: true, datasetId: 'ds_ov', datasetPath: 'remote_datasets/ds_ov' }));
+        return;
+      }
+      if (req.method === 'PUT' && u.pathname.startsWith('/ai-toolkit/datasets/ds_ov/files/')) {
+        for await (const _c of req) {
+          // drain
+        }
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/ds_ov/finalize') {
         res.statusCode = 200;
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify({ ok: true, datasetId: 'ds_ov', datasetPath: 'remote_datasets/ds_ov' }));
@@ -1733,5 +2234,43 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     const settled = await trainerHub.waitForSessionSettlement(ts.sessionId, 5_000);
     expect(settled.status).toBe('failed');
     expect(settled.errorZh).toContain('重叠');
+
+    // R1-20 Positive cases: valid zero-length empty tensors in BOTH dimension orders `[2, 0]` AND `[0, 2]` MUST pass!
+    const validZeroDimPayloads: Array<{ readonly name: string; readonly buf: Buffer; readonly expectedCount: number }> = [
+      {
+        name: 'empty_2_0.safetensors',
+        buf: buildRawSafetensorsBuffer(
+          { empty_a: { dtype: 'U8', shape: [2, 0], data_offsets: [0, 0] } },
+          Buffer.alloc(0),
+        ),
+        expectedCount: 1,
+      },
+      {
+        name: 'empty_0_2.safetensors',
+        buf: buildRawSafetensorsBuffer(
+          { empty_b: { dtype: 'F16', shape: [0, 2], data_offsets: [0, 0] } },
+          Buffer.alloc(0),
+        ),
+        expectedCount: 1,
+      },
+      {
+        name: 'empty_mixed.safetensors',
+        buf: buildRawSafetensorsBuffer(
+          {
+            empty_a: { dtype: 'U8', shape: [2, 0], data_offsets: [0, 0] },
+            real_w: { dtype: 'F16', shape: [2, 2], data_offsets: [0, 8] },
+            empty_b: { dtype: 'F32', shape: [0, 4, 2], data_offsets: [8, 8] },
+          },
+          Buffer.alloc(8),
+        ),
+        expectedCount: 3,
+      },
+    ];
+    for (const item of validZeroDimPayloads) {
+      const p = path.join(tmpRoot, item.name);
+      await writeFile(p, item.buf);
+      const verified = await verifySafetensorsFile(p);
+      expect(verified.tensorCount).toBe(item.expectedCount);
+    }
   });
 });

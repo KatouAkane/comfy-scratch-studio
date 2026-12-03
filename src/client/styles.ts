@@ -5356,6 +5356,26 @@ body[data-ds-dark-theme] .cs-train-artifact-card {
   color: #ffffff;
 }
 
+.cs-train-superseded-badge {
+  padding: 2px 9px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 11px;
+  font-weight: 700;
+  background: #d97706;
+  color: #ffffff;
+}
+
+.cs-train-superseded-note {
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  background: rgba(217, 119, 6, 0.14);
+  border: 1px solid rgba(217, 119, 6, 0.45);
+  color: var(--cs-text-primary);
+}
+
 .cs-train-arch-mini {
   padding: 2px 7px;
   border-radius: 999px;

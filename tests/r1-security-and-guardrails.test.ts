@@ -1,7 +1,6 @@
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -13,19 +12,29 @@ import { buildPresetWorkspaceAst, compileWorkspaceAst } from '../src/compiler/in
 import {
   apply as applyHostPlugin,
   assertOutboundUrlAllowed,
+  createHostSettingsReader,
   isAllowedWriteSecFetchSite,
   isPrivateOrRestrictedIp,
   LoraHub,
   LoraHubError,
   measureWorkspaceInpaintMasks,
   OutboundAddressBlockedError,
+  PathBoundaryViolationError,
   performSafeHttpRequest,
+  ProcessManager,
+  QueueScheduler,
+  readFileWithinRealRoot,
+  readSafeStreamToBuffer,
+  SilentDeadlockWatchdog,
+  sniffSafeRasterImage,
   TrainerHub,
   TrainerHubError,
+  type ComfyClient,
+  type ComfyWsMessageEvent,
   type HostPluginRawConfig,
   type HostRuntimeDeps,
 } from '../src/host/index.js';
-import { BLOCK_CATALOG, type ScratchWorkspaceAst } from '../src/shared/index.js';
+import { BLOCK_CATALOG, type ComfyPromptGraph, type ScratchWorkspaceAst } from '../src/shared/index.js';
 import {
   createValidSafetensorsBuffer,
   encodeDeterministicPng,
@@ -255,7 +264,7 @@ function createMockHostHarness(options?: {
   return { request, dispose };
 }
 
-describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07, R1-21)', () => {
+describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
   it('R1-01: binds cloudTrainerApiKey strictly to trusted origin whitelist and strips Authorization from third-party object storage & untrusted customWorkerUrl', async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'r1-01-'));
     cleanupTasks.push(() => rm(tmpRoot, { recursive: true, force: true }));
@@ -278,7 +287,22 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07, R1-21)', () =
     const workerServer = await startTempHttpServer(async (req, res) => {
       workerAuthHeaders.push(req.headers.authorization);
       const u = new URL(req.url ?? '/', 'http://127.0.0.1');
-      if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/upload') {
+      if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/init') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ ok: true, datasetId: 'ds_r101', datasetPath: 'remote_datasets/ds_r101' }));
+        return;
+      }
+      if (req.method === 'PUT' && u.pathname.startsWith('/ai-toolkit/datasets/ds_r101/files/')) {
+        for await (const _chunk of req) {
+          // drain
+        }
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/ds_r101/finalize') {
         res.statusCode = 200;
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify({ ok: true, datasetId: 'ds_r101', datasetPath: 'remote_datasets/ds_r101' }));
@@ -684,11 +708,105 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07, R1-21)', () =
       trainerHub.importDatasetImages({ sessionId: sess.sessionId, mode: 'ai_web_ref', count: 1 }),
     ).rejects.toMatchObject({ code: 'OUTBOUND_BLOCKED', status: 403 } satisfies Partial<TrainerHubError>);
 
-    // 6. Explicit allowedOrigins exemption still works for controlled simulator endpoint
+    // 6. Explicit allowedOrigins exemption returns validated ResolvedOutboundTarget (URL + bound IP)
     const allowed = await assertOutboundUrlAllowed('http://127.0.0.1:54321/api', {
       allowedOrigins: new Set(['http://127.0.0.1:54321']),
     });
-    expect(allowed.origin).toBe('http://127.0.0.1:54321');
+    expect(allowed.url.origin).toBe('http://127.0.0.1:54321');
+    expect(allowed.address).toBe('127.0.0.1');
+    expect(allowed.family).toBe(4);
+
+    // 7. R1-03 DNS Rebinding Pinning: dual-call DNS returning different IPs MUST be resolved ONCE
+    //    and pinned directly to the approved IP on direct socket dial, HTTP proxy target URI, AND CONNECT authority!
+    const receivedHosts: string[] = [];
+    const targetServer = await startTempHttpServer((req, res) => {
+      receivedHosts.push(String(req.headers.host ?? ''));
+      res.statusCode = 200;
+      res.setHeader('content-type', 'text/plain');
+      res.end('pinned-ok');
+    });
+    const targetPort = new URL(targetServer.baseUrl).port;
+
+    let rebindLookupCalls = 0;
+    const rebindDns = async (_host: string) => {
+      rebindLookupCalls += 1;
+      // Call #1 returns approved test server IP; any illicit second lookup would return metadata IP!
+      return rebindLookupCalls === 1 ? ['127.0.0.1'] : ['169.254.169.254'];
+    };
+
+    const pinnedOrigin = `http://rebind-pinned.example:${targetPort}`;
+    const resolvedHops: Array<{ address: string; hostname: string }> = [];
+    const directPinnedResp = await performSafeHttpRequest({
+      url: `${pinnedOrigin}/check`,
+      timeoutMs: 2_000,
+      policy: {
+        allowedOrigins: new Set([pinnedOrigin]),
+        dnsLookup: rebindDns,
+      },
+      onHopResolved: (t) => resolvedHops.push({ address: t.address, hostname: t.hostname }),
+    });
+    const directBody = (await readSafeStreamToBuffer(directPinnedResp, 4096)).toString('utf8');
+    expect(directBody).toBe('pinned-ok');
+    expect(rebindLookupCalls).toBe(1); // ZERO secondary DNS lookup!
+    expect(directPinnedResp.resolvedAddress).toBe('127.0.0.1');
+    expect(resolvedHops).toEqual([{ address: '127.0.0.1', hostname: 'rebind-pinned.example' }]);
+    expect(receivedHosts).toEqual([`rebind-pinned.example:${targetPort}`]); // Original Host header preserved!
+
+    // 8. HTTP proxy & HTTPS CONNECT target MUST dial the validated IP literal (NOT domain name!) while preserving Host!
+    const observedProxyHttpRequests: Array<{ url: string; host: string | undefined }> = [];
+    const observedConnectAuthorities: string[] = [];
+    const inspectingProxy = http.createServer((req, res) => {
+      observedProxyHttpRequests.push({
+        url: String(req.url ?? ''),
+        host: req.headers.host,
+      });
+      res.statusCode = 200;
+      res.setHeader('content-type', 'text/plain');
+      res.end('proxy-pinned-ok');
+    });
+    inspectingProxy.on('connect', (req, socket) => {
+      observedConnectAuthorities.push(String(req.url ?? ''));
+      socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+      socket.destroy();
+    });
+    await new Promise<void>((resolve) => inspectingProxy.listen(0, '127.0.0.1', () => resolve()));
+    cleanupTasks.push(() => new Promise<void>((r) => inspectingProxy.close(() => r())));
+    const inspectingProxyUrl = `http://127.0.0.1:${(inspectingProxy.address() as AddressInfo).port}`;
+
+    let proxyDnsCalls = 0;
+    const publicPinnedDns = async () => {
+      proxyDnsCalls += 1;
+      return proxyDnsCalls === 1 ? ['93.184.216.34'] : ['127.0.0.1'];
+    };
+
+    const proxyHttpResp = await performSafeHttpRequest({
+      url: 'http://cdn-pin.example:8080/asset.bin',
+      proxyUrl: inspectingProxyUrl,
+      timeoutMs: 2_000,
+      policy: { dnsLookup: publicPinnedDns },
+    });
+    expect((await readSafeStreamToBuffer(proxyHttpResp, 4096)).toString('utf8')).toBe('proxy-pinned-ok');
+    expect(proxyDnsCalls).toBe(1);
+    expect(observedProxyHttpRequests).toEqual([
+      { url: 'http://93.184.216.34:8080/asset.bin', host: 'cdn-pin.example:8080' },
+    ]);
+
+    let connectDnsCalls = 0;
+    await expect(
+      performSafeHttpRequest({
+        url: 'https://tls-pin.example:8443/model.safetensors',
+        proxyUrl: inspectingProxyUrl,
+        timeoutMs: 2_000,
+        policy: {
+          dnsLookup: async () => {
+            connectDnsCalls += 1;
+            return connectDnsCalls === 1 ? ['93.184.216.34'] : ['127.0.0.1'];
+          },
+        },
+      }),
+    ).rejects.toThrow(/Proxy CONNECT failed/);
+    expect(connectDnsCalls).toBe(1);
+    expect(observedConnectAuthorities).toEqual(['93.184.216.34:8443']);
   });
 
   it('R1-04: rejects SVG & disguised active cover responses (415) and enforces nosniff + sandbox CSP on valid raster covers', async () => {
@@ -817,6 +935,65 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07, R1-21)', () =
     expect(okRes.getHeader('x-content-type-options')).toBe('nosniff');
     expect(okRes.getHeader('content-security-policy')).toBe("default-src 'none'; sandbox");
     expect(okRes.buffer().equals(realPng)).toBe(true);
+
+    // 4. R1-04 Tail & container truncation checks across ALL 5 raster formats (PNG/JPEG/WebP/GIF/AVIF)
+    // PNG: full PNG passes; truncated PNG missing IEND fails!
+    expect(sniffSafeRasterImage(realPng)?.mime).toBe('image/png');
+    expect(sniffSafeRasterImage(realPng.subarray(0, realPng.length - 6))).toBeNull();
+    expect(sniffSafeRasterImage(realPng.subarray(0, 33))).toBeNull(); // header-only without IDAT/IEND
+
+    // JPEG: SOI + SOF0(16x16) + SOS + entropy + EOI(FF D9) passes; missing EOI fails!
+    const validJpeg = Buffer.from([
+      0xff, 0xd8, // SOI
+      0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00, // SOF0 16x16
+      0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, // SOS
+      0x12, 0x34, 0xff, 0x00, 0x56, // stuffed scan data
+      0xff, 0xd9, // EOI
+    ]);
+    expect(sniffSafeRasterImage(validJpeg)).toEqual({ mime: 'image/jpeg', width: 16, height: 16 });
+    expect(sniffSafeRasterImage(validJpeg.subarray(0, validJpeg.length - 2))).toBeNull(); // missing EOI
+
+    // WebP: RIFF<size>WEBP + VP8L passes; truncated RIFF fails!
+    const vp8lChunk = Buffer.alloc(16);
+    vp8lChunk.write('VP8L', 0, 'ascii');
+    vp8lChunk.writeUInt32LE(8, 4); // payload length = 8
+    vp8lChunk[8] = 0x2f; // VP8L signature
+    const dimsBits = ((15 & 0x3fff) | ((15 & 0x3fff) << 14)) >>> 0; // 16x16
+    vp8lChunk.writeUInt32LE(dimsBits, 9);
+    const validWebp = Buffer.alloc(12 + vp8lChunk.length);
+    validWebp.write('RIFF', 0, 'ascii');
+    validWebp.writeUInt32LE(4 + vp8lChunk.length, 4);
+    validWebp.write('WEBP', 8, 'ascii');
+    vp8lChunk.copy(validWebp, 12);
+    expect(sniffSafeRasterImage(validWebp)).toEqual({ mime: 'image/webp', width: 16, height: 16 });
+    expect(sniffSafeRasterImage(validWebp.subarray(0, validWebp.length - 2))).toBeNull();
+
+    // GIF: GIF89a + 1x1 image descriptor + LZW sub-block + 0x3B trailer passes; missing 0x3B fails!
+    const validGif = Buffer.from([
+      0x47, 0x49, 0x46, 0x38, 0x39, 0x61, // GIF89a
+      0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, // 1x1 logical screen, no GCT
+      0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, // image descriptor 1x1
+      0x02, 0x02, 0x4c, 0x01, 0x00, // LZW min code size + 2-byte sub-block + terminator
+      0x3b, // trailer
+    ]);
+    expect(sniffSafeRasterImage(validGif)).toEqual({ mime: 'image/gif', width: 1, height: 1 });
+    expect(sniffSafeRasterImage(validGif.subarray(0, validGif.length - 1))).toBeNull(); // missing 0x3B
+
+    // AVIF: complete ftyp(avif) + meta + non-empty mdat passes; ftyp-only or truncated mdat fails!
+    const makeBox = (type: string, payload: Buffer): Buffer => {
+      const b = Buffer.alloc(8 + payload.length);
+      b.writeUInt32BE(b.length, 0);
+      b.write(type, 4, 'ascii');
+      payload.copy(b, 8);
+      return b;
+    };
+    const ftypBox = makeBox('ftyp', Buffer.from('avif\0\0\0\0mif1avif', 'ascii'));
+    const metaBox = makeBox('meta', Buffer.alloc(12, 0));
+    const mdatBox = makeBox('mdat', Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]));
+    const validAvif = Buffer.concat([ftypBox, metaBox, mdatBox]);
+    expect(sniffSafeRasterImage(validAvif)).toEqual({ mime: 'image/avif' });
+    expect(sniffSafeRasterImage(ftypBox)).toBeNull(); // brand-only without meta+mdat
+    expect(sniffSafeRasterImage(validAvif.subarray(0, validAvif.length - 3))).toBeNull(); // truncated mdat
   });
 
   it('R1-05: enforces canonical realpath boundary against Windows junctions/symlinks for /api/media/view and training image reads', async () => {
@@ -907,9 +1084,24 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07, R1-21)', () =
     );
     expect(escapedTrainImg.statusCode).toBe(403);
     expect(escapedTrainImg.json().code).toBe('PATH_TRAVERSAL');
+
+    // 5. R1-05 TOCTOU handle-bound check: swapping file inode between open() and (dev, ino) verification MUST reject!
+    const raceFilePath = path.join(outputDir, 'race_target.png');
+    const replacementPath = path.join(outputDir, 'race_replacement.png');
+    await writeFile(raceFilePath, normalPng);
+    await writeFile(replacementPath, secretPng);
+    await expect(
+      readFileWithinRealRoot(outputDir, raceFilePath, {
+        onAfterOpen: async () => {
+          // Swap target filename to a different file (different inode) while FileHandle is open!
+          await rename(raceFilePath, path.join(outputDir, 'race_moved_aside.png'));
+          await rename(replacementPath, raceFilePath);
+        },
+      }),
+    ).rejects.toBeInstanceOf(PathBoundaryViolationError);
   });
 
-  it('R1-06: rejects missing, array, comma-joined, same-site, and cross-site Sec-Fetch-Site headers on all write methods (403)', async () => {
+  it('R1-06: rejects missing, array, comma-joined, same-site, and cross-site Sec-Fetch-Site headers on all write methods (POST/PUT/DELETE) with 403', async () => {
     // Unit-level validator checks
     expect(isAllowedWriteSecFetchSite(undefined)).toBe(false);
     expect(isAllowedWriteSecFetchSite('')).toBe(false);
@@ -924,7 +1116,7 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07, R1-21)', () =
     expect(isAllowedWriteSecFetchSite('SAME-ORIGIN')).toBe(true);
     expect(isAllowedWriteSecFetchSite(['same-origin'])).toBe(true);
 
-    // End-to-end HTTP route checks
+    // End-to-end HTTP route checks across POST, PUT, AND DELETE
     const harness = createMockHostHarness({ config: { simulatorMode: 'rx9070xt_twin' } });
     const badHeadersList: IncomingHttpHeaders[] = [
       { 'x-test-auth': 'valid' }, // missing sec-fetch-site
@@ -947,9 +1139,11 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07, R1-21)', () =
         headers,
       );
       expect(putRes.statusCode).toBe(403);
+      const delRes = await harness.request('DELETE', '/comfy-scratch/api/workspace', undefined, headers);
+      expect(delRes.statusCode).toBe(403);
     }
 
-    // Valid single values ('same-origin' & 'none') succeed
+    // Valid single values ('same-origin' & 'none') pass the write fence on POST & DELETE
     const sameOriginRes = await harness.request(
       'POST',
       '/comfy-scratch/api/workspace/compile',
@@ -965,6 +1159,22 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07, R1-21)', () =
       { 'x-test-auth': 'valid', 'sec-fetch-site': 'none' },
     );
     expect(noneRes.statusCode).toBe(200);
+
+    const delSameOriginRes = await harness.request(
+      'DELETE',
+      '/comfy-scratch/api/workspace',
+      undefined,
+      { 'x-test-auth': 'valid', 'sec-fetch-site': 'same-origin' },
+    );
+    expect(delSameOriginRes.statusCode).not.toBe(403);
+
+    const delNoneRes = await harness.request(
+      'DELETE',
+      '/comfy-scratch/api/workspace',
+      undefined,
+      { 'x-test-auth': 'valid', 'sec-fetch-site': 'none' },
+    );
+    expect(delNoneRes.statusCode).not.toBe(403);
   });
 
   it('R1-07: defaults inpaint maskAreaKnown to false, measures real ComfyUI-Shared/input PNG alpha coverage + SHA-256 fingerprint, and blocks forged/changed/missing masks', async () => {
@@ -1105,27 +1315,87 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07, R1-21)', () =
       });
       expect(badRes.json<{ compiled: { ok: boolean } }>().compiled.ok).toBe(false);
     }
-  });
 
-  it('R1-21: verify-bundle.mjs executes mock host apply/dispose with zero resource leaks and reports exact port scan scope', async () => {
-    const projectRoot = path.resolve(import.meta.dirname, '..');
-    const output = await new Promise<string>((resolve, reject) => {
-      execFile(
-        process.execPath,
-        [path.join(projectRoot, 'scripts', 'verify-bundle.mjs')],
-        { cwd: projectRoot },
-        (err, stdout, stderr) => {
-          if (err) {
-            reject(new Error(`${err.message}\n${stderr}\n${stdout}`));
-            return;
-          }
-          resolve(stdout);
-        },
-      );
+    // 7. R1-07 Immutable `_frozen_masks/<sha256>.png` snapshot binding across concurrent disk overwrite!
+    await writeFile(path.join(inputDir, 'live_mask.png'), smallMaskPng);
+    const smallShaHex = createHash('sha256').update(smallMaskPng).digest('hex');
+    const expectedFrozenRel = `_frozen_masks/${smallShaHex}.png`;
+
+    const capturedSubmission: { prompt: ComfyPromptGraph | null } = { prompt: null };
+    let resolveSubmitted!: () => void;
+    const submittedDone = new Promise<void>((r) => {
+      resolveSubmitted = r;
     });
-    expect(output).toContain('apply/dispose lifecycle zero-leak verified');
-    expect(output).toContain('-> all 0 on dispose');
-    expect(output).toContain('zero port-3080 literals (src/ & dist/)');
-    expect(output).toContain('zero hardcoded loopback URLs (dist/client.js & stage-page.ts)');
+
+    const mockComfyClient = {
+      async probeReady() {
+        return true;
+      },
+      async connectWs(params: { clientId: string; onEvent: (ev: ComfyWsMessageEvent) => void }) {
+        // Concurrent attacker/editor overwrites mutable `live_mask.png` with 40% largeMaskPng AFTER
+        // pre-submit verification & freeze, right before POST /prompt!
+        await writeFile(path.join(inputDir, 'live_mask.png'), largeMaskPng);
+        setTimeout(() => {
+          params.onEvent({ kind: 'execution_success', promptId: lastPromptId });
+        }, 5);
+        return {
+          clientId: params.clientId,
+          wsUrl: 'ws://mock',
+          isOpen: true,
+          close() {},
+        };
+      },
+      async submitPrompt(params: { prompt: ComfyPromptGraph; promptId?: string }) {
+        lastPromptId = params.promptId ?? 'p_mask';
+        capturedSubmission.prompt = params.prompt;
+        resolveSubmitted();
+        return { promptId: lastPromptId, number: 1, nodeErrors: {} };
+      },
+      async getHistory() {
+        return null;
+      },
+      async freeMemory() {},
+    } as unknown as ComfyClient;
+    let lastPromptId = 'p_mask';
+
+    const schedSettings = createHostSettingsReader({
+      comfySharedDir: tmpRoot,
+      simulatorMode: 'disabled',
+      autoPurgeIdleMs: 60_000,
+    });
+    const pm = new ProcessManager({
+      settings: schedSettings,
+      probeReady: async () => true,
+    });
+    const watchdog = new SilentDeadlockWatchdog({
+      getSilentThresholdMs: () => 600_000,
+      forceKillAndRestart: async () => ({ baseUrl: 'http://127.0.0.1:8188', recoveredInMs: 1, generation: 2 }),
+    });
+    const scheduler = new QueueScheduler({
+      settings: schedSettings,
+      comfyClient: mockComfyClient,
+      processManager: pm,
+      watchdog,
+      getActiveInputDir: () => inputDir,
+    });
+    cleanupTasks.push(async () => {
+      watchdog.dispose();
+      await scheduler.dispose();
+    });
+
+    const liveWs = makeInpaintWorkspace('live_mask.png');
+    const enq = scheduler.submitWorkspace({ workspace: liveWs, userApproved: true });
+    expect(enq.accepted).toBe(true);
+    await submittedDone;
+
+    // Backend prompt MUST reference the immutable `_frozen_masks/<sha256>.png` snapshot, NOT mutable `live_mask.png`!
+    const maskNode = Object.values(capturedSubmission.prompt ?? {}).find(
+      (n) => n.class_type === 'LoadImageMask',
+    );
+    expect(maskNode?.inputs.image).toBe(expectedFrozenRel);
+
+    // And the bytes stored at `_frozen_masks/<sha256>.png` MUST remain 100% identical to verified `smallMaskPng`!
+    const frozenOnDisk = await readFile(path.join(inputDir, '_frozen_masks', `${smallShaHex}.png`));
+    expect(frozenOnDisk.equals(smallMaskPng)).toBe(true);
   });
 });

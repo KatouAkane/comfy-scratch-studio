@@ -370,24 +370,48 @@ export function compileWorkspaceAst(
   let initialLatentRef: NodeLinkRef;
   const activeInpaintBlock = topology.inpaintBlocks[0];
   if (activeInpaintBlock) {
-    const imagePath =
+    const measuredInfo = options?.measuredMasks?.[activeInpaintBlock.id];
+    const rawImagePath =
       typeof activeInpaintBlock.params.imagePath === 'string' &&
       activeInpaintBlock.params.imagePath.trim().length > 0
         ? activeInpaintBlock.params.imagePath.trim()
         : 'inpaint_reference.png';
-    const maskPath =
+    const rawMaskPath =
       typeof activeInpaintBlock.params.maskPath === 'string'
         ? activeInpaintBlock.params.maskPath.trim()
         : '';
 
+    const hydratedFrozenMask =
+      typeof activeInpaintBlock.params.maskFrozenPath === 'string' &&
+      activeInpaintBlock.params.maskFrozenPath.trim().length > 0 &&
+      activeInpaintBlock.params.maskMeasuredSource === (rawMaskPath || rawImagePath)
+        ? activeInpaintBlock.params.maskFrozenPath.trim()
+        : '';
+    const hydratedFrozenImage =
+      typeof activeInpaintBlock.params.imageFrozenPath === 'string' &&
+      activeInpaintBlock.params.imageFrozenPath.trim().length > 0
+        ? activeInpaintBlock.params.imageFrozenPath.trim()
+        : '';
+
+    // R1-07: Bind compiled LoadImage / LoadImageMask nodes directly to immutable `_frozen_masks/<sha256>.png`
+    // snapshots so backend execution consumes 100% the exact bytes verified by the guardrail!
+    const effectiveFrozenMaskPath = measuredInfo?.frozenRelPath || hydratedFrozenMask;
+    const effectiveFrozenImagePath = measuredInfo?.frozenImageRelPath || hydratedFrozenImage;
+
+    const compiledImagePath =
+      rawMaskPath.length > 0
+        ? effectiveFrozenImagePath || rawImagePath
+        : effectiveFrozenMaskPath || rawImagePath;
+    const compiledMaskPath = rawMaskPath.length > 0 ? effectiveFrozenMaskPath || rawMaskPath : '';
+
     const loadImgId = emitNode('LoadImage', {
-      image: imagePath,
+      image: compiledImagePath,
     });
 
     let maskRef: NodeLinkRef = [loadImgId, 1];
-    if (maskPath.length > 0) {
+    if (compiledMaskPath.length > 0) {
       const loadMaskId = emitNode('LoadImageMask', {
-        image: maskPath,
+        image: compiledMaskPath,
         channel: 'alpha',
       });
       maskRef = [loadMaskId, 0];

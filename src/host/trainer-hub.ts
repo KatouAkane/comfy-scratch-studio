@@ -58,6 +58,7 @@ export const DEFAULT_TRAINER_DOWNLOAD_TIMEOUT_MS = 180_000;
 export const DEFAULT_TRAINER_CANCEL_TIMEOUT_MS = 8_000;
 export const MAX_LOCAL_DROP_IMAGE_BYTES = 16 * 1024 * 1024;
 export const MAX_SESSION_DATASET_IMAGES = 80;
+export const DEFAULT_DATASET_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB per binary PUT chunk (R1-14)
 
 const ALLOWED_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 
@@ -79,6 +80,7 @@ export type TrainerHubErrorCode =
   | 'ARTIFACT_SIZE_LIMIT'
   | 'CHECKSUM_MISMATCH'
   | 'ARTIFACT_NOT_READY'
+  | 'ARTIFACT_SUPERSEDED'
   | 'PATH_TRAVERSAL';
 
 export class TrainerHubError extends Error {
@@ -123,6 +125,8 @@ export interface TrainerHubOptions {
   readonly readTimeoutMs?: number;
   readonly cancelTimeoutMs?: number;
   readonly maxArtifactBytes?: number;
+  /** Optional binary chunk size in bytes for streaming dataset uploads (default 4 MiB; R1-14). */
+  readonly datasetUploadChunkBytes?: number;
   readonly ticketTtlMs?: number;
   readonly now?: () => number;
   readonly onSessionUpdated?: (session: TrainingSessionSnapshot) => void;
@@ -226,6 +230,12 @@ interface InternalTrainingSession {
   remoteJobId: string | null;
   remoteWorkerBaseUrl: string | null;
   remoteDatasetId: string | null;
+  /** R1-15: Client-allocated idempotency key for `POST /ai-toolkit/jobs` so cancellation during creation never fakes cancelled. */
+  clientJobKey: string | null;
+  jobSubmitEntered: boolean;
+  jobCreateInFlight: boolean;
+  /** R1-12: Monotonic lock generation incremented on approval lock so pre-existing async imports cannot overwrite locked/running sessions. */
+  lockGeneration: number;
   cancelRequested: boolean;
   activeUploadAbort: AbortController | null;
   progressStep: number;
@@ -814,11 +824,17 @@ export class TrainerHub {
   private readonly readTimeoutMs: number;
   private readonly cancelTimeoutMs: number;
   private readonly maxArtifactBytes: number;
+  private readonly datasetUploadChunkBytes: number;
   private readonly ticketTtlMs: number;
   private readonly now: () => number;
   private readonly onSessionUpdated?: (session: TrainingSessionSnapshot) => void;
 
   private readonly sessions = new Map<string, InternalTrainingSession>();
+  /** R1-17: Tracks the active committed artifact owner/SHA-256 per canonical disk path. */
+  private readonly installedSha256ByPath = new Map<
+    string,
+    { readonly sessionId: string; readonly sha256: string }
+  >();
   private readonly pollTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly settlementWaiters = new Map<
     string,
@@ -878,6 +894,10 @@ export class TrainerHub {
     this.maxArtifactBytes = Math.max(
       1,
       options.maxArtifactBytes ?? DEFAULT_MAX_MODEL_DOWNLOAD_BYTES,
+    );
+    this.datasetUploadChunkBytes = Math.max(
+      1024,
+      options.datasetUploadChunkBytes ?? DEFAULT_DATASET_UPLOAD_CHUNK_BYTES,
     );
     this.ticketTtlMs = Math.max(5_000, options.ticketTtlMs ?? DEFAULT_TRAINING_TICKET_TTL_MS);
     this.now = options.now ?? (() => Date.now());
@@ -1294,6 +1314,10 @@ export class TrainerHub {
       remoteJobId: null,
       remoteWorkerBaseUrl: null,
       remoteDatasetId: null,
+      clientJobKey: null,
+      jobSubmitEntered: false,
+      jobCreateInFlight: false,
+      lockGeneration: 0,
       cancelRequested: false,
       activeUploadAbort: null,
       progressStep: 0,
@@ -1598,190 +1622,236 @@ export class TrainerHub {
       );
     }
 
-    let addedCount = 0;
+    // R1-12: Bind session lock generation before any await so an in-flight async import
+    // can NEVER mutate `session.images` or overwrite `session.status` back to `draft_curation`
+    // after `approveAndStartTraining` has synchronously locked the session!
+    const entryLockGen = session.lockGeneration;
+    const newlyStaged: InternalDatasetImage[] = [];
 
-    if (request.mode === 'local_drop') {
-      const files = Array.isArray(request.files) ? request.files : [];
-      if (files.length === 0) {
-        throw new TrainerHubError('INVALID_INPUT', '请至少拖入或选择 1 张本地图片。', 400);
+    const cleanupStagedOrThrowIfLocked = async (): Promise<void> => {
+      if (session.lockGeneration !== entryLockGen || this.isSessionRunning(session.status)) {
+        for (const item of newlyStaged) {
+          await rm(item.diskPath, { force: true }).catch(() => {});
+          const txtPath = path.join(
+            path.dirname(item.diskPath),
+            `${path.basename(item.diskPath, path.extname(item.diskPath))}.txt`,
+          );
+          await rm(txtPath, { force: true }).catch(() => {});
+        }
+        throw new TrainerHubError(
+          'TRAINING_ALREADY_RUNNING',
+          '训练已获批锁定或正在运行中，过期的异步图集导入已自动拒绝以保护冻结图集。',
+          409,
+        );
       }
-      for (const file of files.slice(0, remainingCapacity)) {
-        const rawB64 = file.base64
-          ? file.base64
-          : typeof file.dataUrl === 'string' && file.dataUrl.includes(',')
-            ? file.dataUrl.slice(file.dataUrl.indexOf(',') + 1)
-            : '';
-        if (!rawB64) {
+    };
+
+    try {
+      if (request.mode === 'local_drop') {
+        const files = Array.isArray(request.files) ? request.files : [];
+        if (files.length === 0) {
+          throw new TrainerHubError('INVALID_INPUT', '请至少拖入或选择 1 张本地图片。', 400);
+        }
+        for (const file of files.slice(0, remainingCapacity)) {
+          await cleanupStagedOrThrowIfLocked();
+          const rawB64 = file.base64
+            ? file.base64
+            : typeof file.dataUrl === 'string' && file.dataUrl.includes(',')
+              ? file.dataUrl.slice(file.dataUrl.indexOf(',') + 1)
+              : '';
+          if (!rawB64) {
+            throw new TrainerHubError(
+              'INVALID_INPUT',
+              `图片「${file.filename}」缺少有效的二进制内容。`,
+              400,
+            );
+          }
+          const buffer = Buffer.from(rawB64, 'base64');
+          const starterCaption =
+            typeof file.caption === 'string' && file.caption.trim()
+              ? file.caption
+              : session.baseArch === 'krea2'
+                ? `${session.triggerWord}, high-detail natural reference photograph, clean lighting`
+                : `${session.triggerWord}, masterpiece, best quality, detailed subject`;
+          const staged = await this.persistStagedImage({
+            session,
+            buffer,
+            originalFilename: file.filename || 'local_drop.png',
+            source: 'local_drop',
+            sourceLabelZh: '本地拖入',
+            caption: starterCaption,
+          });
+          newlyStaged.push(staged);
+        }
+      } else if (request.mode === 'local_folder') {
+        const folderPath = typeof request.folderPath === 'string' ? request.folderPath.trim() : '';
+        if (!folderPath) {
+          throw new TrainerHubError('INVALID_INPUT', '请提供本地图集文件夹路径。', 400);
+        }
+        const resolvedFolder = path.resolve(folderPath);
+        const folderStat = await stat(resolvedFolder).catch(() => null);
+        if (!folderStat || !folderStat.isDirectory()) {
+          throw new TrainerHubError('INVALID_INPUT', `本地图集目录不存在：${folderPath}`, 404);
+        }
+        const entries = (await readdir(resolvedFolder, { withFileTypes: true }))
+          .filter(
+            (entry) =>
+              entry.isFile() &&
+              ALLOWED_IMAGE_EXTENSIONS.has(path.extname(entry.name).toLowerCase()),
+          )
+          .sort((a, b) => a.name.localeCompare(b.name));
+
+        if (entries.length === 0) {
           throw new TrainerHubError(
-            'INVALID_INPUT',
-            `图片「${file.filename}」缺少有效的二进制内容。`,
-            400,
+            'DATASET_EMPTY',
+            `目录「${folderPath}」内未找到 PNG / JPG / WebP 图片。`,
+            422,
           );
         }
-        const buffer = Buffer.from(rawB64, 'base64');
-        const starterCaption =
-          typeof file.caption === 'string' && file.caption.trim()
-            ? file.caption
-            : session.baseArch === 'krea2'
-              ? `${session.triggerWord}, high-detail natural reference photograph, clean lighting`
-              : `${session.triggerWord}, masterpiece, best quality, detailed subject`;
-        const staged = await this.persistStagedImage({
-          session,
-          buffer,
-          originalFilename: file.filename || 'local_drop.png',
-          source: 'local_drop',
-          sourceLabelZh: '本地拖入',
-          caption: starterCaption,
-        });
-        session.images.push(staged);
-        addedCount += 1;
-      }
-    } else if (request.mode === 'local_folder') {
-      const folderPath = typeof request.folderPath === 'string' ? request.folderPath.trim() : '';
-      if (!folderPath) {
-        throw new TrainerHubError('INVALID_INPUT', '请提供本地图集文件夹路径。', 400);
-      }
-      const resolvedFolder = path.resolve(folderPath);
-      const folderStat = await stat(resolvedFolder).catch(() => null);
-      if (!folderStat || !folderStat.isDirectory()) {
-        throw new TrainerHubError('INVALID_INPUT', `本地图集目录不存在：${folderPath}`, 404);
-      }
-      const entries = (await readdir(resolvedFolder, { withFileTypes: true }))
-        .filter(
-          (entry) =>
-            entry.isFile() &&
-            ALLOWED_IMAGE_EXTENSIONS.has(path.extname(entry.name).toLowerCase()),
-        )
-        .sort((a, b) => a.name.localeCompare(b.name));
 
-      if (entries.length === 0) {
-        throw new TrainerHubError(
-          'DATASET_EMPTY',
-          `目录「${folderPath}」内未找到 PNG / JPG / WebP 图片。`,
-          422,
-        );
-      }
-
-      for (const entry of entries.slice(0, remainingCapacity)) {
-        const fullImagePath = path.join(resolvedFolder, entry.name);
-        // R1-05: Enforce canonical realpath boundary inside the imported folder (blocks symlink/junction escape)
-        let readImg;
-        try {
-          readImg = await readFileWithinRealRoot(resolvedFolder, fullImagePath);
-        } catch (err) {
-          if (err instanceof PathBoundaryViolationError) {
-            throw new TrainerHubError('PATH_TRAVERSAL', err.message, 403);
+        for (const entry of entries.slice(0, remainingCapacity)) {
+          await cleanupStagedOrThrowIfLocked();
+          const fullImagePath = path.join(resolvedFolder, entry.name);
+          // R1-05: Enforce canonical realpath boundary inside the imported folder (blocks symlink/junction escape)
+          let readImg;
+          try {
+            readImg = await readFileWithinRealRoot(resolvedFolder, fullImagePath);
+          } catch (err) {
+            if (err instanceof PathBoundaryViolationError) {
+              throw new TrainerHubError('PATH_TRAVERSAL', err.message, 403);
+            }
+            throw err;
           }
-          throw err;
+          if (!readImg) continue;
+          const buffer = readImg.bytes;
+          const stem = path.basename(entry.name, path.extname(entry.name));
+          const sidecarPath = path.join(resolvedFolder, `${stem}.txt`);
+          const sidecarRead = await readFileWithinRealRoot(resolvedFolder, sidecarPath).catch(
+            () => null,
+          );
+          const sidecarCaption = sidecarRead ? sidecarRead.bytes.toString('utf8') : '';
+          const starterCaption = sidecarCaption.trim()
+            ? sidecarCaption
+            : session.baseArch === 'krea2'
+              ? `${session.triggerWord}, local curated dataset frame ${stem}, crisp natural detail`
+              : `${session.triggerWord}, masterpiece, best quality, ${stem.replace(/_/g, ' ')}`;
+          const staged = await this.persistStagedImage({
+            session,
+            buffer,
+            originalFilename: entry.name,
+            source: 'local_folder',
+            sourceLabelZh: '本地文件夹',
+            caption: starterCaption,
+          });
+          newlyStaged.push(staged);
         }
-        if (!readImg) continue;
-        const buffer = readImg.bytes;
-        const stem = path.basename(entry.name, path.extname(entry.name));
-        const sidecarPath = path.join(resolvedFolder, `${stem}.txt`);
-        const sidecarRead = await readFileWithinRealRoot(resolvedFolder, sidecarPath).catch(
-          () => null,
-        );
-        const sidecarCaption = sidecarRead ? sidecarRead.bytes.toString('utf8') : '';
-        const starterCaption = sidecarCaption.trim()
-          ? sidecarCaption
-          : session.baseArch === 'krea2'
-            ? `${session.triggerWord}, local curated dataset frame ${stem}, crisp natural detail`
-            : `${session.triggerWord}, masterpiece, best quality, ${stem.replace(/_/g, ' ')}`;
-        const staged = await this.persistStagedImage({
-          session,
-          buffer,
-          originalFilename: entry.name,
-          source: 'local_folder',
-          sourceLabelZh: '本地文件夹',
-          caption: starterCaption,
-        });
-        session.images.push(staged);
-        addedCount += 1;
-      }
-    } else {
-      // ai_web_ref | local_synth_multiview via configured worker or isolated TrainerCloudSimulator
-      const endpoint = await this.resolveCloudEndpoint(session);
-      const requestedCount =
-        typeof request.count === 'number' && Number.isFinite(request.count)
-          ? Math.max(1, Math.min(remainingCapacity, Math.trunc(request.count)))
-          : Math.min(remainingCapacity, request.mode === 'local_synth_multiview' ? 8 : 12);
+      } else {
+        // ai_web_ref | local_synth_multiview via configured worker or isolated TrainerCloudSimulator
+        const endpoint = await this.resolveCloudEndpoint(session);
+        await cleanupStagedOrThrowIfLocked();
+        const requestedCount =
+          typeof request.count === 'number' && Number.isFinite(request.count)
+            ? Math.max(1, Math.min(remainingCapacity, Math.trunc(request.count)))
+            : Math.min(remainingCapacity, request.mode === 'local_synth_multiview' ? 8 : 12);
 
-      session.collectCounter += 1;
-      let resp;
-      try {
-        resp = await performSafeHttpRequest({
-          url: `${endpoint}/ai-toolkit/datasets/collect`,
-          method: 'POST',
-          resolveHeaders: (hopUrl) =>
-            this.buildSafeHeadersForHop(hopUrl, { 'content-type': 'application/json' }),
-          body: JSON.stringify({
+        session.collectCounter += 1;
+        let resp;
+        try {
+          resp = await performSafeHttpRequest({
+            url: `${endpoint}/ai-toolkit/datasets/collect`,
+            method: 'POST',
+            resolveHeaders: (hopUrl) =>
+              this.buildSafeHeadersForHop(hopUrl, { 'content-type': 'application/json' }),
+            body: JSON.stringify({
+              source: request.mode,
+              baseArch: session.baseArch,
+              triggerWord: session.triggerWord,
+              query: request.query?.trim() || session.triggerWord,
+              count: requestedCount,
+              seedOffset: session.collectCounter,
+            }),
+            timeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+            allowCrossOriginBodyRedirect: false,
+            ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+            policy: this.buildOutboundPolicy(),
+          });
+        } catch (err) {
+          if (err instanceof OutboundAddressBlockedError) {
+            throw new TrainerHubError('OUTBOUND_BLOCKED', err.message, 403);
+          }
+          throw new TrainerHubError(
+            'CLOUD_ENDPOINT_UNAVAILABLE',
+            err instanceof Error ? err.message : '图集采集服务连接失败',
+            502,
+          );
+        }
+        if (resp.status < 200 || resp.status >= 300) {
+          resp.bodyStream.destroy();
+          resp.dispose();
+          throw new TrainerHubError(
+            'CLOUD_ENDPOINT_UNAVAILABLE',
+            `图集采集服务响应异常 (HTTP ${resp.status})`,
+            502,
+          );
+        }
+        const rawBuf = await readSafeStreamToBuffer(resp, 32 * 1024 * 1024, {
+          totalTimeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+        });
+        await cleanupStagedOrThrowIfLocked();
+
+        const data = asRecord(JSON.parse(rawBuf.toString('utf8')) as unknown);
+        const items = Array.isArray(data.items) ? data.items : [];
+        const sourceLabelZh =
+          request.mode === 'local_synth_multiview' ? '多角度合成' : 'AI 联网参考';
+
+        for (const rawItem of items.slice(0, remainingCapacity)) {
+          await cleanupStagedOrThrowIfLocked();
+          const item = asRecord(rawItem);
+          const pngBase64 = typeof item.pngBase64 === 'string' ? item.pngBase64 : '';
+          if (!pngBase64) continue;
+          const buffer = Buffer.from(pngBase64, 'base64');
+          const staged = await this.persistStagedImage({
+            session,
+            buffer,
+            originalFilename:
+              typeof item.filename === 'string' ? item.filename : `${request.mode}.png`,
             source: request.mode,
-            baseArch: session.baseArch,
-            triggerWord: session.triggerWord,
-            query: request.query?.trim() || session.triggerWord,
-            count: requestedCount,
-            seedOffset: session.collectCounter,
-          }),
-          timeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
-          ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
-          policy: this.buildOutboundPolicy(),
-        });
-      } catch (err) {
-        if (err instanceof OutboundAddressBlockedError) {
-          throw new TrainerHubError('OUTBOUND_BLOCKED', err.message, 403);
+            sourceLabelZh,
+            caption: typeof item.caption === 'string' ? item.caption : session.triggerWord,
+            ...(typeof item.width === 'number' ? { reportedWidth: item.width } : {}),
+            ...(typeof item.height === 'number' ? { reportedHeight: item.height } : {}),
+            ...(typeof item.qualityScore === 'number' ? { qualityScore: item.qualityScore } : {}),
+          });
+          newlyStaged.push(staged);
         }
-        throw new TrainerHubError(
-          'CLOUD_ENDPOINT_UNAVAILABLE',
-          err instanceof Error ? err.message : '图集采集服务连接失败',
-          502,
-        );
       }
-      if (resp.status < 200 || resp.status >= 300) {
-        resp.bodyStream.destroy();
-        resp.dispose();
-        throw new TrainerHubError(
-          'CLOUD_ENDPOINT_UNAVAILABLE',
-          `图集采集服务响应异常 (HTTP ${resp.status})`,
-          502,
-        );
-      }
-      const rawBuf = await readSafeStreamToBuffer(resp, 32 * 1024 * 1024, {
-        totalTimeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
-      });
-      const data = asRecord(JSON.parse(rawBuf.toString('utf8')) as unknown);
-      const items = Array.isArray(data.items) ? data.items : [];
-      const sourceLabelZh =
-        request.mode === 'local_synth_multiview' ? '多角度合成' : 'AI 联网参考';
 
-      for (const rawItem of items.slice(0, remainingCapacity)) {
-        const item = asRecord(rawItem);
-        const pngBase64 = typeof item.pngBase64 === 'string' ? item.pngBase64 : '';
-        if (!pngBase64) continue;
-        const buffer = Buffer.from(pngBase64, 'base64');
-        const staged = await this.persistStagedImage({
-          session,
-          buffer,
-          originalFilename:
-            typeof item.filename === 'string' ? item.filename : `${request.mode}.png`,
-          source: request.mode,
-          sourceLabelZh,
-          caption: typeof item.caption === 'string' ? item.caption : session.triggerWord,
-          ...(typeof item.width === 'number' ? { reportedWidth: item.width } : {}),
-          ...(typeof item.height === 'number' ? { reportedHeight: item.height } : {}),
-          ...(typeof item.qualityScore === 'number' ? { qualityScore: item.qualityScore } : {}),
-        });
-        session.images.push(staged);
-        addedCount += 1;
-      }
-    }
+      // Final lock-generation check right before committing newly staged images to session!
+      await cleanupStagedOrThrowIfLocked();
 
-    if (addedCount > 0) {
-      session.errorZh = null;
-      this.invalidateGridApproval(session);
-      session.status = 'draft_curation';
+      const commitCapacity = Math.max(0, MAX_SESSION_DATASET_IMAGES - session.images.length);
+      const toCommit = newlyStaged.slice(0, commitCapacity);
+      const overflow = newlyStaged.slice(commitCapacity);
+      for (const extra of overflow) {
+        await rm(extra.diskPath, { force: true }).catch(() => {});
+      }
+
+      if (toCommit.length > 0) {
+        session.images.push(...toCommit);
+        session.errorZh = null;
+        this.invalidateGridApproval(session);
+        session.status = 'draft_curation';
+      }
+      const snapshot = this.emitSession(session);
+      return { session: snapshot, addedCount: toCommit.length };
+    } catch (err) {
+      if (!(err instanceof TrainerHubError && err.code === 'TRAINING_ALREADY_RUNNING')) {
+        for (const item of newlyStaged) {
+          await rm(item.diskPath, { force: true }).catch(() => {});
+        }
+      }
+      throw err;
     }
-    const snapshot = this.emitSession(session);
-    return { session: snapshot, addedCount };
   }
 
   async curateDataset(request: DatasetCurateRequest): Promise<TrainingSessionSnapshot> {
@@ -1793,6 +1863,16 @@ export class TrainerHub {
         409,
       );
     }
+    const entryLockGen = session.lockGeneration;
+    const assertStillEditable = () => {
+      if (session.lockGeneration !== entryLockGen || this.isSessionRunning(session.status)) {
+        throw new TrainerHubError(
+          'TRAINING_ALREADY_RUNNING',
+          '训练已获批锁定或正在运行中，过期的图集编辑已自动拒绝。',
+          409,
+        );
+      }
+    };
 
     if (request.action === 'include_all') {
       const targetIncluded = request.included !== false;
@@ -1815,12 +1895,14 @@ export class TrainerHub {
           `${path.basename(img.diskPath, path.extname(img.diskPath))}.txt`,
         );
         await writeFile(captionPath, nextCaption, 'utf8').catch(() => {});
+        assertStillEditable();
         updatedImages.push({
           ...img,
           caption: nextCaption,
           captionVerified: true,
         });
       }
+      assertStillEditable();
       session.images = updatedImages;
       this.invalidateGridApproval(session);
     } else {
@@ -1839,6 +1921,7 @@ export class TrainerHub {
           `${path.basename(target.diskPath, path.extname(target.diskPath))}.txt`,
         );
         await rm(captionPath, { force: true }).catch(() => {});
+        assertStillEditable();
         this.invalidateGridApproval(session);
       } else if (request.action === 'toggle_include') {
         const nextIncluded =
@@ -1855,11 +1938,15 @@ export class TrainerHub {
           `${path.basename(target.diskPath, path.extname(target.diskPath))}.txt`,
         );
         await writeFile(captionPath, nextCaption, 'utf8').catch(() => {});
-        session.images[idx] = {
-          ...target,
-          caption: nextCaption,
-          captionVerified: request.captionVerified ?? true,
-        };
+        assertStillEditable();
+        const curIdx = session.images.findIndex((img) => img.imageId === imageId);
+        if (curIdx >= 0) {
+          session.images[curIdx] = {
+            ...session.images[curIdx]!,
+            caption: nextCaption,
+            captionVerified: request.captionVerified ?? true,
+          };
+        }
         this.invalidateGridApproval(session);
       }
     }
@@ -2026,13 +2113,17 @@ export class TrainerHub {
       );
     }
 
-    // R1-12: Consume single-use token, lock session as `uploading_dataset`, AND freeze ALL approved
-    // config/images/workerUrl SYNCHRONOUSLY BEFORE the very first `await`!
+    // R1-12: Consume single-use token, bump lockGeneration, lock session as `uploading_dataset`,
+    // AND freeze ALL approved config/images/workerUrl SYNCHRONOUSLY BEFORE the very first `await`!
+    session.lockGeneration += 1;
     session.confirmationToken = null;
     session.errorZh = null;
     session.artifact = null;
     session.remoteJobId = null;
     session.remoteDatasetId = null;
+    session.clientJobKey = null;
+    session.jobSubmitEntered = false;
+    session.jobCreateInFlight = false;
     session.cancelRequested = false;
     session.progressStep = 0;
     session.totalSteps = session.steps;
@@ -2072,7 +2163,8 @@ export class TrainerHub {
     this.emitSession(session);
 
     try {
-      // R1-14: Export an IMMUTABLE curated dataset bundle containing ONLY `included === true` images!
+      // R1-14: Export an IMMUTABLE curated dataset bundle containing ONLY `included === true` images
+      // WITHOUT accumulating Base64 strings in memory (streams 1 file at a time for upload!).
       const stagingDir = await this.resolveDatasetStagingDir(frozen.sessionId);
       const safeBundleName = frozen.ticketId.replace(/[^a-zA-Z0-9_-]/g, '_');
       const bundleDir = path.join(stagingDir, 'bundles', safeBundleName);
@@ -2083,17 +2175,20 @@ export class TrainerHub {
       });
 
       const bundleHash = createHash('sha256');
-      const uploadedFiles: Array<{
+      const exportedFiles: Array<{
         readonly filename: string;
+        readonly bundleImgPath: string;
         readonly mimeType: string;
         readonly width: number;
         readonly height: number;
         readonly caption: string;
         readonly sha256: string;
-        readonly contentBase64: string;
+        readonly sizeBytes: number;
       }> = [];
 
-      for (const img of frozen.images) {
+      const usedNames = new Set<string>();
+      for (let i = 0; i < frozen.images.length; i += 1) {
+        const img = frozen.images[i]!;
         const read = await readFileWithinRealRoot(stagingDir, img.diskPath);
         if (!read) {
           throw new TrainerHubError(
@@ -2115,7 +2210,15 @@ export class TrainerHub {
         bundleHash.update(fileSha);
         bundleHash.update(img.caption);
 
-        const safeFileName = path.basename(img.filename).replace(/[^a-zA-Z0-9._-]/g, '_');
+        const baseClean = path.basename(img.filename).replace(/[^a-zA-Z0-9._-]/g, '_') || `img_${i + 1}.png`;
+        let safeFileName = baseClean;
+        if (usedNames.has(safeFileName.toLowerCase())) {
+          const ext = path.extname(baseClean) || '.png';
+          const stem = path.basename(baseClean, ext);
+          safeFileName = `${stem}_${i + 1}${ext}`;
+        }
+        usedNames.add(safeFileName.toLowerCase());
+
         const bundleImgPath = path.join(bundleDir, safeFileName);
         const bundleTxtPath = path.join(
           bundleDir,
@@ -2124,18 +2227,28 @@ export class TrainerHub {
         await writeFile(bundleImgPath, read.bytes);
         await writeFile(bundleTxtPath, img.caption, 'utf8');
 
-        uploadedFiles.push({
+        exportedFiles.push({
           filename: safeFileName,
+          bundleImgPath,
           mimeType: sniffed.mime,
           width: img.width,
           height: img.height,
           caption: img.caption,
           sha256: fileSha,
-          contentBase64: read.bytes.toString('base64'),
+          sizeBytes: read.bytes.length,
         });
       }
 
       const bundleSha256 = bundleHash.digest('hex');
+      const manifestFileEntries = exportedFiles.map((f) => ({
+        filename: f.filename,
+        mimeType: f.mimeType,
+        width: f.width,
+        height: f.height,
+        caption: f.caption,
+        sha256: f.sha256,
+        sizeBytes: f.sizeBytes,
+      }));
       await writeFile(
         path.join(bundleDir, 'manifest.json'),
         JSON.stringify(
@@ -2143,15 +2256,8 @@ export class TrainerHub {
             sessionId: frozen.sessionId,
             ticketId: frozen.ticketId,
             bundleSha256,
-            fileCount: uploadedFiles.length,
-            files: uploadedFiles.map((f) => ({
-              filename: f.filename,
-              mimeType: f.mimeType,
-              width: f.width,
-              height: f.height,
-              caption: f.caption,
-              sha256: f.sha256,
-            })),
+            fileCount: manifestFileEntries.length,
+            files: manifestFileEntries,
           },
           null,
           2,
@@ -2178,7 +2284,7 @@ export class TrainerHub {
         session.status = 'failed';
         session.logTail = [
           `[local-precheck] RX 9070 XT 15.92GB VRAM / Windows 8.7GB pagefile risk acknowledged by user.`,
-          `[local-reserved] 已将筛选后的不可变图集包 (${uploadedFiles.length} 张，sha256=${bundleSha256.slice(0, 12)}…) 与 ai-toolkit 配置写入：${yamlPath}`,
+          `[local-reserved] 已将筛选后的不可变图集包 (${exportedFiles.length} 张，sha256=${bundleSha256.slice(0, 12)}…) 与 ai-toolkit 配置写入：${yamlPath}`,
           `[local-reserved] 本机未挂载独立 ROCm ai-toolkit 训练运行时；为避免 8.7GB 页文件 OOM，请切回「☁ 云端 ai-toolkit」一键启动，或使用导出配置在外部 ROCm 环境手动运行。`,
         ];
         session.errorZh = `本机 ROCm 训练为高级预留模式：已导出不可变图集与配置至 ${yamlPath}，请切回「云端 ai-toolkit」直接完成云端炼丹与自动落盘验收。`;
@@ -2200,13 +2306,15 @@ export class TrainerHub {
       });
       session.remoteWorkerBaseUrl = endpoint;
       session.logTail.push(
-        `[trainer-hub] 正在向 ${frozen.cloudProviderId.toUpperCase()} ai-toolkit Worker 上传 ${uploadedFiles.length} 张不可变图集包（sha256=${bundleSha256.slice(0, 12)}…）…`,
+        `[trainer-hub] 正在向 ${frozen.cloudProviderId.toUpperCase()} ai-toolkit Worker 分块流式上传 ${exportedFiles.length} 张不可变图集包（sha256=${bundleSha256.slice(0, 12)}…）…`,
       );
       this.emitSession(session);
 
-      // Step 1: Upload real image pixel bytes & captions to remote worker -> get remote datasetId & path
-      const uploadResp = await performSafeHttpRequest({
-        url: `${endpoint}/ai-toolkit/datasets/upload`,
+      const uploadRequestTimeoutMs = Math.max(DEFAULT_TRAINER_REQUEST_TIMEOUT_MS, this.downloadTimeoutMs);
+
+      // Step 1a: Initialize remote chunked dataset upload session (R1-14: zero cross-origin redirect with body!)
+      const initResp = await performSafeHttpRequest({
+        url: `${endpoint}/ai-toolkit/datasets/init`,
         method: 'POST',
         resolveHeaders: (hopUrl) =>
           this.buildSafeHeadersForHop(hopUrl, { 'content-type': 'application/json' }),
@@ -2215,25 +2323,131 @@ export class TrainerHub {
           ticketId: frozen.ticketId,
           baseArch: frozen.baseArch,
           triggerWord: frozen.triggerWord,
-          bundleSha256,
-          files: uploadedFiles,
+          expectedFileCount: exportedFiles.length,
         }),
-        timeoutMs: Math.max(DEFAULT_TRAINER_REQUEST_TIMEOUT_MS, this.downloadTimeoutMs),
+        timeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+        allowCrossOriginBodyRedirect: false,
         signal: uploadAbort.signal,
         ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
         policy: this.buildOutboundPolicy(),
       });
-      if (uploadResp.status < 200 || uploadResp.status >= 300) {
+      if (initResp.status < 200 || initResp.status >= 300) {
         const errText = (
-          await readSafeStreamToBuffer(uploadResp, 64 * 1024).catch(() => Buffer.alloc(0))
+          await readSafeStreamToBuffer(initResp, 64 * 1024).catch(() => Buffer.alloc(0))
         ).toString('utf8');
         throw new TrainerHubError(
           'CLOUD_ENDPOINT_UNAVAILABLE',
-          `上传不可变图集包至云端 Worker 失败 (HTTP ${uploadResp.status})${errText ? `: ${errText.slice(0, 140)}` : ''}`,
+          `初始化云端数据集上传会话失败 (HTTP ${initResp.status})${errText ? `: ${errText.slice(0, 140)}` : ''}`,
           502,
         );
       }
-      const uploadBodyBuf = await readSafeStreamToBuffer(uploadResp, 1024 * 1024, {
+      const initBuf = await readSafeStreamToBuffer(initResp, 512 * 1024, {
+        totalTimeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+        signal: uploadAbort.signal,
+      });
+      const initData = asRecord(JSON.parse(initBuf.toString('utf8')) as unknown);
+      const pendingDatasetId =
+        typeof initData.datasetId === 'string' && initData.datasetId.trim()
+          ? initData.datasetId.trim()
+          : '';
+      if (!pendingDatasetId) {
+        throw new TrainerHubError(
+          'CLOUD_ENDPOINT_UNAVAILABLE',
+          '云端 ai-toolkit Worker 未返回有效的上传会话 datasetId。',
+          502,
+        );
+      }
+
+      // Step 1b: Upload each image as raw binary chunks (`<= datasetUploadChunkBytes`), zero giant Base64 JSON!
+      const chunkBytes = this.datasetUploadChunkBytes;
+      for (const fileMeta of exportedFiles) {
+        if (session.cancelRequested) {
+          throw new Error('用户取消上传');
+        }
+        const fileRead = await readFileWithinRealRoot(bundleDir, fileMeta.bundleImgPath);
+        if (!fileRead) {
+          throw new TrainerHubError(
+            'DATASET_EMPTY',
+            `不可变图集包文件缺失：${fileMeta.filename}`,
+            422,
+          );
+        }
+        const totalChunks = Math.max(1, Math.ceil(fileRead.bytes.length / chunkBytes));
+        const captionB64 = Buffer.from(fileMeta.caption, 'utf8').toString('base64');
+
+        for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+          if (session.cancelRequested) {
+            throw new Error('用户取消上传');
+          }
+          const start = chunkIndex * chunkBytes;
+          const end = Math.min(fileRead.bytes.length, start + chunkBytes);
+          const sliceBuf = fileRead.bytes.subarray(start, end);
+          const putUrl = `${endpoint}/ai-toolkit/datasets/${encodeURIComponent(pendingDatasetId)}/files/${encodeURIComponent(fileMeta.filename)}?chunkIndex=${chunkIndex}&totalChunks=${totalChunks}`;
+
+          const putResp = await performSafeHttpRequest({
+            url: putUrl,
+            method: 'PUT',
+            resolveHeaders: (hopUrl) =>
+              this.buildSafeHeadersForHop(hopUrl, {
+                'content-type': fileMeta.mimeType,
+                'x-dataset-sha256': fileMeta.sha256,
+                'x-dataset-width': String(fileMeta.width),
+                'x-dataset-height': String(fileMeta.height),
+                'x-dataset-caption-base64': captionB64,
+              }),
+            body: sliceBuf,
+            timeoutMs: uploadRequestTimeoutMs,
+            allowCrossOriginBodyRedirect: false,
+            signal: uploadAbort.signal,
+            ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+            policy: this.buildOutboundPolicy(),
+          });
+          if (putResp.status < 200 || putResp.status >= 300) {
+            const errText = (
+              await readSafeStreamToBuffer(putResp, 64 * 1024).catch(() => Buffer.alloc(0))
+            ).toString('utf8');
+            throw new TrainerHubError(
+              'CLOUD_ENDPOINT_UNAVAILABLE',
+              `上传图集文件 ${fileMeta.filename} 分块 ${chunkIndex + 1}/${totalChunks} 失败 (HTTP ${putResp.status})${errText ? `: ${errText.slice(0, 140)}` : ''}`,
+              502,
+            );
+          }
+          await readSafeStreamToBuffer(putResp, 256 * 1024, {
+            totalTimeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+            signal: uploadAbort.signal,
+          });
+        }
+      }
+
+      // Step 1c: Finalize dataset manifest & bundle SHA-256 on worker
+      const finalizeResp = await performSafeHttpRequest({
+        url: `${endpoint}/ai-toolkit/datasets/${encodeURIComponent(pendingDatasetId)}/finalize`,
+        method: 'POST',
+        resolveHeaders: (hopUrl) =>
+          this.buildSafeHeadersForHop(hopUrl, { 'content-type': 'application/json' }),
+        body: JSON.stringify({
+          sessionId: frozen.sessionId,
+          ticketId: frozen.ticketId,
+          bundleSha256,
+          files: manifestFileEntries,
+        }),
+        timeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+        allowCrossOriginBodyRedirect: false,
+        signal: uploadAbort.signal,
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        policy: this.buildOutboundPolicy(),
+      });
+      if (finalizeResp.status < 200 || finalizeResp.status >= 300) {
+        const errText = (
+          await readSafeStreamToBuffer(finalizeResp, 64 * 1024).catch(() => Buffer.alloc(0))
+        ).toString('utf8');
+        throw new TrainerHubError(
+          'CLOUD_ENDPOINT_UNAVAILABLE',
+          `校验并封存云端图集包失败 (HTTP ${finalizeResp.status})${errText ? `: ${errText.slice(0, 140)}` : ''}`,
+          502,
+        );
+      }
+      const uploadBodyBuf = await readSafeStreamToBuffer(finalizeResp, 1024 * 1024, {
         totalTimeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
         signal: uploadAbort.signal,
       });
@@ -2241,20 +2455,11 @@ export class TrainerHub {
       const remoteDatasetId =
         typeof uploadData.datasetId === 'string' && uploadData.datasetId.trim()
           ? uploadData.datasetId.trim()
-          : '';
+          : pendingDatasetId;
       const remoteDatasetPath =
         typeof uploadData.datasetPath === 'string' && uploadData.datasetPath.trim()
           ? uploadData.datasetPath.trim()
-          : remoteDatasetId
-            ? `remote_datasets/${remoteDatasetId}`
-            : '';
-      if (!remoteDatasetId) {
-        throw new TrainerHubError(
-          'CLOUD_ENDPOINT_UNAVAILABLE',
-          '云端 ai-toolkit Worker 未返回有效的远端数据集标识（datasetId）。',
-          502,
-        );
-      }
+          : `remote_datasets/${remoteDatasetId}`;
       session.remoteDatasetId = remoteDatasetId;
 
       if (session.cancelRequested) {
@@ -2278,52 +2483,82 @@ export class TrainerHub {
       });
       await writeFile(path.join(bundleDir, 'train_config.yaml'), remoteYamlContent, 'utf8');
 
-      // Step 2: Submit cloud training job bound to remoteDatasetId + bundleSha256
-      const submitResp = await performSafeHttpRequest({
-        url: `${endpoint}/ai-toolkit/jobs`,
-        method: 'POST',
-        resolveHeaders: (hopUrl) =>
-          this.buildSafeHeadersForHop(hopUrl, { 'content-type': 'application/json' }),
-        body: JSON.stringify({
-          sessionId: frozen.sessionId,
-          providerId: frozen.cloudProviderId,
-          baseArch: frozen.baseArch,
-          triggerWord: frozen.triggerWord,
-          loraSlug: frozen.loraSlug,
-          steps: frozen.steps,
-          loraRank: frozen.loraRank,
-          learningRate: frozen.learningRate,
-          datasetId: remoteDatasetId,
-          bundleSha256,
-          aiToolkitYaml: remoteYamlContent,
-          dataset: uploadedFiles.map((img) => ({
-            filename: img.filename,
-            caption: img.caption,
-            width: img.width,
-            height: img.height,
-            sha256: img.sha256,
-          })),
-        }),
-        timeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
-        signal: uploadAbort.signal,
-        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
-        policy: this.buildOutboundPolicy(),
-      });
-      if (submitResp.status < 200 || submitResp.status >= 300) {
-        const errBody = (
-          await readSafeStreamToBuffer(submitResp, 64 * 1024).catch(() => Buffer.alloc(0))
-        ).toString('utf8');
-        throw new TrainerHubError(
-          'CLOUD_ENDPOINT_UNAVAILABLE',
-          `云端 ai-toolkit Worker 拒绝任务 (HTTP ${submitResp.status})${errBody ? `: ${errBody.slice(0, 140)}` : ''}`,
-          502,
-        );
+      // Step 2: R1-15 — Pre-allocate idempotent `clientJobKey` & enter job creation phase!
+      // Once entered, DO NOT abort creation with uploadAbort and NEVER fake `cancelled` before
+      // remote confirms terminal state by `remoteJobId` or `clientJobKey`!
+      const clientJobKey = `cjk_${frozen.sessionId}_${frozen.ticketId}_${randomBytes(6).toString('hex')}`;
+      session.clientJobKey = clientJobKey;
+      session.jobSubmitEntered = true;
+      session.jobCreateInFlight = true;
+      session.activeUploadAbort = null;
+
+      let submitResp;
+      let submitted: Record<string, unknown>;
+      try {
+        submitResp = await performSafeHttpRequest({
+          url: `${endpoint}/ai-toolkit/jobs`,
+          method: 'POST',
+          resolveHeaders: (hopUrl) =>
+            this.buildSafeHeadersForHop(hopUrl, {
+              'content-type': 'application/json',
+              'x-idempotency-key': clientJobKey,
+            }),
+          body: JSON.stringify({
+            clientJobKey,
+            sessionId: frozen.sessionId,
+            providerId: frozen.cloudProviderId,
+            baseArch: frozen.baseArch,
+            triggerWord: frozen.triggerWord,
+            loraSlug: frozen.loraSlug,
+            steps: frozen.steps,
+            loraRank: frozen.loraRank,
+            learningRate: frozen.learningRate,
+            datasetId: remoteDatasetId,
+            bundleSha256,
+            aiToolkitYaml: remoteYamlContent,
+            dataset: manifestFileEntries.map((img) => ({
+              filename: img.filename,
+              caption: img.caption,
+              width: img.width,
+              height: img.height,
+              sha256: img.sha256,
+            })),
+          }),
+          timeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+          allowCrossOriginBodyRedirect: false,
+          ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+          policy: this.buildOutboundPolicy(),
+        });
+        if (submitResp.status < 200 || submitResp.status >= 300) {
+          const errBody = (
+            await readSafeStreamToBuffer(submitResp, 64 * 1024).catch(() => Buffer.alloc(0))
+          ).toString('utf8');
+          throw new TrainerHubError(
+            'CLOUD_ENDPOINT_UNAVAILABLE',
+            `云端 ai-toolkit Worker 拒绝任务 (HTTP ${submitResp.status})${errBody ? `: ${errBody.slice(0, 140)}` : ''}`,
+            502,
+          );
+        }
+        const submitBuf = await readSafeStreamToBuffer(submitResp, 1024 * 1024, {
+          totalTimeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+        });
+        submitted = asRecord(JSON.parse(submitBuf.toString('utf8')) as unknown);
+      } finally {
+        session.jobCreateInFlight = false;
       }
-      const submitBuf = await readSafeStreamToBuffer(submitResp, 1024 * 1024, {
-        totalTimeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
-        signal: uploadAbort.signal,
-      });
-      const submitted = asRecord(JSON.parse(submitBuf.toString('utf8')) as unknown);
+
+      const submittedStatus =
+        typeof submitted.status === 'string' ? submitted.status.trim().toLowerCase() : '';
+      if (submittedStatus === 'cancelled') {
+        session.status = 'cancelled';
+        session.etaSeconds = 0;
+        session.errorZh = null;
+        session.logTail.push(
+          `[trainer-hub] 远端已按幂等键（${clientJobKey}）确认中止该训练任务，未产生计费。`,
+        );
+        return this.emitSession(session);
+      }
+
       const remoteJobId =
         typeof submitted.remoteJobId === 'string' && submitted.remoteJobId.trim()
           ? submitted.remoteJobId.trim()
@@ -2336,7 +2571,6 @@ export class TrainerHub {
         );
       }
 
-      session.activeUploadAbort = null;
       session.remoteJobId = remoteJobId;
       if (session.cancelRequested) {
         session.status = 'cancelling';
@@ -2356,13 +2590,28 @@ export class TrainerHub {
       return snapshot;
     } catch (err) {
       session.activeUploadAbort = null;
-      if (session.cancelRequested && !session.remoteJobId) {
+      session.jobCreateInFlight = false;
+
+      // R1-15: ONLY safe to report `cancelled` when cancellation happened BEFORE entering `POST /ai-toolkit/jobs`!
+      if (session.cancelRequested && !session.jobSubmitEntered && !session.remoteJobId) {
         session.status = 'cancelled';
         session.etaSeconds = 0;
         session.errorZh = null;
         session.logTail.push('[trainer-hub] 用户已取消上传，未启动远端训练任务。');
         return this.emitSession(session);
       }
+
+      // If cancellation happened AFTER entering job creation, NEVER fake cancelled!
+      // Keep `cancelling` + billing-risk alert and continue polling by `clientJobKey` until remote confirms terminal state!
+      if (session.cancelRequested && session.jobSubmitEntered) {
+        const msg = err instanceof Error ? err.message : String(err);
+        session.status = 'cancelling';
+        session.errorZh = `任务创建阶段收到取消请求且创建响应未明确完成（${msg}），远端 GPU 可能已创建并开始计费！系统将继续按幂等键（${session.clientJobKey ?? 'unknown'}）轮询确认远端终态，请勿假定已停止计费。`;
+        session.logTail.push(`[WARN] ${session.errorZh}`);
+        this.schedulePoll(session.sessionId);
+        return this.emitSession(session);
+      }
+
       session.status = 'failed';
       const mapped =
         err instanceof OutboundAddressBlockedError
@@ -2396,8 +2645,8 @@ export class TrainerHub {
     if (
       !session ||
       (session.status !== 'training_running' && session.status !== 'cancelling') ||
-      !session.remoteJobId ||
-      !session.remoteWorkerBaseUrl
+      !session.remoteWorkerBaseUrl ||
+      (!session.remoteJobId && !session.clientJobKey)
     ) {
       return;
     }
@@ -2405,14 +2654,32 @@ export class TrainerHub {
     const wasCancelling = session.status === 'cancelling';
 
     try {
+      const pollUrl = session.remoteJobId
+        ? `${session.remoteWorkerBaseUrl}/ai-toolkit/jobs/${encodeURIComponent(session.remoteJobId)}`
+        : `${session.remoteWorkerBaseUrl}/ai-toolkit/jobs/by-key/${encodeURIComponent(session.clientJobKey!)}`;
+
       const resp = await performSafeHttpRequest({
-        url: `${session.remoteWorkerBaseUrl}/ai-toolkit/jobs/${encodeURIComponent(session.remoteJobId)}`,
+        url: pollUrl,
         method: 'GET',
         resolveHeaders: (hopUrl) => this.buildSafeHeadersForHop(hopUrl),
         timeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
         ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
         policy: this.buildOutboundPolicy(),
       });
+
+      // R1-15: If polling by `clientJobKey` returned 404 and the create request already finished,
+      // send a by-key cancel tombstone to guarantee late creation cannot start billing!
+      if (!session.remoteJobId && session.clientJobKey && resp.status === 404) {
+        resp.bodyStream.destroy();
+        resp.dispose();
+        if (session.jobCreateInFlight) {
+          this.schedulePoll(sessionId);
+          return;
+        }
+        await this.cancelByClientJobKey(session);
+        return;
+      }
+
       if (resp.status < 200 || resp.status >= 300) {
         resp.bodyStream.destroy();
         resp.dispose();
@@ -2422,6 +2689,13 @@ export class TrainerHub {
         totalTimeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
       });
       const data = asRecord(JSON.parse(rawBuf.toString('utf8')) as unknown);
+      if (
+        !session.remoteJobId &&
+        typeof data.remoteJobId === 'string' &&
+        data.remoteJobId.trim()
+      ) {
+        session.remoteJobId = data.remoteJobId.trim();
+      }
       const remoteStatus = typeof data.status === 'string' ? data.status : 'running';
       if (typeof data.progressStep === 'number' && Number.isFinite(data.progressStep)) {
         session.progressStep = data.progressStep;
@@ -2442,6 +2716,10 @@ export class TrainerHub {
       }
 
       if (remoteStatus === 'cancelled') {
+        if (session.jobCreateInFlight) {
+          this.schedulePoll(sessionId);
+          return;
+        }
         session.status = 'cancelled';
         session.etaSeconds = 0;
         session.errorZh = null;
@@ -2474,6 +2752,12 @@ export class TrainerHub {
           expectedSha256:
             typeof artifactObj.sha256 === 'string' ? artifactObj.sha256.trim().toLowerCase() : undefined,
         });
+        return;
+      }
+
+      // If cancelling and we just discovered the remote job is still running, issue a remote cancel!
+      if (wasCancelling && (remoteStatus === 'running' || remoteStatus === 'queued') && session.remoteJobId) {
+        void this.cancelTraining(session.sessionId).catch(() => {});
         return;
       }
 
@@ -2553,7 +2837,8 @@ export class TrainerHub {
         allowRootDir: true,
       });
 
-      // R1-01 & R1-03: Per-hop origin-scoped auth (third-party presigned object storage gets ZERO Authorization!)
+      // R1-01, R1-03 & R1-16: Single shared absolute deadline spanning DNS, connect, redirects & streaming!
+      const downloadDeadlineMs = Date.now() + this.downloadTimeoutMs;
       let resp;
       try {
         resp = await performSafeHttpRequest({
@@ -2561,12 +2846,16 @@ export class TrainerHub {
           method: 'GET',
           resolveHeaders: (hopUrl) => this.buildSafeHeadersForHop(hopUrl),
           timeoutMs: this.downloadTimeoutMs,
+          deadlineMs: downloadDeadlineMs,
           ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
           policy: this.buildOutboundPolicy(),
         });
       } catch (err) {
         if (err instanceof OutboundAddressBlockedError) {
           throw new TrainerHubError('OUTBOUND_BLOCKED', err.message, 403);
+        }
+        if (err instanceof DownloadTimeoutError) {
+          throw new TrainerHubError('CLOUD_ENDPOINT_UNAVAILABLE', err.message, 504);
         }
         throw err;
       }
@@ -2592,6 +2881,7 @@ export class TrainerHub {
           partPath,
           maxBytes: this.maxArtifactBytes,
           totalTimeoutMs: this.downloadTimeoutMs,
+          deadlineMs: downloadDeadlineMs,
           idleReadTimeoutMs: this.readTimeoutMs,
         });
       } catch (err) {
@@ -2629,8 +2919,51 @@ export class TrainerHub {
         );
       }
 
-      // 3. R1-17 & R1-18: Per-path serialized transactional `.bak` replace (rollback preserves existing weights!)
-      await atomicReplaceFileWithBackup(partPath, safeFinalPath, this.fileOps);
+      // 3. R1-17 & R1-18: Per-path serialized transactional `.bak` replace + atomic superseded marking
+      // inside the SAME commit critical section so an overwritten older session can NEVER mount wrong weights!
+      const relativeLoraPath = `${session.baseArch}/${safeFilename}`;
+      const installedAt = new Date(this.now()).toISOString();
+      const normPathKey = this.normalizeArtifactPathKey(safeFinalPath);
+
+      await atomicReplaceFileWithBackup(partPath, safeFinalPath, {
+        ...(this.fileOps ?? {}),
+        onCommitted: () => {
+          this.installedSha256ByPath.set(normPathKey, {
+            sessionId: session.sessionId,
+            sha256: actualSha256,
+          });
+          session.artifact = {
+            filename: safeFilename,
+            relativeLoraPath,
+            absolutePath: safeFinalPath,
+            sizeBytes: verified.sizeBytes,
+            sha256: actualSha256,
+            verifiedHeader: true,
+            installedAt,
+            triggerWord: session.triggerWord,
+            baseArch: session.baseArch,
+            verificationCanvasBuilt: false,
+            superseded: false,
+          };
+
+          // Mark every other session that previously claimed this exact disk path as `superseded`!
+          for (const other of this.sessions.values()) {
+            if (other.sessionId === session.sessionId || !other.artifact) continue;
+            if (this.normalizeArtifactPathKey(other.artifact.absolutePath) !== normPathKey) continue;
+            if (other.artifact.sha256 === actualSha256 && !other.artifact.superseded) continue;
+            other.artifact = {
+              ...other.artifact,
+              superseded: true,
+              supersededBySessionId: session.sessionId,
+              supersededAt: installedAt,
+            };
+            other.logTail.push(
+              `[WARN] 同名权重路径 ${relativeLoraPath} 已被新会话（${session.sessionId}，sha256=${actualSha256.slice(0, 12)}…）替换，本会话旧摘要产物已标记为 superseded，禁止错挂验收画布。`,
+            );
+            this.emitSession(other);
+          }
+        },
+      });
       partPath = null;
 
       // Refresh local ComfyUI-Shared model index if client available
@@ -2640,19 +2973,6 @@ export class TrainerHub {
           .catch(() => {});
       }
 
-      const relativeLoraPath = `${session.baseArch}/${safeFilename}`;
-      session.artifact = {
-        filename: safeFilename,
-        relativeLoraPath,
-        absolutePath: safeFinalPath,
-        sizeBytes: verified.sizeBytes,
-        sha256: actualSha256,
-        verifiedHeader: true,
-        installedAt: new Date(this.now()).toISOString(),
-        triggerWord: session.triggerWord,
-        baseArch: session.baseArch,
-        verificationCanvasBuilt: false,
-      };
       session.status = 'completed';
       session.etaSeconds = 0;
       session.errorZh = null;
@@ -2673,10 +2993,115 @@ export class TrainerHub {
     }
   }
 
+  private normalizeArtifactPathKey(filePath: string): string {
+    const resolved = path.resolve(filePath);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  }
+
   /**
-   * R1-15: Honest remote cancellation — NEVER fakes `cancelled` on HTTP 500/timeout/network failure.
-   * Transitions to `cancelling`, keeps polling until remote confirms terminal state (`cancelled` / `completed` / `failed`),
-   * and surfaces clear billing-risk alert in `session.errorZh` if remote cancel fails.
+   * R1-15 helper: Cancels or plants a cancellation tombstone via idempotent `clientJobKey`
+   * when cancellation occurs during or after `POST /ai-toolkit/jobs` before `remoteJobId` is known.
+   */
+  private async cancelByClientJobKey(
+    session: InternalTrainingSession,
+  ): Promise<TrainingSessionSnapshot> {
+    if (!session.clientJobKey || !session.remoteWorkerBaseUrl) {
+      return this.buildSnapshot(session);
+    }
+    session.status = 'cancelling';
+    session.logTail.push(
+      `[trainer-hub] 正在按幂等键（${session.clientJobKey}）向远端确认中止状态…`,
+    );
+    this.emitSession(session);
+
+    try {
+      const resp = await performSafeHttpRequest({
+        url: `${session.remoteWorkerBaseUrl}/ai-toolkit/jobs/by-key/${encodeURIComponent(session.clientJobKey)}/cancel`,
+        method: 'POST',
+        resolveHeaders: (hopUrl) => this.buildSafeHeadersForHop(hopUrl),
+        timeoutMs: this.cancelTimeoutMs,
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        policy: this.buildOutboundPolicy(),
+      });
+      const bodyBuf = await readSafeStreamToBuffer(resp, 512 * 1024, {
+        totalTimeoutMs: this.cancelTimeoutMs,
+      }).catch(() => Buffer.alloc(0));
+
+      if (this.isSessionTerminal(session)) {
+        return this.buildSnapshot(session);
+      }
+
+      if (resp.status < 200 || resp.status >= 300) {
+        const detail = bodyBuf.toString('utf8').slice(0, 140);
+        session.status = 'cancelling';
+        session.errorZh = `按幂等键取消远端任务失败（HTTP ${resp.status}${detail ? `: ${detail}` : ''}），远端 GPU 可能仍在运行计费！系统将继续轮询确认远端终态。`;
+        session.logTail.push(`[WARN] ${session.errorZh}`);
+        this.schedulePoll(session.sessionId);
+        return this.emitSession(session);
+      }
+
+      let remoteStatus = 'cancelling';
+      if (bodyBuf.length > 0) {
+        try {
+          const parsed = asRecord(JSON.parse(bodyBuf.toString('utf8')) as unknown);
+          if (typeof parsed.remoteJobId === 'string' && parsed.remoteJobId.trim()) {
+            session.remoteJobId = parsed.remoteJobId.trim();
+          }
+          if (typeof parsed.status === 'string' && parsed.status.trim()) {
+            remoteStatus = parsed.status.trim().toLowerCase();
+          }
+        } catch {
+          // treat non-JSON as pending confirmation
+        }
+      }
+
+      if (remoteStatus === 'cancelled' && !session.jobCreateInFlight) {
+        const timer = this.pollTimers.get(session.sessionId);
+        if (timer) {
+          clearTimeout(timer);
+          this.pollTimers.delete(session.sessionId);
+        }
+        session.status = 'cancelled';
+        session.etaSeconds = 0;
+        session.errorZh = null;
+        session.logTail.push('[trainer-hub] 远端已按幂等键确认中止训练任务。');
+        return this.emitSession(session);
+      }
+
+      if (remoteStatus === 'completed') {
+        session.errorZh = null;
+        this.emitSession(session);
+        await this.pollCloudJobOnce(session.sessionId);
+        return this.buildSnapshot(session);
+      }
+
+      if (remoteStatus === 'failed') {
+        session.status = 'failed';
+        session.errorZh = '远端任务已处于失败终态。';
+        return this.emitSession(session);
+      }
+
+      session.status = 'cancelling';
+      this.schedulePoll(session.sessionId);
+      return this.emitSession(session);
+    } catch (err) {
+      if (this.isSessionTerminal(session)) {
+        return this.buildSnapshot(session);
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      session.status = 'cancelling';
+      session.errorZh = `按幂等键查询/取消远端任务超时或失败（${errMsg}），远端 GPU 可能仍在计费！系统将继续轮询直至远端确认终态。`;
+      session.logTail.push(`[WARN] ${session.errorZh}`);
+      this.schedulePoll(session.sessionId);
+      return this.emitSession(session);
+    }
+  }
+
+  /**
+   * R1-15: Honest remote cancellation — NEVER fakes `cancelled` on HTTP 500/timeout/network failure
+   * OR while `POST /ai-toolkit/jobs` creation is in flight/ambiguous.
+   * Transitions to `cancelling`, keeps polling by `remoteJobId` or `clientJobKey` until remote confirms
+   * terminal state (`cancelled` / `completed` / `failed`), and surfaces clear billing-risk alert on error.
    */
   async cancelTraining(sessionId?: string): Promise<TrainingSessionSnapshot> {
     const session = this.ensureSession(sessionId);
@@ -2692,12 +3117,18 @@ export class TrainerHub {
 
     session.cancelRequested = true;
 
-    // Uploading dataset before remote job created -> abort upload cleanly
-    if (session.status === 'uploading_dataset' && !session.remoteJobId) {
+    // Uploading dataset BEFORE entering job creation -> safe to abort upload locally
+    if (session.status === 'uploading_dataset' && !session.jobSubmitEntered && !session.remoteJobId) {
       session.status = 'cancelling';
       session.activeUploadAbort?.abort(new Error('用户取消上传'));
       session.logTail.push('[trainer-hub] 已发送中断上传信号，等待上传协程退出…');
       return this.emitSession(session);
+    }
+
+    // R1-15: Entered `POST /ai-toolkit/jobs` creation phase before `remoteJobId` returned!
+    // NEVER fake `cancelled` — keep `cancelling` and query/cancel remote via idempotent `clientJobKey`!
+    if (session.jobSubmitEntered && !session.remoteJobId && session.clientJobKey && session.remoteWorkerBaseUrl) {
+      return await this.cancelByClientJobKey(session);
     }
 
     // Not yet submitted to any remote worker (draft/grid/awaiting_manual_approval) -> safe local cancel
@@ -2816,6 +3247,7 @@ export class TrainerHub {
 
   /**
    * One-click verification canvas builder after `.safetensors` lands in `ComfyUI-Shared`.
+   * R1-17: Refuses to mount a superseded artifact whose disk path has been overwritten by a newer session!
    */
   buildVerificationCanvasForSession(params: {
     readonly sessionId?: string;
@@ -2837,6 +3269,27 @@ export class TrainerHub {
       throw new TrainerHubError(
         'ARTIFACT_NOT_READY',
         '训练产物尚未完成 .safetensors 校验落盘，暂不可生成验收画布。',
+        409,
+      );
+    }
+
+    const normPathKey = this.normalizeArtifactPathKey(session.artifact.absolutePath);
+    const activeOwner = this.installedSha256ByPath.get(normPathKey);
+    const isStaleSha = Boolean(activeOwner && activeOwner.sha256 !== session.artifact.sha256);
+
+    if (session.artifact.superseded === true || isStaleSha) {
+      if (!session.artifact.superseded) {
+        session.artifact = {
+          ...session.artifact,
+          superseded: true,
+          ...(activeOwner?.sessionId ? { supersededBySessionId: activeOwner.sessionId } : {}),
+          supersededAt: new Date(this.now()).toISOString(),
+        };
+        this.emitSession(session);
+      }
+      throw new TrainerHubError(
+        'ARTIFACT_SUPERSEDED',
+        `该会话产物（sha256=${session.artifact.sha256.slice(0, 12)}…）已被同名新会话产物覆盖替换（superseded），禁止错挂旧摘要验收画布；请改用最新会话产物。`,
         409,
       );
     }

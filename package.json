@@ -47,10 +47,11 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run --exclude tests/postbuild/**",
     "build": "node scripts/build.mjs",
     "verify:bundle": "node scripts/verify-bundle.mjs",
-    "check": "npm run typecheck && npm run test && npm run build && npm run verify:bundle"
+    "test:postbuild": "vitest run tests/postbuild",
+    "check": "npm run typecheck && npm run test && npm run build && npm run verify:bundle && npm run test:postbuild"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.0",

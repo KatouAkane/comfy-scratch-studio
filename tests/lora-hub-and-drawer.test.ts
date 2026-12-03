@@ -303,16 +303,17 @@ describe('T006: Multi-Source LoRA Hub, Proxy Preflight, .safetensors Security & 
   });
 
   it('routes overseas probe and search through configured HTTP proxyUrl', async () => {
-    const proxiedUrls: string[] = [];
+    const proxiedRequests: Array<{ method: string; url: string; host: string | undefined }> = [];
     const proxyServer = http.createServer((req, res) => {
       const targetUrl = req.url ?? '';
-      proxiedUrls.push(`${req.method ?? 'GET'} ${targetUrl}`);
+      const hostHeader = req.headers.host;
+      proxiedRequests.push({ method: req.method ?? 'GET', url: targetUrl, host: hostHeader });
       if (targetUrl.includes('/probe')) {
         res.statusCode = 200;
         res.end();
         return;
       }
-      if (targetUrl.includes('civitai.sim.test')) {
+      if (hostHeader === 'civitai.sim.test') {
         res.statusCode = 200;
         res.setHeader('content-type', 'application/json');
         res.end(
@@ -370,6 +371,11 @@ describe('T006: Multi-Source LoRA Hub, Proxy Preflight, .safetensors Security & 
         hfToken: 'test-hf-token',
       },
       probeTimeoutMs: 1_500,
+      dnsLookup: async (host) => {
+        if (host === 'civitai.sim.test') return ['93.184.216.34'];
+        if (host === 'hf.sim.test') return ['93.184.216.35'];
+        return ['127.0.0.1'];
+      },
       endpoints: {
         modelscopeProbeUrl: `http://127.0.0.1:${proxyPort}/probe`,
         modelscopeSearchUrl: `http://127.0.0.1:${proxyPort}/ms`,
@@ -385,8 +391,17 @@ describe('T006: Multi-Source LoRA Hub, Proxy Preflight, .safetensors Security & 
     const result = await hub.search({ query: 'cinema', arch: 'krea2', domesticOnly: false });
     expect(result.proxyProbe.overseasReachable).toBe(true);
     expect(result.proxyProbe.proxyConfigured).toBe(true);
-    expect(proxiedUrls.some((u) => u.includes('http://civitai.sim.test/probe'))).toBe(true);
-    expect(proxiedUrls.some((u) => u.includes('http://civitai.sim.test/v1/models'))).toBe(true);
+    // R1-03: Proxy target URI is pinned to validated IP literal while preserving original Host header!
+    expect(
+      proxiedRequests.some(
+        (r) => r.url.includes('http://93.184.216.34/probe') && r.host === 'civitai.sim.test',
+      ),
+    ).toBe(true);
+    expect(
+      proxiedRequests.some(
+        (r) => r.url.includes('http://93.184.216.34/v1/models') && r.host === 'civitai.sim.test',
+      ),
+    ).toBe(true);
     expect(result.candidates).toHaveLength(1);
     expect(result.candidates[0]?.filename).toBe('krea2_proxied_cinema.safetensors');
   });

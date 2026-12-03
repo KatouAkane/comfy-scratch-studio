@@ -98,6 +98,26 @@ const WEB_REF_THEMES = [
   { key: 'minimal_backdrop', krea: 'clean minimal neutral backdrop emphasizing subject silhouette and form', danbooru: 'masterpiece, best quality, simple background, sharp subject focus' },
 ] as const;
 
+interface StagedChunkedDatasetFile {
+  readonly filename: string;
+  readonly mimeType: string;
+  readonly width: number;
+  readonly height: number;
+  readonly caption: string;
+  readonly expectedSha256: string;
+  readonly totalChunks: number;
+  readonly chunks: Map<number, Buffer>;
+}
+
+interface PendingSimulatedDatasetUpload {
+  readonly datasetId: string;
+  readonly datasetPath: string;
+  readonly sessionId: string;
+  readonly ticketId: string;
+  readonly expectedFileCount: number;
+  readonly stagedFiles: Map<string, StagedChunkedDatasetFile>;
+}
+
 /**
  * Physically isolated loopback HTTP twin of remote `ai-toolkit` cloud training workers
  * (RunPod / AutoDL / Modal / Custom Worker) and multi-source dataset collectors.
@@ -113,6 +133,9 @@ export class TrainerCloudSimulator {
   private cancelFaultKind: SimulatedCancelFaultKind;
   private readonly getCancelFaultKindFn?: () => SimulatedCancelFaultKind;
   private readonly jobs = new Map<string, SimulatedCloudJob>();
+  private readonly jobsByClientKey = new Map<string, SimulatedCloudJob>();
+  private readonly cancelledClientKeyTombstones = new Set<string>();
+  private readonly pendingDatasets = new Map<string, PendingSimulatedDatasetUpload>();
   private readonly uploadedDatasets = new Map<string, UploadedSimulatedDataset>();
   private lastUploadedDatasetId: string | null = null;
   private server: http.Server | null = null;
@@ -402,6 +425,166 @@ export class TrainerCloudSimulator {
       return;
     }
 
+    // R1-14: Streaming chunked per-file dataset upload (`init -> PUT files (chunks) -> finalize`)
+    if (method === 'POST' && pathname === '/ai-toolkit/datasets/init') {
+      const body = await this.readJsonBody(req);
+      this.datasetCounter += 1;
+      const datasetId = `ds_${Date.now().toString(36)}_${this.datasetCounter}`;
+      const datasetPath = `remote_datasets/${datasetId}`;
+      this.pendingDatasets.set(datasetId, {
+        datasetId,
+        datasetPath,
+        sessionId: typeof body.sessionId === 'string' ? body.sessionId : 'session',
+        ticketId: typeof body.ticketId === 'string' ? body.ticketId : '',
+        expectedFileCount:
+          typeof body.expectedFileCount === 'number' && Number.isFinite(body.expectedFileCount)
+            ? Math.max(1, Math.trunc(body.expectedFileCount))
+            : 0,
+        stagedFiles: new Map(),
+      });
+      this.sendJson(res, 200, { ok: true, datasetId, datasetPath });
+      return;
+    }
+
+    const fileUploadMatch = /^\/ai-toolkit\/datasets\/([^/]+)\/files\/([^/]+)$/.exec(pathname);
+    if (method === 'PUT' && fileUploadMatch) {
+      const datasetId = decodeURIComponent(fileUploadMatch[1] ?? '');
+      const filename = decodeURIComponent(fileUploadMatch[2] ?? '');
+      const pending = this.pendingDatasets.get(datasetId);
+      if (!pending || !filename) {
+        this.sendJson(res, 404, { ok: false, error: `Pending dataset upload not found: ${datasetId}` });
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (total > 24 * 1024 * 1024) {
+          this.sendJson(res, 413, { ok: false, error: 'Single upload chunk exceeds limit' });
+          return;
+        }
+        chunks.push(buf);
+      }
+      const chunkBytes = Buffer.concat(chunks);
+      const chunkIndex = Math.max(0, Number.parseInt(urlObj.searchParams.get('chunkIndex') ?? '0', 10) || 0);
+      const totalChunks = Math.max(1, Number.parseInt(urlObj.searchParams.get('totalChunks') ?? '1', 10) || 1);
+      const expectedSha = String(req.headers['x-dataset-sha256'] ?? '').trim().toLowerCase();
+      const mimeType = String(req.headers['content-type'] ?? 'image/png').split(';')[0]!.trim();
+      const width = Number.parseInt(String(req.headers['x-dataset-width'] ?? '0'), 10) || 0;
+      const height = Number.parseInt(String(req.headers['x-dataset-height'] ?? '0'), 10) || 0;
+      const captionB64 = String(req.headers['x-dataset-caption-base64'] ?? '');
+      const caption = captionB64 ? Buffer.from(captionB64, 'base64').toString('utf8') : '';
+
+      let entry = pending.stagedFiles.get(filename);
+      if (!entry) {
+        entry = {
+          filename,
+          mimeType,
+          width,
+          height,
+          caption,
+          expectedSha256: expectedSha,
+          totalChunks,
+          chunks: new Map(),
+        };
+        pending.stagedFiles.set(filename, entry);
+      }
+      entry.chunks.set(chunkIndex, chunkBytes);
+      this.sendJson(res, 200, {
+        ok: true,
+        datasetId,
+        filename,
+        chunkIndex,
+        totalChunks,
+        receivedBytes: chunkBytes.length,
+      });
+      return;
+    }
+
+    const finalizeMatch = /^\/ai-toolkit\/datasets\/([^/]+)\/finalize$/.exec(pathname);
+    if (method === 'POST' && finalizeMatch) {
+      const datasetId = decodeURIComponent(finalizeMatch[1] ?? '');
+      const pending = this.pendingDatasets.get(datasetId);
+      if (!pending) {
+        this.sendJson(res, 404, { ok: false, error: `Pending dataset upload not found: ${datasetId}` });
+        return;
+      }
+      const body = await this.readJsonBody(req);
+      const manifestFiles = Array.isArray(body.files) ? body.files : [];
+      if (manifestFiles.length === 0) {
+        this.sendJson(res, 400, { ok: false, error: 'Finalize manifest must contain at least 1 file' });
+        return;
+      }
+
+      const assembledFiles: UploadedSimulatedDatasetFile[] = [];
+      let totalBytes = 0;
+      for (const rawMeta of manifestFiles) {
+        if (!rawMeta || typeof rawMeta !== 'object' || Array.isArray(rawMeta)) {
+          this.sendJson(res, 400, { ok: false, error: 'Invalid manifest file entry' });
+          return;
+        }
+        const meta = rawMeta as Record<string, unknown>;
+        const filename = typeof meta.filename === 'string' ? meta.filename.trim() : '';
+        const staged = pending.stagedFiles.get(filename);
+        if (!staged || staged.chunks.size !== staged.totalChunks) {
+          this.sendJson(res, 422, { ok: false, error: `Incomplete chunks for uploaded image ${filename}` });
+          return;
+        }
+        const ordered: Buffer[] = [];
+        for (let i = 0; i < staged.totalChunks; i += 1) {
+          const part = staged.chunks.get(i);
+          if (!part) {
+            this.sendJson(res, 422, { ok: false, error: `Missing chunk ${i} for ${filename}` });
+            return;
+          }
+          ordered.push(part);
+        }
+        const bytes = Buffer.concat(ordered);
+        const actualSha = createHash('sha256').update(bytes).digest('hex');
+        const expectedSha =
+          typeof meta.sha256 === 'string' && meta.sha256.trim()
+            ? meta.sha256.trim().toLowerCase()
+            : staged.expectedSha256;
+        if (expectedSha && expectedSha !== actualSha) {
+          this.sendJson(res, 422, { ok: false, error: `SHA-256 mismatch for uploaded image ${filename}` });
+          return;
+        }
+        totalBytes += bytes.length;
+        assembledFiles.push({
+          filename,
+          mimeType: typeof meta.mimeType === 'string' ? meta.mimeType : staged.mimeType,
+          width: typeof meta.width === 'number' ? meta.width : staged.width,
+          height: typeof meta.height === 'number' ? meta.height : staged.height,
+          caption: typeof meta.caption === 'string' ? meta.caption : staged.caption,
+          sha256: actualSha,
+          bytes,
+        });
+      }
+
+      const record: UploadedSimulatedDataset = {
+        datasetId: pending.datasetId,
+        datasetPath: pending.datasetPath,
+        sessionId: pending.sessionId,
+        ticketId: pending.ticketId,
+        bundleSha256: typeof body.bundleSha256 === 'string' ? body.bundleSha256 : '',
+        files: assembledFiles,
+        totalBytes,
+      };
+      this.pendingDatasets.delete(datasetId);
+      this.uploadedDatasets.set(datasetId, record);
+      this.lastUploadedDatasetId = datasetId;
+      this.sendJson(res, 200, {
+        ok: true,
+        datasetId: record.datasetId,
+        datasetPath: record.datasetPath,
+        fileCount: assembledFiles.length,
+        totalBytes,
+      });
+      return;
+    }
+
     if (method === 'POST' && pathname === '/ai-toolkit/datasets/upload') {
       const body = await this.readJsonBody(req);
       const rawFiles = Array.isArray(body.files) ? body.files : [];
@@ -473,6 +656,37 @@ export class TrainerCloudSimulator {
 
     if (method === 'POST' && pathname === '/ai-toolkit/jobs') {
       const body = await this.readJsonBody(req);
+      const clientJobKey =
+        typeof body.clientJobKey === 'string' && body.clientJobKey.trim()
+          ? body.clientJobKey.trim()
+          : typeof req.headers['x-idempotency-key'] === 'string' && req.headers['x-idempotency-key'].trim()
+            ? req.headers['x-idempotency-key'].trim()
+            : '';
+
+      if (clientJobKey) {
+        const existingJob = this.jobsByClientKey.get(clientJobKey);
+        if (existingJob) {
+          this.sendJson(res, 200, {
+            ok: true,
+            remoteJobId: existingJob.remoteJobId,
+            datasetId: existingJob.datasetId,
+            status: existingJob.status,
+            idempotentReplay: true,
+          });
+          return;
+        }
+        if (this.cancelledClientKeyTombstones.has(clientJobKey)) {
+          this.sendJson(res, 200, {
+            ok: true,
+            remoteJobId: `aitk-cancelled-${clientJobKey.slice(-8)}`,
+            datasetId: typeof body.datasetId === 'string' ? body.datasetId : '',
+            status: 'cancelled',
+            tombstone: true,
+          });
+          return;
+        }
+      }
+
       const aiToolkitYaml = typeof body.aiToolkitYaml === 'string' ? body.aiToolkitYaml : '';
       if (!aiToolkitYaml.includes('job: extension') || !aiToolkitYaml.includes('sd_trainer')) {
         this.sendJson(res, 400, { ok: false, error: 'Invalid ai-toolkit YAML payload' });
@@ -578,12 +792,44 @@ export class TrainerCloudSimulator {
       }, this.stepDelayMs);
 
       this.jobs.set(remoteJobId, job);
+      if (clientJobKey) {
+        this.jobsByClientKey.set(clientJobKey, job);
+      }
       this.sendJson(res, 200, {
         ok: true,
         remoteJobId,
         datasetId,
         status: job.status,
       });
+      return;
+    }
+
+    const byKeyCancelMatch = /^\/ai-toolkit\/jobs\/by-key\/([^/]+)\/cancel$/.exec(pathname);
+    if (method === 'POST' && byKeyCancelMatch) {
+      const clientJobKey = decodeURIComponent(byKeyCancelMatch[1] ?? '');
+      const job = this.jobsByClientKey.get(clientJobKey);
+      if (!job) {
+        this.cancelledClientKeyTombstones.add(clientJobKey);
+        this.sendJson(res, 200, { ok: true, status: 'cancelled', tombstone: true });
+        return;
+      }
+      this.handleCancelSimulatedJob(job, req, res);
+      return;
+    }
+
+    const byKeyGetMatch = /^\/ai-toolkit\/jobs\/by-key\/([^/]+)$/.exec(pathname);
+    if (method === 'GET' && byKeyGetMatch) {
+      const clientJobKey = decodeURIComponent(byKeyGetMatch[1] ?? '');
+      const job = this.jobsByClientKey.get(clientJobKey);
+      if (!job) {
+        if (this.cancelledClientKeyTombstones.has(clientJobKey)) {
+          this.sendJson(res, 200, { ok: true, status: 'cancelled', tombstone: true });
+          return;
+        }
+        this.sendJson(res, 404, { ok: false, error: 'Simulated training job not found for clientJobKey' });
+        return;
+      }
+      this.sendJobStatusJson(res, job);
       return;
     }
 
@@ -595,28 +841,7 @@ export class TrainerCloudSimulator {
         this.sendJson(res, 404, { ok: false, error: 'Simulated training job not found' });
         return;
       }
-      this.sendJson(res, 200, {
-        ok: true,
-        remoteJobId: job.remoteJobId,
-        datasetId: job.datasetId,
-        status: job.status,
-        progressStep: job.progressStep,
-        totalSteps: job.totalSteps,
-        currentLoss: job.currentLoss,
-        etaSeconds: job.etaSeconds,
-        logTail: [...job.logTail],
-        ...(job.errorMessage ? { error: job.errorMessage } : {}),
-        ...(job.status === 'completed' && job.artifactFilename && job.artifactBuffer
-          ? {
-              artifact: {
-                filename: job.artifactFilename,
-                downloadUrl: `${this.baseUrl}/ai-toolkit/artifacts/${encodeURIComponent(job.remoteJobId)}/${encodeURIComponent(job.artifactFilename)}`,
-                sha256: job.artifactSha256,
-                sizeBytes: job.artifactBuffer.length,
-              },
-            }
-          : {}),
-      });
+      this.sendJobStatusJson(res, job);
       return;
     }
 
@@ -628,50 +853,7 @@ export class TrainerCloudSimulator {
         this.sendJson(res, 404, { ok: false, error: 'Simulated training job not found' });
         return;
       }
-      const cancelFault = this.resolveCancelFaultKind();
-      if (cancelFault === 'http_500') {
-        this.sendJson(res, 500, {
-          ok: false,
-          error: 'Simulated remote GPU worker cancel API failure (HTTP 500 — job still billing)',
-        });
-        return;
-      }
-      if (cancelFault === 'timeout') {
-        // Hold response open until client cancel timeout aborts the connection
-        req.once('close', () => {
-          if (!res.writableEnded) res.end();
-        });
-        return;
-      }
-      if (cancelFault === 'race_complete') {
-        if (job.timer) {
-          clearInterval(job.timer);
-          job.timer = undefined;
-        }
-        if (job.status !== 'completed') {
-          this.finalizeJobArtifact(job);
-        }
-        this.sendJson(res, 200, {
-          ok: true,
-          remoteJobId,
-          status: job.status,
-        });
-        return;
-      }
-      if (cancelFault === 'async_pending') {
-        job.status = 'cancelling';
-        job.logTail.push('[ai-toolkit] Cancel signal accepted; draining worker before confirming cancellation…');
-        this.sendJson(res, 202, { ok: true, remoteJobId, status: 'cancelling' });
-        return;
-      }
-      if (job.timer) {
-        clearInterval(job.timer);
-        job.timer = undefined;
-      }
-      job.status = 'cancelled';
-      job.etaSeconds = 0;
-      job.logTail.push('[ai-toolkit] Training job cancelled by user.');
-      this.sendJson(res, 200, { ok: true, remoteJobId, status: 'cancelled' });
+      this.handleCancelSimulatedJob(job, req, res);
       return;
     }
 
@@ -692,5 +874,80 @@ export class TrainerCloudSimulator {
     }
 
     this.sendJson(res, 404, { ok: false, error: `Unknown simulator route: ${method} ${pathname}` });
+  }
+
+  private sendJobStatusJson(res: ServerResponse, job: SimulatedCloudJob): void {
+    this.sendJson(res, 200, {
+      ok: true,
+      remoteJobId: job.remoteJobId,
+      datasetId: job.datasetId,
+      status: job.status,
+      progressStep: job.progressStep,
+      totalSteps: job.totalSteps,
+      currentLoss: job.currentLoss,
+      etaSeconds: job.etaSeconds,
+      logTail: [...job.logTail],
+      ...(job.errorMessage ? { error: job.errorMessage } : {}),
+      ...(job.status === 'completed' && job.artifactFilename && job.artifactBuffer
+        ? {
+            artifact: {
+              filename: job.artifactFilename,
+              downloadUrl: `${this.baseUrl}/ai-toolkit/artifacts/${encodeURIComponent(job.remoteJobId)}/${encodeURIComponent(job.artifactFilename)}`,
+              sha256: job.artifactSha256,
+              sizeBytes: job.artifactBuffer.length,
+            },
+          }
+        : {}),
+    });
+  }
+
+  private handleCancelSimulatedJob(
+    job: SimulatedCloudJob,
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): void {
+    const cancelFault = this.resolveCancelFaultKind();
+    if (cancelFault === 'http_500') {
+      this.sendJson(res, 500, {
+        ok: false,
+        error: 'Simulated remote GPU worker cancel API failure (HTTP 500 — job still billing)',
+      });
+      return;
+    }
+    if (cancelFault === 'timeout') {
+      req.once('close', () => {
+        if (!res.writableEnded) res.end();
+      });
+      return;
+    }
+    if (cancelFault === 'race_complete') {
+      if (job.timer) {
+        clearInterval(job.timer);
+        job.timer = undefined;
+      }
+      if (job.status !== 'completed') {
+        this.finalizeJobArtifact(job);
+      }
+      this.sendJson(res, 200, {
+        ok: true,
+        remoteJobId: job.remoteJobId,
+        status: job.status,
+      });
+      return;
+    }
+    if (cancelFault === 'async_pending') {
+      job.status = 'cancelling';
+      job.logTail.push('[ai-toolkit] Cancel signal accepted; draining worker before confirming cancellation…');
+      this.sendJson(res, 202, { ok: true, remoteJobId: job.remoteJobId, status: 'cancelling' });
+      return;
+    }
+    if (job.timer) {
+      clearInterval(job.timer);
+      job.timer = undefined;
+    }
+    job.status = 'cancelled';
+    job.etaSeconds = 0;
+    job.logTail.push('[ai-toolkit] Training job cancelled by user.');
+    this.sendJson(res, 200, { ok: true, remoteJobId: job.remoteJobId, status: 'cancelled' });
   }
 }

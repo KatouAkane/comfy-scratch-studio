@@ -650,13 +650,35 @@ export class ComfyClient {
 
   /**
    * Sends `POST /interrupt` for healthy user-initiated cancellation only.
+   * R1-10: Accepts `{ promptId }` and forwards `{ prompt_id }` so delayed interrupts never cancel a later job.
    * Note: Silent deadlocks on RX 9070 XT MUST NOT rely on `/interrupt` (Watchdog uses hard kill).
    */
-  async interrupt(signal?: AbortSignal): Promise<void> {
-    const { signal: merged, cleanup } = createTimeoutSignal(2_500, signal);
+  async interrupt(
+    optionsOrSignal?:
+      | AbortSignal
+      | { readonly promptId?: string; readonly signal?: AbortSignal },
+  ): Promise<void> {
+    const isSignal =
+      optionsOrSignal !== undefined &&
+      typeof (optionsOrSignal as AbortSignal).aborted === 'boolean';
+    const promptId = isSignal
+      ? undefined
+      : (optionsOrSignal as { readonly promptId?: string } | undefined)?.promptId;
+    const externalSignal = isSignal
+      ? (optionsOrSignal as AbortSignal)
+      : (optionsOrSignal as { readonly signal?: AbortSignal } | undefined)?.signal;
+
+    const { signal: merged, cleanup } = createTimeoutSignal(2_500, externalSignal);
     try {
+      const hasPromptId = typeof promptId === 'string' && promptId.trim().length > 0;
       const resp = await this.fetchFn(`${this.baseUrl}/interrupt`, {
         method: 'POST',
+        ...(hasPromptId
+          ? {
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ prompt_id: promptId.trim() }),
+            }
+          : {}),
         signal: merged,
       });
       if (!resp.ok) {

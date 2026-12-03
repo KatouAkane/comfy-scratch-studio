@@ -12,9 +12,10 @@
 - [x] **T005** 右侧停靠舞台 + Pop-out 独立预览窗 + DeepSeek Agent Tools 双向联调（`Neon XHigh` + 浏览器视觉验收）— 已交付 `src/client/stage/*`（实时去噪舞台、方案 B 零端口原生浮窗/宿主 BrowserAuth `/comfy-scratch/stage`、静默死锁换新 Seed 降档重试条、聊天流 `tool.call.toolview` 卡片）与 `src/host/{tools,stage-page}.ts`（6 个 Agent Tools 注册与安全门禁），并通过亮/暗色与仿真器真出图联调验收
 - [x] **T006** 多源搜 LoRA（代理前置探测提醒 + 国内源切换 + 封面人工确认 `.safetensors` 下载）（`Neon XHigh` + 浏览器视觉验收）— 已交付 `src/host/lora-hub.ts`（1500ms 代理前置探测提醒、HTTP 代理隧道、ModelScope/LiblibAI/Civitai/HuggingFace 适配、加密人工确认票据、`.safetensors` 扩展名+二进制头部+SHA-256 白名单校验与 `.part -> rename` 原子落盘 `ComfyUI-Shared` 回挂画布）、`src/simulator/lora-hub-simulator.ts` 与 `src/client/drawers/LoraSearchDrawer.tsx`，接入 `comfy_lora_search` 工具与工作台，通过 47 项单测与亮/暗色 + 460px 右栏浏览器验收
 - [x] **T007** 云端 `ai-toolkit` 优先炼丹闭环（图集网格筛选 + 费用/页文件风险审批单 + 自动落盘验收）（`Neon XHigh` + 浏览器视觉验收）— 已交付 `src/host/trainer-hub.ts`（多源图集导入与 Caption 校对、`ostris/ai-toolkit` YAML 适配与费用明细预估、RX 9070 XT 15.92GB 显存 + 8.7GB 页文件高危风险预检、不受 `auto_run` 豁免的加密人工审批单、`.safetensors` 头部与 SHA-256 校验原子落盘 `ComfyUI-Shared` 及一键生成含触发词验收画布）、`src/simulator/trainer-cloud-simulator.ts` 与 `src/client/drawers/TrainingStudioDrawer.tsx`，接入 `comfy_train_prepare`、工作台与 `ToolViewCard`，通过 55 项单测与亮/暗色 + 460px 右栏浏览器验收
-- [x] **R1** 全仓异构红队只读盲审返工清零（基线 `fbcb67d`，R1-01～R1-21 全部清零：13 P0 + 7 P1 + 1 P2，`npm run check` 13 套件 76 测试全绿，零污染本地 DSH 壳视觉轨 6 场景零报错通过；待 `R1-V2` 增量复审）
+- [x] **R1** 全仓异构红队只读盲审返工清零（基线 `fbcb67d` → `0b57768`，R1-01～R1-21 首轮返工）
+- [x] **R1-V2** 增量复审收官清零（基线 `0b57768`，5 P0 + 10 P1 + 3 P2 全 18 项闭环：出站 IP 拨号/代理绑定防重绑定、`/interrupt` `prompt_id` + 取消栅栏 + 3 态提交、`ProcessManager` 全入口单实例存活校验、遮罩 `_frozen_masks/` SHA-256 不可变快照、`importDatasetImages` 锁代数、流式分块上传+禁跨源体跳转、`clientJobKey` 幂等取消、句柄 `(dev, ino)` 绑定读、单截止 `deadlineMs`、同名产物 `superseded` 禁错挂、`purgeNow` 加载代数、零维 `[2,0]`/`[0,2]` 张量、冷态无 `dist/` 门禁、五格式尾截断校验、`DELETE` 同源矩阵及确定性门闩；冷态删 `dist` 后 `npm run check` 14 套件 76 测试全绿，零污染 DSH 壳视觉轨零报错通过；待 `R1-V3` 终审）
 
 ## 当前指针
 
-- **最新完成**：`R1 返工清零`（安全边界 `network-security.ts` + 遮罩实测 `mask-inspector.ts` + 队列/进程/取消/审批/流式下载/回滚/safetensors 双端硬校验 + `verify-bundle` 生命周期零残留；新增 21 项确定性回归断言，`npm run check` 13 套件 76 测试全绿，零污染视觉轨 6 场景零报错）
-- **下一单**：`R1-V2`（Codex 增量只读复审 `fbcb67d..<HEAD>`，对照原 `_handoff/REVIEW.md` 核验全部 21 项修复）
+- **最新完成**：`R1-V2 增量复审收官清零`（全部 18 项问题闭环 + 确定性回归补齐 + 冷态 `rm -rf dist && npm run check` 14 套件 76 测试一次全绿 + 零污染 DSH 壳亮/暗色与炼丹抽屉视觉轨零报错通过）
+- **下一单**：`R1-V3`（Codex 最终只读验收 `0b57768..<HEAD>` 及全量 `R1-01`～`R1-21` 终态核验）

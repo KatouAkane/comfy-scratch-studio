@@ -1157,7 +1157,10 @@ export function apply(
           }
 
           if (method === 'GET' && pathname === `${API_PREFIX}/api/training/state`) {
-            const session = runtime.trainerHub.getActiveSession();
+            const requestedSessionId = urlObj.searchParams.get('sessionId')?.trim();
+            const session = requestedSessionId
+              ? runtime.trainerHub.getSession(requestedSessionId)
+              : runtime.trainerHub.getActiveSession();
             sendJson(res, 200, {
               ok: true,
               session,

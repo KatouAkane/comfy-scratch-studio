@@ -131,6 +131,10 @@ export interface MeasuredInpaintMaskInfo {
   readonly maskAreaKnown: boolean;
   readonly maskAreaRatio?: number;
   readonly reasonZh?: string;
+  /** R1-07: Immutable SHA-256 content-addressed snapshot path relative to `ComfyUI-Shared/input` (e.g. `_frozen_masks/<sha256>.png`). */
+  readonly frozenRelPath?: string;
+  /** Optional immutable snapshot path for `imagePath` when `maskPath` is supplied separately. */
+  readonly frozenImageRelPath?: string;
 }
 
 export interface CompileOutput {
@@ -440,6 +444,10 @@ export interface TrainingArtifactRecord {
   readonly triggerWord: string;
   readonly baseArch: Exclude<ModelArch, 'universal'>;
   readonly verificationCanvasBuilt?: boolean;
+  /** R1-17: True when a later training session overwrote the same disk path with a different artifact SHA-256. */
+  readonly superseded?: boolean;
+  readonly supersededBySessionId?: string;
+  readonly supersededAt?: string;
 }
 
 export interface TrainingSessionSnapshot {

@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import dns from 'node:dns/promises';
-import { createWriteStream } from 'node:fs';
-import { access, readFile, realpath, rename, rm, stat, unlink } from 'node:fs/promises';
+import { createWriteStream, type WriteStream } from 'node:fs';
+import { access, open, realpath, rename, rm, stat, unlink } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -355,15 +355,126 @@ function isIpLiteralHostname(hostname: string): boolean {
   return net.isIP(clean) !== 0 || clean.includes(':');
 }
 
+export interface ResolvedOutboundTarget {
+  readonly url: URL;
+  /** Validated IP literal (no brackets/zone) pinned to the subsequent socket dial / proxy target. */
+  readonly address: string;
+  readonly family: 4 | 6;
+  readonly addresses: readonly string[];
+  readonly hostname: string;
+}
+
+function normalizeIpLiteral(rawIp: string): { readonly address: string; readonly family: 4 | 6 } | null {
+  let clean = rawIp.trim();
+  if (clean.startsWith('[') && clean.endsWith(']')) {
+    clean = clean.slice(1, -1);
+  }
+  const zoneIdx = clean.indexOf('%');
+  if (zoneIdx >= 0) {
+    clean = clean.slice(0, zoneIdx);
+  }
+  const ipType = net.isIP(clean);
+  if (ipType === 4 || ipType === 6) {
+    return { address: clean, family: ipType };
+  }
+  return null;
+}
+
+function formatHostForAuthority(address: string, family: 4 | 6): string {
+  return family === 6 ? `[${address}]` : address;
+}
+
+async function runWithDeadline<T>(
+  work: Promise<T>,
+  deadlineMs: number | undefined,
+  signal: AbortSignal | undefined,
+  timeoutMessage: string,
+): Promise<T> {
+  throwIfAborted(signal);
+  if (deadlineMs === undefined && !signal) {
+    return await work;
+  }
+  const remainingMs = deadlineMs !== undefined ? deadlineMs - Date.now() : null;
+  if (remainingMs !== null && remainingMs <= 0) {
+    throw new DownloadTimeoutError(timeoutMessage);
+  }
+
+  return await new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(createAbortError(signal));
+    };
+
+    if (remainingMs !== null) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new DownloadTimeoutError(timeoutMessage));
+      }, remainingMs);
+      timer.unref?.();
+    }
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    work.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
 /**
  * Validates that an outbound HTTP/HTTPS URL does not target loopback, RFC1918 private,
  * link-local, cloud metadata, or IPv6-mapped restricted addresses, unless its exact origin
  * is explicitly exempted in `policy.allowedOrigins` (e.g. injected simulator/test server).
+ *
+ * Returns the validated `ResolvedOutboundTarget` carrying the exact approved IP address
+ * (`address` + `family`) so subsequent direct/proxy/CONNECT dials bind directly to that IP
+ * without performing a second DNS lookup (defeating DNS Rebinding / R1-03).
  */
 export async function assertOutboundUrlAllowed(
   rawUrl: string,
   policy?: OutboundPolicy,
-): Promise<URL> {
+  options?: {
+    readonly deadlineMs?: number;
+    readonly signal?: AbortSignal;
+  },
+): Promise<ResolvedOutboundTarget> {
+  throwIfAborted(options?.signal);
+  if (options?.deadlineMs !== undefined && options.deadlineMs <= Date.now()) {
+    throw new DownloadTimeoutError('出站地址解析前总时限已超时，已中止请求。');
+  }
+
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -378,37 +489,53 @@ export async function assertOutboundUrlAllowed(
     );
   }
 
-  if (policy?.allowedOrigins?.has(parsed.origin)) {
-    return parsed;
-  }
-
   const host = parsed.hostname;
   if (!host) {
     throw new OutboundAddressBlockedError(rawUrl, '出站 URL 缺少有效主机名。');
   }
 
-  if (isRestrictedLocalHostname(host)) {
+  const isExemptOrigin = Boolean(policy?.allowedOrigins?.has(parsed.origin));
+
+  if (isIpLiteralHostname(host)) {
+    const normalized = normalizeIpLiteral(host);
+    if (!normalized) {
+      throw new OutboundAddressBlockedError(rawUrl, `无法解析的出站 IP 字面量（${host}）。`);
+    }
+    if (!isExemptOrigin && isPrivateOrRestrictedIp(normalized.address)) {
+      throw new OutboundAddressBlockedError(
+        rawUrl,
+        `出站地址安全隔离拦截：禁止连接环回/私网/链路本地或元数据 IP（${host}）。`,
+      );
+    }
+    return {
+      url: parsed,
+      address: normalized.address,
+      family: normalized.family,
+      addresses: [normalized.address],
+      hostname: parsed.hostname,
+    };
+  }
+
+  if (!isExemptOrigin && isRestrictedLocalHostname(host)) {
     throw new OutboundAddressBlockedError(
       rawUrl,
       `出站地址安全隔离拦截：禁止访问本地/内网保留主机名（${host}）。`,
     );
   }
 
-  if (isIpLiteralHostname(host)) {
-    if (isPrivateOrRestrictedIp(host)) {
-      throw new OutboundAddressBlockedError(
-        rawUrl,
-        `出站地址安全隔离拦截：禁止连接环回/私网/链路本地或元数据 IP（${host}）。`,
-      );
-    }
-    return parsed;
-  }
-
   const lookup = policy?.dnsLookup ?? defaultDnsLookup;
   let resolvedAddresses: readonly string[];
   try {
-    resolvedAddresses = await lookup(host);
+    resolvedAddresses = await runWithDeadline(
+      Promise.resolve().then(() => lookup(host)),
+      options?.deadlineMs,
+      options?.signal,
+      `出站域名 DNS 解析超时（${host}），已中止请求。`,
+    );
   } catch (err) {
+    if (err instanceof DownloadTimeoutError || (err instanceof Error && err.name === 'AbortError')) {
+      throw err;
+    }
     throw new OutboundAddressBlockedError(
       rawUrl,
       `出站域名解析失败，按默认拒绝策略拦截（${host}: ${err instanceof Error ? err.message : String(err)}）。`,
@@ -422,16 +549,32 @@ export async function assertOutboundUrlAllowed(
     );
   }
 
+  const normalizedList: Array<{ readonly address: string; readonly family: 4 | 6 }> = [];
   for (const ip of resolvedAddresses) {
-    if (isPrivateOrRestrictedIp(ip)) {
+    const normalized = normalizeIpLiteral(ip);
+    if (!normalized) {
+      throw new OutboundAddressBlockedError(
+        rawUrl,
+        `出站地址安全隔离拦截：域名 ${host} 返回了非法 IP 记录（${ip}），已阻断连接。`,
+      );
+    }
+    if (!isExemptOrigin && isPrivateOrRestrictedIp(normalized.address)) {
       throw new OutboundAddressBlockedError(
         rawUrl,
         `出站地址安全隔离拦截：域名 ${host} 解析到受限地址（${ip}），已阻断连接。`,
       );
     }
+    normalizedList.push(normalized);
   }
 
-  return parsed;
+  const primary = normalizedList[0]!;
+  return {
+    url: parsed,
+    address: primary.address,
+    family: primary.family,
+    addresses: normalizedList.map((n) => n.address),
+    hostname: parsed.hostname,
+  };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -443,6 +586,10 @@ export interface SafeHttpResponse {
   readonly finalUrl: string;
   readonly headers: Readonly<Record<string, string>>;
   readonly bodyStream: Readable;
+  /** Exact validated IP literal dialed on the final hop (R1-03 observability). */
+  readonly resolvedAddress?: string;
+  /** Absolute end-to-end deadline timestamp shared across DNS, connect, read, write & close (R1-16). */
+  readonly deadlineMs?: number;
   /** Releases active total-request timeout / abort listeners once body reading completes or aborts. */
   readonly dispose: () => void;
 }
@@ -521,55 +668,73 @@ function createLifetimeTimeoutController(
   };
 }
 
-async function nodeProxySingleRequest(params: {
-  readonly targetUrl: URL;
+function hasHeaderCaseInsensitive(headers: Readonly<Record<string, string>>, key: string): boolean {
+  const lower = key.toLowerCase();
+  return Object.keys(headers).some((k) => k.toLowerCase() === lower);
+}
+
+/**
+ * R1-03: Direct HTTP/HTTPS request pinned strictly to `target.address` via custom `lookup`,
+ * preventing any secondary DNS resolution (DNS Rebinding) while preserving the original
+ * `Host` header and TLS `servername` (SNI).
+ */
+async function nodeDirectSingleRequest(params: {
+  readonly target: ResolvedOutboundTarget;
   readonly method: string;
   readonly headers: Record<string, string>;
   readonly body?: string | Buffer;
-  readonly proxyUrl: string;
-  readonly timeoutMs: number;
+  readonly deadlineMs: number;
   readonly signal?: AbortSignal;
 }): Promise<SafeHttpResponse> {
   throwIfAborted(params.signal);
-  const target = params.targetUrl;
-  let proxy: URL;
-  try {
-    proxy = new URL(params.proxyUrl);
-  } catch {
-    throw new Error(`Invalid proxyUrl: ${params.proxyUrl}`);
-  }
-  if (proxy.protocol !== 'http:' && proxy.protocol !== 'https:') {
-    throw new Error(`Unsupported proxy protocol: ${proxy.protocol}`);
+  const remainingMs = params.deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    throw new DownloadTimeoutError('直连请求总时限已超时，已中止连接。');
   }
 
-  const proxyPort = proxy.port ? Number(proxy.port) : proxy.protocol === 'https:' ? 443 : 80;
-  const proxyAuth =
-    proxy.username || proxy.password
-      ? `Basic ${Buffer.from(
-          `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`,
-        ).toString('base64')}`
-      : undefined;
+  const targetUrl = params.target.url;
+  const isHttps = targetUrl.protocol === 'https:';
+  const targetPort = targetUrl.port ? Number(targetUrl.port) : isHttps ? 443 : 80;
+  const pinnedAddress = params.target.address;
+  const pinnedFamily = params.target.family;
+
+  const pinnedLookup = ((
+    _hostname: string,
+    optionsOrCb: unknown,
+    maybeCb?: (...args: unknown[]) => void,
+  ) => {
+    const cb = typeof optionsOrCb === 'function' ? (optionsOrCb as (...args: unknown[]) => void) : maybeCb;
+    const opts = typeof optionsOrCb === 'object' && optionsOrCb !== null ? (optionsOrCb as { all?: boolean }) : {};
+    if (!cb) return;
+    if (opts.all) {
+      cb(null, [{ address: pinnedAddress, family: pinnedFamily }]);
+    } else {
+      cb(null, pinnedAddress, pinnedFamily);
+    }
+  }) as unknown as NonNullable<http.RequestOptions['lookup']>;
+
+  const reqHeaders: Record<string, string> = { ...params.headers };
+  if (!hasHeaderCaseInsensitive(reqHeaders, 'host')) {
+    reqHeaders.host = targetUrl.host;
+  }
 
   return await new Promise<SafeHttpResponse>((resolve, reject) => {
     let settled = false;
     let activeReq: http.ClientRequest | null = null;
-    let activeTunnelReq: http.ClientRequest | null = null;
     let activeBodyStream: Readable | null = null;
 
-    const lifetime = createLifetimeTimeoutController(params.timeoutMs, params.signal, () => {
-      activeTunnelReq?.destroy();
-      activeReq?.destroy();
-      activeBodyStream?.destroy(
-        new DownloadTimeoutError(`代理请求在 ${params.timeoutMs}ms 内未完成（超时中止）`),
-      );
+    const lifetime = createLifetimeTimeoutController(remainingMs, params.signal, () => {
+      const timeoutErr = new DownloadTimeoutError('直连请求超过总时限（超时中止）');
+      activeReq?.destroy(timeoutErr);
+      activeBodyStream?.destroy(timeoutErr);
     });
 
     const onLifetimeAbort = () => {
-      const err = lifetime.signal.reason instanceof Error
-        ? lifetime.signal.reason
-        : createAbortError(lifetime.signal);
-      activeTunnelReq?.destroy();
-      activeReq?.destroy();
+      const err =
+        lifetime.signal.reason instanceof Error
+          ? lifetime.signal.reason
+          : createAbortError(lifetime.signal);
+      activeReq?.destroy(err);
       activeBodyStream?.destroy(err);
       if (!settled) {
         settled = true;
@@ -599,17 +764,155 @@ async function nodeProxySingleRequest(params: {
       res.once('close', disposeResponse);
       resolve({
         status: res.statusCode ?? 0,
-        finalUrl: target.href,
+        finalUrl: targetUrl.href,
         headers: normalizeHeadersMap(res.headers),
         bodyStream: res,
+        resolvedAddress: pinnedAddress,
+        deadlineMs: params.deadlineMs,
         dispose: disposeResponse,
       });
     };
 
-    if (target.protocol === 'http:') {
+    if (isHttps) {
+      const sniServername = isIpLiteralHostname(targetUrl.hostname)
+        ? undefined
+        : targetUrl.hostname;
+      activeReq = https.request(
+        {
+          hostname: targetUrl.hostname,
+          port: targetPort,
+          path: `${targetUrl.pathname}${targetUrl.search}`,
+          method: params.method,
+          headers: reqHeaders,
+          lookup: pinnedLookup,
+          ...(sniServername ? { servername: sniServername } : {}),
+          agent: false,
+        },
+        (res) => finishOk(res),
+      );
+    } else {
+      activeReq = http.request(
+        {
+          hostname: targetUrl.hostname,
+          port: targetPort,
+          path: `${targetUrl.pathname}${targetUrl.search}`,
+          method: params.method,
+          headers: reqHeaders,
+          lookup: pinnedLookup,
+          agent: false,
+        },
+        (res) => finishOk(res),
+      );
+    }
+
+    activeReq.on('error', finishErr);
+    if (params.body !== undefined) {
+      activeReq.write(params.body);
+    }
+    activeReq.end();
+  });
+}
+
+async function nodeProxySingleRequest(params: {
+  readonly target: ResolvedOutboundTarget;
+  readonly method: string;
+  readonly headers: Record<string, string>;
+  readonly body?: string | Buffer;
+  readonly proxyUrl: string;
+  readonly deadlineMs: number;
+  readonly signal?: AbortSignal;
+}): Promise<SafeHttpResponse> {
+  throwIfAborted(params.signal);
+  const remainingMs = params.deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    throw new DownloadTimeoutError('代理请求总时限已超时，已中止连接。');
+  }
+
+  const targetUrl = params.target.url;
+  const pinnedHost = formatHostForAuthority(params.target.address, params.target.family);
+  let proxy: URL;
+  try {
+    proxy = new URL(params.proxyUrl);
+  } catch {
+    throw new Error(`Invalid proxyUrl: ${params.proxyUrl}`);
+  }
+  if (proxy.protocol !== 'http:' && proxy.protocol !== 'https:') {
+    throw new Error(`Unsupported proxy protocol: ${proxy.protocol}`);
+  }
+
+  const proxyPort = proxy.port ? Number(proxy.port) : proxy.protocol === 'https:' ? 443 : 80;
+  const proxyAuth =
+    proxy.username || proxy.password
+      ? `Basic ${Buffer.from(
+          `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`,
+        ).toString('base64')}`
+      : undefined;
+
+  return await new Promise<SafeHttpResponse>((resolve, reject) => {
+    let settled = false;
+    let activeReq: http.ClientRequest | null = null;
+    let activeTunnelReq: http.ClientRequest | null = null;
+    let activeBodyStream: Readable | null = null;
+
+    const lifetime = createLifetimeTimeoutController(remainingMs, params.signal, () => {
+      const timeoutErr = new DownloadTimeoutError('代理请求超过总时限（超时中止）');
+      activeTunnelReq?.destroy(timeoutErr);
+      activeReq?.destroy(timeoutErr);
+      activeBodyStream?.destroy(timeoutErr);
+    });
+
+    const onLifetimeAbort = () => {
+      const err =
+        lifetime.signal.reason instanceof Error
+          ? lifetime.signal.reason
+          : createAbortError(lifetime.signal);
+      activeTunnelReq?.destroy(err);
+      activeReq?.destroy(err);
+      activeBodyStream?.destroy(err);
+      if (!settled) {
+        settled = true;
+        lifetime.dispose();
+        reject(err);
+      }
+    };
+    lifetime.signal.addEventListener('abort', onLifetimeAbort, { once: true });
+
+    const finishErr = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      lifetime.signal.removeEventListener('abort', onLifetimeAbort);
+      lifetime.dispose();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const finishOk = (res: http.IncomingMessage) => {
+      if (settled) return;
+      settled = true;
+      activeBodyStream = res;
+      const disposeResponse = () => {
+        lifetime.signal.removeEventListener('abort', onLifetimeAbort);
+        lifetime.dispose();
+      };
+      res.once('end', disposeResponse);
+      res.once('close', disposeResponse);
+      resolve({
+        status: res.statusCode ?? 0,
+        finalUrl: targetUrl.href,
+        headers: normalizeHeadersMap(res.headers),
+        bodyStream: res,
+        resolvedAddress: params.target.address,
+        deadlineMs: params.deadlineMs,
+        dispose: disposeResponse,
+      });
+    };
+
+    if (targetUrl.protocol === 'http:') {
+      // R1-03: Bind proxy request-URI to the validated IP literal while preserving original Host header!
+      const pinnedPortSuffix = targetUrl.port ? `:${targetUrl.port}` : '';
+      const pinnedAbsoluteTarget = `http://${pinnedHost}${pinnedPortSuffix}${targetUrl.pathname}${targetUrl.search}`;
       const reqHeaders: Record<string, string> = {
         ...params.headers,
-        host: target.host,
+        host: targetUrl.host,
         ...(proxyAuth ? { 'proxy-authorization': proxyAuth } : {}),
       };
       activeReq = http.request(
@@ -617,8 +920,9 @@ async function nodeProxySingleRequest(params: {
           host: proxy.hostname,
           port: proxyPort,
           method: params.method,
-          path: target.href,
+          path: pinnedAbsoluteTarget,
           headers: reqHeaders,
+          agent: false,
         },
         (res) => finishOk(res),
       );
@@ -628,18 +932,20 @@ async function nodeProxySingleRequest(params: {
       return;
     }
 
-    // HTTPS over HTTP CONNECT tunnel (target already passed assertOutboundUrlAllowed!)
-    const targetPort = target.port ? Number(target.port) : 443;
-    const authority = `${target.hostname}:${targetPort}`;
+    // R1-03: HTTPS over HTTP CONNECT tunnel — CONNECT authority binds to validated IP literal,
+    // while inner TLS preserves original hostname SNI and inner HTTP preserves original Host header!
+    const targetPort = targetUrl.port ? Number(targetUrl.port) : 443;
+    const pinnedAuthority = `${pinnedHost}:${targetPort}`;
     activeTunnelReq = http.request({
       host: proxy.hostname,
       port: proxyPort,
       method: 'CONNECT',
-      path: authority,
+      path: pinnedAuthority,
       headers: {
-        host: authority,
+        host: pinnedAuthority,
         ...(proxyAuth ? { 'proxy-authorization': proxyAuth } : {}),
       },
+      agent: false,
     });
     activeTunnelReq.on('error', finishErr);
     activeTunnelReq.on('connect', (connectRes, socket) => {
@@ -648,20 +954,29 @@ async function nodeProxySingleRequest(params: {
         finishErr(new Error(`Proxy CONNECT failed with HTTP ${connectRes.statusCode ?? 0}`));
         return;
       }
+      const sniServername = isIpLiteralHostname(targetUrl.hostname)
+        ? undefined
+        : targetUrl.hostname;
       const tlsSocket = tls.connect({
         socket,
-        servername: target.hostname,
+        ...(sniServername ? { servername: sniServername } : {}),
       });
       tlsSocket.on('error', finishErr);
 
+      const innerHeaders: Record<string, string> = { ...params.headers };
+      if (!hasHeaderCaseInsensitive(innerHeaders, 'host')) {
+        innerHeaders.host = targetUrl.host;
+      }
+
       activeReq = https.request(
         {
-          hostname: target.hostname,
+          hostname: targetUrl.hostname,
           port: targetPort,
-          path: `${target.pathname}${target.search}`,
+          path: `${targetUrl.pathname}${targetUrl.search}`,
           method: params.method,
-          headers: params.headers,
+          headers: innerHeaders,
           createConnection: () => tlsSocket,
+          agent: false,
         },
         (res) => finishOk(res),
       );
@@ -686,17 +1001,28 @@ export interface PerformSafeHttpRequestParams {
   readonly body?: string | Buffer;
   readonly proxyUrl?: string;
   readonly timeoutMs: number;
+  /** Optional shared absolute wall-clock deadline across DNS, connect, redirects, and streaming (R1-16). */
+  readonly deadlineMs?: number;
   readonly signal?: AbortSignal;
   readonly fetchImpl?: typeof fetch;
   readonly policy?: OutboundPolicy;
   readonly maxRedirects?: number;
+  /**
+   * R1-14: When false (default), requests carrying a body (`body !== undefined`) reject
+   * cross-origin 3xx redirects so sensitive payloads/datasets cannot be silently diverted.
+   */
+  readonly allowCrossOriginBodyRedirect?: boolean;
+  /** Optional observability hook for verifying the exact resolved IP bound on each hop. */
+  readonly onHopResolved?: (target: ResolvedOutboundTarget, hopIndex: number) => void;
 }
 
 /**
  * Executes an outbound HTTP/HTTPS request with:
- * - Pre-connection & per-redirect SSRF/IP isolation (`assertOutboundUrlAllowed`) across direct, proxy HTTP, and HTTPS CONNECT
+ * - Pre-connection & per-redirect SSRF/IP isolation + validated-IP dial binding (`assertOutboundUrlAllowed`)
+ *   across direct `node:http`/`node:https` custom lookup, HTTP proxy, and HTTPS `CONNECT`
  * - Per-hop origin-scoped credential headers (no blind Authorization propagation across third-party origins or redirects)
- * - End-to-end deadline preserved across BOTH response headers AND body streaming via `response.dispose()`
+ * - Cross-origin redirect rejection for requests carrying a body (R1-14)
+ * - Single shared absolute `deadlineMs` covering DNS, connect, redirects, and body streaming (R1-16)
  */
 export async function performSafeHttpRequest(
   params: PerformSafeHttpRequestParams,
@@ -707,15 +1033,28 @@ export async function performSafeHttpRequest(
   let currentBody: string | Buffer | undefined = params.body;
   const useNodeProxy = Boolean(params.proxyUrl && params.proxyUrl.trim() && !params.fetchImpl);
 
-  const startedAt = Date.now();
+  const deadlineMs =
+    params.deadlineMs ?? Date.now() + Math.max(1, params.timeoutMs);
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     throwIfAborted(params.signal);
+    if (deadlineMs <= Date.now()) {
+      throw new DownloadTimeoutError(`请求在 ${params.timeoutMs}ms 总时限内未完成（超时中止）`);
+    }
 
-    // 1. Validate EVERY hop BEFORE opening any direct socket, proxy request, or CONNECT tunnel!
-    const hopUrl = await assertOutboundUrlAllowed(currentUrlStr, params.policy);
+    // 1. Validate EVERY hop and resolve its pinned IP BEFORE opening any socket, proxy request, or CONNECT tunnel!
+    const hopTarget = await assertOutboundUrlAllowed(currentUrlStr, params.policy, {
+      deadlineMs,
+      ...(params.signal ? { signal: params.signal } : {}),
+    });
+    const hopUrl = hopTarget.url;
+    params.onHopResolved?.(hopTarget, hop);
 
-    const remainingMs = Math.max(50, params.timeoutMs - (Date.now() - startedAt));
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      throw new DownloadTimeoutError(`请求在 ${params.timeoutMs}ms 总时限内未完成（超时中止）`);
+    }
+
     const hopHeaders: Record<string, string> = params.resolveHeaders
       ? params.resolveHeaders(hopUrl, hop)
       : { ...(params.headers ?? {}) };
@@ -732,19 +1071,16 @@ export async function performSafeHttpRequest(
     let response: SafeHttpResponse;
     if (useNodeProxy) {
       response = await nodeProxySingleRequest({
-        targetUrl: hopUrl,
+        target: hopTarget,
         method: currentMethod,
         headers: hopHeaders,
         ...(currentBody !== undefined ? { body: currentBody } : {}),
         proxyUrl: params.proxyUrl!.trim(),
-        timeoutMs: remainingMs,
+        deadlineMs,
         ...(params.signal ? { signal: params.signal } : {}),
       });
-    } else {
-      const fetchFn = params.fetchImpl ?? globalThis.fetch;
-      if (typeof fetchFn !== 'function') {
-        throw new Error('Fetch API is unavailable in this runtime');
-      }
+    } else if (params.fetchImpl) {
+      // Explicit unit-test fetch injection path
       const lifetime = createLifetimeTimeoutController(remainingMs, params.signal);
       let transferredToBody = false;
       try {
@@ -754,7 +1090,7 @@ export async function performSafeHttpRequest(
             : Buffer.isBuffer(currentBody)
               ? new Uint8Array(currentBody)
               : currentBody;
-        const res = await fetchFn(hopUrl.href, {
+        const res = await params.fetchImpl(hopUrl.href, {
           method: currentMethod,
           headers: hopHeaders,
           ...(fetchBody !== undefined ? { body: fetchBody } : {}),
@@ -775,6 +1111,8 @@ export async function performSafeHttpRequest(
           finalUrl: res.url || hopUrl.href,
           headers: normalizeHeadersMap(res.headers),
           bodyStream,
+          resolvedAddress: hopTarget.address,
+          deadlineMs,
           dispose: disposeResponse,
         };
       } finally {
@@ -782,6 +1120,16 @@ export async function performSafeHttpRequest(
           lifetime.dispose();
         }
       }
+    } else {
+      // R1-03: Production direct transport pinned strictly to `hopTarget.address` via custom lookup!
+      response = await nodeDirectSingleRequest({
+        target: hopTarget,
+        method: currentMethod,
+        headers: hopHeaders,
+        ...(currentBody !== undefined ? { body: currentBody } : {}),
+        deadlineMs,
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
     }
 
     if (
@@ -797,7 +1145,21 @@ export async function performSafeHttpRequest(
       if (!location || hop === maxRedirects) {
         return response;
       }
-      const nextUrl = new URL(location, hopUrl).href;
+      const nextUrlObj = new URL(location, hopUrl);
+
+      // R1-14: Never allow requests carrying a payload body (e.g. training dataset uploads / job submissions)
+      // to be redirected cross-origin to an unapproved recipient!
+      if (
+        currentBody !== undefined &&
+        nextUrlObj.origin !== hopUrl.origin &&
+        params.allowCrossOriginBodyRedirect !== true
+      ) {
+        throw new OutboundAddressBlockedError(
+          nextUrlObj.href,
+          `安全拦截：禁止将携带请求体的 ${currentMethod} 请求跨源重定向至未批准目标（${hopUrl.origin} -> ${nextUrlObj.origin}）。`,
+        );
+      }
+
       if (
         response.status === 303 ||
         ((response.status === 301 || response.status === 302) && currentMethod === 'POST')
@@ -805,7 +1167,7 @@ export async function performSafeHttpRequest(
         currentMethod = 'GET';
         currentBody = undefined;
       }
-      currentUrlStr = nextUrl;
+      currentUrlStr = nextUrlObj.href;
       continue;
     }
 
@@ -821,11 +1183,18 @@ export async function readSafeStreamToBuffer(
   options?: {
     readonly idleReadTimeoutMs?: number;
     readonly totalTimeoutMs?: number;
+    readonly deadlineMs?: number;
     readonly signal?: AbortSignal;
   },
 ): Promise<Buffer> {
   const idleReadTimeoutMs = options?.idleReadTimeoutMs ?? DEFAULT_DOWNLOAD_IDLE_READ_TIMEOUT_MS;
-  const totalDeadlineMs = options?.totalTimeoutMs ? Date.now() + options.totalTimeoutMs : null;
+  const computedFromTimeout =
+    options?.totalTimeoutMs !== undefined ? Date.now() + Math.max(1, options.totalTimeoutMs) : null;
+  const totalDeadlineMs =
+    options?.deadlineMs ??
+    (response.deadlineMs !== undefined && computedFromTimeout !== null
+      ? Math.min(response.deadlineMs, computedFromTimeout)
+      : (response.deadlineMs ?? computedFromTimeout));
 
   const contentLen = Number.parseInt(response.headers['content-length'] ?? '', 10);
   if (Number.isFinite(contentLen) && contentLen > maxBytes) {
@@ -864,13 +1233,13 @@ export async function readSafeStreamToBuffer(
 
 function computeChunkTimeoutMs(idleReadTimeoutMs: number, totalDeadlineMs: number | null): number {
   if (totalDeadlineMs === null) {
-    return Math.max(20, idleReadTimeoutMs);
+    return Math.max(1, idleReadTimeoutMs);
   }
   const remaining = totalDeadlineMs - Date.now();
   if (remaining <= 0) {
     throw new DownloadTimeoutError('下载总时限已超时，已中止传输并清理临时文件。');
   }
-  return Math.max(10, Math.min(idleReadTimeoutMs, remaining));
+  return Math.max(1, Math.min(idleReadTimeoutMs, remaining));
 }
 
 async function readNextChunkWithTimeout(
@@ -924,12 +1293,86 @@ async function readNextChunkWithTimeout(
   });
 }
 
+async function waitForWriteStreamStep(
+  stream: Pick<WriteStream, 'once' | 'removeListener'>,
+  resolveEvent: 'open' | 'drain' | 'finish' | 'close',
+  totalDeadlineMs: number,
+  idleTimeoutMs: number,
+  signal: AbortSignal | undefined,
+  timeoutMessage: string,
+  trigger?: () => void,
+): Promise<void> {
+  throwIfAborted(signal);
+  const waitMs = computeChunkTimeoutMs(idleTimeoutMs, totalDeadlineMs);
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      stream.removeListener(resolveEvent, onResolve);
+      stream.removeListener('error', onError);
+      stream.removeListener('close', onPrematureClose);
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const onResolve = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onPrematureClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (resolveEvent === 'close') {
+        resolve();
+      } else {
+        reject(new Error(`写入流在等待 ${resolveEvent} 时提前关闭。`));
+      }
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(createAbortError(signal));
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new DownloadTimeoutError(timeoutMessage));
+    }, waitMs);
+    timer.unref?.();
+
+    stream.once(resolveEvent, onResolve);
+    stream.once('error', onError);
+    if (resolveEvent !== 'close') {
+      stream.once('close', onPrematureClose);
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      trigger?.();
+    } catch (err) {
+      onError(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
 /**
  * Streams an HTTP response directly to an exclusive `.part` file (`flags: 'wx'`) while:
  * - Computing SHA-256 over the exact bytes written to disk
  * - Enforcing `maxBytes` on both `Content-Length` and actual streamed bytes (chunked / lying header)
- * - Enforcing both total wall-clock timeout and per-chunk idle read timeout (stalled body)
- * - Guaranteeing file handle close + `.part` deletion on every failure path
+ * - Enforcing a SINGLE absolute `deadlineMs` across open, read, disk `drain` backpressure, `end`, and `close` (R1-16)
+ * - Guaranteeing both read & write streams are destroyed and `.part` is deleted on every failure path
  */
 export async function streamDownloadToPartFile(params: {
   readonly response: SafeHttpResponse;
@@ -937,16 +1380,23 @@ export async function streamDownloadToPartFile(params: {
   readonly maxBytes?: number;
   readonly expectedTotalBytes?: number;
   readonly totalTimeoutMs: number;
+  readonly deadlineMs?: number;
   readonly idleReadTimeoutMs?: number;
   readonly signal?: AbortSignal;
   readonly onProgress?: (receivedBytes: number, totalBytes: number) => void;
+  readonly createWriteStreamFn?: (partPath: string) => WriteStream;
 }): Promise<{ readonly receivedBytes: number; readonly sha256: string }> {
   const maxBytes = Math.max(1, params.maxBytes ?? DEFAULT_MAX_MODEL_DOWNLOAD_BYTES);
   const idleReadTimeoutMs = Math.max(
-    20,
+    1,
     params.idleReadTimeoutMs ?? Math.min(DEFAULT_DOWNLOAD_IDLE_READ_TIMEOUT_MS, params.totalTimeoutMs),
   );
-  const totalDeadlineMs = Date.now() + Math.max(20, params.totalTimeoutMs);
+  const fallbackDeadlineMs = Date.now() + Math.max(1, params.totalTimeoutMs);
+  const totalDeadlineMs =
+    params.deadlineMs ??
+    (params.response.deadlineMs !== undefined
+      ? Math.min(params.response.deadlineMs, fallbackDeadlineMs)
+      : fallbackDeadlineMs);
 
   const contentLengthHeader = Number.parseInt(params.response.headers['content-length'] ?? '', 10);
   if (Number.isFinite(contentLengthHeader) && contentLengthHeader > maxBytes) {
@@ -963,14 +1413,26 @@ export async function streamDownloadToPartFile(params: {
   const hash = createHash('sha256');
   let receivedBytes = 0;
   let lastEmitBytes = 0;
-  let outStream: ReturnType<typeof createWriteStream> | null = null;
+  let outStream: WriteStream | null = null;
 
   try {
-    outStream = createWriteStream(params.partPath, { flags: 'wx' });
-    await new Promise<void>((resolve, reject) => {
-      outStream!.once('open', () => resolve());
-      outStream!.once('error', reject);
-    });
+    throwIfAborted(params.signal);
+    if (totalDeadlineMs <= Date.now()) {
+      throw new DownloadTimeoutError('下载总时限已超时，已中止传输并清理临时文件。');
+    }
+
+    outStream = params.createWriteStreamFn
+      ? params.createWriteStreamFn(params.partPath)
+      : createWriteStream(params.partPath, { flags: 'wx' });
+
+    await waitForWriteStreamStep(
+      outStream,
+      'open',
+      totalDeadlineMs,
+      idleReadTimeoutMs,
+      params.signal,
+      '打开临时下载文件超时，已中止传输并清理部分文件。',
+    );
 
     const iterator = params.response.bodyStream[Symbol.asyncIterator]();
     while (true) {
@@ -991,10 +1453,14 @@ export async function streamDownloadToPartFile(params: {
       receivedBytes += buf.length;
 
       if (!outStream.write(buf)) {
-        await new Promise<void>((resolve, reject) => {
-          outStream!.once('drain', resolve);
-          outStream!.once('error', reject);
-        });
+        await waitForWriteStreamStep(
+          outStream,
+          'drain',
+          totalDeadlineMs,
+          idleReadTimeoutMs,
+          params.signal,
+          '写入磁盘背压 drain 等待超时，已销毁双端流并清理部分文件。',
+        );
       }
 
       if (
@@ -1007,10 +1473,17 @@ export async function streamDownloadToPartFile(params: {
       }
     }
 
-    await new Promise<void>((resolve, reject) => {
-      outStream!.end(() => resolve());
-      outStream!.once('error', reject);
-    });
+    await waitForWriteStreamStep(
+      outStream,
+      'close',
+      totalDeadlineMs,
+      idleReadTimeoutMs,
+      params.signal,
+      '刷新关闭临时下载文件超时，已销毁流并清理部分文件。',
+      () => {
+        outStream!.end();
+      },
+    );
     outStream = null;
 
     return {
@@ -1023,8 +1496,17 @@ export async function streamDownloadToPartFile(params: {
       const closing = outStream;
       outStream = null;
       await new Promise<void>((resolve) => {
-        closing.once('close', () => resolve());
-        closing.once('error', () => resolve());
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(guardTimer);
+          resolve();
+        };
+        const guardTimer = setTimeout(finish, 200);
+        guardTimer.unref?.();
+        closing.once('close', finish);
+        closing.once('error', finish);
         closing.destroy();
       });
     }
@@ -1053,14 +1535,20 @@ export interface SniffedRasterImage {
 }
 
 /**
- * Strictly validates raster image binary magic bytes & structural headers (PNG/JPEG/WebP/GIF/AVIF).
- * Rejects SVG, XML, HTML, scripts, and disguised non-raster payloads regardless of HTTP Content-Type.
+ * Strictly validates raster image binary magic bytes, structural headers, AND complete
+ * container/tail integrity (PNG `IHDR+IDAT+IEND`, JPEG `SOF+SOS+EOI`, WebP `RIFF` size
+ * & image chunk, GIF image descriptor & `0x3B` trailer, AVIF complete boxes with `ftyp+meta+mdat`).
+ * Rejects SVG, XML, HTML, scripts, disguised active docs, and truncated images (R1-04).
  */
 export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
   if (bytes.length < 12) return null;
 
   // Reject explicit text/markup prefixes upfront
-  const headAscii = bytes.subarray(0, Math.min(bytes.length, 64)).toString('utf8').trimStart().toLowerCase();
+  const headAscii = bytes
+    .subarray(0, Math.min(bytes.length, 64))
+    .toString('utf8')
+    .trimStart()
+    .toLowerCase();
   if (
     headAscii.startsWith('<svg') ||
     headAscii.startsWith('<?xml') ||
@@ -1071,9 +1559,9 @@ export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
     return null;
   }
 
-  // 1. PNG: 89 50 4E 47 0D 0A 1A 0A + IHDR
+  // 1. PNG: 89 50 4E 47 0D 0A 1A 0A + complete chunks (IHDR -> >=1 non-empty IDAT -> IEND)
   if (
-    bytes.length >= 24 &&
+    bytes.length >= 33 &&
     bytes[0] === 0x89 &&
     bytes[1] === 0x50 &&
     bytes[2] === 0x4e &&
@@ -1081,103 +1569,315 @@ export function sniffSafeRasterImage(bytes: Buffer): SniffedRasterImage | null {
     bytes[4] === 0x0d &&
     bytes[5] === 0x0a &&
     bytes[6] === 0x1a &&
-    bytes[7] === 0x0a &&
-    bytes.subarray(12, 16).toString('ascii') === 'IHDR'
+    bytes[7] === 0x0a
   ) {
-    const width = bytes.readUInt32BE(16);
-    const height = bytes.readUInt32BE(20);
-    if (width > 0 && height > 0 && width <= 32768 && height <= 32768) {
+    let offset = 8;
+    let width = 0;
+    let height = 0;
+    let seenIhdr = false;
+    let idatBytes = 0;
+    let seenIend = false;
+    let chunksVisited = 0;
+
+    while (offset + 12 <= bytes.length && chunksVisited < 8192) {
+      chunksVisited += 1;
+      const chunkLen = bytes.readUInt32BE(offset);
+      const chunkType = bytes.subarray(offset + 4, offset + 8).toString('ascii');
+      const chunkEnd = offset + 12 + chunkLen;
+      if (chunkEnd > bytes.length) {
+        return null; // Truncated chunk
+      }
+      if (!seenIhdr) {
+        if (chunkType !== 'IHDR' || chunkLen !== 13) return null;
+        width = bytes.readUInt32BE(offset + 8);
+        height = bytes.readUInt32BE(offset + 12);
+        if (width <= 0 || height <= 0 || width > 32768 || height > 32768) return null;
+        seenIhdr = true;
+      } else if (chunkType === 'IDAT') {
+        idatBytes += chunkLen;
+      } else if (chunkType === 'IEND') {
+        if (chunkLen !== 0) return null;
+        seenIend = true;
+        break;
+      }
+      offset = chunkEnd;
+    }
+
+    if (seenIhdr && idatBytes > 0 && seenIend) {
       return { mime: 'image/png', width, height };
     }
     return null;
   }
 
-  // 2. JPEG: FF D8 FF ... valid SOF segment with positive dimensions
+  // 2. JPEG: FF D8 FF ... valid SOF segment + SOS + terminating EOI (FF D9)
   if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
     let offset = 2;
-    while (offset + 4 <= bytes.length) {
+    let width = 0;
+    let height = 0;
+    let foundSof = false;
+    let foundSos = false;
+    let foundEoi = false;
+
+    while (offset + 2 <= bytes.length) {
+      if (bytes[offset] !== 0xff) return null;
       while (offset < bytes.length && bytes[offset] === 0xff) {
         offset += 1;
       }
-      if (offset >= bytes.length) break;
+      if (offset >= bytes.length) return null;
       const marker = bytes[offset]!;
       offset += 1;
-      if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
-      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue; // standalone marker
-      if (offset + 2 > bytes.length) break;
+
+      if (marker === 0xd9) {
+        foundEoi = true;
+        break;
+      }
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+        continue;
+      }
+      if (offset + 2 > bytes.length) return null;
       const segLen = bytes.readUInt16BE(offset);
-      if (segLen < 2 || offset + segLen > bytes.length) break;
+      if (segLen < 2 || offset + segLen > bytes.length) return null;
+
       if (
         (marker >= 0xc0 && marker <= 0xc3) ||
         (marker >= 0xc5 && marker <= 0xc7) ||
         (marker >= 0xc9 && marker <= 0xcb) ||
         (marker >= 0xcd && marker <= 0xcf)
       ) {
-        if (offset + 7 <= bytes.length) {
-          const height = bytes.readUInt16BE(offset + 3);
-          const width = bytes.readUInt16BE(offset + 5);
-          if (width > 0 && height > 0 && width <= 32768 && height <= 32768) {
-            return { mime: 'image/jpeg', width, height };
-          }
-        }
-        return null;
+        if (segLen < 7) return null;
+        height = bytes.readUInt16BE(offset + 3);
+        width = bytes.readUInt16BE(offset + 5);
+        if (width <= 0 || height <= 0 || width > 32768 || height > 32768) return null;
+        foundSof = true;
       }
+
       offset += segLen;
+
+      if (marker === 0xda) {
+        // Start of Scan: scan entropy-coded data until non-stuffed marker (skipping FF 00 & RST0..7)
+        foundSos = true;
+        let scanDone = false;
+        while (offset + 1 < bytes.length) {
+          if (bytes[offset] !== 0xff) {
+            offset += 1;
+            continue;
+          }
+          let nextIdx = offset + 1;
+          while (nextIdx < bytes.length && bytes[nextIdx] === 0xff) {
+            nextIdx += 1;
+          }
+          if (nextIdx >= bytes.length) return null;
+          const nextByte = bytes[nextIdx]!;
+          if (nextByte === 0x00 || (nextByte >= 0xd0 && nextByte <= 0xd7)) {
+            offset = nextIdx + 1;
+            continue;
+          }
+          if (nextByte === 0xd9) {
+            foundEoi = true;
+            scanDone = true;
+            offset = nextIdx + 1;
+            break;
+          }
+          // Another marker (e.g. progressive JPEG next scan) -> rewind to 0xFF
+          offset = nextIdx - 1;
+          scanDone = true;
+          break;
+        }
+        if (foundEoi) break;
+        if (!scanDone) return null;
+      }
+    }
+
+    if (foundSof && foundSos && foundEoi) {
+      return { mime: 'image/jpeg', width, height };
     }
     return null;
   }
 
-  // 3. WebP: RIFF....WEBP + VP8 / VP8L / VP8X
+  // 3. WebP: RIFF<size>WEBP with complete container (`bytes.length >= 8 + riffSize`) & complete payload chunks
   if (
     bytes.length >= 21 &&
     bytes.subarray(0, 4).toString('ascii') === 'RIFF' &&
     bytes.subarray(8, 12).toString('ascii') === 'WEBP'
   ) {
-    const chunk = bytes.subarray(12, 16).toString('ascii');
-    if (chunk === 'VP8X' && bytes.length >= 30) {
-      const width = 1 + (bytes[24]! | (bytes[25]! << 8) | (bytes[26]! << 16));
-      const height = 1 + (bytes[27]! | (bytes[28]! << 8) | (bytes[29]! << 16));
-      if (width > 0 && height > 0) return { mime: 'image/webp', width, height };
-    } else if (chunk === 'VP8 ' && bytes.length >= 30) {
-      const width = bytes.readUInt16LE(26) & 0x3fff;
-      const height = bytes.readUInt16LE(28) & 0x3fff;
-      if (width > 0 && height > 0) return { mime: 'image/webp', width, height };
-    } else if (chunk === 'VP8L' && bytes.length >= 25 && bytes[20] === 0x2f) {
-      const bits = bytes.readUInt32LE(21);
-      const width = (bits & 0x3fff) + 1;
-      const height = ((bits >>> 14) & 0x3fff) + 1;
-      if (width > 0 && height > 0) return { mime: 'image/webp', width, height };
+    const riffSize = bytes.readUInt32LE(4);
+    const totalExpected = 8 + riffSize;
+    if (riffSize < 12 || bytes.length < totalExpected) {
+      return null; // Truncated RIFF container
+    }
+
+    let width = 0;
+    let height = 0;
+    let hasImagePayload = false;
+    let offset = 12;
+    let chunksVisited = 0;
+
+    while (offset + 8 <= totalExpected && chunksVisited < 4096) {
+      chunksVisited += 1;
+      const fourcc = bytes.subarray(offset, offset + 4).toString('ascii');
+      const chunkLen = bytes.readUInt32LE(offset + 4);
+      const dataStart = offset + 8;
+      const paddedEnd = dataStart + chunkLen + (chunkLen % 2);
+      if (dataStart + chunkLen > totalExpected) {
+        return null; // Truncated sub-chunk
+      }
+
+      if (fourcc === 'VP8X' && chunkLen >= 10 && width === 0) {
+        width = 1 + (bytes[dataStart + 4]! | (bytes[dataStart + 5]! << 8) | (bytes[dataStart + 6]! << 16));
+        height = 1 + (bytes[dataStart + 7]! | (bytes[dataStart + 8]! << 8) | (bytes[dataStart + 9]! << 16));
+      } else if (fourcc === 'VP8 ' && chunkLen >= 10) {
+        if (width === 0) {
+          width = bytes.readUInt16LE(dataStart + 6) & 0x3fff;
+          height = bytes.readUInt16LE(dataStart + 8) & 0x3fff;
+        }
+        hasImagePayload = true;
+      } else if (fourcc === 'VP8L' && chunkLen >= 5 && bytes[dataStart] === 0x2f) {
+        if (width === 0) {
+          const bits = bytes.readUInt32LE(dataStart + 1);
+          width = (bits & 0x3fff) + 1;
+          height = ((bits >>> 14) & 0x3fff) + 1;
+        }
+        hasImagePayload = true;
+      } else if (fourcc === 'ANMF' && chunkLen >= 16) {
+        hasImagePayload = true;
+      }
+
+      offset = paddedEnd;
+    }
+
+    if (offset >= totalExpected && hasImagePayload && width > 0 && height > 0 && width <= 32768 && height <= 32768) {
+      return { mime: 'image/webp', width, height };
     }
     return null;
   }
 
-  // 4. GIF: GIF87a / GIF89a + positive logical screen dimensions
+  // 4. GIF: GIF87a / GIF89a + complete block stream (>=1 image descriptor + 0x3B trailer)
   if (bytes.length >= 14) {
     const sig = bytes.subarray(0, 6).toString('ascii');
     if (sig === 'GIF87a' || sig === 'GIF89a') {
       const width = bytes.readUInt16LE(6);
       const height = bytes.readUInt16LE(8);
-      if (width > 0 && height > 0) {
+      if (width <= 0 || height <= 0 || width > 32768 || height > 32768) return null;
+
+      const packed = bytes[10]!;
+      let offset = 13;
+      if ((packed & 0x80) !== 0) {
+        const gctSize = 3 * (1 << ((packed & 0x07) + 1));
+        offset += gctSize;
+      }
+      if (offset > bytes.length) return null;
+
+      let seenImage = false;
+      let seenTrailer = false;
+      let blocksVisited = 0;
+
+      const skipSubBlocks = (): boolean => {
+        while (offset < bytes.length) {
+          const subLen = bytes[offset]!;
+          offset += 1;
+          if (subLen === 0) return true;
+          if (offset + subLen > bytes.length) return false;
+          offset += subLen;
+        }
+        return false;
+      };
+
+      while (offset < bytes.length && blocksVisited < 8192) {
+        blocksVisited += 1;
+        const intro = bytes[offset]!;
+        offset += 1;
+        if (intro === 0x3b) {
+          seenTrailer = true;
+          break;
+        }
+        if (intro === 0x21) {
+          // Extension block: label + sub-blocks
+          if (offset >= bytes.length) return null;
+          offset += 1;
+          if (!skipSubBlocks()) return null;
+        } else if (intro === 0x2c) {
+          // Image Descriptor (9 bytes) + optional LCT + LZW min code size + sub-blocks
+          if (offset + 9 > bytes.length) return null;
+          const imgW = bytes.readUInt16LE(offset + 4);
+          const imgH = bytes.readUInt16LE(offset + 6);
+          const imgPacked = bytes[offset + 8]!;
+          if (imgW <= 0 || imgH <= 0) return null;
+          offset += 9;
+          if ((imgPacked & 0x80) !== 0) {
+            const lctSize = 3 * (1 << ((imgPacked & 0x07) + 1));
+            offset += lctSize;
+          }
+          if (offset >= bytes.length) return null;
+          offset += 1; // LZW minimum code size
+          if (!skipSubBlocks()) return null;
+          seenImage = true;
+        } else {
+          return null;
+        }
+      }
+
+      if (seenImage && seenTrailer) {
         return { mime: 'image/gif', width, height };
       }
       return null;
     }
   }
 
-  // 5. AVIF: ISO BMFF ftyp box carrying avif/avis brand
-  if (bytes.length >= 16 && bytes.subarray(4, 8).toString('ascii') === 'ftyp') {
-    const boxSize = bytes.readUInt32BE(0);
-    if (boxSize >= 16 && boxSize <= Math.min(bytes.length, 4096)) {
-      const majorBrand = bytes.subarray(8, 12).toString('ascii');
-      if (majorBrand === 'avif' || majorBrand === 'avis') {
-        return { mime: 'image/avif' };
+  // 5. AVIF: ISO BMFF box stream — every top-level box complete, ftyp(avif/avis) + meta + non-empty mdat
+  if (bytes.length >= 24 && bytes.subarray(4, 8).toString('ascii') === 'ftyp') {
+    let offset = 0;
+    let hasAvifFtyp = false;
+    let hasMeta = false;
+    let hasNonEmptyMdat = false;
+    let boxesVisited = 0;
+
+    while (offset + 8 <= bytes.length && boxesVisited < 1024) {
+      boxesVisited += 1;
+      const size32 = bytes.readUInt32BE(offset);
+      const boxType = bytes.subarray(offset + 4, offset + 8).toString('ascii');
+      let headerSize = 8;
+      let boxSize = size32;
+
+      if (size32 === 1) {
+        if (offset + 16 > bytes.length) return null;
+        const size64 = bytes.readBigUInt64BE(offset + 8);
+        if (size64 < 16n || size64 > BigInt(bytes.length - offset)) return null;
+        boxSize = Number(size64);
+        headerSize = 16;
+      } else if (size32 === 0) {
+        boxSize = bytes.length - offset;
       }
-      for (let pos = 16; pos + 4 <= boxSize; pos += 4) {
-        const brand = bytes.subarray(pos, pos + 4).toString('ascii');
-        if (brand === 'avif' || brand === 'avis') {
-          return { mime: 'image/avif' };
+
+      if (boxSize < headerSize || offset + boxSize > bytes.length) {
+        return null; // Truncated ISO BMFF box
+      }
+
+      if (offset === 0 && boxType === 'ftyp') {
+        if (boxSize < 16 || boxSize > 4096) return null;
+        const majorBrand = bytes.subarray(8, 12).toString('ascii');
+        if (majorBrand === 'avif' || majorBrand === 'avis') {
+          hasAvifFtyp = true;
+        } else {
+          for (let pos = 16; pos + 4 <= boxSize; pos += 4) {
+            const brand = bytes.subarray(pos, pos + 4).toString('ascii');
+            if (brand === 'avif' || brand === 'avis') {
+              hasAvifFtyp = true;
+              break;
+            }
+          }
         }
+        if (!hasAvifFtyp) return null;
+      } else if (boxType === 'meta' && boxSize >= headerSize + 4) {
+        hasMeta = true;
+      } else if (boxType === 'mdat' && boxSize > headerSize) {
+        hasNonEmptyMdat = true;
       }
+
+      offset += boxSize;
+    }
+
+    if (offset === bytes.length && hasAvifFtyp && hasMeta && hasNonEmptyMdat) {
+      return { mime: 'image/avif' };
     }
   }
 
@@ -1260,16 +1960,107 @@ export async function resolveRealPathWithinRoot(
   return realTarget;
 }
 
+/**
+ * R1-05: Opens the target via a single `FileHandle`, validates canonical `realpath` boundary
+ * AND verifies `(dev, ino)` identity on that exact open handle against the canonical path
+ * inside `realRoot`, then reads bytes directly from the SAME `FileHandle` (eliminating
+ * path-check-to-open TOCTOU races).
+ */
 export async function readFileWithinRealRoot(
   rootDir: string,
   candidatePath: string,
+  options?: {
+    /** Optional deterministic test hook invoked immediately after `open()` before `(dev, ino)` verification. */
+    readonly onAfterOpen?: () => Promise<void>;
+  },
 ): Promise<{ readonly bytes: Buffer; readonly realPath: string } | null> {
-  const realTarget = await resolveRealPathWithinRoot(rootDir, candidatePath, {
-    requireFile: true,
-  });
-  if (!realTarget) return null;
-  const bytes = await readFile(realTarget);
-  return { bytes, realPath: realTarget };
+  if (candidatePath.includes('\0') || rootDir.includes('\0')) {
+    throw new PathBoundaryViolationError('路径包含非法空字节，已拒绝访问。');
+  }
+
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedCandidate = path.resolve(candidatePath);
+  if (!isPathInsideRoot(resolvedRoot, resolvedCandidate, { allowEqual: false })) {
+    throw new PathBoundaryViolationError('目标路径超出允许根目录边界，已拒绝访问。');
+  }
+
+  let realRoot: string;
+  try {
+    realRoot = await realpath(resolvedRoot);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    throw err;
+  }
+
+  let initialRealTarget: string;
+  try {
+    initialRealTarget = await realpath(resolvedCandidate);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    throw err;
+  }
+
+  if (!isPathInsideRoot(realRoot, initialRealTarget, { allowEqual: false })) {
+    throw new PathBoundaryViolationError(
+      '检测到符号链接或目录联接（Junction）逃逸出受控目录边界，已拒绝读取。',
+    );
+  }
+
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(initialRealTarget, 'r');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    throw err;
+  }
+
+  try {
+    if (options?.onAfterOpen) {
+      await options.onAfterOpen();
+    }
+
+    const handleStat = await handle.stat({ bigint: true });
+    if (!handleStat.isFile()) {
+      throw new PathBoundaryViolationError('目标不是普通文件，已拒绝读取。');
+    }
+
+    // Re-verify canonical path & root AFTER handle is pinned, and confirm (dev, ino) match!
+    const currentRealRoot = await realpath(resolvedRoot);
+    let currentRealTarget: string;
+    try {
+      currentRealTarget = await realpath(resolvedCandidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        throw new PathBoundaryViolationError('文件读取期间目标路径被移除或替换，已拒绝读取。');
+      }
+      throw err;
+    }
+
+    if (
+      !isPathInsideRoot(realRoot, currentRealTarget, { allowEqual: false }) ||
+      !isPathInsideRoot(currentRealRoot, currentRealTarget, { allowEqual: false })
+    ) {
+      throw new PathBoundaryViolationError(
+        '检测到文件打开期间并发链接替换逃逸出受控根目录边界，已拒绝读取。',
+      );
+    }
+
+    const pathStat = await stat(currentRealTarget, { bigint: true });
+    if (handleStat.dev !== pathStat.dev || handleStat.ino !== pathStat.ino) {
+      throw new PathBoundaryViolationError(
+        '检测到文件打开期间目标对象发生并发替换（dev/ino 不一致），已拒绝读取。',
+      );
+    }
+
+    const bytes = await handle.readFile();
+    return { bytes, realPath: currentRealTarget };
+  } finally {
+    await handle.close().catch(() => {});
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1311,6 +2102,8 @@ export interface AtomicReplaceFsOps {
   readonly access?: (p: string) => Promise<void>;
   readonly rename?: (oldPath: string, newPath: string) => Promise<void>;
   readonly unlink?: (p: string) => Promise<void>;
+  /** Invoked inside the same per-path commit lock immediately after `partPath -> finalPath` succeeds. */
+  readonly onCommitted?: () => void | Promise<void>;
 }
 
 /**
@@ -1339,6 +2132,7 @@ export async function atomicReplaceFileWithBackup(
 
     if (!targetExists) {
       await renameFn(partPath, finalPath);
+      if (ops?.onCommitted) await ops.onCommitted();
       return;
     }
 
@@ -1358,6 +2152,10 @@ export async function atomicReplaceFileWithBackup(
         );
       }
       throw replaceErr;
+    }
+
+    if (ops?.onCommitted) {
+      await ops.onCommitted();
     }
 
     // Step 3: replacement succeeded; clean up .bak backup
