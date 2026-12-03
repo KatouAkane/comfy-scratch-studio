@@ -1973,5 +1973,97 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
     expect(
       schedBadReceipt.getJob(badEnq.accepted ? badEnq.job.jobId : '')?.status,
     ).toBe('failed');
+
+    //    9d) R1-07 P0 (R1-V5): Non-relative, drive-prefixed, UNC, backslash, trailing-dot, whitespace-padded,
+    //        and ComfyUI `[output]`/`[temp]` annotated receipts MUST be rejected BEFORE any path rewriting!
+    for (const nonRelativeReceipt of [
+      { name: 'live_mask.png', subfolder: '/existing_old_bucket', type: 'input' },
+      { name: 'live_mask.png', subfolder: '\\existing_old_bucket', type: 'input' },
+      { name: 'live_mask.png', subfolder: '\\\\fileserver\\share\\masks', type: 'input' },
+      { name: 'live_mask.png', subfolder: '//fileserver/share/masks', type: 'input' },
+      { name: 'live_mask.png', subfolder: 'C:/ComfyUI/input', type: 'input' },
+      { name: 'live_mask.png', subfolder: 'C:\\ComfyUI\\input', type: 'input' },
+      { name: 'live_mask.png', subfolder: 'E:relative_drive_bucket', type: 'input' },
+      { name: 'C:drive_leaf.png', subfolder: '', type: 'input' },
+      { name: 'stream.png:$DATA', subfolder: '', type: 'input' },
+      { name: 'live_mask.png', subfolder: 'bucket\\backslash', type: 'input' },
+      { name: 'live_mask.png', subfolder: 'bucket/trailing/', type: 'input' },
+      { name: 'live_mask.png', subfolder: 'bucket//double', type: 'input' },
+      { name: ' live_mask.png', subfolder: '', type: 'input' },
+      { name: 'live_mask.png', subfolder: ' padded_bucket', type: 'input' },
+      { name: 'trailing_dot.png.', subfolder: '', type: 'input' },
+      { name: 'CON.png', subfolder: '', type: 'input' },
+      { name: 'sneaky.png [output]', subfolder: '', type: 'input' },
+      { name: 'live_mask.png', subfolder: '', type: ' input ' },
+    ]) {
+      expect(() => validateUploadedInputImageReceipt(nonRelativeReceipt)).toThrow();
+    }
+
+    let rewrittenReceiptSubmitCalls = 0;
+    let rewrittenReceiptIdx = 0;
+    const rewrittenReceipts = [
+      { name: 'live_mask.png', subfolder: '/existing_old_bucket', type: 'input' },
+      { name: 'live_mask.png', subfolder: 'C:/existing_old_bucket', type: 'input' },
+    ];
+    for (const badServerReceipt of rewrittenReceipts) {
+      rewrittenReceiptIdx += 1;
+      let resolveFailed!: () => void;
+      const jobFailedDone = new Promise<void>((r) => {
+        resolveFailed = r;
+      });
+      const nonRelClient = {
+        async probeReady() {
+          return true;
+        },
+        async uploadInputImage() {
+          return badServerReceipt;
+        },
+        async submitPrompt() {
+          rewrittenReceiptSubmitCalls += 1;
+          return { promptId: 'never', number: 1, nodeErrors: {} };
+        },
+        async freeMemory() {},
+      } as unknown as ComfyClient;
+
+      const pmNonRel = new ProcessManager({
+        settings: schedSettings,
+        probeReady: async () => true,
+        runtimeTempDir: path.join(tmpRoot, `pm-nonrel-${rewrittenReceiptIdx}`),
+      });
+      const wdNonRel = new SilentDeadlockWatchdog({
+        getSilentThresholdMs: () => 600_000,
+        forceKillAndRestart: async () => ({
+          baseUrl: 'http://127.0.0.1:8188',
+          recoveredInMs: 1,
+          generation: 2,
+        }),
+      });
+      const schedNonRel = new QueueScheduler({
+        settings: schedSettings,
+        comfyClient: nonRelClient,
+        processManager: pmNonRel,
+        watchdog: wdNonRel,
+        getActiveInputDir: () => inputDir,
+        getActiveFrozenInputDir: () => isolatedFrozenDir,
+        onJobUpdated: (job) => {
+          if (job.status === 'failed') resolveFailed();
+        },
+      });
+      cleanupTasks.push(async () => {
+        wdNonRel.dispose();
+        await schedNonRel.dispose();
+      });
+
+      const nonRelEnq = schedNonRel.submitWorkspace({
+        workspace: makeInpaintWorkspace('live_mask.png'),
+        userApproved: true,
+      });
+      expect(nonRelEnq.accepted).toBe(true);
+      await jobFailedDone;
+      expect(
+        schedNonRel.getJob(nonRelEnq.accepted ? nonRelEnq.job.jobId : '')?.status,
+      ).toBe('failed');
+    }
+    expect(rewrittenReceiptSubmitCalls).toBe(0);
   });
 });

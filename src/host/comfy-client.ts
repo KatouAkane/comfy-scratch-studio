@@ -557,10 +557,23 @@ export class ComfyClient {
       if (!resp.ok) {
         throw new Error(`GET /queue failed with HTTP ${resp.status}`);
       }
-      const data = (await resp.json()) as Record<string, unknown>;
+      const raw = (await resp.json()) as unknown;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new Error('GET /queue returned invalid non-object JSON payload');
+      }
+      const data = raw as Record<string, unknown>;
+      if (!Array.isArray(data.queue_running) || !Array.isArray(data.queue_pending)) {
+        throw new Error('GET /queue payload missing required queue_running/queue_pending arrays');
+      }
+      if (
+        !data.queue_running.every((item) => isValidComfyQueueEntry(item)) ||
+        !data.queue_pending.every((item) => isValidComfyQueueEntry(item))
+      ) {
+        throw new Error('GET /queue payload contains malformed queue entry');
+      }
       return {
-        queueRunning: Array.isArray(data.queue_running) ? data.queue_running : [],
-        queuePending: Array.isArray(data.queue_pending) ? data.queue_pending : [],
+        queueRunning: data.queue_running,
+        queuePending: data.queue_pending,
       };
     } finally {
       cleanup();
@@ -583,9 +596,18 @@ export class ComfyClient {
       if (!resp.ok) {
         throw new Error(`GET /history failed with HTTP ${resp.status}`);
       }
-      const map = (await resp.json()) as Record<string, unknown>;
+      const rawMap = (await resp.json()) as unknown;
+      if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) {
+        throw new Error('GET /history returned invalid non-object JSON payload');
+      }
+      const map = rawMap as Record<string, unknown>;
+      if (!(promptId in map) || map[promptId] === undefined) {
+        return null;
+      }
       const rawEntry = map[promptId];
-      if (!rawEntry || typeof rawEntry !== 'object') return null;
+      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+        throw new Error(`GET /history/${promptId} returned malformed entry`);
+      }
       const rec = rawEntry as Record<string, unknown>;
       const statusObj =
         rec.status && typeof rec.status === 'object'
@@ -916,10 +938,24 @@ export class ComfyClient {
   }
 }
 
+export function isValidComfyQueueEntry(entry: unknown): boolean {
+  return (
+    Array.isArray(entry) &&
+    entry.length >= 2 &&
+    typeof entry[1] === 'string' &&
+    entry[1].trim().length > 0
+  );
+}
+
+const UPLOAD_RECEIPT_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const WINDOWS_RESERVED_BASENAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+const COMFY_ANNOTATED_PATH_SUFFIX_RE = /\[(?:input|output|temp)\]\s*$/i;
+
 /**
  * R1-07 P0: Strictly validates the server receipt from `POST /upload/image` with ZERO fallback
- * to client-requested filenames/subfolders so renamed uploads (`overwrite=false`) ALWAYS bind
- * `LoadImage` / `LoadImageMask` to the exact stored input object and reject incomplete receipts.
+ * to client-requested filenames/subfolders and ZERO lossy path rewriting (rejecting absolute paths,
+ * Windows drive letters/ADS `:`, UNC/backslashes, leading/trailing slashes or whitespace, trailing dots,
+ * reserved device names, and ComfyUI `[output]`/`[temp]` annotations BEFORE constructing node bindings).
  */
 export function validateUploadedInputImageReceipt(raw: unknown): {
   readonly name: string;
@@ -931,46 +967,78 @@ export function validateUploadedInputImageReceipt(raw: unknown): {
     throw new Error('POST /upload/image receipt must be a JSON object');
   }
   const data = raw as Record<string, unknown>;
-  const rawName = typeof data.name === 'string' ? data.name.trim() : '';
   if (
-    !rawName ||
-    rawName === '.' ||
-    rawName === '..' ||
-    rawName.includes('/') ||
-    rawName.includes('\\') ||
-    rawName.includes('..') ||
-    rawName.includes('\0')
+    typeof data.name !== 'string' ||
+    data.name.length === 0 ||
+    data.name !== data.name.trim() ||
+    UPLOAD_RECEIPT_CONTROL_CHAR_RE.test(data.name) ||
+    data.name === '.' ||
+    data.name === '..' ||
+    data.name.endsWith('.') ||
+    data.name.includes('/') ||
+    data.name.includes('\\') ||
+    data.name.includes(':') ||
+    data.name.includes('..') ||
+    path.posix.isAbsolute(data.name) ||
+    path.win32.isAbsolute(data.name) ||
+    WINDOWS_RESERVED_BASENAME_RE.test(data.name) ||
+    COMFY_ANNOTATED_PATH_SUFFIX_RE.test(data.name)
   ) {
-    throw new Error(`POST /upload/image receipt missing valid leaf 'name' (got ${JSON.stringify(data.name)})`);
+    throw new Error(
+      `POST /upload/image receipt missing valid unambiguous leaf 'name' (got ${JSON.stringify(data.name)})`,
+    );
   }
 
-  if (typeof data.subfolder !== 'string' || data.subfolder.includes('\0')) {
+  if (typeof data.subfolder !== 'string' || UPLOAD_RECEIPT_CONTROL_CHAR_RE.test(data.subfolder)) {
     throw new Error(
       `POST /upload/image receipt missing valid string 'subfolder' (got ${JSON.stringify(data.subfolder)})`,
     );
   }
-  const normalizedSubfolder = data.subfolder
-    .replace(/\\/g, '/')
-    .trim()
-    .replace(/^\/+|\/+$/g, '');
-  if (normalizedSubfolder.length > 0) {
-    const segments = normalizedSubfolder.split('/');
-    if (segments.some((seg) => !seg || seg === '.' || seg === '..')) {
-      throw new Error(`POST /upload/image receipt contains unsafe 'subfolder': ${data.subfolder}`);
+
+  if (data.subfolder.length > 0) {
+    if (
+      data.subfolder !== data.subfolder.trim() ||
+      data.subfolder.startsWith('/') ||
+      data.subfolder.endsWith('/') ||
+      data.subfolder.includes('//') ||
+      data.subfolder.includes('\\') ||
+      data.subfolder.includes(':') ||
+      path.posix.isAbsolute(data.subfolder) ||
+      path.win32.isAbsolute(data.subfolder)
+    ) {
+      throw new Error(
+        `POST /upload/image receipt contains non-relative or ambiguous 'subfolder': ${JSON.stringify(data.subfolder)}`,
+      );
+    }
+    const segments = data.subfolder.split('/');
+    if (
+      segments.some(
+        (seg) =>
+          seg.length === 0 ||
+          seg === '.' ||
+          seg === '..' ||
+          seg !== seg.trim() ||
+          seg.endsWith('.') ||
+          WINDOWS_RESERVED_BASENAME_RE.test(seg) ||
+          COMFY_ANNOTATED_PATH_SUFFIX_RE.test(seg),
+      )
+    ) {
+      throw new Error(
+        `POST /upload/image receipt contains unsafe 'subfolder': ${JSON.stringify(data.subfolder)}`,
+      );
     }
   }
 
-  const rawType = typeof data.type === 'string' ? data.type.trim() : '';
-  if (rawType !== 'input') {
+  if (data.type !== 'input') {
     throw new Error(
-      `POST /upload/image receipt must confirm type='input' (got ${JSON.stringify(data.type)})`,
+      `POST /upload/image receipt must confirm exact type='input' (got ${JSON.stringify(data.type)})`,
     );
   }
 
-  const relativeInputPath = normalizedSubfolder ? `${normalizedSubfolder}/${rawName}` : rawName;
+  const relativeInputPath = data.subfolder.length > 0 ? `${data.subfolder}/${data.name}` : data.name;
   return {
-    name: rawName,
-    subfolder: normalizedSubfolder,
+    name: data.name,
+    subfolder: data.subfolder,
     type: 'input',
     relativeInputPath,
   };

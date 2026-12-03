@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, readFileSync } from 'node:fs';
-import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -24,6 +24,7 @@ import type {
 } from '../shared/index.js';
 import {
   ComfyPromptRejectedError,
+  isValidComfyQueueEntry,
   validateUploadedInputImageReceipt,
   type ComfyClient,
   type ComfyOutputImageRef,
@@ -38,7 +39,9 @@ import {
 import {
   getCommittedWeightRecord,
   isPathInsideRoot,
+  materializeImmutablePinnedFileWithinRealRoot,
   PathBoundaryViolationError,
+  type PinImmutableFileFsOps,
   readFileWithinRealRoot,
   runWithWeightCommitLock,
 } from './network-security.js';
@@ -155,6 +158,8 @@ export interface QueueSchedulerOptions {
   readonly onVramPurged?: (event: VramPurgedEventPayload) => void;
   readonly onBackgroundPurgeError?: (reason: VramPurgeReason, error: Error) => void;
   readonly onIdleStateChanged?: (state: IdleQueuePolicyState) => void;
+  /** Optional FS hooks for deterministic `_pinned` read-only / boundary fault-injection testing (R1-17). */
+  readonly pinFsOps?: PinImmutableFileFsOps;
 }
 
 /**
@@ -325,6 +330,7 @@ export class QueueScheduler {
   private readonly onVramPurged?: (event: VramPurgedEventPayload) => void;
   private readonly onBackgroundPurgeError?: (reason: VramPurgeReason, error: Error) => void;
   private readonly onIdleStateChanged?: (state: IdleQueuePolicyState) => void;
+  private readonly pinFsOps?: PinImmutableFileFsOps;
 
   private readonly jobsById = new Map<string, InternalJobEntry>();
   private readonly normalQueue: InternalJobEntry[] = [];
@@ -390,6 +396,7 @@ export class QueueScheduler {
     this.onVramPurged = options.onVramPurged;
     this.onBackgroundPurgeError = options.onBackgroundPurgeError;
     this.onIdleStateChanged = options.onIdleStateChanged;
+    if (options.pinFsOps) this.pinFsOps = options.pinFsOps;
 
     this.unsubscribeStepOutput = this.processManager.onStepOutput((evt) => {
       const parsed = this.watchdog.recordProcessOutputLine(evt.line);
@@ -611,6 +618,31 @@ export class QueueScheduler {
     this.uncertainBackendMonitorTimer = timer;
   }
 
+  private assertValidQueueSnapshot(raw: unknown): {
+    readonly queueRunning: readonly unknown[];
+    readonly queuePending: readonly unknown[];
+  } {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('Invalid ComfyUI queue snapshot: expected object');
+    }
+    const rec = raw as Record<string, unknown>;
+    if (!Array.isArray(rec.queueRunning) || !Array.isArray(rec.queuePending)) {
+      throw new Error(
+        'Invalid ComfyUI queue snapshot: missing queueRunning/queuePending arrays',
+      );
+    }
+    if (
+      !rec.queueRunning.every((item) => isValidComfyQueueEntry(item)) ||
+      !rec.queuePending.every((item) => isValidComfyQueueEntry(item))
+    ) {
+      throw new Error('Invalid ComfyUI queue snapshot: malformed queue tuple');
+    }
+    return {
+      queueRunning: rec.queueRunning,
+      queuePending: rec.queuePending,
+    };
+  }
+
   private async probeUncertainBackendTerminalState(): Promise<void> {
     if (this.disposed || !this.uncertainBackendBarrier || !this.uncertainBackendContext) {
       return;
@@ -622,21 +654,34 @@ export class QueueScheduler {
       typeof this.comfyClient.getHistory === 'function'
     ) {
       try {
-        const queueInfo = await this.comfyClient.getQueue();
-        if (this.disposed || !this.uncertainBackendBarrier) return;
+        const wasAcceptedBeforeQueueQuery = ctx.wasAccepted;
+        const queueInfo = this.assertValidQueueSnapshot(await this.comfyClient.getQueue());
+        if (
+          this.disposed ||
+          !this.uncertainBackendBarrier ||
+          this.uncertainBackendContext !== ctx
+        ) {
+          return;
+        }
         if (this.isPromptInQueue(queueInfo, ctx.promptId)) {
           ctx.wasAccepted = true;
         } else {
           const history = await this.comfyClient.getHistory(ctx.promptId);
-          if (this.disposed || !this.uncertainBackendBarrier) return;
-          if (history !== null || ctx.wasAccepted) {
+          if (
+            this.disposed ||
+            !this.uncertainBackendBarrier ||
+            this.uncertainBackendContext !== ctx
+          ) {
+            return;
+          }
+          if (history !== null || wasAcceptedBeforeQueueQuery) {
             this.clearUncertainBackendBarrier();
             void this.pump();
             return;
           }
         }
       } catch {
-        // Backend still unreachable or wedged -> keep uncertainBackendBarrier locked!
+        // Backend still unreachable, wedged, or returned incomplete queue payload -> keep uncertainBackendBarrier locked!
       }
     }
     if (!this.disposed && this.uncertainBackendBarrier !== null) {
@@ -828,44 +873,24 @@ export class QueueScheduler {
         }
 
         const normalizedRel = loraName.replace(/\\/g, '/').replace(/^\/+/, '');
-        const relDir = path.posix.dirname(normalizedRel);
-        const pinnedRelPath =
-          relDir && relDir !== '.'
-            ? `${relDir}/_pinned/${actualSha}.safetensors`
-            : `_pinned/${actualSha}.safetensors`;
-        const pinnedAbsPath = path.resolve(lorasBase, pinnedRelPath);
-        if (!isPathInsideRoot(lorasBase, pinnedAbsPath, { allowEqual: false })) {
-          return {
-            error: `无法构建不可变摘要权重路径「${pinnedRelPath}」，已终止提交。`,
-          };
-        }
+        const rawRelDir = path.posix.dirname(normalizedRel);
+        const cleanRelDir =
+          rawRelDir === '.' || rawRelDir === '_pinned'
+            ? ''
+            : rawRelDir.endsWith('/_pinned')
+              ? rawRelDir.slice(0, -'/_pinned'.length)
+              : rawRelDir;
+        const pinnedRelPath = cleanRelDir
+          ? `${cleanRelDir}/_pinned/${actualSha}.safetensors`
+          : `_pinned/${actualSha}.safetensors`;
 
-        let alreadyValid = false;
-        const existingPinned = await readFile(pinnedAbsPath).catch(() => null);
-        if (existingPinned) {
-          const existingSha = createHash('sha256').update(existingPinned).digest('hex');
-          alreadyValid = existingSha === actualSha;
-        }
-
-        if (!alreadyValid) {
-          const pinnedDir = path.dirname(pinnedAbsPath);
-          await mkdir(pinnedDir, { recursive: true });
-          const tempPart = `${pinnedAbsPath}.part.${randomUUID()}`;
-          try {
-            await writeFile(tempPart, read.bytes);
-            await chmod(tempPart, 0o444).catch(() => {});
-            await rename(tempPart, pinnedAbsPath);
-          } catch (pinErr) {
-            await unlink(tempPart).catch(() => {});
-            const afterRace = await readFile(pinnedAbsPath).catch(() => null);
-            if (
-              !afterRace ||
-              createHash('sha256').update(afterRace).digest('hex') !== actualSha
-            ) {
-              throw pinErr;
-            }
-          }
-        }
+        await materializeImmutablePinnedFileWithinRealRoot({
+          rootDir: lorasBase,
+          pinnedRelPath,
+          expectedBytes: read.bytes,
+          expectedSha256: actualSha,
+          ...(this.pinFsOps ? { fsOps: this.pinFsOps } : {}),
+        });
 
         return { pinnedRelPath };
       }).catch((err: unknown) => ({
@@ -1269,7 +1294,12 @@ export class QueueScheduler {
 
         if (typeof this.comfyClient.getQueue === 'function') {
           try {
-            const queueInfo = await this.comfyClient.getQueue();
+            // R1-10 P0: Snapshot acceptance BEFORE issuing `getQueue()`!
+            // If a WS frame or HTTP response transitions `submitPhase -> 'accepted'` AFTER `getQueue()`
+            // captured a pre-enqueue empty snapshot (e.g. while `getHistory()` is awaiting), we MUST NOT
+            // reinterpret that stale empty `/queue` snapshot as terminal completion!
+            const wasAcceptedBeforeQueueQuery = targetRun.submitPhase === 'accepted';
+            const queueInfo = this.assertValidQueueSnapshot(await this.comfyClient.getQueue());
             if (targetRun.settled || targetRun.deadlockOwned) return;
 
             if (this.isPromptInQueue(queueInfo, promptId)) {
@@ -1289,9 +1319,11 @@ export class QueueScheduler {
               }
 
               // R1-10 P0: Empty `/queue` + empty `/history` ONLY proves completion/removal when
-              // `promptId` was ALREADY positively observed as `accepted` (HTTP 200, `/queue`, or WS)!
-              // Under `unknown_submitted`, ComfyUI may still be validating `POST /prompt` prior to enqueue!
-              if (targetRun.submitPhase === 'accepted') {
+              // `promptId` was ALREADY positively observed as `accepted` BEFORE `getQueue()` started!
+              if (
+                wasAcceptedBeforeQueueQuery &&
+                typeof this.comfyClient.getHistory === 'function'
+              ) {
                 targetRun.finish(
                   targetRun.cancelRequested ? 'cancelled' : 'failed',
                   fallbackErrorMsg,
@@ -1300,7 +1332,7 @@ export class QueueScheduler {
               }
             }
           } catch {
-            // Backend HTTP unreachable or errored -> NEVER assume idle; retry until deadline!
+            // Backend HTTP unreachable, errored, or returned incomplete queue contract -> NEVER assume idle; retry until deadline!
           }
         }
 
@@ -1395,7 +1427,10 @@ export class QueueScheduler {
       }
 
       try {
-        const queueInfo = await this.comfyClient.getQueue();
+        // R1-10 P0: Snapshot acceptance BEFORE `getQueue()` so a late WS enqueue frame during
+        // `getQueue()`/`getHistory()` cannot settle cancellation from a pre-enqueue empty snapshot!
+        const wasAcceptedBeforeQueueQuery = targetRun.submitPhase === 'accepted';
+        const queueInfo = this.assertValidQueueSnapshot(await this.comfyClient.getQueue());
         if (targetRun.settled || targetRun.deadlockOwned) {
           return;
         }
@@ -1412,13 +1447,12 @@ export class QueueScheduler {
           this.settleFromCompletedHistory(targetRun, history, '任务在取消过程中执行异常');
           return;
         }
-        // R1-10 P0: NEVER release the serial slot on empty `/queue` + empty `/history` while `submitPhase === 'unknown_submitted'`!
-        if (targetRun.submitPhase === 'accepted') {
+        if (wasAcceptedBeforeQueueQuery) {
           targetRun.finish('cancelled');
           return;
         }
       } catch {
-        // Backend `/queue` or `/history` unreachable -> DO NOT settle cancelled; keep polling until timeout!
+        // Backend `/queue` or `/history` unreachable or contract-invalid -> DO NOT settle cancelled; keep polling until timeout!
       }
     }
   }
@@ -1856,9 +1890,10 @@ export class QueueScheduler {
                 return;
               }
               const maskBytes = await readFile(info.frozenMaskAbsPath);
+              const maskDir = path.posix.dirname(info.frozenRelPath);
               const rawMaskReceipt = await this.comfyClient.uploadInputImage({
                 filename: path.posix.basename(info.frozenRelPath),
-                subfolder: path.posix.dirname(info.frozenRelPath),
+                subfolder: maskDir === '.' ? '' : maskDir,
                 bytes: maskBytes,
                 mimeType: 'image/png',
                 overwrite: false,
@@ -1876,9 +1911,10 @@ export class QueueScheduler {
                 return;
               }
               const imgBytes = await readFile(info.frozenImageAbsPath);
+              const imgDir = path.posix.dirname(info.frozenImageRelPath);
               const rawImgReceipt = await this.comfyClient.uploadInputImage({
                 filename: path.posix.basename(info.frozenImageRelPath),
-                subfolder: path.posix.dirname(info.frozenImageRelPath),
+                subfolder: imgDir === '.' ? '' : imgDir,
                 bytes: imgBytes,
                 overwrite: false,
               });

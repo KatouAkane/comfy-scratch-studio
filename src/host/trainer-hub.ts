@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { buildPresetWorkspaceAst, compileWorkspaceAst } from '../compiler/index.js';
 import type {
@@ -85,6 +85,7 @@ export type TrainerHubErrorCode =
   | 'CHECKSUM_MISMATCH'
   | 'ARTIFACT_NOT_READY'
   | 'ARTIFACT_SUPERSEDED'
+  | 'DATASET_IO_FAILED'
   | 'PATH_TRAVERSAL';
 
 export class TrainerHubError extends Error {
@@ -106,6 +107,11 @@ export interface TrainerHubSettingsView {
   readonly cloudTrainerBaseUrl?: string;
 }
 
+export interface DatasetFsOps {
+  readonly writeCaption?: (captionPath: string, content: string) => Promise<void>;
+  readonly removeFile?: (filePath: string) => Promise<void>;
+}
+
 export interface TrainerHubOptions {
   readonly settings: TrainerHubSettingsView;
   readonly resolveSharedDir?: () => Promise<string> | string;
@@ -124,6 +130,8 @@ export interface TrainerHubOptions {
   readonly trustedCredentialOrigins?: readonly string[];
   /** Optional atomic replace FS hooks for deterministic `.bak` rollback testing (R1-18). */
   readonly fileOps?: AtomicReplaceFsOps;
+  /** Optional dataset sidecar/file I/O hooks for deterministic disk failure testing (R1-12). */
+  readonly datasetFsOps?: DatasetFsOps;
   readonly pollIntervalMs?: number;
   readonly downloadTimeoutMs?: number;
   readonly readTimeoutMs?: number;
@@ -205,6 +213,7 @@ interface InternalDatasetImage extends TrainingDatasetImage {
   readonly diskPath: string;
   readonly mimeType: string;
   readonly captionRevision?: number;
+  readonly pendingDelete?: boolean;
 }
 
 interface InternalTrainingSession {
@@ -833,6 +842,7 @@ export class TrainerHub {
   private readonly explicitAllowedOrigins: ReadonlySet<string>;
   private readonly explicitTrustedCredentials: ReadonlySet<string> | null;
   private readonly fileOps?: AtomicReplaceFsOps;
+  private readonly datasetFsOps?: DatasetFsOps;
   private readonly pollIntervalMs: number;
   private readonly downloadTimeoutMs: number;
   private readonly readTimeoutMs: number;
@@ -894,6 +904,7 @@ export class TrainerHub {
       this.explicitTrustedCredentials = null;
     }
     if (options.fileOps) this.fileOps = options.fileOps;
+    if (options.datasetFsOps) this.datasetFsOps = options.datasetFsOps;
     this.pollIntervalMs = Math.max(25, options.pollIntervalMs ?? DEFAULT_CLOUD_POLL_INTERVAL_MS);
     this.downloadTimeoutMs = Math.max(
       100,
@@ -1246,11 +1257,7 @@ export class TrainerHub {
     session.updatedAt = new Date(this.now()).toISOString();
     const snapshot = this.buildSnapshot(session);
     this.onSessionUpdated?.(snapshot);
-    if (
-      snapshot.status === 'completed' ||
-      snapshot.status === 'failed' ||
-      snapshot.status === 'cancelled'
-    ) {
+    if (this.isDefinitivelyTerminal(session)) {
       const waiters = this.settlementWaiters.get(session.sessionId);
       if (waiters && waiters.length > 0) {
         this.settlementWaiters.delete(session.sessionId);
@@ -1982,27 +1989,32 @@ export class TrainerHub {
     if (request.action === 'include_all') {
       assertStillEditable();
       const targetIncluded = request.included !== false;
-      session.images = session.images.map((img) => ({
-        ...img,
-        included: targetIncluded,
-      }));
+      session.images = session.images.map((img) =>
+        img.pendingDelete ? { ...img, included: false } : { ...img, included: targetIncluded },
+      );
       this.invalidateGridApproval(session);
     } else if (request.action === 'batch_sync_trigger') {
-      // R1-12 P1: Never replace `session.images` wholesale with a pre-await snapshot!
-      // Serialize per-image sidecar writes against concurrent `remove_image` / `update_caption`,
-      // skip or clean up deleted records, and merge strictly by `imageId` over surviving images.
-      const snapshotTargets = session.images.map((img) => ({
-        imageId: img.imageId,
-        diskPath: img.diskPath,
-        baseRevision: img.captionRevision ?? 0,
-      }));
-      const syncedById = new Map<string, { readonly caption: string; readonly baseRevision: number }>();
+      // R1-12 P1: Never replace `session.images` wholesale with a pre-await snapshot,
+      // AND never swallow sidecar `.txt` write failures as fake `captionVerified = true`!
+      const snapshotTargets = session.images
+        .filter((img) => !img.pendingDelete)
+        .map((img) => ({
+          imageId: img.imageId,
+          diskPath: img.diskPath,
+          baseRevision: img.captionRevision ?? 0,
+        }));
+      const syncedById = new Map<
+        string,
+        | { readonly ok: true; readonly caption: string; readonly baseRevision: number }
+        | { readonly ok: false; readonly baseRevision: number }
+      >();
+      const writeFailures: Array<{ readonly imageId: string; readonly message: string }> = [];
 
       for (const item of snapshotTargets) {
         assertStillEditable();
         await this.withImageIoLock(session.sessionId, item.imageId, async () => {
           const live = session.images.find((cur) => cur.imageId === item.imageId);
-          if (!live) {
+          if (!live || live.pendingDelete) {
             return;
           }
           const observedRev = live.captionRevision ?? 0;
@@ -2016,28 +2028,63 @@ export class TrainerHub {
             path.dirname(live.diskPath),
             `${path.basename(live.diskPath, path.extname(live.diskPath))}.txt`,
           );
-          await writeFile(captionPath, nextCaption, 'utf8').catch(() => {});
-          if (!session.images.some((cur) => cur.imageId === item.imageId)) {
-            await rm(captionPath, { force: true }).catch(() => {});
+          try {
+            await this.writeDatasetCaptionFile(captionPath, nextCaption);
+          } catch (err) {
+            syncedById.set(item.imageId, { ok: false, baseRevision: observedRev });
+            writeFailures.push({
+              imageId: item.imageId,
+              message: err instanceof Error ? err.message : String(err),
+            });
             return;
           }
-          syncedById.set(item.imageId, { caption: nextCaption, baseRevision: observedRev });
+          const afterWrite = session.images.find((cur) => cur.imageId === item.imageId);
+          if (!afterWrite || afterWrite.pendingDelete) {
+            await this.removeDatasetFileStrict(captionPath).catch(() => {});
+            return;
+          }
+          syncedById.set(item.imageId, {
+            ok: true,
+            caption: nextCaption,
+            baseRevision: observedRev,
+          });
         });
       }
 
       assertStillEditable();
       session.images = session.images.map((cur) => {
         const synced = syncedById.get(cur.imageId);
-        if (!synced || (cur.captionRevision ?? 0) !== synced.baseRevision) {
+        if (!synced || cur.pendingDelete) {
+          return cur;
+        }
+        if (!synced.ok) {
+          return {
+            ...cur,
+            captionVerified: false,
+          };
+        }
+        if ((cur.captionRevision ?? 0) !== synced.baseRevision) {
           return cur;
         }
         return {
           ...cur,
           caption: synced.caption,
           captionVerified: true,
+          captionRevision: (cur.captionRevision ?? 0) + 1,
         };
       });
       this.invalidateGridApproval(session);
+      if (writeFailures.length > 0) {
+        this.emitSession(session);
+        const detail = writeFailures
+          .map((f) => `${f.imageId} (${f.message})`)
+          .join('; ');
+        throw new TrainerHubError(
+          'DATASET_IO_FAILED',
+          `批量同步触发词写入标签文件失败：${detail}`,
+          500,
+        );
+      }
     } else {
       const imageId = typeof request.imageId === 'string' ? request.imageId.trim() : '';
       const idx = session.images.findIndex((img) => img.imageId === imageId);
@@ -2047,42 +2094,117 @@ export class TrainerHub {
       const target = session.images[idx]!;
 
       if (request.action === 'remove_image') {
-        assertStillEditable();
-        session.images.splice(idx, 1);
-        this.invalidateGridApproval(session);
-        const snapshot = this.emitSession(session);
-        await this.withImageIoLock(session.sessionId, target.imageId, async () => {
-          await rm(target.diskPath, { force: true }).catch(() => {});
+        return await this.withImageIoLock(session.sessionId, target.imageId, async () => {
+          assertStillEditable();
+          const curIdx = session.images.findIndex((img) => img.imageId === target.imageId);
+          if (curIdx === -1) {
+            return this.buildSnapshot(session);
+          }
+          const liveTarget = session.images[curIdx]!;
           const captionPath = path.join(
-            path.dirname(target.diskPath),
-            `${path.basename(target.diskPath, path.extname(target.diskPath))}.txt`,
+            path.dirname(liveTarget.diskPath),
+            `${path.basename(liveTarget.diskPath, path.extname(liveTarget.diskPath))}.txt`,
           );
-          await rm(captionPath, { force: true }).catch(() => {});
+
+          const [imgDel, txtDel] = await Promise.allSettled([
+            this.removeDatasetFileStrict(liveTarget.diskPath),
+            this.removeDatasetFileStrict(captionPath),
+          ]);
+
+          assertStillEditable();
+          const postIdx = session.images.findIndex((img) => img.imageId === target.imageId);
+          if (imgDel.status === 'rejected' || txtDel.status === 'rejected') {
+            if (postIdx >= 0) {
+              const cur = session.images[postIdx]!;
+              session.images[postIdx] = {
+                ...cur,
+                included: false,
+                captionVerified: false,
+                pendingDelete: true,
+                captionRevision: (cur.captionRevision ?? 0) + 1,
+              };
+            }
+            this.invalidateGridApproval(session);
+            this.emitSession(session);
+            const errs = [
+              imgDel.status === 'rejected'
+                ? `图片删除失败(${imgDel.reason instanceof Error ? imgDel.reason.message : String(imgDel.reason)})`
+                : null,
+              txtDel.status === 'rejected'
+                ? `标签删除失败(${txtDel.reason instanceof Error ? txtDel.reason.message : String(txtDel.reason)})`
+                : null,
+            ]
+              .filter(Boolean)
+              .join('；');
+            throw new TrainerHubError(
+              'DATASET_IO_FAILED',
+              `移除图集项 ${target.imageId} 时磁盘清理未完成（已保留记录供重试删除）：${errs}`,
+              500,
+            );
+          }
+
+          if (postIdx >= 0) {
+            session.images.splice(postIdx, 1);
+          }
+          this.invalidateGridApproval(session);
+          return this.emitSession(session);
         });
-        return snapshot;
       } else if (request.action === 'toggle_include') {
         assertStillEditable();
+        if (target.pendingDelete) {
+          throw new TrainerHubError(
+            'DATASET_IO_FAILED',
+            `图片 ${target.imageId} 处于删除未完成待清理状态，请先重试删除。`,
+            409,
+          );
+        }
         const nextIncluded =
           typeof request.included === 'boolean' ? request.included : !target.included;
         session.images[idx] = { ...target, included: nextIncluded };
         this.invalidateGridApproval(session);
       } else if (request.action === 'update_caption') {
+        if (target.pendingDelete) {
+          throw new TrainerHubError(
+            'DATASET_IO_FAILED',
+            `图片 ${target.imageId} 处于删除未完成待清理状态，不可更新标签，请先重试删除。`,
+            409,
+          );
+        }
         const nextCaption =
           typeof request.caption === 'string'
             ? request.caption.replace(/\r\n/g, '\n').trim()
             : target.caption;
         await this.withImageIoLock(session.sessionId, target.imageId, async () => {
-          if (!session.images.some((cur) => cur.imageId === imageId)) {
+          const preLive = session.images.find((cur) => cur.imageId === imageId);
+          if (!preLive || preLive.pendingDelete) {
             return;
           }
           const captionPath = path.join(
-            path.dirname(target.diskPath),
-            `${path.basename(target.diskPath, path.extname(target.diskPath))}.txt`,
+            path.dirname(preLive.diskPath),
+            `${path.basename(preLive.diskPath, path.extname(preLive.diskPath))}.txt`,
           );
-          await writeFile(captionPath, nextCaption, 'utf8').catch(() => {});
+          try {
+            await this.writeDatasetCaptionFile(captionPath, nextCaption);
+          } catch (err) {
+            const failIdx = session.images.findIndex((img) => img.imageId === imageId);
+            if (failIdx >= 0) {
+              const cur = session.images[failIdx]!;
+              session.images[failIdx] = {
+                ...cur,
+                captionVerified: false,
+              };
+            }
+            this.invalidateGridApproval(session);
+            this.emitSession(session);
+            throw new TrainerHubError(
+              'DATASET_IO_FAILED',
+              `写入图片 ${imageId} 的标签文件失败：${err instanceof Error ? err.message : String(err)}`,
+              500,
+            );
+          }
           assertStillEditable();
           const curIdx = session.images.findIndex((img) => img.imageId === imageId);
-          if (curIdx >= 0) {
+          if (curIdx >= 0 && !session.images[curIdx]!.pendingDelete) {
             const current = session.images[curIdx]!;
             session.images[curIdx] = {
               ...current,
@@ -2091,7 +2213,7 @@ export class TrainerHub {
               captionRevision: (current.captionRevision ?? 0) + 1,
             };
           } else {
-            await rm(captionPath, { force: true }).catch(() => {});
+            await this.removeDatasetFileStrict(captionPath).catch(() => {});
           }
         });
         this.invalidateGridApproval(session);
@@ -2099,6 +2221,29 @@ export class TrainerHub {
     }
 
     return this.emitSession(session);
+  }
+
+  private async writeDatasetCaptionFile(captionPath: string, content: string): Promise<void> {
+    if (this.datasetFsOps?.writeCaption) {
+      await this.datasetFsOps.writeCaption(captionPath, content);
+      return;
+    }
+    await writeFile(captionPath, content, 'utf8');
+  }
+
+  private async removeDatasetFileStrict(filePath: string): Promise<void> {
+    if (this.datasetFsOps?.removeFile) {
+      await this.datasetFsOps.removeFile(filePath);
+      return;
+    }
+    try {
+      await unlink(filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return;
+      }
+      throw err;
+    }
   }
 
   private issueConfirmationToken(session: InternalTrainingSession): void {
@@ -2124,7 +2269,15 @@ export class TrainerHub {
       );
     }
 
-    const included = session.images.filter((img) => img.included);
+    if (session.images.some((img) => img.pendingDelete)) {
+      throw new TrainerHubError(
+        'DATASET_IO_FAILED',
+        '图集中存在上次删除未完成待清理的图片记录，请先重试删除后再确认网格。',
+        409,
+      );
+    }
+
+    const included = session.images.filter((img) => img.included && !img.pendingDelete);
     if (included.length === 0) {
       throw new TrainerHubError(
         'DATASET_EMPTY',
@@ -2218,7 +2371,15 @@ export class TrainerHub {
       );
     }
 
-    const includedImages = session.images.filter((img) => img.included);
+    if (session.images.some((img) => img.pendingDelete)) {
+      throw new TrainerHubError(
+        'DATASET_IO_FAILED',
+        '图集中存在删除失败待重试清理的图片记录，请先完成清理后再启动训练。',
+        409,
+      );
+    }
+
+    const includedImages = session.images.filter((img) => img.included && !img.pendingDelete);
     if (!session.gridConfirmed || includedImages.length === 0) {
       throw new TrainerHubError(
         'GRID_NOT_CONFIRMED',
@@ -2901,7 +3062,8 @@ export class TrainerHub {
 
           if (confirmedStatus === 'cancelled') {
             session.jobOutcomeUncertain = false;
-            if (session.cancelRequested || (session.status as string) === 'cancelling') {
+            session.cancelRequested = false;
+            if ((session.status as string) === 'cancelling' || wasCancelling) {
               session.status = 'cancelled';
               session.etaSeconds = 0;
               session.errorZh = null;
@@ -2912,21 +3074,23 @@ export class TrainerHub {
 
           if (confirmedStatus === 'failed') {
             session.jobOutcomeUncertain = false;
+            session.cancelRequested = false;
             session.status = 'failed';
             this.emitSession(session);
             return;
           }
 
           if (confirmedStatus === 'completed') {
-            session.jobOutcomeUncertain = false;
-            this.emitSession(session);
-            await this.pollCloudJobOnce(sessionId);
+            await this.recoverCompletedJobFromCancelReceipt(session, parsedCancel);
             return;
           }
 
-          // Worker created the job right before `/cancel` arrived and returned `cancelling` / `running`:
-          // keep `jobOutcomeUncertain = true` + `cancelRequested = true` and continue polling!
+          // R1-15 P1: Worker created the job right before `/cancel` arrived and returned `cancelling` / `running`:
+          // transition session into `cancelling` (NEVER leave `status === 'failed'`) and keep `jobOutcomeUncertain = true` + polling!
           session.cancelRequested = true;
+          session.status = 'cancelling';
+          session.jobOutcomeUncertain = true;
+          this.emitSession(session);
           this.schedulePoll(sessionId);
           return;
         } catch {
@@ -2954,7 +3118,6 @@ export class TrainerHub {
       ) {
         session.remoteJobId = data.remoteJobId.trim();
       }
-      session.jobOutcomeUncertain = false;
       const remoteStatus = typeof data.status === 'string' ? data.status : 'running';
       if (typeof data.progressStep === 'number' && Number.isFinite(data.progressStep)) {
         session.progressStep = data.progressStep;
@@ -2979,6 +3142,8 @@ export class TrainerHub {
           this.schedulePoll(sessionId);
           return;
         }
+        session.jobOutcomeUncertain = false;
+        session.cancelRequested = false;
         session.status = 'cancelled';
         session.etaSeconds = 0;
         session.errorZh = null;
@@ -2988,6 +3153,8 @@ export class TrainerHub {
       }
 
       if (remoteStatus === 'failed') {
+        session.jobOutcomeUncertain = false;
+        session.cancelRequested = false;
         session.status = 'failed';
         session.errorZh =
           typeof data.error === 'string' && data.error.trim()
@@ -3001,6 +3168,8 @@ export class TrainerHub {
         wasCancelling || session.cancelRequested || session.status === 'cancelling';
 
       if (remoteStatus === 'completed') {
+        session.jobOutcomeUncertain = false;
+        session.cancelRequested = false;
         if (nowCancelling) {
           session.errorZh = null;
           session.logTail.push(
@@ -3017,23 +3186,45 @@ export class TrainerHub {
         return;
       }
 
-      // Recovered a live running job after uncertain create response!
-      if (session.status === 'failed' && !nowCancelling) {
-        session.status = 'training_running';
-        session.errorZh = null;
-        session.logTail.push(
-          `[trainer-hub] 已按幂等键（${session.clientJobKey ?? ''}）恢复远端运行态作业跟踪（remoteJobId=${session.remoteJobId ?? 'pending'}）。`,
-        );
+      // Recovered a live remote job after uncertain create response:
+      // transition `failed -> cancelling` when cancelling, or `failed -> training_running` otherwise,
+      // BEFORE clearing `jobOutcomeUncertain` so `cancelTraining` can NEVER hit an early `failed` guard!
+      if (session.status === 'failed') {
+        if (nowCancelling) {
+          session.status = 'cancelling';
+        } else {
+          session.status = 'training_running';
+          session.errorZh = null;
+          session.logTail.push(
+            `[trainer-hub] 已按幂等键（${session.clientJobKey ?? ''}）恢复远端运行态作业跟踪（remoteJobId=${session.remoteJobId ?? 'pending'}）。`,
+          );
+        }
       }
+      session.jobOutcomeUncertain = false;
 
-      if (nowCancelling && (remoteStatus === 'running' || remoteStatus === 'queued')) {
+      if (
+        nowCancelling &&
+        (remoteStatus === 'running' || remoteStatus === 'queued' || remoteStatus === 'cancelling')
+      ) {
+        session.status = 'cancelling';
+        if (remoteStatus === 'cancelling') {
+          this.emitSession(session);
+          this.schedulePoll(sessionId);
+          return;
+        }
         if (session.remoteJobId) {
-          void this.cancelTraining(session.sessionId).catch(() => {});
+          await this.cancelTraining(session.sessionId).catch(() => {});
+          if (!this.isDefinitivelyTerminal(session)) {
+            this.schedulePoll(sessionId);
+          }
           return;
         }
         if (session.clientJobKey) {
           session.jobOutcomeUncertain = true;
-          void this.cancelByClientJobKey(session).catch(() => {});
+          await this.cancelByClientJobKey(session).catch(() => {});
+          if (!this.isDefinitivelyTerminal(session)) {
+            this.schedulePoll(sessionId);
+          }
           return;
         }
       }
@@ -3262,6 +3453,8 @@ export class TrainerHub {
           .catch(() => {});
       }
 
+      session.jobOutcomeUncertain = false;
+      session.cancelRequested = false;
       session.status = 'completed';
       session.etaSeconds = 0;
       session.errorZh = null;
@@ -3274,6 +3467,8 @@ export class TrainerHub {
       if (partPath) {
         await rm(partPath, { force: true }).catch(() => {});
       }
+      session.jobOutcomeUncertain = false;
+      session.cancelRequested = false;
       session.status = 'failed';
       session.errorZh =
         err instanceof Error ? err.message : '训练产物校验与落盘失败';
@@ -3331,14 +3526,18 @@ export class TrainerHub {
       }
 
       let remoteStatus = 'cancelling';
+      let parsedByKeyCancel: Record<string, unknown> = {};
       if (bodyBuf.length > 0) {
         try {
-          const parsed = asRecord(JSON.parse(bodyBuf.toString('utf8')) as unknown);
-          if (typeof parsed.remoteJobId === 'string' && parsed.remoteJobId.trim()) {
-            session.remoteJobId = parsed.remoteJobId.trim();
+          parsedByKeyCancel = asRecord(JSON.parse(bodyBuf.toString('utf8')) as unknown);
+          if (
+            typeof parsedByKeyCancel.remoteJobId === 'string' &&
+            parsedByKeyCancel.remoteJobId.trim()
+          ) {
+            session.remoteJobId = parsedByKeyCancel.remoteJobId.trim();
           }
-          if (typeof parsed.status === 'string' && parsed.status.trim()) {
-            remoteStatus = parsed.status.trim().toLowerCase();
+          if (typeof parsedByKeyCancel.status === 'string' && parsedByKeyCancel.status.trim()) {
+            remoteStatus = parsedByKeyCancel.status.trim().toLowerCase();
           }
         } catch {
           // treat non-JSON as pending confirmation
@@ -3352,6 +3551,7 @@ export class TrainerHub {
           this.pollTimers.delete(session.sessionId);
         }
         session.jobOutcomeUncertain = false;
+        session.cancelRequested = false;
         session.status = 'cancelled';
         session.etaSeconds = 0;
         session.errorZh = null;
@@ -3360,15 +3560,13 @@ export class TrainerHub {
       }
 
       if (remoteStatus === 'completed') {
-        session.jobOutcomeUncertain = false;
-        session.errorZh = null;
-        this.emitSession(session);
-        await this.pollCloudJobOnce(session.sessionId);
+        await this.recoverCompletedJobFromCancelReceipt(session, parsedByKeyCancel);
         return this.buildSnapshot(session);
       }
 
       if (remoteStatus === 'failed') {
         session.jobOutcomeUncertain = false;
+        session.cancelRequested = false;
         session.status = 'failed';
         session.errorZh = '远端任务已处于失败终态。';
         return this.emitSession(session);
@@ -3390,11 +3588,101 @@ export class TrainerHub {
     }
   }
 
+  /**
+   * R1-15 P1: Recovers & installs the trained `.safetensors` artifact when `POST .../cancel` reports
+   * `status === 'completed'` (cancel raced with remote completion), NEVER clearing `jobOutcomeUncertain`
+   * while `session.status === 'failed'` before the completed record & artifact are actually retrieved!
+   */
+  private async recoverCompletedJobFromCancelReceipt(
+    session: InternalTrainingSession,
+    parsedCancel: Record<string, unknown>,
+  ): Promise<void> {
+    session.errorZh = null;
+    session.logTail.push(
+      '[trainer-hub] 远端报告任务已在取消到达前完成，正在拉取并校验最终训练产物…',
+    );
+    const inlineArtifact = asRecord(parsedCancel.artifact);
+    const inlineDownloadUrl =
+      typeof inlineArtifact.downloadUrl === 'string' ? inlineArtifact.downloadUrl.trim() : '';
+    if (inlineDownloadUrl) {
+      session.jobOutcomeUncertain = false;
+      session.cancelRequested = false;
+      await this.downloadVerifyAndInstallArtifact(session, {
+        filename: typeof inlineArtifact.filename === 'string' ? inlineArtifact.filename : '',
+        downloadUrl: inlineDownloadUrl,
+        expectedSha256:
+          typeof inlineArtifact.sha256 === 'string'
+            ? inlineArtifact.sha256.trim().toLowerCase()
+            : undefined,
+      });
+      return;
+    }
+
+    // Keep session in a pollable state (`training_running` / `cancelling` + `jobOutcomeUncertain = true`)
+    // until `GET /jobs/:id` or `GET /by-key/:key` fetches the completed record and installs the artifact!
+    session.jobOutcomeUncertain = true;
+    session.status = session.cancelRequested ? 'cancelling' : 'training_running';
+    this.emitSession(session);
+
+    if (session.remoteJobId) {
+      await this.pollCloudJobOnce(session.sessionId);
+      return;
+    }
+
+    if (session.clientJobKey && session.remoteWorkerBaseUrl) {
+      try {
+        const getResp = await performSafeHttpRequest({
+          url: `${session.remoteWorkerBaseUrl}/ai-toolkit/jobs/by-key/${encodeURIComponent(session.clientJobKey)}`,
+          method: 'GET',
+          resolveHeaders: (hopUrl) => this.buildSafeHeadersForHop(hopUrl),
+          timeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+          allowCrossOriginRedirect: false,
+          ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+          policy: this.buildOutboundPolicy(),
+        });
+        if (getResp.status >= 200 && getResp.status < 300) {
+          const buf = await readSafeStreamToBuffer(getResp, 2 * 1024 * 1024, {
+            totalTimeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
+          });
+          const rec = asRecord(JSON.parse(buf.toString('utf8')) as unknown);
+          if (typeof rec.remoteJobId === 'string' && rec.remoteJobId.trim()) {
+            session.remoteJobId = rec.remoteJobId.trim();
+          }
+          const recArtifact = asRecord(rec.artifact);
+          const recDownloadUrl =
+            typeof recArtifact.downloadUrl === 'string' ? recArtifact.downloadUrl.trim() : '';
+          if (recDownloadUrl) {
+            session.jobOutcomeUncertain = false;
+            session.cancelRequested = false;
+            await this.downloadVerifyAndInstallArtifact(session, {
+              filename: typeof recArtifact.filename === 'string' ? recArtifact.filename : '',
+              downloadUrl: recDownloadUrl,
+              expectedSha256:
+                typeof recArtifact.sha256 === 'string'
+                  ? recArtifact.sha256.trim().toLowerCase()
+                  : undefined,
+            });
+            return;
+          }
+        } else {
+          getResp.bodyStream.destroy();
+          getResp.dispose();
+        }
+      } catch {
+        // Fall through to scheduled poll while preserving `jobOutcomeUncertain = true`
+      }
+    }
+
+    if (!this.isDefinitivelyTerminal(session)) {
+      this.schedulePoll(session.sessionId);
+    }
+  }
+
   private isDefinitivelyTerminal(session: InternalTrainingSession): boolean {
     return (
       session.status === 'completed' ||
       session.status === 'cancelled' ||
-      (session.status === 'failed' && !session.jobOutcomeUncertain)
+      (session.status === 'failed' && !session.jobOutcomeUncertain && !session.cancelRequested)
     );
   }
 
@@ -3405,14 +3693,8 @@ export class TrainerHub {
   async cancelTraining(sessionId?: string): Promise<TrainingSessionSnapshot> {
     const session = this.ensureSession(sessionId);
 
-    // R1-15 P1: ONLY treat `failed` as terminal when `jobOutcomeUncertain === false`!
-    // If `POST /ai-toolkit/jobs` lost its response before user cancelled (`jobOutcomeUncertain === true`),
-    // `cancelTraining` MUST still query/cancel via `clientJobKey` so an orphaned remote GPU stops billing!
-    if (
-      session.status === 'completed' ||
-      session.status === 'cancelled' ||
-      (session.status === 'failed' && !session.jobOutcomeUncertain)
-    ) {
+    // R1-15 P1: ONLY treat `failed` as terminal when BOTH `jobOutcomeUncertain === false` AND `!session.cancelRequested`!
+    if (this.isDefinitivelyTerminal(session)) {
       return this.buildSnapshot(session);
     }
 
@@ -3444,6 +3726,7 @@ export class TrainerHub {
         this.pollTimers.delete(session.sessionId);
       }
       session.jobOutcomeUncertain = false;
+      session.cancelRequested = false;
       session.status = 'cancelled';
       session.etaSeconds = 0;
       session.errorZh = null;
@@ -3488,11 +3771,12 @@ export class TrainerHub {
       }
 
       let remoteStatus = 'cancelling';
+      let parsedDirectCancel: Record<string, unknown> = {};
       if (bodyBuf.length > 0) {
         try {
-          const parsed = asRecord(JSON.parse(bodyBuf.toString('utf8')) as unknown);
-          if (typeof parsed.status === 'string' && parsed.status.trim()) {
-            remoteStatus = parsed.status.trim().toLowerCase();
+          parsedDirectCancel = asRecord(JSON.parse(bodyBuf.toString('utf8')) as unknown);
+          if (typeof parsedDirectCancel.status === 'string' && parsedDirectCancel.status.trim()) {
+            remoteStatus = parsedDirectCancel.status.trim().toLowerCase();
           }
         } catch {
           // treat non-JSON 2xx as async cancelling pending poll confirmation
@@ -3506,6 +3790,7 @@ export class TrainerHub {
           this.pollTimers.delete(session.sessionId);
         }
         session.jobOutcomeUncertain = false;
+        session.cancelRequested = false;
         session.status = 'cancelled';
         session.etaSeconds = 0;
         session.errorZh = null;
@@ -3514,13 +3799,7 @@ export class TrainerHub {
       }
 
       if (remoteStatus === 'completed') {
-        session.jobOutcomeUncertain = false;
-        session.errorZh = null;
-        session.logTail.push(
-          '[trainer-hub] 远端报告任务已在取消到达前完成，正在拉取并校验最终训练产物…',
-        );
-        this.emitSession(session);
-        await this.pollCloudJobOnce(session.sessionId);
+        await this.recoverCompletedJobFromCancelReceipt(session, parsedDirectCancel);
         return this.buildSnapshot(session);
       }
 
@@ -3531,6 +3810,7 @@ export class TrainerHub {
           this.pollTimers.delete(session.sessionId);
         }
         session.jobOutcomeUncertain = false;
+        session.cancelRequested = false;
         session.status = 'failed';
         session.errorZh = '远端任务已处于失败终态。';
         return this.emitSession(session);
@@ -3650,18 +3930,14 @@ export class TrainerHub {
     sessionId: string,
     timeoutMs = 10_000,
   ): Promise<TrainingSessionSnapshot> {
-    const current = this.getSession(sessionId);
-    if (!current) {
+    const internal = this.sessions.get(sessionId);
+    if (!internal) {
       return Promise.reject(
         new TrainerHubError('SESSION_NOT_FOUND', `未找到炼丹会话：${sessionId}`, 404),
       );
     }
-    if (
-      current.status === 'completed' ||
-      current.status === 'failed' ||
-      current.status === 'cancelled'
-    ) {
-      return Promise.resolve(current);
+    if (this.isDefinitivelyTerminal(internal)) {
+      return Promise.resolve(this.buildSnapshot(internal));
     }
 
     return new Promise((resolve, reject) => {

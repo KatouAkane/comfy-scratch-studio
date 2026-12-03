@@ -1,7 +1,7 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import dns from 'node:dns/promises';
 import { constants as fsConstants, createWriteStream, type Stats, type BigIntStats, type WriteStream } from 'node:fs';
-import { access, lstat, open, realpath, rename, rm, stat, unlink } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, open, realpath, rename, rm, stat, unlink } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -2813,4 +2813,292 @@ export function subscribeCommittedWeights(listener: WeightCommittedListener): ()
   return () => {
     weightCommittedListeners.delete(listener);
   };
+}
+
+export interface PinImmutableFileFsOps {
+  readonly chmod?: (targetPath: string, mode: number) => Promise<void>;
+  readonly lstat?: (targetPath: string, opts: { bigint: true }) => Promise<BigIntStats>;
+  readonly stat?: (targetPath: string, opts: { bigint: true }) => Promise<BigIntStats>;
+}
+
+function isReadOnlyStatMode(mode: bigint | number): boolean {
+  return (Number(mode) & 0o222) === 0;
+}
+
+/**
+ * R1-17 P1: Materializes or reuses a content-addressed immutable read-only file
+ * (`<arch>/_pinned/<sha256>.safetensors`) strictly within `realpath(rootDir)`:
+ * - Walks/creates every intermediate directory segment from `realRoot` non-followingly (`lstat`),
+ *   rejecting symlinks and Windows directory junctions so `_pinned` can NEVER escape `rootDir`
+ * - Reuses an existing file ONLY when non-following `lstat` + kernel `stat` prove regular file,
+ *   non-symlink, single hardlink (`nlink === 1`), read-only mode (`(mode & 0o222) === 0`), and
+ *   `readFileWithinRealRoot` confirms matching SHA-256 on the exact same `(dev, ino)`
+ * - Publishes new copies via exclusive `.part`, enforces `chmod(0o444)` WITHOUT swallowing failures,
+ *   and verifies read-only permissions & leaf `(dev, ino)` before and after atomic `rename`
+ */
+export async function materializeImmutablePinnedFileWithinRealRoot(params: {
+  readonly rootDir: string;
+  readonly pinnedRelPath: string;
+  readonly expectedBytes: Buffer;
+  readonly expectedSha256: string;
+  readonly fsOps?: PinImmutableFileFsOps;
+}): Promise<{ readonly pinnedAbsPath: string; readonly realPath: string }> {
+  const { rootDir, pinnedRelPath, expectedBytes } = params;
+  const expectedSha = params.expectedSha256.trim().toLowerCase();
+  if (rootDir.includes('\0') || pinnedRelPath.includes('\0')) {
+    throw new PathBoundaryViolationError('摘要固化路径包含非法空字节，已拒绝写入。');
+  }
+  if (
+    pinnedRelPath.startsWith('/') ||
+    pinnedRelPath.endsWith('/') ||
+    pinnedRelPath.includes('\\') ||
+    pinnedRelPath.includes(':') ||
+    path.posix.isAbsolute(pinnedRelPath) ||
+    path.win32.isAbsolute(pinnedRelPath)
+  ) {
+    throw new PathBoundaryViolationError(`非法的相对摘要固化路径：${pinnedRelPath}`);
+  }
+
+  const relSegments = pinnedRelPath.split('/');
+  if (
+    relSegments.length < 2 ||
+    relSegments.some((seg) => !seg || seg === '.' || seg === '..' || seg !== seg.trim())
+  ) {
+    throw new PathBoundaryViolationError(`非法的摘要固化路径分段：${pinnedRelPath}`);
+  }
+
+  const resolvedRoot = path.resolve(rootDir);
+  const lockTarget = path.join(resolvedRoot, ...relSegments);
+  const chmodFn = params.fsOps?.chmod ?? ((p: string, mode: number) => chmod(p, mode));
+  const lstatFn =
+    params.fsOps?.lstat ?? ((p: string, opts: { bigint: true }) => lstat(p, opts));
+  const statFn = params.fsOps?.stat ?? ((p: string, opts: { bigint: true }) => stat(p, opts));
+
+  return await withFileCommitLock(lockTarget, async () => {
+    const rootLstat = await lstatFn(resolvedRoot, { bigint: true }).catch((err) => {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        throw new PathBoundaryViolationError(`共享权重根目录不存在：${resolvedRoot}`);
+      }
+      throw err;
+    });
+    if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+      throw new PathBoundaryViolationError(
+        '共享权重根目录包含符号链接或目录联接（Junction），已拒绝固化不可变副本。',
+      );
+    }
+
+    const realRoot = await realpath(resolvedRoot);
+    const verifyAndEnsureDirChain = async (): Promise<{
+      readonly pinnedDir: string;
+      readonly dirStamps: ReadonlyArray<{ readonly path: string; readonly dev: bigint; readonly ino: bigint }>;
+    }> => {
+      const stamps: Array<{ readonly path: string; readonly dev: bigint; readonly ino: bigint }> = [];
+      const rootRealStat = await lstatFn(realRoot, { bigint: true });
+      if (rootRealStat.isSymbolicLink() || !rootRealStat.isDirectory()) {
+        throw new PathBoundaryViolationError('共享权重真实根目录不是常规目录，已拒绝固化。');
+      }
+      stamps.push({ path: realRoot, dev: rootRealStat.dev, ino: rootRealStat.ino });
+
+      let curDir = realRoot;
+      for (let i = 0; i < relSegments.length - 1; i += 1) {
+        curDir = path.join(curDir, relSegments[i]!);
+        let st: BigIntStats;
+        try {
+          st = await lstatFn(curDir, { bigint: true });
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code !== 'ENOENT') throw err;
+          await mkdir(curDir);
+          st = await lstatFn(curDir, { bigint: true });
+        }
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new PathBoundaryViolationError(
+            `检测到摘要权重目录段「${relSegments[i]}」为符号链接或目录联接（Junction），已拦截越界写入。`,
+          );
+        }
+        stamps.push({ path: curDir, dev: st.dev, ino: st.ino });
+      }
+
+      const realPinnedDir = await realpath(curDir);
+      const sameRealDir =
+        process.platform === 'win32'
+          ? realPinnedDir.toLowerCase() === curDir.toLowerCase()
+          : realPinnedDir === curDir;
+      if (!sameRealDir || !isPathInsideRoot(realRoot, realPinnedDir, { allowEqual: false })) {
+        throw new PathBoundaryViolationError(
+          '检测到 _pinned 目录链真实路径逃逸出受控权重根目录，已拦截写入。',
+        );
+      }
+      return { pinnedDir: curDir, dirStamps: stamps };
+    };
+
+    const chainBefore = await verifyAndEnsureDirChain();
+    const leafName = relSegments[relSegments.length - 1]!;
+    const expectedCanonicalTarget = path.join(chainBefore.pinnedDir, leafName);
+    if (!isPathInsideRoot(realRoot, expectedCanonicalTarget, { allowEqual: false })) {
+      throw new PathBoundaryViolationError('摘要目标路径超出权重根目录边界，已拒绝写入。');
+    }
+
+    // 1. Check whether an existing pinned artifact satisfies ALL identity + read-only + digest invariants
+    let existingLeafLstat: BigIntStats | null = null;
+    try {
+      existingLeafLstat = await lstatFn(expectedCanonicalTarget, { bigint: true });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT') throw err;
+    }
+
+    if (existingLeafLstat) {
+      if (existingLeafLstat.isSymbolicLink() || !existingLeafLstat.isFile()) {
+        throw new PathBoundaryViolationError(
+          '已存在的 _pinned 目标为符号链接、重解析点或非常规文件，已拒绝复用。',
+        );
+      }
+      const existingRealStat = await statFn(expectedCanonicalTarget, { bigint: true });
+      if (
+        existingRealStat.dev === existingLeafLstat.dev &&
+        existingRealStat.ino === existingLeafLstat.ino &&
+        existingRealStat.nlink === 1n &&
+        isReadOnlyStatMode(existingLeafLstat.mode) &&
+        isReadOnlyStatMode(existingRealStat.mode)
+      ) {
+        const verifiedRead = await readFileWithinRealRoot(realRoot, expectedCanonicalTarget);
+        if (verifiedRead) {
+          const readSha = createHash('sha256').update(verifiedRead.bytes).digest('hex');
+          const postLstat = await lstatFn(expectedCanonicalTarget, { bigint: true });
+          const postRealStat = await statFn(expectedCanonicalTarget, { bigint: true });
+          if (
+            readSha === expectedSha &&
+            postLstat.dev === existingLeafLstat.dev &&
+            postLstat.ino === existingLeafLstat.ino &&
+            postRealStat.dev === existingLeafLstat.dev &&
+            postRealStat.ino === existingLeafLstat.ino &&
+            postRealStat.nlink === 1n &&
+            isReadOnlyStatMode(postLstat.mode) &&
+            isReadOnlyStatMode(postRealStat.mode)
+          ) {
+            return {
+              pinnedAbsPath: expectedCanonicalTarget,
+              realPath: verifiedRead.realPath,
+            };
+          }
+        }
+      }
+    }
+
+    // 2. Publish a brand-new private (`nlink === 1`), verified read-only (`0o444`) inode
+    const tempPart = path.join(chainBefore.pinnedDir, `.${leafName}.part.${randomUUID()}`);
+    let partCleaned = false;
+    const cleanupPart = async (): Promise<void> => {
+      if (partCleaned) return;
+      partCleaned = true;
+      await chmod(tempPart, 0o600).catch(() => {});
+      await unlink(tempPart).catch(() => {});
+    };
+
+    try {
+      const createFlags =
+        fsConstants.O_CREAT |
+        fsConstants.O_EXCL |
+        fsConstants.O_WRONLY |
+        (typeof (fsConstants as Record<string, number>).O_NOFOLLOW === 'number'
+          ? (fsConstants as Record<string, number>).O_NOFOLLOW!
+          : 0);
+      const handle = await open(tempPart, createFlags, 0o444);
+      try {
+        await handle.writeFile(expectedBytes);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+
+      // Enforce read-only attribute explicitly — NEVER swallow errors!
+      await chmodFn(tempPart, 0o444);
+
+      const partLstat = await lstatFn(tempPart, { bigint: true });
+      const partRealStat = await statFn(tempPart, { bigint: true });
+      if (
+        partLstat.isSymbolicLink() ||
+        !partLstat.isFile() ||
+        partRealStat.dev !== partLstat.dev ||
+        partRealStat.ino !== partLstat.ino ||
+        partRealStat.nlink !== 1n ||
+        !isReadOnlyStatMode(partLstat.mode) ||
+        !isReadOnlyStatMode(partRealStat.mode)
+      ) {
+        throw new Error(
+          '无法为 _pinned 摘要权重确立只读独立文件属性（0o444 / nlink=1），已阻断不安全发布。',
+        );
+      }
+
+      const chainAfter = await verifyAndEnsureDirChain();
+      if (
+        chainAfter.dirStamps.length !== chainBefore.dirStamps.length ||
+        chainAfter.dirStamps.some(
+          (s, idx) =>
+            s.dev !== chainBefore.dirStamps[idx]!.dev || s.ino !== chainBefore.dirStamps[idx]!.ino,
+        )
+      ) {
+        throw new PathBoundaryViolationError(
+          '固化 _pinned 摘要权重期间目录链发生并发替换，已中止发布。',
+        );
+      }
+
+      const curExistingLstat = await lstatFn(expectedCanonicalTarget, { bigint: true }).catch(
+        (err) => {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === 'ENOENT') return null;
+          throw err;
+        },
+      );
+      if (curExistingLstat) {
+        if (curExistingLstat.isSymbolicLink() || !curExistingLstat.isFile()) {
+          throw new PathBoundaryViolationError(
+            '替换旧 _pinned 副本前检测到符号链接或非常规文件，已中止发布。',
+          );
+        }
+        const curExistingStat = await statFn(expectedCanonicalTarget, { bigint: true });
+        if (curExistingStat.nlink === 1n && isReadOnlyStatMode(curExistingStat.mode)) {
+          await chmod(expectedCanonicalTarget, 0o600).catch(() => {});
+        }
+        await unlink(expectedCanonicalTarget);
+      }
+
+      await rename(tempPart, expectedCanonicalTarget);
+      partCleaned = true;
+
+      const finalLstat = await lstatFn(expectedCanonicalTarget, { bigint: true });
+      const finalRealStat = await statFn(expectedCanonicalTarget, { bigint: true });
+      if (
+        finalLstat.isSymbolicLink() ||
+        !finalLstat.isFile() ||
+        finalLstat.dev !== partRealStat.dev ||
+        finalLstat.ino !== partRealStat.ino ||
+        finalRealStat.dev !== partRealStat.dev ||
+        finalRealStat.ino !== partRealStat.ino ||
+        finalRealStat.nlink !== 1n ||
+        !isReadOnlyStatMode(finalLstat.mode) ||
+        !isReadOnlyStatMode(finalRealStat.mode)
+      ) {
+        throw new Error('发布后核验 _pinned 摘要文件身份或只读权限失败，已拒绝提交。');
+      }
+
+      const finalVerifiedRead = await readFileWithinRealRoot(realRoot, expectedCanonicalTarget);
+      if (
+        !finalVerifiedRead ||
+        createHash('sha256').update(finalVerifiedRead.bytes).digest('hex') !== expectedSha
+      ) {
+        throw new Error('发布后复核 _pinned 摘要权重字节不一致，已拒绝提交。');
+      }
+
+      return {
+        pinnedAbsPath: expectedCanonicalTarget,
+        realPath: finalVerifiedRead.realPath,
+      };
+    } catch (err) {
+      await cleanupPart();
+      throw err;
+    }
+  });
 }

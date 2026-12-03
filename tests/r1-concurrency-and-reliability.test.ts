@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -391,6 +391,7 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
           ) => Promise<{ promptId: string; number: number; nodeErrors: Record<string, unknown> }>)
         | null = null;
       let onGetQueue: (() => void) | null = null;
+      let onGetHistory: ((promptId: string) => Promise<void> | void) | null = null;
       const promptSubmittedDefers: Array<Deferred<string>> = [createDeferred(), createDeferred(), createDeferred()];
       const submitEnteredDefers: Array<Deferred<string>> = [createDeferred(), createDeferred(), createDeferred()];
 
@@ -445,6 +446,9 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
           };
         },
         async getHistory(promptId: string) {
+          if (onGetHistory) {
+            await onGetHistory(promptId);
+          }
           return historyByPromptId.get(promptId) ?? null;
         },
         async freeMemory() {},
@@ -510,6 +514,9 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         },
         setOnGetQueue(fn: (() => void) | null) {
           onGetQueue = fn;
+        },
+        setOnGetHistory(fn: ((promptId: string) => Promise<void> | void) | null) {
+          onGetHistory = fn;
         },
       };
     };
@@ -1031,6 +1038,256 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       expect(promptB).toBeTruthy();
       expect(extSubmitted).toHaveLength(2);
     }
+
+    // --- Race 9 (R1-10 P0#1 R1-V5: Late WS `execution_start` arriving AFTER pre-enqueue empty `/queue` snapshot
+    //     while `getHistory(promptA)` is awaiting MUST NEVER release the serial slot using the stale empty snapshot!): ---
+    {
+      // 9a: `reconcileBackendRunUntilTerminal` path
+      const envLateWs = createControlledScheduler({
+        cancelConfirmTimeoutMs: 1_500,
+        cancelPollIntervalMs: 15,
+      });
+      let firstSubmit = true;
+      envLateWs.setSubmitOverride(async (_p, pid) => {
+        if (firstSubmit) {
+          firstSubmit = false;
+          envLateWs.submittedPromptIds.push(pid);
+          throw new Error('POST /prompt client timeout before enqueue completed');
+        }
+        envLateWs.submittedPromptIds.push(pid);
+        envLateWs.runningPromptIds.add(pid);
+        envLateWs.promptSubmittedDefers[1]!.resolve(pid);
+        return { promptId: pid, number: 2, nodeErrors: {} };
+      });
+
+      let injectedLateWsOnFirstHistory = false;
+      const lateWsInjected = createDeferred<void>();
+      envLateWs.setOnGetHistory((pid) => {
+        if (!injectedLateWsOnFirstHistory) {
+          injectedLateWsOnFirstHistory = true;
+          // At this exact instant, `getQueue()` ALREADY returned empty `[]` while `submitPhase` was `'unknown_submitted'`.
+          // Now Job A finishes validation, enters `runningPromptIds`, and emits WS `execution_start` (`submitPhase -> 'accepted'`),
+          // while `getHistory(pid)` returns `null` because Job A JUST started executing!
+          envLateWs.runningPromptIds.add(pid);
+          envLateWs.wsHandlers[0]?.onEvent({ kind: 'execution_start', promptId: pid });
+          lateWsInjected.resolve();
+        }
+      });
+
+      const la = envLateWs.scheduler.submitWorkspace({ workspace: ws, seedOverride: 951, userApproved: true });
+      const lb = envLateWs.scheduler.submitWorkspace({ workspace: ws, seedOverride: 952, userApproved: true });
+      const lJobAId = la.accepted ? la.job.jobId : '';
+      const lJobBId = lb.accepted ? lb.job.jobId : '';
+
+      const lPromptA = await envLateWs.submitEnteredDefers[0]!.promise;
+      await lateWsInjected.promise;
+      // Wait across multiple reconcile ticks while `lPromptA` is actively executing in `runningPromptIds`:
+      // Job A MUST NOT be settled from the pre-enqueue empty snapshot, and Job B MUST remain queued!
+      await new Promise((r) => setTimeout(r, 60));
+      expect(envLateWs.submittedPromptIds).toEqual([lPromptA]);
+      expect(envLateWs.scheduler.getJob(lJobBId)?.status).toBe('queued');
+      expect(['submitting', 'running']).toContain(envLateWs.scheduler.getJob(lJobAId)?.status);
+
+      // Now Job A genuinely finishes and writes `/history/{lPromptA}`:
+      envLateWs.historyByPromptId.set(lPromptA, {
+        status: { status_str: 'success', completed: true },
+        outputs: { '9': { images: [{ filename: 'race9a_ok.png', subfolder: '', type: 'output' }] } },
+      });
+      envLateWs.runningPromptIds.delete(lPromptA);
+      await waitUntil(() => envLateWs.scheduler.getJob(lJobAId)?.status === 'succeeded');
+      expect(await envLateWs.promptSubmittedDefers[1]!.promise).toBeTruthy();
+
+      // 9b: `waitForBackendCancelConfirmation` path — exact same TOCTOU order during `cancelJob`!
+      const envCancelLateWs = createControlledScheduler({
+        cancelConfirmTimeoutMs: 1_500,
+        cancelPollIntervalMs: 15,
+      });
+      let firstCancelSub = true;
+      envCancelLateWs.setSubmitOverride(async (_p, pid) => {
+        if (firstCancelSub) {
+          firstCancelSub = false;
+          envCancelLateWs.submittedPromptIds.push(pid);
+          throw new Error('POST /prompt timeout prior to enqueue');
+        }
+        envCancelLateWs.submittedPromptIds.push(pid);
+        envCancelLateWs.runningPromptIds.add(pid);
+        envCancelLateWs.promptSubmittedDefers[1]!.resolve(pid);
+        return { promptId: pid, number: 2, nodeErrors: {} };
+      });
+
+      let injectedCancelLateWs = false;
+      const cancelLateWsInjected = createDeferred<void>();
+      envCancelLateWs.setOnGetHistory((pid) => {
+        if (!injectedCancelLateWs) {
+          injectedCancelLateWs = true;
+          envCancelLateWs.runningPromptIds.add(pid);
+          envCancelLateWs.wsHandlers[0]?.onEvent({ kind: 'execution_start', promptId: pid });
+          cancelLateWsInjected.resolve();
+        }
+      });
+
+      const cla = envCancelLateWs.scheduler.submitWorkspace({ workspace: ws, seedOverride: 953, userApproved: true });
+      const clb = envCancelLateWs.scheduler.submitWorkspace({ workspace: ws, seedOverride: 954, userApproved: true });
+      const clJobAId = cla.accepted ? cla.job.jobId : '';
+      const clJobBId = clb.accepted ? clb.job.jobId : '';
+
+      const clPromptA = await envCancelLateWs.submitEnteredDefers[0]!.promise;
+      let cancelDone = false;
+      const cancelPromise = envCancelLateWs.scheduler.cancelJob(clJobAId).then((r) => {
+        cancelDone = true;
+        return r;
+      });
+
+      await cancelLateWsInjected.promise;
+      const interruptsAtInjection = envCancelLateWs.interruptPromptIds.length;
+      await new Promise((r) => setTimeout(r, 45));
+      // While `clPromptA` is still in `runningPromptIds`, `cancelJob` MUST NOT have resolved from the stale empty snapshot!
+      expect(cancelDone).toBe(false);
+      expect(envCancelLateWs.submittedPromptIds).toEqual([clPromptA]);
+      expect(envCancelLateWs.scheduler.getJob(clJobBId)?.status).toBe('queued');
+      // Next fresh `getQueue()` observed `clPromptA` running and re-issued `/interrupt`:
+      expect(envCancelLateWs.interruptPromptIds.length).toBeGreaterThan(interruptsAtInjection);
+
+      envCancelLateWs.runningPromptIds.delete(clPromptA);
+      const cancelResult = await cancelPromise;
+      expect(cancelResult?.status).toBe('cancelled');
+      expect(await envCancelLateWs.promptSubmittedDefers[1]!.promise).toBeTruthy();
+    }
+
+    // --- Race 10 (R1-10 P0#2 R1-V5: Incomplete / malformed HTTP 200 `/queue` & `/history` payloads MUST be rejected
+    //     and MUST NEVER clear Watchdog `uncertainBackendBarrier` while original accepted job may still be running!): ---
+    {
+      for (const badQueuePayload of [
+        {},
+        [],
+        { queue_running: [] },
+        { queue_pending: [] },
+        { queue_running: 'busy', queue_pending: [] },
+        { queue_running: [{ id: 'not-a-tuple' }], queue_pending: [] },
+        { queue_running: [[0, '']], queue_pending: [] },
+      ]) {
+        const strictQueueClient = new ComfyClient({
+          getBaseUrl: () => 'http://127.0.0.1:8188',
+          fetchImpl: (async () =>
+            new Response(JSON.stringify(badQueuePayload), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            })) as typeof fetch,
+        });
+        await expect(strictQueueClient.getQueue()).rejects.toThrow();
+      }
+
+      for (const badHistoryPayload of [[], 'bad', { p1: null }, { p1: [] }]) {
+        const strictHistClient = new ComfyClient({
+          getBaseUrl: () => 'http://127.0.0.1:8188',
+          fetchImpl: (async () =>
+            new Response(JSON.stringify(badHistoryPayload), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            })) as typeof fetch,
+        });
+        await expect(strictHistClient.getHistory('p1')).rejects.toThrow();
+      }
+
+      let serveValidEmptyQueue = false;
+      let malformedQueuePolls = 0;
+      const threeMalformedPolls = createDeferred<void>();
+      const barrierSubmitted: string[] = [];
+      const secondBarrierSubmitted = createDeferred<string>();
+
+      const extHttpClient = new ComfyClient({
+        getBaseUrl: () => 'http://127.0.0.1:8188',
+        fetchImpl: (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.endsWith('/queue')) {
+            if (!serveValidEmptyQueue) {
+              malformedQueuePolls += 1;
+              if (malformedQueuePolls >= 3) threeMalformedPolls.resolve();
+              // Degraded gateway returns HTTP 200 `{ status: "degraded" }` missing `queue_running` & `queue_pending`!
+              return new Response(JSON.stringify({ status: 'degraded' }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
+            return new Response(JSON.stringify({ queue_running: [], queue_pending: [] }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          if (url.includes('/history/')) {
+            return new Response(JSON.stringify({}), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({}), { status: 200 });
+        }) as typeof fetch,
+      });
+
+      const malformedSettings = createHostSettingsReader({
+        simulatorMode: 'disabled',
+        watchdogSilentMs: 45,
+        autoPurgeIdleMs: 60_000,
+      });
+      const malformedPm = new ProcessManager({
+        settings: malformedSettings,
+        probeReady: async () => true,
+      });
+      let malformedSchedRef: QueueScheduler | null = null;
+      const malformedWd = new SilentDeadlockWatchdog({
+        getSilentThresholdMs: () => 45,
+        checkIntervalMs: 20,
+        forceKillAndRestart: () => malformedPm.forceKillAndRestart(),
+        onDeadlockDetected: (info) => malformedSchedRef?.notifyWatchdogDeadlockDetected(info.jobId),
+        onDeadlockRecovered: (info) =>
+          malformedSchedRef?.handleWatchdogDeadlockRecovered({ jobId: info.jobId, offer: info.offer }),
+        onRecoveryError: (jobId, err) => malformedSchedRef?.handleWatchdogRecoveryFailed(jobId, err),
+      });
+      const wrappedClient = {
+        async probeReady() {
+          return true;
+        },
+        async connectWs(params: { clientId: string }) {
+          return { clientId: params.clientId, wsUrl: 'ws://mock', isOpen: true, close() {} };
+        },
+        async submitPrompt(params: { promptId?: string }) {
+          const pid = params.promptId ?? `b-${barrierSubmitted.length + 1}`;
+          barrierSubmitted.push(pid);
+          if (barrierSubmitted.length === 2) secondBarrierSubmitted.resolve(pid);
+          return { promptId: pid, number: barrierSubmitted.length, nodeErrors: {} };
+        },
+        getQueue: () => extHttpClient.getQueue(),
+        getHistory: (pid: string) => extHttpClient.getHistory(pid),
+        async freeMemory() {},
+      } as unknown as ComfyClient;
+
+      const malformedSched = new QueueScheduler({
+        settings: malformedSettings,
+        comfyClient: wrappedClient,
+        processManager: malformedPm,
+        watchdog: malformedWd,
+        cancelPollIntervalMs: 15,
+      });
+      malformedSchedRef = malformedSched;
+      cleanups.push(async () => {
+        malformedWd.dispose();
+        await malformedSched.dispose();
+      });
+
+      const ma = malformedSched.submitWorkspace({ workspace: ws, seedOverride: 961, userApproved: true });
+      const mb = malformedSched.submitWorkspace({ workspace: ws, seedOverride: 962, userApproved: true });
+      await threeMalformedPolls.promise;
+      // Even though job A was `wasAccepted === true` and HTTP 200 `/queue` + `/history` returned `{}` >= 3 times,
+      // `uncertainBackendBarrier` MUST stay locked and Job B MUST remain queued!
+      expect(malformedSched.getJob(ma.accepted ? ma.job.jobId : '')?.status).toBe('deadlocked_terminated');
+      expect(barrierSubmitted).toHaveLength(1);
+      expect(malformedSched.getJob(mb.accepted ? mb.job.jobId : '')?.status).toBe('queued');
+
+      // Once `/queue` returns a contract-valid `{ queue_running: [], queue_pending: [] }`, barrier releases cleanly:
+      serveValidEmptyQueue = true;
+      expect(await secondBarrierSubmitted.promise).toBeTruthy();
+      expect(barrierSubmitted).toHaveLength(2);
+    }
   });
 
   it('R1-11: verifies managed PID exit on Windows kill failures/timeouts and refuses to fake-restart unmanaged external ComfyUI instances', async () => {
@@ -1505,6 +1762,108 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     expect(remainingDiskFiles).toEqual(
       [img2!.filename, `${expectedStem2}.txt`, img4!.filename, `${expectedStem4}.txt`].sort(),
     );
+
+    // R1-12 P1 (R1-V5): Sidecar `.txt` write failure MUST reject and keep `captionVerified = false`;
+    // partial/failed `remove_image` deletion MUST reject and retain a retryable `pendingDelete` record!
+    {
+      let failCaptionPathSuffix = '';
+      let failDeleteSuffix = '';
+      const ioHub = new TrainerHub({
+        settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+        datasetFsOps: {
+          writeCaption: async (captionPath, content) => {
+            if (failCaptionPathSuffix && captionPath.endsWith(failCaptionPathSuffix)) {
+              throw Object.assign(new Error('EBUSY: sidecar file locked'), { code: 'EBUSY' });
+            }
+            await writeFile(captionPath, content, 'utf8');
+          },
+          removeFile: async (filePath) => {
+            if (failDeleteSuffix && filePath.endsWith(failDeleteSuffix)) {
+              throw Object.assign(new Error('EBUSY: sidecar locked during delete'), { code: 'EBUSY' });
+            }
+            await rm(filePath, { force: true });
+          },
+        },
+      });
+      cleanups.push(() => ioHub.dispose());
+
+      const ioSess = ioHub.createOrUpdateSession({
+        baseArch: 'illustrious',
+        triggerWord: 'io_guard_tag',
+      });
+      const ioImported = await ioHub.importDatasetImages({
+        sessionId: ioSess.sessionId,
+        mode: 'local_drop',
+        files: [
+          { filename: 'io1.png', base64: png1.toString('base64'), caption: '1girl, alpha' },
+          { filename: 'io2.png', base64: png2.toString('base64'), caption: '1girl, beta' },
+        ],
+      });
+      const [ioImg1, ioImg2] = ioImported.session.images;
+      expect(ioImg1 && ioImg2).toBeTruthy();
+      const ioStem2 = `${path.basename(ioImg2!.filename, path.extname(ioImg2!.filename))}.txt`;
+
+      // 1) `update_caption` write failure -> rejects with `DATASET_IO_FAILED` and keeps `captionVerified = false`
+      failCaptionPathSuffix = ioStem2;
+      await expect(
+        ioHub.curateDataset({
+          sessionId: ioSess.sessionId,
+          action: 'update_caption',
+          imageId: ioImg2!.imageId,
+          caption: 'io_guard_tag, 1girl, updated',
+          captionVerified: true,
+        }),
+      ).rejects.toMatchObject({ code: 'DATASET_IO_FAILED' });
+      expect(
+        ioHub.getSession(ioSess.sessionId)?.images.find((i) => i.imageId === ioImg2!.imageId)?.captionVerified,
+      ).toBe(false);
+
+      // 2) `batch_sync_trigger` write failure on `ioImg2` -> rejects, `ioImg1` verified, `ioImg2` stays `captionVerified = false`!
+      ioHub.createOrUpdateSession({ sessionId: ioSess.sessionId, triggerWord: 'io_v2_tag' });
+      await expect(
+        ioHub.curateDataset({
+          sessionId: ioSess.sessionId,
+          action: 'batch_sync_trigger',
+        }),
+      ).rejects.toMatchObject({ code: 'DATASET_IO_FAILED' });
+      const afterFailedSync = ioHub.getSession(ioSess.sessionId)!;
+      expect(afterFailedSync.images.find((i) => i.imageId === ioImg1!.imageId)?.captionVerified).toBe(true);
+      expect(afterFailedSync.images.find((i) => i.imageId === ioImg2!.imageId)?.captionVerified).toBe(false);
+      failCaptionPathSuffix = '';
+
+      // 3) Partial `remove_image` failure (`.png` deleted, `.txt` locked) -> rejects, keeps `ioImg2` in `session.images`
+      //    with `included = false`, blocks `confirmDatasetGrid`, and allows clean retry by `imageId`!
+      failDeleteSuffix = ioStem2;
+      await expect(
+        ioHub.curateDataset({
+          sessionId: ioSess.sessionId,
+          action: 'remove_image',
+          imageId: ioImg2!.imageId,
+        }),
+      ).rejects.toMatchObject({ code: 'DATASET_IO_FAILED' });
+
+      const afterPartialDel = ioHub.getSession(ioSess.sessionId)!;
+      const retainedImg2 = afterPartialDel.images.find((i) => i.imageId === ioImg2!.imageId);
+      expect(retainedImg2).toBeDefined();
+      expect(retainedImg2?.included).toBe(false);
+      expect(retainedImg2?.captionVerified).toBe(false);
+
+      // Grid confirmation MUST block while partial-delete cleanup is pending:
+      await expect(ioHub.confirmDatasetGrid(ioSess.sessionId)).rejects.toMatchObject({
+        code: 'DATASET_IO_FAILED',
+      });
+
+      // Clear lock and retry `remove_image(ioImg2.imageId)` -> succeeds and cleans remaining `.txt`!
+      failDeleteSuffix = '';
+      const afterRetryDel = await ioHub.curateDataset({
+        sessionId: ioSess.sessionId,
+        action: 'remove_image',
+        imageId: ioImg2!.imageId,
+      });
+      expect(afterRetryDel.images.map((i) => i.imageId)).toEqual([ioImg1!.imageId]);
+      const ioDiskAfterRetry = await readdir(path.join(tmpRoot, 'datasets', ioSess.sessionId));
+      expect(ioDiskAfterRetry.some((f) => f.includes(path.basename(ioImg2!.filename, '.png')))).toBe(false);
+    }
   });
 
   it('R1-13: occupies LoRA confirmation ticket synchronously before first await so concurrent downloads with the same ticket allow only one download', async () => {
@@ -2268,6 +2627,235 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       expect(settledLate.status).toBe('cancelled');
       expect(lateJobState).toBe('cancelled');
       expect(cancelAttempts).toBeGreaterThanOrEqual(3);
+    }
+
+    // Case 7 (R1-15 P1#1 R1-V5): Tombstone `POST /by-key/:key/cancel` returns `200 { status: "running", remoteJobId }`
+    // (Worker finished job creation right before tombstone arrived), and subsequent `GET /jobs/:id` returns `running` ->
+    // `TrainerHub` MUST transition to `cancelling`, dispatch `POST /jobs/:id/cancel` (not hit early `failed` return!),
+    // and keep polling until remote confirms `cancelled`!
+    {
+      let tombRunKey = '';
+      let remoteState: 'running' | 'cancelled' = 'running';
+      let directJobCancelHits = 0;
+
+      const tombRunWorker = await startTempServer(async (req, res) => {
+        const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        const bodyStr = Buffer.concat(chunks).toString('utf8');
+
+        if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/init') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ datasetId: 'ds_tomb_run', stagingPath: '/workspace/ds_tomb_run' }));
+          return;
+        }
+        if (req.method === 'PUT' && u.pathname.startsWith('/ai-toolkit/datasets/ds_tomb_run/files/')) {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/ds_tomb_run/finalize') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ datasetId: 'ds_tomb_run', datasetPath: '/workspace/ds_tomb_run', fileCount: 1 }));
+          return;
+        }
+        if (req.method === 'POST' && u.pathname === '/ai-toolkit/jobs') {
+          tombRunKey = (JSON.parse(bodyStr) as { clientJobKey?: string }).clientJobKey ?? '';
+          req.socket.destroy();
+          return;
+        }
+        if (req.method === 'GET' && u.pathname === `/ai-toolkit/jobs/by-key/${tombRunKey}`) {
+          res.statusCode = 404;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: false }));
+          return;
+        }
+        if (req.method === 'POST' && u.pathname === `/ai-toolkit/jobs/by-key/${tombRunKey}/cancel`) {
+          // Worker created the job right before `/cancel` arrived and responds with `status: "running"`!
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true, remoteJobId: 'job_tomb_running_1', status: 'running' }));
+          return;
+        }
+        if (req.method === 'GET' && u.pathname === '/ai-toolkit/jobs/job_tomb_running_1') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true, remoteJobId: 'job_tomb_running_1', status: remoteState, progressStep: 3, totalSteps: 20 }));
+          return;
+        }
+        if (req.method === 'POST' && u.pathname === '/ai-toolkit/jobs/job_tomb_running_1/cancel') {
+          directJobCancelHits += 1;
+          if (directJobCancelHits === 1) {
+            // Even when the first direct `/jobs/:id/cancel` returns 200 `{ status: "running" }` (async stop),
+            // polling MUST stay alive until Worker reports `cancelled`!
+            res.statusCode = 200;
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({ ok: true, status: 'running' }));
+            setTimeout(() => {
+              remoteState = 'cancelled';
+            }, 25);
+            return;
+          }
+          remoteState = 'cancelled';
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true, status: 'cancelled' }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+
+      const hub = new TrainerHub({
+        settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+        cloudWorkerBaseUrl: tombRunWorker.baseUrl,
+        pollIntervalMs: 20,
+        cancelTimeoutMs: 200,
+      });
+      cleanups.push(() => hub.dispose());
+
+      const s = hub.createOrUpdateSession({ baseArch: 'krea2', triggerWord: 'tomb_run_cancel' });
+      await hub.importDatasetImages({
+        sessionId: s.sessionId,
+        mode: 'local_drop',
+        files: [{ filename: 'a.png', base64: png.toString('base64') }],
+      });
+      const c = await hub.confirmDatasetGrid(s.sessionId);
+      await expect(
+        hub.approveAndStartTraining({
+          sessionId: s.sessionId,
+          ticketId: c.ticket.ticketId,
+          confirmationToken: c.ticket.confirmationToken!,
+          userApproved: true,
+        }),
+      ).rejects.toThrow();
+
+      // Without ANY manual user action, background reconciliation MUST transition to `cancelling`,
+      // invoke `POST /jobs/job_tomb_running_1/cancel`, and converge to `cancelled`!
+      const settled = await hub.waitForSessionSettlement(s.sessionId, 5_000);
+      expect(settled.status).toBe('cancelled');
+      expect(directJobCancelHits).toBeGreaterThanOrEqual(1);
+      expect(remoteState).toBe('cancelled');
+    }
+
+    // Case 8 (R1-15 P1#2 R1-V5): Tombstone `POST /by-key/:key/cancel` returns `200 { status: "completed", remoteJobId }`
+    // (job already finished before tombstone arrived, without inline `artifact`!) -> `TrainerHub` MUST NOT drop
+    // out via the `failed` early-return guard, and MUST fetch the completed record & install `.safetensors`!
+    {
+      let tombDoneKey = '';
+      const recoveredWeights = createValidSafetensorsBuffer({
+        metadata: { variant: 'tombstone-completed-recovery' },
+        tensorByteLength: 256,
+      });
+      const recoveredSha = recoveredWeights.sha256;
+
+      const tombDoneWorker = await startTempServer(async (req, res) => {
+        const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        const bodyStr = Buffer.concat(chunks).toString('utf8');
+
+        if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/init') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ datasetId: 'ds_tomb_done', stagingPath: '/workspace/ds_tomb_done' }));
+          return;
+        }
+        if (req.method === 'PUT' && u.pathname.startsWith('/ai-toolkit/datasets/ds_tomb_done/files/')) {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.method === 'POST' && u.pathname === '/ai-toolkit/datasets/ds_tomb_done/finalize') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ datasetId: 'ds_tomb_done', datasetPath: '/workspace/ds_tomb_done', fileCount: 1 }));
+          return;
+        }
+        if (req.method === 'POST' && u.pathname === '/ai-toolkit/jobs') {
+          tombDoneKey = (JSON.parse(bodyStr) as { clientJobKey?: string }).clientJobKey ?? '';
+          req.socket.destroy();
+          return;
+        }
+        if (req.method === 'GET' && u.pathname === `/ai-toolkit/jobs/by-key/${tombDoneKey}`) {
+          res.statusCode = 404;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: false }));
+          return;
+        }
+        if (req.method === 'POST' && u.pathname === `/ai-toolkit/jobs/by-key/${tombDoneKey}/cancel`) {
+          // Returns `status: "completed"` + `remoteJobId`, WITHOUT inline `artifact`!
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({ ok: true, remoteJobId: 'job_tomb_completed_1', status: 'completed' }));
+          return;
+        }
+        if (req.method === 'GET' && u.pathname === '/ai-toolkit/jobs/job_tomb_completed_1') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/json');
+          res.end(
+            JSON.stringify({
+              ok: true,
+              remoteJobId: 'job_tomb_completed_1',
+              status: 'completed',
+              progressStep: 20,
+              totalSteps: 20,
+              artifact: {
+                filename: 'tomb_recovered.safetensors',
+                downloadUrl: `${tombDoneWorker.baseUrl}/artifacts/tomb_recovered.safetensors`,
+                sha256: recoveredSha,
+              },
+            }),
+          );
+          return;
+        }
+        if (req.method === 'GET' && u.pathname === '/artifacts/tomb_recovered.safetensors') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/octet-stream');
+          res.end(recoveredWeights.buffer);
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+
+      const hub = new TrainerHub({
+        settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
+        cloudWorkerBaseUrl: tombDoneWorker.baseUrl,
+        pollIntervalMs: 20,
+        cancelTimeoutMs: 200,
+      });
+      cleanups.push(() => hub.dispose());
+
+      const s = hub.createOrUpdateSession({
+        baseArch: 'krea2',
+        triggerWord: 'tomb_done_recover',
+        loraSlug: 'krea2_tomb_done_recover',
+      });
+      await hub.importDatasetImages({
+        sessionId: s.sessionId,
+        mode: 'local_drop',
+        files: [{ filename: 'a.png', base64: png.toString('base64') }],
+      });
+      const c = await hub.confirmDatasetGrid(s.sessionId);
+      await expect(
+        hub.approveAndStartTraining({
+          sessionId: s.sessionId,
+          ticketId: c.ticket.ticketId,
+          confirmationToken: c.ticket.confirmationToken!,
+          userApproved: true,
+        }),
+      ).rejects.toThrow();
+
+      const settledDone = await hub.waitForSessionSettlement(s.sessionId, 5_000);
+      expect(settledDone.status).toBe('completed');
+      expect(settledDone.artifact?.sha256).toBe(recoveredSha);
+      const installedBytes = await readFile(settledDone.artifact!.absolutePath);
+      expect(createHash('sha256').update(installedBytes).digest('hex')).toBe(recoveredSha);
     }
   });
 
@@ -3106,6 +3694,169 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         );
         expect(runtime.queueScheduler.getJob(twinEnq.job.jobId)?.status).toBe('succeeded');
       }
+    }
+
+    // R1-17 P1#3 (R1-V5): `_pinned/<sha256>.safetensors` MUST enforce real directory-chain boundary
+    // (blocking `_pinned` junctions/symlinks escaping `lorasBase`), refuse blind reuse of writable or
+    // hardlinked files (`nlink > 1`), and fail closed when read-only (`0o444`) cannot be established!
+    {
+      const guardRoot = await mkdtemp(path.join(os.tmpdir(), 'r1-17-pin-guard-'));
+      const outsideEscapeDir = await mkdtemp(path.join(os.tmpdir(), 'r1-17-pin-outside-'));
+      cleanups.push(() => rm(guardRoot, { recursive: true, force: true }));
+      cleanups.push(() => rm(outsideEscapeDir, { recursive: true, force: true }));
+
+      const kreaLorasDir = path.join(guardRoot, 'models', 'loras', 'krea2');
+      await mkdir(kreaLorasDir, { recursive: true });
+      const guardBuf = createValidSafetensorsBuffer({
+        metadata: { variant: 'pinned-guard-v5' },
+        tensorByteLength: 256,
+      });
+      const guardSha = guardBuf.sha256;
+      const mutableWeightAbs = path.join(kreaLorasDir, 'guarded_lora.safetensors');
+      await writeFile(mutableWeightAbs, guardBuf.buffer);
+
+      const baseGuardWs = buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
+        gateMode: 'auto_run',
+        tier: 'balanced_864p',
+      });
+      const guardModelBlock = Object.values(baseGuardWs.blocks).find(
+        (b) => b.kind === 'model_krea2_loader',
+      )!;
+      const guardWs: ScratchWorkspaceAst = {
+        ...baseGuardWs,
+        gateMode: 'auto_run',
+        blocks: {
+          ...baseGuardWs.blocks,
+          [guardModelBlock.id]: { ...guardModelBlock, nextId: 'lora_guard_item' },
+          lora_guard_item: {
+            id: 'lora_guard_item',
+            kind: 'lora_stack_item',
+            category: 'lora',
+            arch: 'krea2',
+            params: {
+              loraName: 'krea2/guarded_lora.safetensors',
+              strengthModel: 0.8,
+              strengthClip: 0.8,
+              triggerWords: ['guarded_style'],
+              autoInjectTriggers: true,
+              expectedLoraSha256: guardSha,
+            },
+            inputs: { model_in: guardModelBlock.id },
+            ...(guardModelBlock.nextId ? { nextId: guardModelBlock.nextId } : {}),
+          },
+        },
+      };
+
+      const runSingleGuardJob = async (
+        pinFsOps?: ConstructorParameters<typeof QueueScheduler>[0]['pinFsOps'],
+      ): Promise<{ status: string; submitCalls: number }> => {
+        let submitCalls = 0;
+        let activePid = 'p_guard';
+        const done = createDeferred<string>();
+        const client = {
+          async probeReady() {
+            return true;
+          },
+          async connectWs(params: { clientId: string; onEvent: (ev: ComfyWsMessageEvent) => void }) {
+            setTimeout(() => {
+              params.onEvent({ kind: 'execution_success', promptId: activePid });
+            }, 5);
+            return { clientId: params.clientId, wsUrl: 'ws://mock', isOpen: true, close() {} };
+          },
+          async submitPrompt(params: { promptId?: string }) {
+            submitCalls += 1;
+            activePid = params.promptId ?? 'p_guard';
+            return { promptId: activePid, number: 1, nodeErrors: {} };
+          },
+          async getHistory() {
+            return null;
+          },
+          async freeMemory() {},
+        } as unknown as ComfyClient;
+
+        const st = createHostSettingsReader({ comfySharedDir: guardRoot, simulatorMode: 'disabled' });
+        const pm = new ProcessManager({ settings: st, probeReady: async () => true });
+        const wd = new SilentDeadlockWatchdog({
+          getSilentThresholdMs: () => 600_000,
+          forceKillAndRestart: async () => ({ baseUrl: 'http://127.0.0.1:8188', recoveredInMs: 1, generation: 2 }),
+        });
+        const sched = new QueueScheduler({
+          settings: st,
+          comfyClient: client,
+          processManager: pm,
+          watchdog: wd,
+          ...(pinFsOps ? { pinFsOps } : {}),
+          onJobUpdated: (job) => {
+            if (job.status === 'succeeded' || job.status === 'failed') {
+              done.resolve(job.status);
+            }
+          },
+        });
+        try {
+          const enq = sched.submitWorkspace({ workspace: guardWs, userApproved: true });
+          expect(enq.accepted).toBe(true);
+          const finalStatus = await done.promise;
+          return { status: finalStatus, submitCalls };
+        } finally {
+          wd.dispose();
+          await sched.dispose();
+        }
+      };
+
+      // (a) `_pinned` is a directory junction/symlink pointing outside `lorasBase` -> MUST fail closed BEFORE `submitPrompt`!
+      const pinnedDirPath = path.join(kreaLorasDir, '_pinned');
+      await symlink(
+        outsideEscapeDir,
+        pinnedDirPath,
+        process.platform === 'win32' ? 'junction' : 'dir',
+      );
+      const junctionRun = await runSingleGuardJob();
+      expect(junctionRun.status).toBe('failed');
+      expect(junctionRun.submitCalls).toBe(0);
+      expect(await readdir(outsideEscapeDir)).toEqual([]);
+      await rm(pinnedDirPath, { recursive: true, force: true });
+
+      // (b) `chmod` leaves file writable (silent no-op) OR rejects -> MUST fail closed BEFORE `submitPrompt`!
+      const silentWritableChmodRun = await runSingleGuardJob({
+        chmod: async (targetPath) => {
+          await chmod(targetPath, 0o666);
+        },
+      });
+      expect(silentWritableChmodRun.status).toBe('failed');
+      expect(silentWritableChmodRun.submitCalls).toBe(0);
+
+      const throwingChmodRun = await runSingleGuardJob({
+        chmod: async () => {
+          throw Object.assign(new Error('EPERM: chmod denied'), { code: 'EPERM' });
+        },
+      });
+      expect(throwingChmodRun.status).toBe('failed');
+      expect(throwingChmodRun.submitCalls).toBe(0);
+
+      // (c) Pre-existing writable hardlink (`nlink === 2`) at `_pinned/<sha256>.safetensors` ->
+      //     MUST NOT be reused in place; scheduler replaces it with a private (`nlink === 1`), read-only (`0o444`) inode!
+      await mkdir(pinnedDirPath, { recursive: true });
+      const pinnedTargetAbs = path.join(pinnedDirPath, `${guardSha}.safetensors`);
+      await link(mutableWeightAbs, pinnedTargetAbs);
+      const hardlinkBefore = await stat(pinnedTargetAbs, { bigint: true });
+      expect(hardlinkBefore.nlink).toBe(2n);
+      expect((Number(hardlinkBefore.mode) & 0o222) !== 0).toBe(true);
+
+      const healedRun = await runSingleGuardJob();
+      expect(healedRun.status).toBe('succeeded');
+      expect(healedRun.submitCalls).toBe(1);
+
+      const healedLstat = await lstat(pinnedTargetAbs, { bigint: true });
+      const healedStat = await stat(pinnedTargetAbs, { bigint: true });
+      expect(healedLstat.isSymbolicLink()).toBe(false);
+      expect(healedStat.nlink).toBe(1n);
+      expect(Number(healedStat.mode) & 0o222).toBe(0);
+      expect(healedStat.ino !== hardlinkBefore.ino).toBe(true);
+
+      // Mutating `mutableWeightAbs` now has ZERO effect on the private read-only `_pinned` inode!
+      await writeFile(mutableWeightAbs, Buffer.alloc(guardBuf.buffer.length, 0xff));
+      const pinnedAfterSourceMutate = await readFile(pinnedTargetAbs);
+      expect(createHash('sha256').update(pinnedAfterSourceMutate).digest('hex')).toBe(guardSha);
     }
   });
 

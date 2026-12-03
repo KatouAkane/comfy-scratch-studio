@@ -15,9 +15,10 @@
 - [x] **R1** 全仓异构红队只读盲审返工清零（基线 `fbcb67d` → `0b57768`，R1-01～R1-21 首轮返工）
 - [x] **R1-V2** 增量复审收官清零（基线 `0b57768` → `16107dd`，18 项返工）
 - [x] **R1-V3** 终审残余缺陷彻底清零（基线 `16107dd` → `c798ba4`，12 项返工）
-- [x] **R1-V4** 终态复核残余 8 项彻底清零（基线 `c798ba4`，3 P0 + 4 P1 + 1 P2 全闭环：外部 `POST /upload/image` 回执强校验与实际 `subfolder/name` 绑定阻断、提交未知态 `unknown_submitted` 空队列/空历史禁提前释放串行槽、Watchdog 恢复失败保持 `uncertainBackendBarrier` 直至原作业终结或原进程退出、`batch_sync_trigger` 按 `imageId` 合并与文件锁防复活已删图片、`by-key` 404 取消墓碑确认前保留 `jobOutcomeUncertain` 与轮询/取消入口、执行前固化 `<arch>/_pinned/<sha256>.safetensors` 只读不可变权重防延迟加载错挂、默认无 E 盘仿真器 `QueueScheduler` 与安装端共享有效根目录、Adam7 七遍子图精确解压预算；冷态删 `dist` 后 `npm run check` 14 套件 76 测试全绿）
+- [x] **R1-V4** 终态复核残余 8 项彻底清零（基线 `c798ba4` → `9209236`，3 P0 + 4 P1 + 1 P2 全闭环）
+- [x] **R1-V5** 只读终审残余 7 项彻底清零（基线 `9209236`，3 P0 + 4 P1 一次性闭环：`getQueue` 前快照 `wasAcceptedBeforeQueueQuery` 阻断迟到 WS 入队帧误用入队前旧空快照释放槽位、强校验 `/queue` 双数组元组与 `/history` 对象契约保锁、`validateUploadedInputImageReceipt` 零改写拦截绝对/盘符/UNC/反斜杠/尾点与 `[output]` 注解路径、墓碑 `running` 置 `cancelling` 续挂轮询防断链与 `completed` 保持可轮询回收产物、`_pinned/<sha256>.safetensors` 非跟随 `lstat`/`realpath` 目录链 + `nlink=1` + 强制 `0o444` 只读发布与复用核验、图集标签写失败拒假核验且删除失败保留 `pendingDelete` 可重试记录；冷态删 `dist` 后 `npm run check` 14 套件 76 测试全绿）
 
 ## 当前指针
 
-- **最新完成**：`R1-V4 终态复核全部 8 项残余问题清零`（3 P0 + 4 P1 + 1 P2 全闭环 + 确定性对抗单测补齐 + 冷态删 `dist` 后 `npm run check` 14 套件 76 测试一次全绿）
-- **下一单**：`R1-V5`（Codex 只读终态复核 `c798ba4..<HEAD>` 及全量 `R1-01`～`R1-21` `CLOSED` 收官核验）
+- **最新完成**：`R1-V5 只读终审全部 7 项残余问题清零`（3 P0 + 4 P1 全闭环 + 7 组确定性对抗单测补齐 + 冷态删 `dist` 后 `npm run check` 14 套件 76 测试一次全绿）
+- **下一单**：`R1-V6`（Codex 只读终态盖章核验 `9209236..<HEAD>`，确认全量 `R1-01`～`R1-21` 21/21 `CLOSED`）
