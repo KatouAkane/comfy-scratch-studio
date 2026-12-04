@@ -43,6 +43,7 @@ export interface DshProfileMountOptions {
     args: readonly string[],
   ) => Promise<{ readonly stdout: string; readonly stderr: string }>;
   readonly packRunner?: (pluginRoot: string, destinationDir: string) => Promise<string>;
+  readonly extractRunner?: (tarballPath: string, targetModuleDir: string) => Promise<void>;
 }
 
 export interface DshProfileStatusReport {

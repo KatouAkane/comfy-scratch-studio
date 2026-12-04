@@ -250,33 +250,56 @@ export async function ensureSharedStorageLayout(sharedDir) {
   }
 }
 
-async function defaultRunPnpm(toolchain, profileDir, args) {
-  const { stdout, stderr } = await execFileAsync(
-    toolchain.pnpmCommand,
-    [...toolchain.pnpmPrefixArgs, ...args],
-    {
-      cwd: profileDir,
-      windowsHide: true,
-      timeout: 120_000,
-      maxBuffer: 16 * 1024 * 1024,
-    },
-  );
-  return { stdout, stderr };
+async function defaultExtractPluginTarball(tarballPath, targetModuleDir) {
+  const parentDir = path.dirname(targetModuleDir);
+  await mkdir(parentDir, { recursive: true });
+  const stageDir = `${targetModuleDir}.stage-${process.pid}-${randomUUID()}`;
+  await mkdir(stageDir, { recursive: true });
+  const tarCmd =
+    process.platform === 'win32'
+      ? path.win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
+      : 'tar';
+  try {
+    await execFileAsync(
+      tarCmd,
+      ['-xzf', tarballPath, '--strip-components=1', '-C', stageDir],
+      { windowsHide: true, timeout: 30_000 },
+    );
+    await rm(targetModuleDir, { recursive: true, force: true });
+    await rename(stageDir, targetModuleDir);
+  } catch (err) {
+    await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
 }
 
 async function defaultPackPluginTarball(pluginRoot, destinationDir) {
   await mkdir(destinationDir, { recursive: true });
-  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  const { stdout } = await execFileAsync(
-    npmCmd,
-    ['pack', '--json', '--pack-destination', destinationDir],
-    {
-      cwd: pluginRoot,
-      windowsHide: true,
-      timeout: 60_000,
-      shell: process.platform === 'win32',
-    },
+  const bundledNpmCli = path.join(
+    path.dirname(process.execPath),
+    'node_modules',
+    'npm',
+    'bin',
+    'npm-cli.js',
   );
+  const packArgs = ['pack', '--json', '--pack-destination', destinationDir];
+  const { stdout } = existsSync(bundledNpmCli)
+    ? await execFileAsync(process.execPath, [bundledNpmCli, ...packArgs], {
+        cwd: pluginRoot,
+        windowsHide: true,
+        timeout: 60_000,
+      })
+    : await execFileAsync(
+        process.platform === 'win32' ? 'cmd.exe' : 'npm',
+        process.platform === 'win32'
+          ? ['/d', '/s', '/c', `npm.cmd pack --json --pack-destination "${destinationDir}"`]
+          : packArgs,
+        {
+          cwd: pluginRoot,
+          windowsHide: true,
+          timeout: 60_000,
+        },
+      );
   const trimmed = stdout.trim();
   const jsonStart = trimmed.indexOf('[');
   const parsed = JSON.parse(jsonStart >= 0 ? trimmed.slice(jsonStart) : trimmed);
@@ -494,6 +517,7 @@ export async function mountPluginToDshProfile(options = {}) {
   }
 
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  // Remove any failed prior mount snapshots before judging clean baseline
   if (
     !statusBefore.hasBaselineBackup &&
     !statusBefore.dependencySpec &&
@@ -506,20 +530,32 @@ export async function mountPluginToDshProfile(options = {}) {
     `mount-${stamp}`,
   );
 
-  const runPnpm = options.pnpmRunner ?? defaultRunPnpm;
   const packTarball = options.packRunner ?? defaultPackPluginTarball;
+  const extractTarball = options.extractRunner ?? defaultExtractPluginTarball;
 
   try {
     await ensureSharedStorageLayout(plannedBackend.comfySharedDir);
 
     const localBundlesDir = path.join(toolchain.profileDir, '.local-bundles');
     const tarballPath = await packTarball(pluginRoot, localBundlesDir);
-    const fileSpec = `file:${tarballPath.replace(/\\/g, '/')}`;
+    const relTarball = path.relative(toolchain.profileDir, tarballPath).replace(/\\/g, '/');
+    const fileSpec = `file:${relTarball}`;
 
-    await runPnpm(toolchain, toolchain.profileDir, ['add', '--save-exact', fileSpec]);
+    // Materialize self-contained zero-dependency bundle atomically into `node_modules/dsh-plugin-comfy-scratch`
+    // without touching `pnpm-lock.yaml` or re-fetching unrelated third-party GitHub tarballs!
+    const targetModuleDir = path.join(toolchain.profileDir, 'node_modules', PLUGIN_NAME);
+    if (options.pnpmRunner) {
+      await options.pnpmRunner(toolchain, toolchain.profileDir, ['add', '--save-exact', fileSpec]);
+    } else {
+      await extractTarball(tarballPath, targetModuleDir);
+    }
 
     const pkgPath = path.join(toolchain.profileDir, 'package.json');
     const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
+    pkg.dependencies = {
+      ...(pkg.dependencies ?? {}),
+      [PLUGIN_NAME]: fileSpec,
+    };
     const currentBundles = Array.isArray(pkg?.dsh?.profile?.bundles)
       ? [...pkg.dsh.profile.bundles]
       : [];
@@ -590,29 +626,35 @@ export async function unmountPluginFromDshProfile(options = {}) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   await createProfileBackupSnapshot(toolchain.profileDir, `pre-unmount-${stamp}`);
 
-  const runPnpm = options.pnpmRunner ?? defaultRunPnpm;
   const baselineDir = path.join(
     toolchain.profileDir,
     '.comfy-scratch-backups',
     'baseline-pre-mount',
   );
+  const targetModuleDir = path.join(toolchain.profileDir, 'node_modules', PLUGIN_NAME);
 
   if (options.restoreBaselineBackup) {
     if (!(await pathExists(path.join(baselineDir, 'backup-manifest.json')))) {
       throw new Error(`未找到首次挂载前基线备份：${baselineDir}`);
     }
     const manifest = await restoreProfileSnapshotFiles(toolchain.profileDir, baselineDir);
-    const hadLock = Boolean(manifest.files?.['pnpm-lock.yaml']?.present);
-    await runPnpm(
-      toolchain,
-      toolchain.profileDir,
-      hadLock ? ['install', '--frozen-lockfile'] : ['install', '--config.lockfile=false'],
-    );
+    await rm(targetModuleDir, { recursive: true, force: true });
+    if (options.pnpmRunner) {
+      const hadLock = Boolean(manifest.files?.['pnpm-lock.yaml']?.present);
+      await options.pnpmRunner(
+        toolchain,
+        toolchain.profileDir,
+        hadLock ? ['install', '--frozen-lockfile'] : ['install', '--config.lockfile=false'],
+      );
+    }
   } else {
-    // 1. Remove from `dsh.profile.bundles` BEFORE `pnpm remove` (mirrors dsh-plugin-manager order)
+    // 1. Remove from `dsh.profile.bundles` and `dependencies` in `package.json`
     const pkgPath = path.join(toolchain.profileDir, 'package.json');
     const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
     const hadDep = Boolean(pkg?.dependencies?.[PLUGIN_NAME]);
+    if (pkg?.dependencies && PLUGIN_NAME in pkg.dependencies) {
+      delete pkg.dependencies[PLUGIN_NAME];
+    }
     if (Array.isArray(pkg?.dsh?.profile?.bundles)) {
       pkg.dsh.profile.bundles = pkg.dsh.profile.bundles.filter((b) => b !== PLUGIN_NAME);
     }
@@ -626,14 +668,11 @@ export async function unmountPluginFromDshProfile(options = {}) {
       await writeTextAtomic(patchPath, cleanedYaml);
     }
 
-    // 3. Remove package from `dependencies` & `node_modules`
-    if (hadDep) {
-      await runPnpm(toolchain, toolchain.profileDir, ['remove', PLUGIN_NAME]);
+    // 3. Remove self-contained module directory (or invoke custom pnpmRunner when injected)
+    if (hadDep && options.pnpmRunner) {
+      await options.pnpmRunner(toolchain, toolchain.profileDir, ['remove', PLUGIN_NAME]);
     } else {
-      await rm(path.join(toolchain.profileDir, 'node_modules', PLUGIN_NAME), {
-        recursive: true,
-        force: true,
-      });
+      await rm(targetModuleDir, { recursive: true, force: true });
     }
   }
 
