@@ -1061,6 +1061,11 @@ describe('T005: Preview Stage, Option B Pop-out, Deadlock Recovery & DeepSeek Ag
     );
     const standaloneHtml = renderStandaloneStageHtml({ initialTheme: 'dark' });
     expect(standaloneHtml).toMatch(/\.pop-image\s*\{[^}]*width:\s*100%;[^}]*height:\s*100%;/s);
+    expect(standaloneHtml).toContain('<svg class="pop-icon"');
+    expect(standaloneHtml).not.toMatch(/\p{Extended_Pictographic}/u);
+    expect(COMFY_SCRATCH_BASE_CSS).toMatch(
+      /@container\s*\(min-width:\s*780px\)\s*\{[\s\S]*?\.cs-palette-toggle-btn\s*\{\s*display:\s*none;\s*\}/,
+    );
   });
 
   it('persists, applies, protects, and renders T010 custom workflow templates across Agent Tools, HTTP API, and Workbench UI', async () => {

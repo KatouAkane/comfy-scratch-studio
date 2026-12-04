@@ -692,7 +692,8 @@ body[data-ds-dark-theme] .cs-preset-save-error {
   }
 
   .cs-palette-host,
-  .cs-palette-host--collapsed-narrow {
+  .cs-palette-host--collapsed-narrow,
+  .cs-palette-host--sheet-open {
     grid-area: palette;
     display: flex;
     max-height: none;
@@ -6728,32 +6729,34 @@ body[data-ds-dark-theme] .cs-twin-profile-item--active {
   white-space: nowrap;
 }
 
-.cs-studio-root--right-dock .cs-preset-strip {
-  display: flex;
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  gap: 6px;
-  padding: 6px 10px;
-  scrollbar-width: thin;
-}
+@container (max-width: 779px) {
+  .cs-studio-root--right-dock .cs-preset-strip {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    gap: 6px;
+    padding: 6px 10px;
+    scrollbar-width: thin;
+  }
 
-.cs-studio-root--right-dock .cs-preset-card,
-.cs-studio-root--right-dock .cs-preset-card-wrap {
-  flex: 0 0 206px;
-  min-width: 206px;
-}
+  .cs-studio-root--right-dock .cs-preset-card,
+  .cs-studio-root--right-dock .cs-preset-card-wrap {
+    flex: 0 0 206px;
+    min-width: 206px;
+  }
 
-.cs-studio-root--right-dock .cs-preset-card {
-  padding: 6px 10px;
-  gap: 2px;
-}
+  .cs-studio-root--right-dock .cs-preset-card {
+    padding: 6px 10px;
+    gap: 2px;
+  }
 
-.cs-studio-root--right-dock .cs-preset-card-title {
-  font-size: 12px;
-}
+  .cs-studio-root--right-dock .cs-preset-card-title {
+    font-size: 12px;
+  }
 
-.cs-studio-root--right-dock .cs-preset-card-desc {
-  font-size: 10.5px;
+  .cs-studio-root--right-dock .cs-preset-card-desc {
+    font-size: 10.5px;
+  }
 }
 
 .cs-toolbar-btn {
@@ -6912,6 +6915,18 @@ body[data-ds-dark-theme] .cs-shield-strip-toggle {
   .cs-workbench-body {
     grid-template-columns: 264px minmax(0, 1fr) minmax(320px, 41%);
     grid-template-rows: minmax(0, 1fr);
+  }
+
+  .cs-palette-toggle-btn {
+    display: none;
+  }
+
+  .cs-preset-card-desc {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    line-height: 1.4;
   }
 }
 
@@ -7160,66 +7175,68 @@ body[data-ds-dark-theme] .cs-compute-popover {
   white-space: nowrap;
 }
 
-/* ---- Dock preset strip: compact single-line chips instead of clipped cards ---- */
-.cs-studio-root--right-dock .cs-preset-strip {
-  padding: 6px 10px;
-  gap: 6px;
-  align-items: center;
-  scrollbar-width: none;
-}
+/* ---- Dock preset strip: compact single-line chips only while narrow (<780px) ---- */
+@container (max-width: 779px) {
+  .cs-studio-root--right-dock .cs-preset-strip {
+    padding: 6px 10px;
+    gap: 6px;
+    align-items: center;
+    scrollbar-width: none;
+  }
 
-.cs-studio-root--right-dock .cs-preset-strip::-webkit-scrollbar {
-  display: none;
-}
+  .cs-studio-root--right-dock .cs-preset-strip::-webkit-scrollbar {
+    display: none;
+  }
 
-.cs-studio-root--right-dock .cs-preset-card,
-.cs-studio-root--right-dock .cs-preset-card-wrap {
-  flex: 0 0 auto;
-  min-width: 0;
-  max-width: 236px;
-}
+  .cs-studio-root--right-dock .cs-preset-card,
+  .cs-studio-root--right-dock .cs-preset-card-wrap {
+    flex: 0 0 auto;
+    min-width: 0;
+    max-width: 236px;
+  }
 
-.cs-studio-root--right-dock .cs-preset-card {
-  height: 32px;
-  padding: 0 10px 0 14px;
-  justify-content: center;
-  border-radius: 10px;
-}
+  .cs-studio-root--right-dock .cs-preset-card {
+    height: 32px;
+    padding: 0 10px 0 14px;
+    justify-content: center;
+    border-radius: 10px;
+  }
 
-.cs-studio-root--right-dock .cs-preset-card::before {
-  left: 6px;
-  top: 9px;
-  bottom: 9px;
-  width: 3px;
-  border-radius: 999px;
-  corner-shape: round;
-}
+  .cs-studio-root--right-dock .cs-preset-card::before {
+    left: 6px;
+    top: 9px;
+    bottom: 9px;
+    width: 3px;
+    border-radius: 999px;
+    corner-shape: round;
+  }
 
-.cs-studio-root--right-dock .cs-preset-card .cs-arch-pill,
-.cs-studio-root--right-dock .cs-preset-card .cs-preset-custom-pill,
-.cs-studio-root--right-dock .cs-preset-card-desc {
-  display: none;
-}
+  .cs-studio-root--right-dock .cs-preset-card .cs-arch-pill,
+  .cs-studio-root--right-dock .cs-preset-card .cs-preset-custom-pill,
+  .cs-studio-root--right-dock .cs-preset-card-desc {
+    display: none;
+  }
 
-.cs-studio-root--right-dock .cs-preset-card-title {
-  font-size: 12px;
-  font-weight: 600;
-}
+  .cs-studio-root--right-dock .cs-preset-card-title {
+    font-size: 12px;
+    font-weight: 600;
+  }
 
-.cs-studio-root--right-dock .cs-preset-card-top--custom {
-  padding-right: 18px;
-}
+  .cs-studio-root--right-dock .cs-preset-card-top--custom {
+    padding-right: 18px;
+  }
 
-.cs-studio-root--right-dock .cs-preset-delete-btn {
-  top: 50%;
-  right: 6px;
-  width: 18px;
-  height: 18px;
-  transform: translateY(-50%);
-}
+  .cs-studio-root--right-dock .cs-preset-delete-btn {
+    top: 50%;
+    right: 6px;
+    width: 18px;
+    height: 18px;
+    transform: translateY(-50%);
+  }
 
-.cs-studio-root--right-dock .cs-preset-save-form {
-  flex: 0 0 300px;
+  .cs-studio-root--right-dock .cs-preset-save-form {
+    flex: 0 0 300px;
+  }
 }
 
 .cs-preset-delete-btn {

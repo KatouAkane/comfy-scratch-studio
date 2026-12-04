@@ -110,6 +110,8 @@ export function ComfyScratchWorkbench({
   const resizeStateRef = useRef<{ startY: number; startHeight: number } | null>(null);
   const broadcastRef = useRef<StageBroadcastBridge | null>(null);
 
+  const hasModalDrawerOpen = snapshot.lora.open || snapshot.training.open || snapshot.env.open;
+
   useEffect(() => {
     if (!computeMenuOpen) return undefined;
     const onPointerDown = (e: PointerEvent) => {
@@ -119,7 +121,9 @@ export function ComfyScratchWorkbench({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setComputeMenuOpen(false);
+      if (e.key === 'Escape' && !hasModalDrawerOpen) {
+        setComputeMenuOpen(false);
+      }
     };
     window.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
@@ -127,16 +131,18 @@ export function ComfyScratchWorkbench({
       window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [computeMenuOpen]);
+  }, [computeMenuOpen, hasModalDrawerOpen]);
 
   useEffect(() => {
     if (mode !== 'right-dock' || !paletteOpenInCompact) return undefined;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPaletteOpenInCompact(false);
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (hasModalDrawerOpen || computeMenuOpen) return;
+      setPaletteOpenInCompact(false);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mode, paletteOpenInCompact]);
+  }, [mode, paletteOpenInCompact, hasModalDrawerOpen, computeMenuOpen]);
 
   // Dock palette sheet overlays the canvas: slide it away once a tile drag actually starts
   const dragFromPaletteActive =
@@ -561,7 +567,8 @@ export function ComfyScratchWorkbench({
             {mode === 'right-dock' && (
               <button
                 type="button"
-                className={`cs-icon-head-btn ${paletteOpenInCompact ? 'cs-icon-head-btn--active' : ''}`}
+                data-header-action="toggle-palette"
+                className={`cs-icon-head-btn cs-palette-toggle-btn ${paletteOpenInCompact ? 'cs-icon-head-btn--active' : ''}`}
                 title={paletteOpenInCompact ? '收起积木箱' : '打开积木箱'}
                 aria-label={paletteOpenInCompact ? '收起积木箱' : '打开积木箱'}
                 aria-pressed={paletteOpenInCompact}

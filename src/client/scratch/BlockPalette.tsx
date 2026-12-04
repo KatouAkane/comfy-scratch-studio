@@ -325,7 +325,7 @@ export function BlockPalette({
                   type="button"
                   className="cs-tile-action-btn"
                   title={archConflict ? '与当前底座不匹配，拼接时会被拦下' : '拼到主链'}
-                  aria-label={`拼到主链：${tile.titleZh}`}
+                  aria-label={`拼到主链：${stripEmoji(tile.titleZh)}`}
                   onClick={() => onQuickInsertTile(tile)}
                 >
                   <UiIcon name="plus" size={12} />

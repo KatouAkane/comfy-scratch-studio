@@ -26,7 +26,7 @@
 - [x] **T011** 存量整合包（秋叶绘世包/便携版/Desktop/Stability Matrix）零配置原位互通、绘世启动器 `:8188` 和平附着、基于 DSH 内置 Python 3.12 (`cp312`) 的零环境一键自适应部署引擎与五大分类 10+1 款精选底座库（含共享组件去重计费、HTTP `206 Range` 断点续传、防 Zip-Slip、`EnvironmentSetupDrawer`、智能顶部引导条与第 8 个 Agent Tool `comfy_env_setup`）
 - [x] **T012** 黄金混合精准控图（图生图 `Img2Img` + 官方免插件 `Canny` / `Aux` 骨骼景深 `ControlNet` + 三模自适应防死锁修脸 `Detailer`）、四大锁定版本白名单扩展节点管家（含 PyTorch 版本约束锁防覆盖与 `.disabled` 一键隔离）及可扩展多显卡「零显存体验沙盒」画像系统（`twin-profiles.ts` + 自定义仿真显卡持久化）
 - [x] **T012-UI** 全界面视觉减负与文案精修（线性矢量图标体系 `UiIcons.tsx`、顶栏 14→6 精简合并 + 算力气泡菜单 + 分裂生成入队按钮、积木去工程化文案与模型友好简称胶囊、一键「精简视图」主链高度压缩 `58.6%`、窄栏 `460px` 横排预设条及抽屉单行可展开安全护盾条；代码轨 + 浏览器亮/暗色视觉轨全绿）
-- [x] **UI-R2** 商业级深度 UI/交互与微文案精修（`UiIcons` 扩至 46 枚并全量替换客户端 emoji/文字字形、`display-copy.ts` 展示层剔除共享目录 emoji、宽屏 grid `minmax(0,1fr)` 修复底部裁切、460px 顶栏严格 2 行 + 预设单行芯片 + 积木箱左侧滑出面板（遮罩/Esc 关闭、拖拽自动让位）、算力气泡窄栏锚定、统一 28px 控件节奏与 hover/aria、三大抽屉去工程化文案与环境抽屉 Esc；`npm run check` 16 套件 91 测试全绿 + 亮/暗色与 460px 浏览器验收零报错 + `dsh:fast-sync`）
+- [x] **UI-R2** 商业级深度 UI/交互与微文案精修及盲审收口（`UiIcons` 扩至 45 枚并全量替换主工作台/抽屉/独立预览窗 `/stage` 的系统 emoji、`display-copy.ts` 展示层清洗、宽屏 grid `minmax(0,1fr)` 防裁切、460px 顶栏 2 行 + 窄态限定预设芯片 + 右栏全屏容器自适应 + 积木箱左侧滑出面板与分层 `Esc` 守卫、算力气泡窄栏锚定、三大抽屉与 Store 提示去工程化文案；`npm run check` 16 套件 91 测试全绿 + 浏览器视觉验收零报错 + `dsh:fast-sync`）
 
 ## 当前指针
 

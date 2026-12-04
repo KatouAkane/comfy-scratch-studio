@@ -134,6 +134,9 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
     .pop-btn {
       appearance: none;
       -webkit-appearance: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
       border: 1px solid var(--cs-border-subtle);
       background-color: var(--cs-surface-card);
       color: var(--cs-text-primary);
@@ -143,6 +146,10 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
       font-weight: 600;
       cursor: pointer;
       transition: background-color 120ms ease, border-color 120ms ease;
+    }
+    .pop-icon {
+      flex-shrink: 0;
+      display: inline-block;
     }
     .pop-btn:hover:not(:disabled) { background-color: var(--cs-surface-hover); border-color: var(--cs-border-strong); }
     .pop-btn:disabled { opacity: 0.48; cursor: not-allowed; }
@@ -297,14 +304,26 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
     <header class="pop-header">
       <div class="pop-brand">
         <span>Comfy 积木工坊 · 独立预览舞台</span>
-        <span class="pop-badge pop-badge--vae">⬡ Tile ${RX9070XT_LOCKED_VAE_TILE_SIZE}/${RX9070XT_LOCKED_VAE_OVERLAP} 🔒</span>
+        <span class="pop-badge pop-badge--vae">
+          <svg class="pop-icon" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="7.2" width="9" height="6.5" rx="1.6"/><path d="M5.5 7.2V5.2a2.5 2.5 0 0 1 5 0v2"/></svg>
+          <span>⬡ Tile ${RX9070XT_LOCKED_VAE_TILE_SIZE}/${RX9070XT_LOCKED_VAE_OVERLAP}</span>
+        </span>
         <span class="pop-badge" id="sseBadge"><span class="pop-dot" id="sseDot"></span><span id="sseLabel">连接中…</span></span>
       </div>
       <div class="pop-actions">
         <button type="button" class="pop-btn" id="btnZoom">缩放：适应</button>
-        <button type="button" class="pop-btn" id="btnPurge">🧹 释放显存</button>
-        <button type="button" class="pop-btn" id="btnDownload" disabled>⬇ 保存 PNG</button>
-        <button type="button" class="pop-btn" id="btnTheme">🌗 亮/暗切换</button>
+        <button type="button" class="pop-btn" id="btnPurge">
+          <svg class="pop-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5L13.5 6.5M5.2 6.8l4 4L5.6 14H2.4v-3.2l2.8-4Z"/><path d="M8.8 5.2l2-2"/></svg>
+          <span>释放显存</span>
+        </button>
+        <button type="button" class="pop-btn" id="btnDownload" disabled>
+          <svg class="pop-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v7.6M5.2 8L8 10.8 10.8 8"/><path d="M2.8 11.2v1.6A1.2 1.2 0 0 0 4 14h8a1.2 1.2 0 0 0 1.2-1.2v-1.6"/></svg>
+          <span>保存 PNG</span>
+        </button>
+        <button type="button" class="pop-btn" id="btnTheme">
+          <svg class="pop-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.8 10.2A5.2 5.2 0 0 1 5.8 3.2a5.3 5.3 0 1 0 7 7Z"/></svg>
+          <span>亮/暗切换</span>
+        </button>
       </div>
     </header>
 
@@ -312,7 +331,10 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
       <div class="pop-recovery-title" id="recoveryTitle"></div>
       <div class="pop-recovery-desc" id="recoveryDesc"></div>
       <div class="pop-recovery-actions">
-        <button type="button" class="pop-btn pop-btn--primary" id="btnRetryDowngrade">🎲 换新 Seed 并降一档安全重试</button>
+        <button type="button" class="pop-btn pop-btn--primary" id="btnRetryDowngrade">
+          <svg class="pop-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="2.2"/><circle cx="5.6" cy="5.6" r="0.9" fill="currentColor" stroke="none"/><circle cx="10.4" cy="10.4" r="0.9" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="0.9" fill="currentColor" stroke="none"/></svg>
+          <span>换新 Seed 并降一档安全重试</span>
+        </button>
         <button type="button" class="pop-btn" id="btnRetrySameTier">仅换新 Seed 原档重试</button>
       </div>
     </section>
@@ -408,11 +430,11 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
           const gpuName = state.gpuLabel || 'RX 9070 XT';
           $recoveryTitle.textContent = '检测到 ' + gpuName + ' 底层静默卡死，已自动重启后端（' + sec + 's 恢复就绪）';
           $recoveryDesc.textContent =
-            '为避免相同随机种子在同一算子再次死锁，已按安全铁律停止重排原 Seed（#' +
+            '同一个 Seed 很可能在同一步再次卡住，因此没有自动重跑原 Seed（#' +
             offer.forbiddenSeed +
-            '）。推荐新 Seed #' +
+            '）。新 Seed #' +
             offer.suggestedSeed +
-            '，降档：' +
+            ' · 降档：' +
             (TIER_LABELS[offer.previousTier] || offer.previousTier) +
             ' → ' +
             (TIER_LABELS[offer.downgradedTier] || offer.downgradedTier);

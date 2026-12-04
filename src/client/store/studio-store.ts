@@ -3742,14 +3742,14 @@ export class StudioStore {
         this.awaitingApprovalNotice = {
           summaryZh:
             actionSummaryZh ??
-            'DeepSeek 已拼装积木并请求出图：当前为「先审积木再跑」安全模式，请审阅后点击「▶ 生成」',
+            'DeepSeek 已拼装积木并请求出图：当前为「先审积木再跑」安全模式，请审阅后点击「生成」',
           changedBlockIds: changedIds,
           timestamp: Date.now(),
         };
         if (changedIds.length > 0) {
           this.flashHighlight(changedIds);
         }
-        this.flashStatus('待人工审阅：请确认高亮积木后点击「▶ 生成」');
+        this.flashStatus('待人工审阅：请确认高亮积木后点击「生成」');
         this.emit();
         return;
       }
@@ -4011,7 +4011,7 @@ export class StudioStore {
         this.flashStatus('本地自适应部署/精选底座下载已完成！环境与模型库已就绪');
         void this.refreshEnvironmentInspection();
       } else if (isAgentPlan && !this.env.open) {
-        this.flashStatus('DeepSeek 已准备好本地部署/底座下载方案，请在「🩺 环境与底座」抽屉人工确认后启动');
+        this.flashStatus('DeepSeek 已准备好本地部署/底座下载方案，请在「环境/底座」面板确认后启动');
       }
       this.emit();
       return;
@@ -4035,7 +4035,7 @@ export class StudioStore {
       if (incomingNodeJob.status === 'completed') {
         void this.refreshEnvironmentInspection();
       } else if (isAgentNodePlan && !this.env.open) {
-        this.flashStatus('DeepSeek 已起草扩展节点安装确认单，请在「🩺 环境与底座 -> 🧩 扩展节点」人工确认');
+        this.flashStatus('DeepSeek 已起草扩展节点安装确认单，请在「环境/底座 → 扩展节点」页确认');
       }
       this.emit();
       return;
