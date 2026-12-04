@@ -57,7 +57,25 @@ export interface VramPurgedEventPayload {
   readonly reason: VramPurgeReason;
   readonly timestamp: string;
   readonly purgeCount: number;
+  readonly manualPurgeCount?: number;
+  readonly autoPurgeCount?: number;
   readonly skippedColdBackend: boolean;
+  readonly vramFreeBeforeBytes?: number | null;
+  readonly vramFreeAfterBytes?: number | null;
+  readonly vramTotalBytes?: number | null;
+  readonly reclaimedVramBytes?: number | null;
+  readonly pagefileFreeBeforeBytes?: number | null;
+  readonly pagefileFreeAfterBytes?: number | null;
+  readonly reclaimedPagefileBytes?: number | null;
+}
+
+export interface PurgeAuditSnapshot {
+  readonly purgeCount: number;
+  readonly manualPurgeCount: number;
+  readonly autoPurgeCount: number;
+  readonly lastPurgeReason: VramPurgeReason | null;
+  readonly lastPurgeAt: string | null;
+  readonly lastPurgeReclaimedVramBytes: number | null;
 }
 
 export interface PreviewFrameEventPayload {
@@ -357,6 +375,11 @@ export class QueueScheduler {
   /** R1-19: Monotonic generation incremented whenever a job begins loading models so late /free responses cannot clear a newer job's flag. */
   private modelLoadGeneration = 0;
   private purgeCount = 0;
+  private manualPurgeCount = 0;
+  private autoPurgeCount = 0;
+  private lastPurgeReason: VramPurgeReason | null = null;
+  private lastPurgeAt: string | null = null;
+  private lastPurgeReclaimedVramBytes: number | null = null;
   private lastPurgeError: string | null = null;
   private pendingImmediatePurgeOnReturn = false;
 
@@ -461,6 +484,17 @@ export class QueueScheduler {
 
   getPurgeCount(): number {
     return this.purgeCount;
+  }
+
+  getPurgeAuditSnapshot(): PurgeAuditSnapshot {
+    return {
+      purgeCount: this.purgeCount,
+      manualPurgeCount: this.manualPurgeCount,
+      autoPurgeCount: this.autoPurgeCount,
+      lastPurgeReason: this.lastPurgeReason,
+      lastPurgeAt: this.lastPurgeAt,
+      lastPurgeReclaimedVramBytes: this.lastPurgeReclaimedVramBytes,
+    };
   }
 
   getIdlePolicyState(): IdleQueuePolicyState {
@@ -708,7 +742,7 @@ export class QueueScheduler {
       : this.processManager.activeFrozenInputDir;
   }
 
-  private resolveEffectiveSharedDirSync(): string {
+  resolveEffectiveSharedDirSync(): string {
     if (this.resolveSharedDirFn) {
       const maybeSync = this.resolveSharedDirFn();
       if (typeof maybeSync === 'string') {
@@ -1513,23 +1547,92 @@ export class QueueScheduler {
         reason,
         timestamp,
         purgeCount: this.purgeCount,
+        manualPurgeCount: this.manualPurgeCount,
+        autoPurgeCount: this.autoPurgeCount,
         skippedColdBackend: true,
+        vramFreeBeforeBytes: null,
+        vramFreeAfterBytes: null,
+        vramTotalBytes: null,
+        reclaimedVramBytes: 0,
+        pagefileFreeBeforeBytes: null,
+        pagefileFreeAfterBytes: null,
+        reclaimedPagefileBytes: 0,
       };
       return skippedPayload;
     }
 
+    const readStatsSafe = async () => {
+      if (typeof this.comfyClient.getSystemStats !== 'function') return null;
+      try {
+        return await this.comfyClient.getSystemStats();
+      } catch {
+        return null;
+      }
+    };
+
+    const beforeStats = await readStatsSafe();
     await this.comfyClient.freeMemory({ unloadModels: true, freeMemory: true });
+    const afterStats = await readStatsSafe();
+
     if (this.modelLoadGeneration === observedGeneration && !this.activeRun) {
       this.modelsPotentiallyLoaded = false;
     }
     this.lastPurgeError = null;
     this.purgeCount += 1;
+    if (reason === 'manual') {
+      this.manualPurgeCount += 1;
+    } else {
+      this.autoPurgeCount += 1;
+    }
+    this.lastPurgeReason = reason;
+    this.lastPurgeAt = timestamp;
+
+    const beforeDev = beforeStats?.devices?.[0];
+    const afterDev = afterStats?.devices?.[0];
+    const vramFreeBeforeBytes =
+      typeof beforeDev?.vram_free === 'number' ? beforeDev.vram_free : null;
+    const vramFreeAfterBytes =
+      typeof afterDev?.vram_free === 'number' ? afterDev.vram_free : null;
+    const vramTotalBytes =
+      typeof afterDev?.vram_total === 'number'
+        ? afterDev.vram_total
+        : typeof beforeDev?.vram_total === 'number'
+          ? beforeDev.vram_total
+          : null;
+    const reclaimedVramBytes =
+      vramFreeBeforeBytes !== null && vramFreeAfterBytes !== null
+        ? Math.max(0, vramFreeAfterBytes - vramFreeBeforeBytes)
+        : null;
+
+    const pagefileFreeBeforeBytes =
+      typeof beforeStats?.system?.pagefile_free === 'number'
+        ? beforeStats.system.pagefile_free
+        : null;
+    const pagefileFreeAfterBytes =
+      typeof afterStats?.system?.pagefile_free === 'number'
+        ? afterStats.system.pagefile_free
+        : null;
+    const reclaimedPagefileBytes =
+      pagefileFreeBeforeBytes !== null && pagefileFreeAfterBytes !== null
+        ? Math.max(0, pagefileFreeAfterBytes - pagefileFreeBeforeBytes)
+        : null;
+
+    this.lastPurgeReclaimedVramBytes = reclaimedVramBytes;
 
     const payload: VramPurgedEventPayload = {
       reason,
       timestamp,
       purgeCount: this.purgeCount,
+      manualPurgeCount: this.manualPurgeCount,
+      autoPurgeCount: this.autoPurgeCount,
       skippedColdBackend: false,
+      vramFreeBeforeBytes,
+      vramFreeAfterBytes,
+      vramTotalBytes,
+      reclaimedVramBytes,
+      pagefileFreeBeforeBytes,
+      pagefileFreeAfterBytes,
+      reclaimedPagefileBytes,
     };
     this.onVramPurged?.(payload);
     return payload;

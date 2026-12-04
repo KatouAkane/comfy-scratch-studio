@@ -20,8 +20,9 @@
 - [x] **R1-V6** 只读终审残余 9 项彻底清零（基线 `36463d0` → `eb882a4`，1 P0 + 7 P1 + 1 P2 闭环）
 - [x] **R1-V7 & R1-V7-FIX** 红队终审收官与最后 6 项彻底清零（`eb882a4` → `b0ff2da`，`GPT-6.2 Astra` 施工 + `Carbon High` 独立双轨盲审通过，**`R1-01`～`R1-21` 全量 21/21 `CLOSED`**）
 - [x] **T008-A** 交付级 `README.md`、`npm pack` 产物核验与本机 `DSH NEXT` 安全可逆挂载/回滚脚本（已交付 `scripts/dsh-profile-mount.mjs` + `tests/dsh-profile-mount.test.ts`，自动识别 DSH 内置运行时、运行态 `DSH NEXT.exe` 防冲突拦截、SHA-256 基线快照备份、无 `E:` 盘自适应仿真器存储目录及一键无损卸载/逐字节回滚；冷态 `npm run check` 15 套件 79 测试全绿）
+- [x] **T008-B** DSH NEXT 实聊黑盒测试报告（`D1`～`D9`）与预览舞台视觉反馈（`V1`）全量闭环修复（补齐 `includeRawAst`/`includeModels` 完整渲染输出、提示词显式截断标记与长度统计、多词分词匹配与 `OK`/`NO_MATCH`/`UNREACHABLE` 三态网络诊断、`rx9070xt_twin` 动态端口及 `/system_stats` 实测溯源、手动/自动显存释放拆分与前后显存差值、预设幂等标识，以及舞台 `适应` 模式自动铺满样式；`npm run check` 全绿）
 
 ## 当前指针
 
-- **最新完成**：`T008-A 交付文档与本机 DSH NEXT 安全可逆挂载/回滚工具就绪`（未改动真实 `.dsh` 目录，已通过只读 `dsh:status` 与干跑预检）
-- **最后一步（`T008-B`）**：回到电脑旁执行 `npm run dsh:mount` → 打开 **DSH NEXT** 桌面端实聊验收 6 个 Agent Tools 与双入口工作台（随时可 `npm run dsh:unmount` 无损卸载）
+- **最新完成**：`T008-B 实聊黑盒报告 D1-D9 + 舞台自适应铺满 V1 全量修复并通过门禁`
+- **下一步操作**：退出正在运行的 `DSH NEXT` 后执行 `npm run dsh:mount` 热更新挂载包，重开 `DSH NEXT` 复验 D1～D9 与舞台铺满效果

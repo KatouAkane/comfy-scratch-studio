@@ -466,11 +466,21 @@ export function LoraSearchDrawer({
 
             {lora.candidates.length === 0 && !lora.isSearching && (
               <div className="cs-lora-empty">
-                <div className="cs-lora-empty-icon" aria-hidden="true">◈</div>
+                <div className="cs-lora-empty-icon" aria-hidden="true">
+                  {lora.searchedAt &&
+                  (lora.proxyProbe?.domesticReachable === false || lora.sourceErrors.length > 0)
+                    ? '⚠'
+                    : '◈'}
+                </div>
                 <p>
-                  {lora.searchedAt
-                    ? '未匹配到符合 .safetensors 白名单的在线候选，请尝试更换关键词或切换检索源。'
-                    : '输入关键词搜索 ModelScope / LiblibAI / Civitai / HuggingFace，全部候选均需人工核对封面与底座后才会下载。'}
+                  {!lora.searchedAt
+                    ? '输入关键词搜索 ModelScope / LiblibAI / Civitai / HuggingFace，全部候选均需人工核对封面与底座后才会下载。'
+                    : lora.proxyProbe?.domesticReachable === false ||
+                        (lora.searchedSources.length === 0 && lora.sourceErrors.length > 0)
+                      ? `远程源连接阻断 (UNREACHABLE)：${lora.sourceErrors.map((e) => `${e.source}: ${e.message}`).join('；') || '网络或本机代理 TLS 握手异常'}（并非库内无匹配结果，请检查本机代理或 HTTPS 拦截设置）。`
+                      : lora.sourceErrors.length > 0
+                        ? `部分检索源请求异常（${lora.sourceErrors.map((e) => e.source).join(' / ')}），其余可用源未匹配到对应 .safetensors 候选。`
+                        : '可用检索源已正常连通（NO_MATCH），未匹配到符合 .safetensors 白名单的在线候选，请尝试精简关键词或切换架构筛选。'}
                 </p>
                 <div className="cs-lora-empty-actions">
                   <button

@@ -20,12 +20,15 @@ import {
   type CompileOutput,
   type DeadlockRecoveryOffer,
   type HardwareTierId,
+  type LoraLocalScanStats,
+  type LoraRemoteSearchStatus,
   type ModelArch,
   type ProxyProbeStatus,
   type QueueJobRecord,
   type QuickStylePresetId,
   type ScratchBlockNode,
   type ScratchWorkspaceAst,
+  type SimulatorMode,
   type SseEventType,
   type TrainingApprovalTicket,
   type TrainingTargetMode,
@@ -50,6 +53,8 @@ export interface HostToolsSettingsView {
   readonly comfySharedDir: string;
   readonly proxyUrl: string;
   readonly defaultTier: HardwareTierId;
+  readonly comfyBaseUrl?: string;
+  readonly simulatorMode?: SimulatorMode;
 }
 
 export interface HostToolsController {
@@ -59,6 +64,7 @@ export interface HostToolsController {
   readonly queueScheduler: QueueScheduler;
   readonly loraHub?: LoraHub;
   readonly trainerHub?: TrainerHub;
+  readonly resolveSharedDir?: () => Promise<string> | string;
   getWorkspace(): ScratchWorkspaceAst;
   setWorkspace(
     nextWorkspace: ScratchWorkspaceAst,
@@ -115,10 +121,165 @@ function getOrderedActiveChain(ast: ScratchWorkspaceAst): ScratchBlockNode[] {
   return chain;
 }
 
+function sanitizeAngleBracketsForToolText(text: string): string {
+  return text.replace(/<(?=[a-zA-Z/!])/g, '‹');
+}
+
+function formatPromptPreviewForRender(rawPrompt: string, maxChars: number): string {
+  const safe = sanitizeAngleBracketsForToolText(rawPrompt);
+  if (safe.length <= maxChars) {
+    return safe;
+  }
+  return `${safe.slice(0, maxChars)}… (truncated, shown ${maxChars} of ${rawPrompt.length} chars)`;
+}
+
+function bytesToMbText(bytes: number | null | undefined): string | null {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes)) return null;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+interface BackendTruthReport {
+  readonly backendState: string;
+  readonly backendMode: 'rx9070xt_twin' | 'real_comfyui';
+  readonly configuredBaseUrl: string;
+  readonly activeBaseUrl: string | null;
+  readonly verification: 'cold_not_listening' | 'probed_system_stats' | 'declared_unreachable';
+  readonly liveSystemStatsReachable: boolean;
+  readonly vramFreeBytes: number | null;
+  readonly vramTotalBytes: number | null;
+  readonly pagefileFreeBytes: number | null;
+}
+
+async function resolveEffectiveSharedDirForTools(controller: HostToolsController): Promise<string> {
+  if (typeof controller.resolveSharedDir === 'function') {
+    return await controller.resolveSharedDir();
+  }
+  return controller.settings.comfySharedDir;
+}
+
+async function probeBackendTruth(
+  controller: HostToolsController,
+  signal: AbortSignal,
+): Promise<BackendTruthReport> {
+  throwIfAborted(signal);
+  const backendState = controller.processManager.state;
+  const backendMode: 'rx9070xt_twin' | 'real_comfyui' =
+    controller.settings.simulatorMode === 'rx9070xt_twin' ? 'rx9070xt_twin' : 'real_comfyui';
+  const configuredBaseUrl = (controller.settings.comfyBaseUrl ?? 'http://127.0.0.1:8188').trim();
+
+  if (backendState === 'cold_stopped') {
+    return {
+      backendState,
+      backendMode,
+      configuredBaseUrl,
+      activeBaseUrl: null,
+      verification: 'cold_not_listening',
+      liveSystemStatsReachable: false,
+      vramFreeBytes: null,
+      vramTotalBytes: null,
+      pagefileFreeBytes: null,
+    };
+  }
+
+  const activeBaseUrl = controller.processManager.activeBaseUrl || configuredBaseUrl;
+  if (typeof controller.comfyClient.getSystemStats !== 'function') {
+    return {
+      backendState,
+      backendMode,
+      configuredBaseUrl,
+      activeBaseUrl,
+      verification: 'declared_unreachable',
+      liveSystemStatsReachable: false,
+      vramFreeBytes: null,
+      vramTotalBytes: null,
+      pagefileFreeBytes: null,
+    };
+  }
+
+  const probeAc = new AbortController();
+  const onParentAbort = () => probeAc.abort(signal.reason);
+  signal.addEventListener('abort', onParentAbort, { once: true });
+  const timer = setTimeout(() => probeAc.abort(new Error('probe timeout')), 1_200);
+  timer.unref?.();
+
+  try {
+    const stats = await controller.comfyClient.getSystemStats(probeAc.signal);
+    throwIfAborted(signal);
+    const dev = stats?.devices?.[0];
+    return {
+      backendState,
+      backendMode,
+      configuredBaseUrl,
+      activeBaseUrl,
+      verification: 'probed_system_stats',
+      liveSystemStatsReachable: true,
+      vramFreeBytes: typeof dev?.vram_free === 'number' ? dev.vram_free : null,
+      vramTotalBytes: typeof dev?.vram_total === 'number' ? dev.vram_total : null,
+      pagefileFreeBytes:
+        typeof stats?.system?.pagefile_free === 'number' ? stats.system.pagefile_free : null,
+    };
+  } catch (err) {
+    if (signal.aborted) {
+      throw createAbortError(signal);
+    }
+    void err;
+    return {
+      backendState,
+      backendMode,
+      configuredBaseUrl,
+      activeBaseUrl,
+      verification: 'declared_unreachable',
+      liveSystemStatsReachable: false,
+      vramFreeBytes: null,
+      vramTotalBytes: null,
+      pagefileFreeBytes: null,
+    };
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', onParentAbort);
+  }
+}
+
+function formatBackendTruthLine(backendInfoRaw: unknown, fallbackState: string): string {
+  const info = asRecord(backendInfoRaw);
+  const state = String(info.backendState ?? fallbackState);
+  const mode = String(info.backendMode ?? 'unknown');
+  const verify = String(info.verification ?? 'declared');
+  const activeUrl =
+    typeof info.activeBaseUrl === 'string' && info.activeBaseUrl
+      ? info.activeBaseUrl
+      : 'not_listening (0MB on-demand)';
+  const vramFree = bytesToMbText(info.vramFreeBytes as number | null | undefined);
+  const vramTotal = bytesToMbText(info.vramTotalBytes as number | null | undefined);
+  const vramPart = vramFree ? `, vramFree=${vramFree}${vramTotal ? `/${vramTotal}` : ''}` : '';
+  return `${state} [mode=${mode}, endpoint=${activeUrl}, verify=${verify}${vramPart}]`;
+}
+
 function summarizeWorkspaceForModel(ast: ScratchWorkspaceAst, compiled: CompileOutput) {
   const chain = getOrderedActiveChain(ast);
   const tier = resolveHardwareTierId(ast.blocks[ast.rootHatId]?.params.tier);
   const arch = inferWorkspaceChainArch(ast);
+  const effectiveArch = arch === 'universal' ? compiled.arch : arch;
+  const tierDefaults =
+    effectiveArch === 'illustrious'
+      ? HARDWARE_TIER_PRESETS[tier].illustrious
+      : HARDWARE_TIER_PRESETS[tier].krea2;
+  const latentNode = chain.find((b) => b.kind === 'latent_canvas_size' && !b.disabled);
+  const upscaleNode = chain.find((b) => b.kind === 'image_pixel_upscale' && !b.disabled);
+  const baseWidth =
+    typeof latentNode?.params.width === 'number' ? latentNode.params.width : tierDefaults.width;
+  const baseHeight =
+    typeof latentNode?.params.height === 'number' ? latentNode.params.height : tierDefaults.height;
+  const rawScale =
+    typeof upscaleNode?.params.upscaleFactor === 'number'
+      ? upscaleNode.params.upscaleFactor
+      : typeof upscaleNode?.params.scaleBy === 'number'
+        ? upscaleNode.params.scaleBy
+        : 1;
+  const upscaleFactor = upscaleNode && rawScale > 1 ? rawScale : 1;
+  const outputWidth = Math.round(baseWidth * upscaleFactor);
+  const outputHeight = Math.round(baseHeight * upscaleFactor);
+
   const positiveNode = chain.find((b) => b.kind === 'prompt_positive');
   const negativeNode = chain.find((b) => b.kind === 'prompt_negative');
   const samplerNode = chain.find((b) => b.kind === 'sampler_single_pass');
@@ -126,6 +287,44 @@ function summarizeWorkspaceForModel(ast: ScratchWorkspaceAst, compiled: CompileO
     .filter((b) => b.kind === 'lora_stack_item' && !b.disabled)
     .map((b) => String(b.params.loraName ?? '').trim())
     .filter(Boolean);
+
+  const positivePrompt =
+    typeof positiveNode?.params.text === 'string'
+      ? positiveNode.params.text
+      : Array.isArray(positiveNode?.params.tags)
+        ? positiveNode.params.tags.join(', ')
+        : '';
+  const negativePrompt =
+    typeof negativeNode?.params.text === 'string'
+      ? negativeNode.params.text
+      : Array.isArray(negativeNode?.params.tags)
+        ? negativeNode.params.tags.join(', ')
+        : '';
+  const steps =
+    typeof samplerNode?.params.steps === 'number'
+      ? samplerNode.params.steps
+      : compiled.arch === 'illustrious'
+        ? 24
+        : 12;
+  const cfg =
+    typeof samplerNode?.params.cfg === 'number'
+      ? samplerNode.params.cfg
+      : compiled.arch === 'illustrious'
+        ? 5.5
+        : 1.0;
+  const samplerName =
+    typeof samplerNode?.params.samplerName === 'string'
+      ? samplerNode.params.samplerName
+      : tierDefaults.samplerName;
+  const scheduler =
+    typeof samplerNode?.params.scheduler === 'string'
+      ? samplerNode.params.scheduler
+      : tierDefaults.scheduler;
+
+  const comfyNodes = Object.entries(compiled.comfyPrompt ?? {}).map(([nodeId, node]) => ({
+    nodeId,
+    classType: node.class_type,
+  }));
 
   return {
     workspaceId: ast.workspaceId,
@@ -135,29 +334,31 @@ function summarizeWorkspaceForModel(ast: ScratchWorkspaceAst, compiled: CompileO
     tier,
     tierLabelZh: HARDWARE_TIER_PRESETS[tier].labelZh,
     seed: compiled.seed,
-    positivePrompt:
-      typeof positiveNode?.params.text === 'string'
-        ? positiveNode.params.text
-        : Array.isArray(positiveNode?.params.tags)
-          ? positiveNode.params.tags.join(', ')
-          : '',
-    negativePrompt:
-      typeof negativeNode?.params.text === 'string'
-        ? negativeNode.params.text
-        : Array.isArray(negativeNode?.params.tags)
-          ? negativeNode.params.tags.join(', ')
-          : '',
-    steps: typeof samplerNode?.params.steps === 'number' ? samplerNode.params.steps : compiled.arch === 'illustrious' ? 24 : 12,
-    cfg: typeof samplerNode?.params.cfg === 'number' ? samplerNode.params.cfg : compiled.arch === 'illustrious' ? 5.5 : 1.0,
+    baseWidth,
+    baseHeight,
+    upscaleFactor,
+    outputWidth,
+    outputHeight,
+    samplerName,
+    scheduler,
+    positivePrompt,
+    positivePromptLength: positivePrompt.length,
+    negativePrompt,
+    negativePromptLength: negativePrompt.length,
+    steps,
+    cfg,
     vaeTiledLock: `${RX9070XT_LOCKED_VAE_TILE_SIZE}/${RX9070XT_LOCKED_VAE_OVERLAP}`,
     loraNames,
     activeBlocks: chain.map((b) => ({
       id: b.id,
       kind: b.kind,
+      labelZh: BLOCK_CATALOG[b.kind]?.titleZh ?? b.kind,
       category: b.category,
       arch: b.arch,
       disabled: b.disabled === true,
     })),
+    comfyNodeCount: comfyNodes.length,
+    comfyNodes,
     detachedCount: ast.detachedRootIds.length,
     compileOk: compiled.ok,
     compileSummaryZh: compiled.summaryZh,
@@ -427,6 +628,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           ok: { type: 'boolean' },
           summary: { type: 'object' },
           backendState: { type: 'string' },
+          backendInfo: { type: 'object' },
           queueDepth: { type: 'integer' },
           idleQueueDepth: { type: 'integer' },
           recoveryOfferCount: { type: 'integer' },
@@ -435,18 +637,85 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         },
         required: ['ok', 'summary', 'backendState', 'queueDepth', 'idleQueueDepth', 'recoveryOfferCount'],
       },
-      render(_args, rawValue): ContentBlock[] {
+      render(rawArgs, rawValue): ContentBlock[] {
+        const args = asRecord(rawArgs);
         const value = asRecord(rawValue);
         const summary = asRecord(value.summary);
+        const baseW = Number(summary.baseWidth ?? 0);
+        const baseH = Number(summary.baseHeight ?? 0);
+        const outW = Number(summary.outputWidth ?? baseW);
+        const outH = Number(summary.outputHeight ?? baseH);
+        const resText =
+          baseW > 0 && baseH > 0
+            ? outW !== baseW || outH !== baseH
+              ? `${baseW}x${baseH} -> ${outW}x${outH}`
+              : `${baseW}x${baseH}`
+            : 'auto';
+
+        const activeBlocks = Array.isArray(summary.activeBlocks)
+          ? (summary.activeBlocks as Array<Record<string, unknown>>)
+          : [];
+        const comfyNodes = Array.isArray(summary.comfyNodes)
+          ? (summary.comfyNodes as Array<Record<string, unknown>>)
+          : [];
+
         const lines = [
-          `Workspace: ${String(summary.title ?? '')} (${String(summary.workspaceId ?? '')})`,
-          `Arch: ${String(summary.arch ?? '')} | Tier: ${String(summary.tierLabelZh ?? summary.tier ?? '')} | Gate: ${String(summary.gateMode ?? '')}`,
-          `Compile: ${summary.compileOk === true ? 'OK' : 'BLOCKED'} — ${String(summary.compileSummaryZh ?? '')}`,
-          `Backend: ${String(value.backendState ?? '')} | Queue: ${String(value.queueDepth ?? 0)} | IdleQueue: ${String(value.idleQueueDepth ?? 0)}`,
+          `Workspace: ${sanitizeAngleBracketsForToolText(String(summary.title ?? ''))} (${String(summary.workspaceId ?? '')})`,
+          `Arch: ${String(summary.arch ?? '')} | Tier: ${String(summary.tierLabelZh ?? summary.tier ?? '')} | Resolution: ${resText} | Steps: ${String(summary.steps ?? '')} | CFG: ${String(summary.cfg ?? '')} | Gate: ${String(summary.gateMode ?? '')}`,
+          `Compile: ${summary.compileOk === true ? 'OK' : 'BLOCKED'} — ${sanitizeAngleBracketsForToolText(String(summary.compileSummaryZh ?? ''))}`,
+          `Backend: ${formatBackendTruthLine(value.backendInfo, String(value.backendState ?? ''))} | Queue: ${String(value.queueDepth ?? 0)} | IdleQueue: ${String(value.idleQueueDepth ?? 0)}`,
         ];
-        if (typeof summary.positivePrompt === 'string' && summary.positivePrompt.trim()) {
-          lines.push(`Positive Prompt: ${summary.positivePrompt.slice(0, 220)}`);
+
+        if (activeBlocks.length > 0) {
+          const blockChainText = activeBlocks
+            .map(
+              (b) =>
+                `${String(b.id ?? '')}:${String(b.kind ?? '')}${b.disabled === true ? '(off)' : ''}`,
+            )
+            .join(' -> ');
+          lines.push(`Scratch Blocks (${activeBlocks.length}): ${blockChainText}`);
         }
+        if (comfyNodes.length > 0) {
+          const nodeGraphText = comfyNodes
+            .map((n) => `#${String(n.nodeId ?? '')}:${String(n.classType ?? '')}`)
+            .join(', ');
+          lines.push(`Compiled ComfyUI Nodes (${comfyNodes.length}): ${nodeGraphText}`);
+        }
+
+        if (typeof summary.positivePrompt === 'string' && summary.positivePrompt.trim()) {
+          const posText =
+            args.includeRawAst === true
+              ? sanitizeAngleBracketsForToolText(summary.positivePrompt)
+              : formatPromptPreviewForRender(summary.positivePrompt, 260);
+          lines.push(`Positive Prompt (len=${summary.positivePrompt.length} chars): ${posText}`);
+        }
+        if (typeof summary.negativePrompt === 'string' && summary.negativePrompt.trim()) {
+          const negText =
+            args.includeRawAst === true
+              ? sanitizeAngleBracketsForToolText(summary.negativePrompt)
+              : formatPromptPreviewForRender(summary.negativePrompt, 180);
+          lines.push(`Negative Prompt (len=${summary.negativePrompt.length} chars): ${negText}`);
+        }
+
+        if (value.models && typeof value.models === 'object' && !Array.isArray(value.models)) {
+          const m = asRecord(value.models);
+          const fmtList = (arr: unknown): string => {
+            if (!Array.isArray(arr) || arr.length === 0) return '(0)';
+            const strs = arr.map((x) => String(x));
+            return `(${strs.length}) ${strs.slice(0, 12).join(', ')}${strs.length > 12 ? ` … (+${strs.length - 12} more)` : ''}`;
+          };
+          lines.push(
+            `Local Models Scan [sharedRoot=${String(m.sharedRoot ?? '')}, directoryExists=${String(m.directoryExists === true)}]:`,
+            `  checkpoints=${fmtList(m.checkpoints)} | unet=${fmtList(m.unetModels)} | clip=${fmtList(m.clipModels)} | vae=${fmtList(m.vaeModels)} | loras=${fmtList(m.loras)} | upscale=${fmtList(m.upscaleModels)}`,
+          );
+        }
+
+        if (value.workspace && typeof value.workspace === 'object' && !Array.isArray(value.workspace)) {
+          lines.push(
+            `Raw ScratchWorkspaceAst JSON:\n${sanitizeAngleBracketsForToolText(JSON.stringify(value.workspace, null, 2))}`,
+          );
+        }
+
         return [{ type: 'text', text: lines.join('\n') }];
       },
       presentationMeta(_args, rawValue) {
@@ -470,15 +739,16 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
       const args = asRecord(rawArgs);
       const ast = controller.getWorkspace();
       const compiled = compileWorkspaceAst(ast);
+      const backendInfo = await probeBackendTruth(controller, exec.signal);
       let models: Record<string, unknown> | null = null;
       if (args.includeModels === true) {
+        const sharedDir = await resolveEffectiveSharedDirForTools(controller);
         const warm =
           controller.processManager.state === 'ready_idle' ||
           controller.processManager.state === 'executing';
-        const catalog = await controller.comfyClient.discoverModels(
-          controller.settings.comfySharedDir,
-          { queryObjectInfo: warm },
-        );
+        const catalog = await controller.comfyClient.discoverModels(sharedDir, {
+          queryObjectInfo: warm,
+        });
         throwIfAborted(exec.signal);
         models = {
           sharedRoot: catalog.sharedRoot,
@@ -495,6 +765,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         ok: true,
         summary: summarizeWorkspaceForModel(ast, compiled),
         backendState: controller.processManager.state,
+        backendInfo,
         queueDepth: controller.queueScheduler.getQueueDepth(),
         idleQueueDepth: controller.queueScheduler.getIdleQueueDepth(),
         recoveryOfferCount: controller.queueScheduler.getRecoveryOffersSnapshot().length,
@@ -576,6 +847,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         properties: {
           ok: { type: 'boolean' },
           applied: { type: 'boolean' },
+          presetStatus: { type: 'string' },
           actionSummaryZh: { type: 'string' },
           changedBlockIds: { type: 'array', items: { type: 'string' } },
           rejectedReasonZh: { oneOf: [{ type: 'string' }, { type: 'null' }] },
@@ -587,13 +859,42 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
       render(_args, rawValue): ContentBlock[] {
         const value = asRecord(rawValue);
         const summary = asRecord(value.summary);
+        const changedIds = Array.isArray(value.changedBlockIds)
+          ? (value.changedBlockIds as string[])
+          : [];
+        const baseW = Number(summary.baseWidth ?? 0);
+        const baseH = Number(summary.baseHeight ?? 0);
+        const outW = Number(summary.outputWidth ?? baseW);
+        const outH = Number(summary.outputHeight ?? baseH);
+        const resText =
+          baseW > 0 && baseH > 0
+            ? outW !== baseW || outH !== baseH
+              ? `${baseW}x${baseH} -> ${outW}x${outH}`
+              : `${baseW}x${baseH}`
+            : 'auto';
+        const presetTag =
+          typeof value.presetStatus === 'string' && value.presetStatus !== 'not_requested'
+            ? ` [preset=${value.presetStatus}]`
+            : '';
+
         const lines = [
-          `Patch ${value.applied === true ? 'applied' : 'rejected'}: ${String(value.actionSummaryZh ?? '')}`,
-          `Arch: ${String(summary.arch ?? '')} | Tier: ${String(summary.tierLabelZh ?? '')} | Gate: ${String(summary.gateMode ?? '')}`,
-          `Compile: ${summary.compileOk === true ? 'PASS' : 'BLOCK'} — ${String(summary.compileSummaryZh ?? '')}`,
+          `Patch ${value.applied === true ? 'applied' : 'rejected'}${presetTag}: ${sanitizeAngleBracketsForToolText(String(value.actionSummaryZh ?? ''))}`,
+          `Changed Blocks (${changedIds.length}): ${changedIds.length > 0 ? changedIds.join(', ') : '(none — idempotent no-op)'}`,
+          `Arch: ${String(summary.arch ?? '')} | Tier: ${String(summary.tierLabelZh ?? '')} | Resolution: ${resText} | Steps: ${String(summary.steps ?? '')} | CFG: ${String(summary.cfg ?? '')} | Gate: ${String(summary.gateMode ?? '')}`,
+          `Compile: ${summary.compileOk === true ? 'PASS' : 'BLOCK'} — ${sanitizeAngleBracketsForToolText(String(summary.compileSummaryZh ?? ''))}`,
         ];
+        if (typeof summary.positivePrompt === 'string' && summary.positivePrompt.trim()) {
+          lines.push(
+            `Positive Prompt (len=${summary.positivePrompt.length} chars): ${formatPromptPreviewForRender(summary.positivePrompt, 260)}`,
+          );
+        }
+        if (typeof summary.negativePrompt === 'string' && summary.negativePrompt.trim()) {
+          lines.push(
+            `Negative Prompt (len=${summary.negativePrompt.length} chars): ${formatPromptPreviewForRender(summary.negativePrompt, 180)}`,
+          );
+        }
         if (typeof value.rejectedReasonZh === 'string' && value.rejectedReasonZh) {
-          lines.push(`Rejection: ${value.rejectedReasonZh}`);
+          lines.push(`Rejection: ${sanitizeAngleBracketsForToolText(value.rejectedReasonZh)}`);
         }
         return [{ type: 'text', text: lines.join('\n') }];
       },
@@ -627,6 +928,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
       let working: ScratchWorkspaceAst = controller.getWorkspace();
       const changedIds = new Set<string>();
       const actions: string[] = [];
+      let presetStatus: 'newly_applied' | 'already_active' | 'not_requested' = 'not_requested';
 
       // 1. Optional quick style preset (preserves user's current gateMode — never silently enables auto_run)
       if (isQuickStylePresetId(args.presetId)) {
@@ -634,21 +936,44 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         const targetTier = isHardwareTierId(args.tier)
           ? args.tier
           : QUICK_STYLE_PRESETS[presetId].defaultTier;
-        working = buildPresetWorkspaceAst(presetId, {
+        const beforeSummary = summarizeWorkspaceForModel(working, compileWorkspaceAst(working));
+        const expanded = buildPresetWorkspaceAst(presetId, {
           workspaceId: working.workspaceId,
           gateMode: working.gateMode,
           tier: targetTier,
         });
-        changedIds.add(working.rootHatId);
-        changedIds.add('model_1');
-        changedIds.add('prompt_pos_1');
-        changedIds.add('vae_1');
-        actions.push(`展开预设「${QUICK_STYLE_PRESETS[presetId].labelZh}」`);
+        const expandedSummary = summarizeWorkspaceForModel(expanded, compileWorkspaceAst(expanded));
+        const alreadySamePreset =
+          working.title === expanded.title &&
+          beforeSummary.arch === expandedSummary.arch &&
+          beforeSummary.tier === expandedSummary.tier &&
+          beforeSummary.positivePrompt === expandedSummary.positivePrompt &&
+          beforeSummary.negativePrompt === expandedSummary.negativePrompt &&
+          JSON.stringify(beforeSummary.loraNames) === JSON.stringify(expandedSummary.loraNames);
+
+        if (alreadySamePreset) {
+          presetStatus = 'already_active';
+          actions.push(`预设「${QUICK_STYLE_PRESETS[presetId].labelZh}」已处于当前激活状态（幂等无变更）`);
+        } else {
+          presetStatus = 'newly_applied';
+          // Preserve existing deterministic seed only if not switching architecture? Preset expands fresh structure cleanly:
+          working = expanded;
+          changedIds.add(working.rootHatId);
+          changedIds.add('model_1');
+          changedIds.add('prompt_pos_1');
+          changedIds.add('vae_1');
+          actions.push(`展开预设「${QUICK_STYLE_PRESETS[presetId].labelZh}」`);
+        }
       } else if (isHardwareTierId(args.tier)) {
+        const beforeTier = resolveHardwareTierId(working.blocks[working.rootHatId]?.params.tier);
         working = applyHardwareTierToWorkspace(working, args.tier);
-        changedIds.add(working.rootHatId);
-        if (working.blocks.latent_1) changedIds.add('latent_1');
-        actions.push(`切换档位为「${HARDWARE_TIER_PRESETS[args.tier].labelZh}」`);
+        if (beforeTier !== args.tier) {
+          changedIds.add(working.rootHatId);
+          if (working.blocks.latent_1) changedIds.add('latent_1');
+          actions.push(`切换档位为「${HARDWARE_TIER_PRESETS[args.tier].labelZh}」`);
+        } else {
+          actions.push(`档位已为「${HARDWARE_TIER_PRESETS[args.tier].labelZh}」（幂等无变更）`);
+        }
       }
 
       // 2. Optional block removals (never remove rootHatId)
@@ -695,6 +1020,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
             return {
               ok: false,
               applied: false,
+              presetStatus,
               actionSummaryZh: '架构隔离拦截：拒绝跨架构挂载 LoRA',
               changedBlockIds: [],
               rejectedReasonZh: `架构隔离：${loraArch === 'illustrious' ? 'Illustrious (SDXL)' : 'Krea 2 Turbo'} LoRA 不可混入 ${chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 积木链`,
@@ -849,6 +1175,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
       return {
         ok: true,
         applied: true,
+        presetStatus,
         actionSummaryZh,
         changedBlockIds: [...changedIds],
         rejectedReasonZh: null,
@@ -1062,9 +1389,12 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           action: { type: 'string' },
           messageZh: { type: 'string' },
           backendState: { type: 'string' },
+          backendInfo: { type: 'object' },
           queueDepth: { type: 'integer' },
           idleQueueDepth: { type: 'integer' },
           purgeCount: { type: 'integer' },
+          purgeAudit: { type: 'object' },
+          purgeResult: { oneOf: [{ type: 'object' }, { type: 'null' }] },
           idleState: { type: 'object' },
           jobs: { type: 'array', items: { type: 'object' } },
           recoveryOffers: { type: 'array', items: { type: 'object' } },
@@ -1088,13 +1418,25 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
       },
       render(_args, rawValue): ContentBlock[] {
         const value = asRecord(rawValue);
+        const audit = asRecord(value.purgeAudit);
+        const manualCount = Number(audit.manualPurgeCount ?? 0);
+        const autoCount = Number(audit.autoPurgeCount ?? 0);
+        const lastReason =
+          typeof audit.lastPurgeReason === 'string' && audit.lastPurgeReason
+            ? audit.lastPurgeReason
+            : 'none';
+        const lastReclaimedText = bytesToMbText(
+          audit.lastPurgeReclaimedVramBytes as number | null | undefined,
+        );
+        const lines = [
+          `Queue Control (${String(value.action ?? '')}): ${sanitizeAngleBracketsForToolText(String(value.messageZh ?? ''))}`,
+          `Backend: ${formatBackendTruthLine(value.backendInfo, String(value.backendState ?? ''))} | Queue: ${String(value.queueDepth ?? 0)} | Idle: ${String(value.idleQueueDepth ?? 0)}`,
+          `Purges: total=${String(value.purgeCount ?? 0)} (manual=${manualCount}, auto_idle=${autoCount}, lastReason=${lastReason}${lastReclaimedText ? `, lastReclaimedVram=${lastReclaimedText}` : ''})`,
+        ];
         return [
           {
             type: 'text',
-            text: [
-              `Queue Control (${String(value.action ?? '')}): ${String(value.messageZh ?? '')}`,
-              `Backend: ${String(value.backendState ?? '')} | Queue: ${String(value.queueDepth ?? 0)} | Idle: ${String(value.idleQueueDepth ?? 0)} | Purges: ${String(value.purgeCount ?? 0)}`,
-            ].join('\n'),
+            text: lines.join('\n'),
           },
         ];
       },
@@ -1123,15 +1465,27 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
       let ok = true;
       let messageZh = '已读取队列与 Watchdog 状态';
       let retriedJob: ReturnType<typeof serializeJobSummary> | null = null;
+      let purgeResultRecord: Record<string, unknown> | null = null;
       let status: string | undefined;
       let awaitingUserApproval = false;
 
       if (action === 'purge_vram') {
         const purge = await controller.queueScheduler.purgeNow('manual');
         throwIfAborted(exec.signal);
-        messageZh = purge.skippedColdBackend
-          ? '后端当前未启动（0MB 显存占用），无需卸载模型'
-          : `已执行 POST /free 释放显存与页文件缓存（累计 ${purge.purgeCount} 次）`;
+        purgeResultRecord = { ...purge };
+        if (purge.skippedColdBackend) {
+          messageZh = '后端当前未启动（0MB 显存占用），无需卸载模型（释放 0.0 MB）';
+        } else {
+          const beforeMb = bytesToMbText(purge.vramFreeBeforeBytes);
+          const afterMb = bytesToMbText(purge.vramFreeAfterBytes);
+          const reclaimedMb = bytesToMbText(purge.reclaimedVramBytes);
+          const pfReclaimedMb = bytesToMbText(purge.reclaimedPagefileBytes);
+          const telemetryDetail =
+            beforeMb && afterMb && reclaimedMb
+              ? `显存空闲 ${beforeMb} -> ${afterMb}（释放 +${reclaimedMb}${pfReclaimedMb ? `，页文件释放 +${pfReclaimedMb}` : ''}）`
+              : '后端未返回 /system_stats 显存字节统计';
+          messageZh = `已执行 POST /free 释放显存与页文件缓存：${telemetryDetail}（累计 ${purge.purgeCount} 次：手动 ${purge.manualPurgeCount ?? 1} / 自动闲置 ${purge.autoPurgeCount ?? 0}）`;
+        }
       } else if (action === 'set_idle_mode') {
         const updated = controller.queueScheduler.updateIdlePolicy({
           ...(typeof args.awayModeEnabled === 'boolean'
@@ -1216,6 +1570,9 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         }
       }
 
+      const backendInfo = await probeBackendTruth(controller, exec.signal);
+      const purgeAudit = controller.queueScheduler.getPurgeAuditSnapshot();
+
       return {
         ok,
         action,
@@ -1223,9 +1580,12 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         ...(status ? { status } : {}),
         ...(awaitingUserApproval ? { awaitingUserApproval: true } : {}),
         backendState: controller.processManager.state,
+        backendInfo,
         queueDepth: controller.queueScheduler.getQueueDepth(),
         idleQueueDepth: controller.queueScheduler.getIdleQueueDepth(),
-        purgeCount: controller.queueScheduler.getPurgeCount(),
+        purgeCount: purgeAudit.purgeCount,
+        purgeAudit,
+        purgeResult: purgeResultRecord,
         idleState: serializeIdleState(controller.queueScheduler.getIdlePolicyState()),
         jobs: controller.queueScheduler.getJobsSnapshot().slice(0, 12).map(serializeJobSummary),
         recoveryOffers: controller.queueScheduler
@@ -1268,7 +1628,11 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           query: { type: 'string' },
           arch: { type: 'string' },
           domesticOnly: { type: 'boolean' },
+          backendMode: { type: 'string' },
+          remoteStatus: { type: 'string' },
           searchedSources: { type: 'array', items: { type: 'string' } },
+          sourceErrors: { type: 'array', items: { type: 'object' } },
+          localScan: { type: 'object' },
           localMatches: { type: 'array', items: { type: 'string' } },
           candidateCount: { type: 'integer' },
           candidates: { type: 'array', items: { type: 'object' } },
@@ -1300,6 +1664,16 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         const cands = Array.isArray(value.candidates)
           ? (value.candidates as Array<Record<string, unknown>>)
           : [];
+        const localScan = asRecord(value.localScan);
+        const sourceErrors = Array.isArray(value.sourceErrors)
+          ? (value.sourceErrors as Array<Record<string, unknown>>)
+          : [];
+        const searchedSources = Array.isArray(value.searchedSources)
+          ? (value.searchedSources as string[])
+          : [];
+        const remoteStatus = String(value.remoteStatus ?? (cands.length > 0 ? 'OK' : 'NO_MATCH'));
+        const backendMode = String(value.backendMode ?? 'unknown');
+
         const topLines = cands.slice(0, 5).map((c) => {
           const triggers = Array.isArray(c.triggerWords)
             ? (c.triggerWords as string[]).slice(0, 3).join(', ')
@@ -1308,18 +1682,33 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
             typeof c.sizeBytes === 'number' && c.sizeBytes > 0
               ? `${(c.sizeBytes / (1024 * 1024)).toFixed(1)} MB`
               : '未知体积';
-          return `- [${String(c.source ?? '')}] ${String(c.title ?? '')} (${String(c.baseModelLabel ?? c.arch ?? '')}, ${sizeMb}${triggers ? `, 触发词: ${triggers}` : ''})${c.incompatibleBase === true ? ' [底座不兼容警告]' : ''}`;
+          return `- [${String(c.source ?? '')}] ${sanitizeAngleBracketsForToolText(String(c.title ?? ''))} (${String(c.baseModelLabel ?? c.arch ?? '')}, ${sizeMb}${triggers ? `, 触发词: ${sanitizeAngleBracketsForToolText(triggers)}` : ''})${c.incompatibleBase === true ? ' [底座不兼容警告]' : ''}`;
         });
+
+        const localScanMeta =
+          typeof localScan.sharedDir === 'string' && localScan.sharedDir
+            ? ` [dir=${localScan.sharedDir}, dirExists=${String(localScan.directoryExists === true)}, lorasDirExists=${String(localScan.lorasDirExists === true)}, totalFiles=${String(localScan.totalSafetensorsFiles ?? 0)}]`
+            : '';
+
+        const lines = [
+          `LoRA Search "${sanitizeAngleBracketsForToolText(String(value.query ?? ''))}" (arch=${String(value.arch ?? 'universal')}, domesticOnly=${String(value.domesticOnly === true)}, backendMode=${backendMode}, remoteStatus=${remoteStatus})`,
+          `Local .safetensors matches: ${matches.length > 0 ? matches.join(', ') : '(none)'}${localScanMeta}`,
+          `Remote .safetensors candidates pushed to UI drawer: ${cands.length} [status=${remoteStatus}, searchedSources=${searchedSources.length > 0 ? searchedSources.join(',') : 'none'}]`,
+          ...topLines,
+        ];
+        if (sourceErrors.length > 0) {
+          lines.push(
+            `Source Transport Errors: ${sourceErrors
+              .map((e) => `[${String(e.source ?? '')}] ${sanitizeAngleBracketsForToolText(String(e.message ?? ''))}`)
+              .join('; ')}`,
+          );
+        }
+        lines.push(sanitizeAngleBracketsForToolText(String(value.messageZh ?? '')));
+
         return [
           {
             type: 'text',
-            text: [
-              `LoRA Search "${String(value.query ?? '')}" (arch=${String(value.arch ?? 'universal')}, domesticOnly=${String(value.domesticOnly === true)})`,
-              `Local .safetensors matches: ${matches.length > 0 ? matches.join(', ') : '(none)'}`,
-              `Remote .safetensors candidates pushed to UI drawer: ${cands.length}`,
-              ...topLines,
-              String(value.messageZh ?? ''),
-            ].join('\n'),
+            text: lines.join('\n'),
           },
         ];
       },
@@ -1367,16 +1756,50 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         const sanitizedCandidates = controller.loraHub.sanitizeCandidatesForAgent(
           searchResult.candidates,
         );
-        const messageZh = searchResult.proxyProbe.requiresProxyNotice
-          ? `本地匹配 ${searchResult.localMatches.length} 个、国内源推送 ${sanitizedCandidates.length} 个 .safetensors 候选至前端确认抽屉；海外源需开启代理或一键切换仅搜国内源，严禁静默下载。`
-          : `本地匹配 ${searchResult.localMatches.length} 个、远程推送 ${sanitizedCandidates.length} 个 .safetensors 候选至前端抽屉；请用户在 UI 核对封面、底座与触发词后手动确认下载。`;
+        const remoteStatus: LoraRemoteSearchStatus =
+          searchResult.remoteStatus ??
+          (sanitizedCandidates.length > 0
+            ? 'OK'
+            : searchResult.searchedSources.length === 0
+              ? 'UNREACHABLE'
+              : 'NO_MATCH');
+        const backendMode =
+          searchResult.backendMode ??
+          (controller.settings.simulatorMode === 'rx9070xt_twin'
+            ? 'rx9070xt_twin'
+            : 'real_comfyui');
+        const errBrief = searchResult.sourceErrors
+          .map((e) => `${e.source}: ${e.message}`)
+          .join('; ');
+
+        let messageZh: string;
+        if (remoteStatus === 'UNREACHABLE') {
+          messageZh = `远程 LoRA 源连接阻断 (UNREACHABLE)：所有目标检索源网络/TLS 探测失败（${errBrief || 'transport_error'}），当前 0 条在线候选属于网络传输故障而非库内无匹配！本地扫描目录 ${searchResult.localScan?.sharedDir ?? controller.settings.comfySharedDir}（目录存在=${String(searchResult.localScan?.directoryExists === true)}，匹配 ${searchResult.localMatches.length} 个）。`;
+        } else if (remoteStatus === 'PARTIAL_ERROR') {
+          messageZh = `部分远程源异常 (PARTIAL_ERROR: ${errBrief})；本地匹配 ${searchResult.localMatches.length} 个、可用远程源推送 ${sanitizedCandidates.length} 个 .safetensors 候选至前端抽屉，需人工确认封面后才下载。`;
+        } else if (searchResult.proxyProbe.requiresProxyNotice) {
+          messageZh = `本地匹配 ${searchResult.localMatches.length} 个（目录存在=${String(searchResult.localScan?.directoryExists === true)}）、国内源推送 ${sanitizedCandidates.length} 个 .safetensors 候选至前端确认抽屉（状态=${remoteStatus}）；海外源需开启代理或一键切换仅搜国内源，严禁静默下载。`;
+        } else {
+          messageZh = `本地匹配 ${searchResult.localMatches.length} 个（目录存在=${String(searchResult.localScan?.directoryExists === true)}）、远程推送 ${sanitizedCandidates.length} 个 .safetensors 候选至前端抽屉（状态=${remoteStatus}）；请用户在 UI 核对封面、底座与触发词后手动确认下载。`;
+        }
 
         return {
           ok: true,
           query,
           arch,
           domesticOnly,
+          backendMode,
+          remoteStatus,
           searchedSources: [...searchResult.searchedSources],
+          sourceErrors: [...searchResult.sourceErrors],
+          localScan: searchResult.localScan ?? {
+            sharedDir: controller.settings.comfySharedDir,
+            lorasDir: `${controller.settings.comfySharedDir}\\models\\loras`,
+            directoryExists: false,
+            lorasDirExists: false,
+            totalSafetensorsFiles: searchResult.localMatches.length,
+            matchedCount: searchResult.localMatches.length,
+          },
           localMatches: [...searchResult.localMatches],
           candidateCount: sanitizedCandidates.length,
           candidates: sanitizedCandidates,
@@ -1388,24 +1811,36 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         };
       }
 
+      const sharedDir = await resolveEffectiveSharedDirForTools(controller);
       const warm =
         controller.processManager.state === 'ready_idle' ||
         controller.processManager.state === 'executing';
-      const catalog = await controller.comfyClient.discoverModels(
-        controller.settings.comfySharedDir,
-        { queryObjectInfo: warm },
-      );
+      const catalog = await controller.comfyClient.discoverModels(sharedDir, {
+        queryObjectInfo: warm,
+      });
       throwIfAborted(exec.signal);
 
+      const safetensorsOnly = catalog.loras.filter((name) =>
+        name.toLowerCase().endsWith('.safetensors'),
+      );
       const needle = query.toLowerCase();
-      const localMatches = catalog.loras.filter((name) => {
+      const localMatches = safetensorsOnly.filter((name) => {
         const lower = name.toLowerCase();
-        if (!lower.endsWith('.safetensors')) return false;
         if (arch !== 'universal' && !lower.includes(arch) && (lower.includes('krea2') || lower.includes('illustrious'))) {
           return false;
         }
         return !needle || lower.includes(needle);
       });
+      const fallbackLocalScan: LoraLocalScanStats = {
+        sharedDir: catalog.sharedRoot,
+        lorasDir: `${catalog.sharedRoot}\\models\\loras`,
+        directoryExists: catalog.directoryExists,
+        lorasDirExists: catalog.directoryExists,
+        totalSafetensorsFiles: safetensorsOnly.length,
+        matchedCount: localMatches.length,
+      };
+      const backendMode: 'rx9070xt_twin' | 'real_comfyui' =
+        controller.settings.simulatorMode === 'rx9070xt_twin' ? 'rx9070xt_twin' : 'real_comfyui';
 
       const hasProxy = controller.settings.proxyUrl.trim().length > 0;
       const requiresProxyNotice = !domesticOnly && !hasProxy;
@@ -1441,7 +1876,11 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         query,
         arch,
         domesticOnly,
+        backendMode,
+        remoteStatus: 'NO_MATCH',
         searchedSources: [],
+        sourceErrors: [],
+        localScan: fallbackLocalScan,
         localMatches,
         candidateCount: 0,
         candidates: [],
@@ -1450,8 +1889,8 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         downloadAuthorized: false,
         allowedExtension: '.safetensors',
         messageZh: requiresProxyNotice
-          ? `本地匹配 ${localMatches.length} 个 .safetensors LoRA；检索海外源前需开启代理或切换国内源，且线上下载始终强制封面人工确认。`
-          : `本地匹配 ${localMatches.length} 个 .safetensors LoRA；候选结果已同步前端抽屉，线上下载始终需用户点击封面确认。`,
+          ? `本地匹配 ${localMatches.length} 个 .safetensors LoRA（目录存在=${String(catalog.directoryExists)}）；检索海外源前需开启代理或切换国内源，且线上下载始终强制封面人工确认。`
+          : `本地匹配 ${localMatches.length} 个 .safetensors LoRA（目录存在=${String(catalog.directoryExists)}）；候选结果已同步前端抽屉，线上下载始终需用户点击封面确认。`,
       };
     },
   };

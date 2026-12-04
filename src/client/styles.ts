@@ -2244,6 +2244,8 @@ body[data-ds-dark-theme] .cs-stage-viewport {
 }
 
 .cs-stage-img {
+  width: 100%;
+  height: 100%;
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;
@@ -2252,6 +2254,8 @@ body[data-ds-dark-theme] .cs-stage-viewport {
 }
 
 .cs-stage-viewport--actual .cs-stage-img {
+  width: auto;
+  height: auto;
   max-width: none;
   max-height: none;
 }

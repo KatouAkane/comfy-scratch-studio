@@ -839,6 +839,7 @@ export function apply(
     queueScheduler: runtime.queueScheduler,
     loraHub: runtime.loraHub,
     trainerHub: runtime.trainerHub,
+    resolveSharedDir: () => runtime.queueScheduler.resolveEffectiveSharedDirSync(),
     getWorkspace: () => activeWorkspace,
     setWorkspace: (nextWorkspace, meta) => {
       activeWorkspace = nextWorkspace;

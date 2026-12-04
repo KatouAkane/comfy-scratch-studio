@@ -19,6 +19,7 @@ import {
 } from '../src/client/index.js';
 import * as hostPlugin from '../src/host/index.js';
 import { COMFY_AGENT_TOOL_NAMES } from '../src/host/index.js';
+import { renderStandaloneStageHtml } from '../src/host/stage-page.js';
 import {
   buildPresetWorkspaceAst,
   type DeadlockRecoveryOffer,
@@ -135,6 +136,10 @@ function createHostTestHarness(options?: {
   readonly watchdogSilentMs?: number;
   readonly watchdogCheckIntervalMs?: number;
   readonly randomSeedGenerator?: () => number;
+  readonly comfySharedDir?: string;
+  readonly autoPurgeIdleMs?: number;
+  readonly loraFetchImpl?: typeof fetch;
+  readonly loraEndpoints?: Record<string, string>;
 }) {
   let route: WebRoute | null = null;
   const toolsByName = new Map<string, ToolDefinition>();
@@ -194,12 +199,15 @@ function createHostTestHarness(options?: {
       defaultGateMode: 'review_first',
       defaultTier: 'balanced_864p',
       watchdogSilentMs: options?.watchdogSilentMs ?? 500,
-      autoPurgeIdleMs: 60_000,
+      autoPurgeIdleMs: options?.autoPurgeIdleMs ?? 60_000,
+      ...(options?.comfySharedDir ? { comfySharedDir: options.comfySharedDir } : {}),
     },
     {
       simulator,
       watchdogCheckIntervalMs: options?.watchdogCheckIntervalMs ?? 20,
       ...(options?.randomSeedGenerator ? { randomSeedGenerator: options.randomSeedGenerator } : {}),
+      ...(options?.loraFetchImpl ? { loraFetchImpl: options.loraFetchImpl } : {}),
+      ...(options?.loraEndpoints ? { loraEndpoints: options.loraEndpoints } : {}),
     },
   );
 
@@ -839,5 +847,209 @@ describe('T005: Preview Stage, Option B Pop-out, Deadlock Recovery & DeepSeek Ag
 
     // Confirm dark theme CSS selector covers toolview cards too
     expect(COMFY_SCRATCH_BASE_CSS).toContain('body[data-ds-dark-theme] .cs-toolview-card');
+  });
+
+  it('closes black-box test report findings D1-D9 and V1 (AST/models render, truncation marker, tokenized/tri-state LoRA search, backend truth, VRAM purge delta, idempotent preset)', async () => {
+    const missingSharedDir = 'D:\\__nonexistent_comfy_shared_d7_test__';
+    const harness = createHostTestHarness({
+      simulatorStepDelayMs: 5,
+      comfySharedDir: missingSharedDir,
+    });
+    activeDisposers.push(() => harness.dispose());
+
+    const signal = new AbortController().signal;
+    const getTool = harness.toolsByName.get('comfy_workspace_get')!;
+    const patchTool = harness.toolsByName.get('comfy_workspace_patch')!;
+    const submitTool = harness.toolsByName.get('comfy_generate_submit')!;
+    const loraTool = harness.toolsByName.get('comfy_lora_search')!;
+    const queueTool = harness.toolsByName.get('comfy_queue_control')!;
+
+    // D1 + D4 + D9: Cold backend truth + distinct render outputs for includeRawAst vs includeModels
+    const rawOnlyVal = await getTool.execute(
+      { includeRawAst: true, includeModels: false },
+      { signal },
+    );
+    const modelsOnlyVal = await getTool.execute(
+      { includeRawAst: false, includeModels: true },
+      { signal },
+    );
+    const plainVal = await getTool.execute(
+      { includeRawAst: false, includeModels: false },
+      { signal },
+    );
+
+    const rawRendered = (
+      getTool.output.render({ includeRawAst: true, includeModels: false }, rawOnlyVal)[0] as {
+        text: string;
+      }
+    ).text;
+    const modelsRendered = (
+      getTool.output.render({ includeRawAst: false, includeModels: true }, modelsOnlyVal)[0] as {
+        text: string;
+      }
+    ).text;
+    const plainRendered = (
+      getTool.output.render({ includeRawAst: false, includeModels: false }, plainVal)[0] as {
+        text: string;
+      }
+    ).text;
+
+    expect(rawRendered).not.toBe(modelsRendered);
+    expect(rawRendered).toContain('Raw ScratchWorkspaceAst JSON:');
+    expect(rawRendered).toContain('"rootHatId"');
+    expect(modelsRendered).toContain('Local Models Scan [sharedRoot=');
+    expect(modelsRendered).toContain('directoryExists=false');
+    expect(plainRendered).not.toContain('Raw ScratchWorkspaceAst JSON:');
+    expect(plainRendered).not.toContain('Local Models Scan');
+    expect(plainRendered).toContain('mode=rx9070xt_twin');
+    expect(plainRendered).toContain('verify=cold_not_listening');
+    expect(plainRendered).toContain('Scratch Blocks (');
+    expect(plainRendered).toContain('Compiled ComfyUI Nodes (');
+    expect(plainRendered).toContain('Resolution:');
+
+    // D8: Preset idempotency distinction (newly_applied vs already_active)
+    const firstPreset = (await patchTool.execute(
+      { presetId: 'delicate_brush_anime_wallpaper', tier: 'balanced_864p' },
+      { signal },
+    )) as { presetStatus: string; changedBlockIds: string[] };
+    expect(firstPreset.presetStatus).toBe('newly_applied');
+    expect(firstPreset.changedBlockIds.length).toBeGreaterThan(0);
+
+    const secondPreset = (await patchTool.execute(
+      { presetId: 'delicate_brush_anime_wallpaper', tier: 'balanced_864p' },
+      { signal },
+    )) as { presetStatus: string; changedBlockIds: string[] };
+    expect(secondPreset.presetStatus).toBe('already_active');
+    expect(secondPreset.changedBlockIds).toEqual([]);
+    const secondPresetRendered = (
+      patchTool.output.render({}, secondPreset)[0] as { text: string }
+    ).text;
+    expect(secondPresetRendered).toContain('[preset=already_active]');
+    expect(secondPresetRendered).toContain('(none — idempotent no-op)');
+
+    // D2: Long prompt (>260 chars) MUST emit explicit truncation marker + full char count (never silent cut)
+    const longPrompt = Array.from(
+      { length: 28 },
+      (_, idx) => `glowing_butterfly_starlight_particle_${idx + 1}`,
+    ).join(', ');
+    expect(longPrompt.length).toBeGreaterThan(320);
+
+    const longPatchRes = await patchTool.execute({ positivePrompt: longPrompt }, { signal });
+    const longPatchRendered = (
+      patchTool.output.render({}, longPatchRes)[0] as { text: string }
+    ).text;
+    expect(longPatchRendered).toContain(`len=${longPrompt.length} chars`);
+    expect(longPatchRendered).toContain(`(truncated, shown 260 of ${longPrompt.length} chars)`);
+
+    const getSummaryTruncated = (
+      getTool.output.render(
+        { includeRawAst: false },
+        await getTool.execute({ includeRawAst: false }, { signal }),
+      )[0] as { text: string }
+    ).text;
+    expect(getSummaryTruncated).toContain(`(truncated, shown 260 of ${longPrompt.length} chars)`);
+
+    const getFullWhenRawAst = (
+      getTool.output.render(
+        { includeRawAst: true },
+        await getTool.execute({ includeRawAst: true }, { signal }),
+      )[0] as { text: string }
+    ).text;
+    expect(getFullWhenRawAst).toContain('glowing_butterfly_starlight_particle_28');
+
+    // D3 + D7: Multi-keyword natural LoRA queries in rx9070xt_twin mode + explicit NO_MATCH vs OK + dirExists=false
+    for (const q of [
+      '电影感 胶片 光影 cinematic film lighting',
+      'film grain 35mm anamorphic lens flare',
+      'cinematic lighting LoRA',
+    ]) {
+      const searchVal = (await loraTool.execute(
+        { query: q, arch: 'krea2', domesticOnly: true },
+        { signal },
+      )) as {
+        remoteStatus: string;
+        candidateCount: number;
+        localScan: { directoryExists: boolean };
+      };
+      expect(searchVal.remoteStatus).toBe('OK');
+      expect(searchVal.candidateCount).toBeGreaterThanOrEqual(1);
+      expect(searchVal.localScan.directoryExists).toBe(false);
+      const renderedLora = (loraTool.output.render({}, searchVal)[0] as { text: string }).text;
+      expect(renderedLora).toContain('remoteStatus=OK');
+      expect(renderedLora).toContain('dirExists=false');
+    }
+
+    const noMatchVal = (await loraTool.execute(
+      { query: 'zzz_nonexistent_lora_token_999', arch: 'universal', domesticOnly: true },
+      { signal },
+    )) as { remoteStatus: string; candidateCount: number };
+    expect(noMatchVal.remoteStatus).toBe('NO_MATCH');
+    expect(noMatchVal.candidateCount).toBe(0);
+
+    // D3 (UNREACHABLE): Simulated TLS handshake failure on all domestic sources must report UNREACHABLE, never NO_MATCH
+    const brokenTlsHarness = createHostTestHarness({
+      loraEndpoints: {
+        modelscopeProbeUrl: 'http://127.0.0.1:1/probe',
+        modelscopeSearchUrl: 'http://127.0.0.1:1/search',
+        liblibProbeUrl: 'http://127.0.0.1:1/probe',
+        liblibSearchUrl: 'http://127.0.0.1:1/search',
+      },
+      loraFetchImpl: async () => {
+        throw new Error('SSL_ERROR_SYSCALL (simulated rc=35 TLS reset)');
+      },
+    });
+    activeDisposers.push(() => brokenTlsHarness.dispose());
+    const brokenLoraTool = brokenTlsHarness.toolsByName.get('comfy_lora_search')!;
+    const brokenVal = (await brokenLoraTool.execute(
+      { query: 'cinematic lighting', arch: 'universal', domesticOnly: true },
+      { signal },
+    )) as {
+      remoteStatus: string;
+      candidateCount: number;
+      sourceErrors: Array<{ source: string; message: string }>;
+    };
+    expect(brokenVal.remoteStatus).toBe('UNREACHABLE');
+    expect(brokenVal.candidateCount).toBe(0);
+    expect(brokenVal.sourceErrors.length).toBeGreaterThanOrEqual(2);
+    const brokenRendered = (brokenLoraTool.output.render({}, brokenVal)[0] as { text: string }).text;
+    expect(brokenRendered).toContain('remoteStatus=UNREACHABLE');
+    expect(brokenRendered).toContain('Source Transport Errors:');
+
+    // D4 + D5 + D6: Warm backend probed /system_stats + manual vs auto_idle purge breakdown + reclaimed VRAM MB
+    const wsCurrent = (await harness.request('GET', '/comfy-scratch/api/workspace')).res.json<{
+      workspace: ScratchWorkspaceAst;
+    }>().workspace;
+    await harness.request('PUT', '/comfy-scratch/api/workspace', {
+      workspace: { ...wsCurrent, gateMode: 'auto_run' },
+    });
+    const runRes = (await submitTool.execute(
+      { targetQueue: 'normal', waitForCompletion: true },
+      { signal },
+    )) as { status: string };
+    expect(runRes.status).toBe('succeeded');
+
+    const warmStatusVal = await queueTool.execute({ action: 'status' }, { signal });
+    const warmStatusText = (queueTool.output.render({}, warmStatusVal)[0] as { text: string }).text;
+    expect(warmStatusText).toContain('verify=probed_system_stats');
+    expect(warmStatusText).toContain('endpoint=http://127.0.0.1:');
+
+    const purgeVal = (await queueTool.execute({ action: 'purge_vram' }, { signal })) as {
+      purgeAudit: { manualPurgeCount: number; autoPurgeCount: number };
+      purgeResult: { reclaimedVramBytes: number };
+    };
+    expect(purgeVal.purgeAudit.manualPurgeCount).toBe(1);
+    expect(purgeVal.purgeAudit.autoPurgeCount).toBe(0);
+    expect(purgeVal.purgeResult.reclaimedVramBytes).toBeGreaterThan(1_000_000_000);
+    const purgeRendered = (queueTool.output.render({}, purgeVal)[0] as { text: string }).text;
+    expect(purgeRendered).toContain('manual=1, auto_idle=0, lastReason=manual');
+    expect(purgeRendered).toContain('释放 +');
+
+    // V1: Stage fit mode scales small preview/simulator PNGs to fill viewport while 1:1 preserves intrinsic pixels
+    expect(COMFY_SCRATCH_BASE_CSS).toMatch(/\.cs-stage-img\s*\{[^}]*width:\s*100%;[^}]*height:\s*100%;/s);
+    expect(COMFY_SCRATCH_BASE_CSS).toMatch(
+      /\.cs-stage-viewport--actual\s+\.cs-stage-img\s*\{[^}]*width:\s*auto;[^}]*height:\s*auto;/s,
+    );
+    const standaloneHtml = renderStandaloneStageHtml({ initialTheme: 'dark' });
+    expect(standaloneHtml).toMatch(/\.pop-image\s*\{[^}]*width:\s*100%;[^}]*height:\s*100%;/s);
   });
 });

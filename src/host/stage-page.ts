@@ -196,6 +196,8 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
     }
     .pop-viewport.zoom-actual { overflow: auto; align-items: flex-start; justify-content: flex-start; }
     .pop-image {
+      width: 100%;
+      height: 100%;
       max-width: 100%;
       max-height: 100%;
       object-fit: contain;
@@ -203,6 +205,8 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
       border-radius: 6px;
     }
     .pop-viewport.zoom-actual .pop-image {
+      width: auto;
+      height: auto;
       max-width: none;
       max-height: none;
     }

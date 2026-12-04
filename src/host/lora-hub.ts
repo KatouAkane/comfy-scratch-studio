@@ -10,6 +10,8 @@ import {
   type LoraCandidateCard,
   type LoraDownloadProgressPayload,
   type LoraDownloadResultPayload,
+  type LoraLocalScanStats,
+  type LoraRemoteSearchStatus,
   type LoraSearchResultPayload,
   type LoraSearchSourceError,
   type LoraSourceId,
@@ -19,6 +21,7 @@ import {
   type ProxyProbeStatus,
   type ScratchBlockNode,
   type ScratchWorkspaceAst,
+  type SimulatorMode,
 } from '../shared/index.js';
 import { scanSharedModelsDir, type ComfyClient } from './comfy-client.js';
 import {
@@ -96,6 +99,7 @@ export interface LoraHubSettingsView {
   readonly proxyUrl: string;
   readonly civitaiApiKey: string;
   readonly hfToken: string;
+  readonly simulatorMode?: SimulatorMode;
 }
 
 export interface LoraSourceEndpoints {
@@ -1468,18 +1472,39 @@ export class LoraHub {
     return status;
   }
 
-  private async scanLocalLoras(query: string, arch: ModelArch): Promise<string[]> {
+  private async scanLocalLorasWithStats(
+    query: string,
+    arch: ModelArch,
+  ): Promise<{ readonly matches: string[]; readonly localScan: LoraLocalScanStats }> {
     const sharedDir = await this.getActiveSharedDir();
+    const lorasDir = path.join(sharedDir, 'models', 'loras');
+    let lorasDirExists = false;
+    try {
+      const st = await stat(lorasDir);
+      lorasDirExists = st.isDirectory();
+    } catch {
+      lorasDirExists = false;
+    }
+
     const catalog = this.comfyClient
       ? await this.comfyClient.discoverModels(sharedDir, {
           queryObjectInfo: this.isBackendWarm(),
         })
       : await scanSharedModelsDir(sharedDir);
 
+    const safetensorsOnly = catalog.loras.filter((name) =>
+      name.toLowerCase().endsWith(ALLOWED_LORA_EXTENSION),
+    );
+
     const needle = query.trim().toLowerCase();
-    return catalog.loras.filter((name) => {
+    const STOP_TOKENS = new Set(['lora', 'loras', 'model', 'models', 'safetensors']);
+    const tokens = needle
+      .split(/[\s,，、·/|]+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length > 0 && !STOP_TOKENS.has(t));
+
+    const matches = safetensorsOnly.filter((name) => {
       const lower = name.toLowerCase();
-      if (!lower.endsWith(ALLOWED_LORA_EXTENSION)) return false;
       if (
         arch !== 'universal' &&
         !lower.includes(arch) &&
@@ -1487,8 +1512,22 @@ export class LoraHub {
       ) {
         return false;
       }
-      return !needle || lower.includes(needle);
+      if (!needle || tokens.length === 0) return true;
+      if (lower.includes(needle)) return true;
+      return tokens.some((tok) => lower.includes(tok));
     });
+
+    return {
+      matches,
+      localScan: {
+        sharedDir: catalog.sharedRoot,
+        lorasDir,
+        directoryExists: catalog.directoryExists,
+        lorasDirExists,
+        totalSafetensorsFiles: safetensorsOnly.length,
+        matchedCount: matches.length,
+      },
+    };
   }
 
   private async querySource(
@@ -1626,8 +1665,8 @@ export class LoraHub {
     const domesticOnly = options.domesticOnly === true;
     const limitPerSource = Math.max(1, Math.min(20, options.limitPerSource ?? 8));
 
-    const [localMatches, proxyProbe] = await Promise.all([
-      this.scanLocalLoras(query, arch),
+    const [{ matches: localMatches, localScan }, proxyProbe] = await Promise.all([
+      this.scanLocalLorasWithStats(query, arch),
       this.probeConnectivity({
         domesticOnly,
         ...(options.signal ? { signal: options.signal } : {}),
@@ -1638,10 +1677,17 @@ export class LoraHub {
     // Only query reachable sources so blocked overseas endpoints never cause a 30s stall
     const probeMap = new Map((proxyProbe.sources ?? []).map((s) => [s.source, s]));
     const activeSources: LoraSourceId[] = [];
+    const sourceErrors: LoraSearchSourceError[] = [];
+
     for (const src of DOMESTIC_LORA_SOURCES) {
       const detail = probeMap.get(src);
       if (!detail || detail.reachable) {
         activeSources.push(src);
+      } else {
+        sourceErrors.push({
+          source: src,
+          message: `preflight probe unreachable: ${detail.error ?? 'connection failed'}`,
+        });
       }
     }
     if (!domesticOnly) {
@@ -1649,12 +1695,17 @@ export class LoraHub {
         const detail = probeMap.get(src);
         if (detail?.reachable) {
           activeSources.push(src);
+        } else if (activeSources.length === 0 && detail) {
+          sourceErrors.push({
+            source: src,
+            message: `preflight probe unreachable: ${detail.error ?? 'connection failed'}`,
+          });
         }
       }
     }
 
-    const sourceErrors: LoraSearchSourceError[] = [];
     const collected: LoraCandidateCard[] = [];
+    let queryErrorCount = 0;
 
     const { endpoints, policy, trustedOrigins } = await this.getActiveEndpointsAndPolicy();
     await Promise.all(
@@ -1677,6 +1728,7 @@ export class LoraHub {
           if (isAbortError(err) && options.signal?.aborted) {
             throw err;
           }
+          queryErrorCount += 1;
           sourceErrors.push({
             source,
             message: err instanceof Error ? err.message : String(err),
@@ -1696,6 +1748,19 @@ export class LoraHub {
       return a.title.localeCompare(b.title);
     });
 
+    const successfulSourceQueries = activeSources.length - queryErrorCount;
+    let remoteStatus: LoraRemoteSearchStatus;
+    if (successfulSourceQueries <= 0) {
+      remoteStatus = 'UNREACHABLE';
+    } else if (sortedCandidates.length > 0) {
+      remoteStatus = sourceErrors.length > 0 ? 'PARTIAL_ERROR' : 'OK';
+    } else {
+      remoteStatus = sourceErrors.length > 0 ? 'PARTIAL_ERROR' : 'NO_MATCH';
+    }
+
+    const backendMode: 'rx9070xt_twin' | 'real_comfyui' =
+      this.settings.simulatorMode === 'rx9070xt_twin' ? 'rx9070xt_twin' : 'real_comfyui';
+
     const result: LoraSearchResultPayload = {
       query,
       arch,
@@ -1706,6 +1771,9 @@ export class LoraHub {
       proxyProbe,
       sourceErrors,
       searchedAt: new Date(this.now()).toISOString(),
+      remoteStatus,
+      backendMode,
+      localScan,
       ...(options.origin ? { origin: options.origin } : {}),
     };
 

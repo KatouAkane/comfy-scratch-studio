@@ -300,6 +300,17 @@ export interface LoraSearchSourceError {
   readonly message: string;
 }
 
+export type LoraRemoteSearchStatus = 'OK' | 'NO_MATCH' | 'UNREACHABLE' | 'PARTIAL_ERROR';
+
+export interface LoraLocalScanStats {
+  readonly sharedDir: string;
+  readonly lorasDir: string;
+  readonly directoryExists: boolean;
+  readonly lorasDirExists: boolean;
+  readonly totalSafetensorsFiles: number;
+  readonly matchedCount: number;
+}
+
 export interface LoraSearchResultPayload {
   readonly query: string;
   readonly arch: ModelArch;
@@ -311,6 +322,9 @@ export interface LoraSearchResultPayload {
   readonly sourceErrors: readonly LoraSearchSourceError[];
   readonly searchedAt: string;
   readonly origin?: 'ui' | 'agent_tool';
+  readonly remoteStatus?: LoraRemoteSearchStatus;
+  readonly backendMode?: 'rx9070xt_twin' | 'real_comfyui';
+  readonly localScan?: LoraLocalScanStats;
 }
 
 export interface LoraDownloadProgressPayload {

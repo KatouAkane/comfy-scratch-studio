@@ -265,13 +265,42 @@ export class LoraHubSimulator {
 
   private filterItems(source: LoraSourceId, query: string): SimulatedLoraItem[] {
     const needle = query.trim().toLowerCase();
-    return this.items.filter((item) => {
-      if (item.source !== source) return false;
-      if (!needle || needle === 'lora' || needle === 'krea2' || needle === 'illustrious') {
-        if (needle === 'krea2') return item.arch === 'krea2' || item.arch === 'universal';
-        if (needle === 'illustrious') return item.arch === 'illustrious' || item.arch === 'universal';
+    const rawTokens = needle
+      .split(/[\s,，、·/|]+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const STOP_TOKENS = new Set(['lora', 'loras', 'model', 'models', 'safetensors']);
+    const meaningfulTokens = rawTokens.filter((t) => !STOP_TOKENS.has(t));
+
+    if (
+      !needle ||
+      meaningfulTokens.length === 0 ||
+      (meaningfulTokens.length === 1 &&
+        (meaningfulTokens[0] === 'krea2' || meaningfulTokens[0] === 'illustrious'))
+    ) {
+      const archOnly = meaningfulTokens[0] ?? needle;
+      return this.items.filter((item) => {
+        if (item.source !== source) return false;
+        if (archOnly === 'krea2') return item.arch === 'krea2' || item.arch === 'universal';
+        if (archOnly === 'illustrious') return item.arch === 'illustrious' || item.arch === 'universal';
         return true;
+      });
+    }
+
+    // Expand CJK runs >= 3 chars with 2-char CJK sub-grams (e.g. "电影感" -> ["电影感", "电影", "影感"])
+    const expandedTokenGroups = meaningfulTokens.map((tok) => {
+      const variants = new Set<string>([tok]);
+      if (/^[\u4e00-\u9fff]{3,}$/.test(tok)) {
+        for (let i = 0; i <= tok.length - 2; i += 1) {
+          variants.add(tok.slice(i, i + 2));
+        }
       }
+      return [...variants];
+    });
+
+    const scored: Array<{ item: SimulatedLoraItem; score: number }> = [];
+    for (const item of this.items) {
+      if (item.source !== source) continue;
       const haystack = [
         item.title,
         item.filename,
@@ -282,8 +311,25 @@ export class LoraHubSimulator {
       ]
         .join(' ')
         .toLowerCase();
-      return haystack.includes(needle);
-    });
+
+      if (haystack.includes(needle)) {
+        scored.push({ item, score: expandedTokenGroups.length + 2 });
+        continue;
+      }
+
+      let matchedGroups = 0;
+      for (const group of expandedTokenGroups) {
+        if (group.some((variant) => haystack.includes(variant))) {
+          matchedGroups += 1;
+        }
+      }
+      if (matchedGroups > 0) {
+        scored.push({ item, score: matchedGroups });
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    return scored.map((entry) => entry.item);
   }
 
   private async delay(ms: number, req?: IncomingMessage): Promise<boolean> {
