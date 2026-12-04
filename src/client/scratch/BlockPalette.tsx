@@ -8,6 +8,8 @@ import {
 } from '../../shared/index.js';
 import { getArchBadgeText } from '../store/index.js';
 import { SlotGlyphIcon, categoryToGlyphType } from './SlotGlyphIcon.js';
+import { UiIcon } from './UiIcons.js';
+import { stripEmoji } from './display-copy.js';
 
 export interface PaletteTileSpec {
   readonly tileId: string;
@@ -53,7 +55,7 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
     category: 'lora',
     arch: 'krea2',
     titleZh: 'Krea 2 电影光影 LoRA',
-    subtitleZh: '仅匹配 Krea 2 链路 · 自动注入触发词',
+    subtitleZh: '仅用于 Krea 2 链路 · 自动带上触发词',
     params: {
       loraName: 'krea2_cinema_anamorphic_v1.safetensors',
       strengthModel: 0.7,
@@ -68,7 +70,7 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
     category: 'lora',
     arch: 'illustrious',
     titleZh: 'Illustrious 细腻笔触 LoRA',
-    subtitleZh: '仅匹配 Illustrious SDXL（跨架构拦截）',
+    subtitleZh: '仅用于 Illustrious（SDXL）链路',
     params: {
       loraName: 'illustrious_delicate_brush_v2.safetensors',
       strengthModel: 0.75,
@@ -91,7 +93,7 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
     category: 'conditioning',
     arch: 'universal',
     titleZh: BLOCK_CATALOG.prompt_negative.titleZh,
-    subtitleZh: 'SDXL 负向防崩 · Krea 2 自动零化',
+    subtitleZh: 'SDXL 负向防崩 · Krea 2 自动忽略',
   },
   {
     tileId: 'controlnet_guidance',
@@ -115,7 +117,7 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
     category: 'sampler',
     arch: 'universal',
     titleZh: BLOCK_CATALOG.sampler_single_pass.titleZh,
-    subtitleZh: '单遍 KSampler（保底/中档推荐）',
+    subtitleZh: '单遍 KSampler（保底 / 中档推荐）',
   },
   {
     tileId: 'sampler_second_expert',
@@ -123,7 +125,7 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
     category: 'sampler',
     arch: 'universal',
     titleZh: BLOCK_CATALOG.sampler_second_pass_expert.titleZh,
-    subtitleZh: '仅高档允许（标黄 25~32 s/it 风险）',
+    subtitleZh: '仅高档可用 · 速度可能降至 25~32 s/it',
     expertTag: '专家',
   },
   {
@@ -132,7 +134,7 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
     category: 'vae',
     arch: 'universal',
     titleZh: BLOCK_CATALOG.vae_unified_codec.titleZh,
-    subtitleZh: '翡翠绿 ⬡ 统一槽口 · 锁死 512/64',
+    subtitleZh: '统一翡翠绿槽口 · 分块 512/64 已锁定',
   },
   {
     tileId: 'inpaint_mask',
@@ -140,7 +142,7 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
     category: 'image_io',
     arch: 'universal',
     titleZh: BLOCK_CATALOG.image_load_inpaint_mask.titleZh,
-    subtitleZh: '带 ⬡ VAE 槽 · 大遮罩防 cfg>1 死锁',
+    subtitleZh: '局部重绘 · 大面积重绘自动防卡死',
   },
   {
     tileId: 'img2img_ref',
@@ -192,7 +194,7 @@ const PALETTE_CATEGORY_SHORT_LABEL: Readonly<Record<BlockModuleCategory, string>
   lora: 'LoRA',
   conditioning: '提示词',
   sampler: '采样画幅',
-  vae: '⬡ VAE',
+  vae: 'VAE',
   image_io: '图像输出',
 };
 
@@ -235,7 +237,7 @@ export function BlockPalette({
       aria-label="七色模块积木箱"
     >
       <div className="cs-palette-head">
-        <span className="cs-palette-title">积木模块箱</span>
+        <span className="cs-palette-title">积木箱</span>
         <span className={`cs-arch-pill cs-arch-pill--${activeChainArch}`}>
           {getArchBadgeText(activeChainArch)}
         </span>
@@ -303,7 +305,7 @@ export function BlockPalette({
                   <span className="cs-palette-tile-glyph">
                     <SlotGlyphIcon slotType={categoryToGlyphType(tile.category)} size={13} />
                   </span>
-                  <span className="cs-palette-tile-name">{tile.titleZh}</span>
+                  <span className="cs-palette-tile-name">{stripEmoji(tile.titleZh)}</span>
                   {tile.expertTag && <span className="cs-mini-warn-tag">{tile.expertTag}</span>}
                 </div>
                 <div className="cs-palette-tile-sub">{tile.subtitleZh}</div>
@@ -315,22 +317,23 @@ export function BlockPalette({
                         ? 'Illustrious'
                         : '通用'}
                   </span>
-                  {archConflict && <span className="cs-conflict-hint">跨架构隔离</span>}
+                  {archConflict && <span className="cs-conflict-hint">底座不匹配</span>}
                 </div>
               </div>
               <div className="cs-palette-tile-actions">
                 <button
                   type="button"
                   className="cs-tile-action-btn"
-                  title={archConflict ? '尝试跨架构拼接（将触发防呆拒绝）' : '快速拼接至主工作流'}
+                  title={archConflict ? '与当前底座不匹配，拼接时会被拦下' : '拼到主链'}
+                  aria-label={`拼到主链：${tile.titleZh}`}
                   onClick={() => onQuickInsertTile(tile)}
                 >
-                  +
+                  <UiIcon name="plus" size={12} />
                 </button>
                 <button
                   type="button"
                   className="cs-tile-action-btn cs-tile-action-btn--ghost"
-                  title="放入游离草稿区以便拖拽至指定槽口"
+                  title="先放进草稿区，稍后再拖到指定位置"
                   onClick={() => onAddDraftTile(tile)}
                 >
                   草稿
@@ -343,27 +346,27 @@ export function BlockPalette({
 
       {/* Unified Slot Legend */}
       <div className="cs-slot-legend">
-        <div className="cs-slot-legend-title">统一槽口防呆图例</div>
+        <div className="cs-slot-legend-title">槽口图例 · 同形状才能拼接</div>
         <div className="cs-slot-legend-grid">
           <span className="cs-legend-chip cs-legend-chip--vae">
             <SlotGlyphIcon slotType="VAE_UNIFIED" size={12} />
-            <span>⬡ 翡翠绿统一 VAE</span>
+            <span>VAE</span>
           </span>
           <span className="cs-legend-chip">
             <SlotGlyphIcon slotType="MODEL_PIPE" size={12} />
-            <span>◆ 模型流</span>
+            <span>模型</span>
           </span>
           <span className="cs-legend-chip">
             <SlotGlyphIcon slotType="LORA_CHAIN" size={12} />
-            <span>◈ LoRA 链</span>
+            <span>LoRA</span>
           </span>
           <span className="cs-legend-chip">
             <SlotGlyphIcon slotType="LATENT_TENSOR" size={12} />
-            <span>▣ 潜空间</span>
+            <span>潜空间</span>
           </span>
           <span className="cs-legend-chip">
             <SlotGlyphIcon slotType="IMAGE_PIXELS" size={12} />
-            <span>▲ 像素图</span>
+            <span>图像</span>
           </span>
         </div>
       </div>

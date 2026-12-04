@@ -25,6 +25,7 @@ import {
 import { DanbooruTagEditor } from './DanbooruTagEditor.js';
 import { SlotGlyphIcon, categoryToGlyphType } from './SlotGlyphIcon.js';
 import { UiIcon } from './UiIcons.js';
+import { stripEmoji } from './display-copy.js';
 import {
   buildScratchBlockPath,
   buildTopSpecularPath,
@@ -235,6 +236,7 @@ export function ScratchBlockCard({
         block.disabled ? 'cs-block-card--disabled' : '',
         hasBlockError ? 'cs-block-card--error' : '',
         hasWarn ? 'cs-block-card--warn' : '',
+        block.collapsed ? 'cs-block-card--collapsed' : '',
         isShaking ? 'cs-anim-shake' : '',
       ]
         .filter(Boolean)
@@ -303,7 +305,7 @@ export function ScratchBlockCard({
             <span className="cs-block-glyph-badge" title={MODULE_THEME_PALETTE[block.category].labelZh}>
               <SlotGlyphIcon slotType={categoryToGlyphType(block.category)} size={14} />
             </span>
-            <span className="cs-block-title">{spec.titleZh}</span>
+            <span className="cs-block-title">{stripEmoji(spec.titleZh)}</span>
           </div>
 
           <div className="cs-block-header-right">
@@ -321,20 +323,25 @@ export function ScratchBlockCard({
               </button>
             )}
             {block.kind === 'vae_unified_codec' && !block.collapsed && (
-              <span className="cs-block-badge cs-block-badge--vae-lock" title="RX 9070 XT 红线 1：严禁下调至 256/48">
-                ⬡ 🔒 {RX9070XT_LOCKED_VAE_TILE_SIZE}/{RX9070XT_LOCKED_VAE_OVERLAP}
+              <span className="cs-block-badge cs-block-badge--vae-lock" title="VAE 分块已锁定 512/64，下调会导致显卡卡死">
+                <UiIcon name="lock" size={10} />
+                {RX9070XT_LOCKED_VAE_TILE_SIZE}/{RX9070XT_LOCKED_VAE_OVERLAP}
               </span>
             )}
             {block.kind === 'sampler_single_pass' && effectiveArch === 'krea2' && !block.collapsed && (
-              <span className="cs-block-badge cs-block-badge--cfg-lock" title="Krea 2 Turbo 红线 3：默认锁死 cfg = 1.0">
-                CFG {String(block.params.cfg ?? 1.0)} {block.params.cfgExpertUnlocked ? '⚠' : '🔒'}
+              <span className="cs-block-badge cs-block-badge--cfg-lock" title="Krea 2 Turbo 默认锁定 CFG 1.0（调高会让速度减半）">
+                <UiIcon name={block.params.cfgExpertUnlocked ? 'alert' : 'lock'} size={10} />
+                CFG {String(block.params.cfg ?? 1.0)}
               </span>
             )}
             {block.kind === 'image_pixel_upscale' && (
-              <span className="cs-block-badge cs-block-badge--safe-tag">零第二 KSampler</span>
+              <span className="cs-block-badge cs-block-badge--safe-tag" title="纯像素放大，零第二 KSampler，不增加显存压力">零第二 KSampler</span>
             )}
             {hasWarn && (
-              <span className="cs-block-badge cs-block-badge--warn">⚠ 慢速风险</span>
+              <span className="cs-block-badge cs-block-badge--warn">
+                <UiIcon name="alert" size={10} />
+                可能较慢
+              </span>
             )}
             {hasBlockError && (
               <span className="cs-block-badge cs-block-badge--error">参数冲突</span>
@@ -349,62 +356,69 @@ export function ScratchBlockCard({
                 <button
                   type="button"
                   className="cs-icon-mini"
-                  title="尝试磁吸拼入主链"
+                  title="拼入主链"
+                  aria-label="拼入主链"
                   onClick={(e) => {
                     e.stopPropagation();
                     onQuickSnapDetached(block.id);
                   }}
                 >
-                  🧲
+                  <UiIcon name="magnet" size={12} />
                 </button>
               )}
               <button
                 type="button"
                 className="cs-icon-mini"
-                title={block.collapsed ? '展开积木' : '折叠积木'}
+                title={block.collapsed ? '展开' : '收起'}
+                aria-label={block.collapsed ? '展开积木' : '收起积木'}
+                aria-expanded={!block.collapsed}
                 onClick={(e) => {
                   e.stopPropagation();
                   onToggleCollapsed(block.id);
                 }}
               >
-                {block.collapsed ? '▸' : '▾'}
+                <UiIcon name={block.collapsed ? 'chevron-right' : 'chevron-down'} size={12} />
               </button>
               {!isRootHat && (
                 <>
                   <button
                     type="button"
-                    className="cs-icon-mini"
-                    title={block.disabled ? '重新启用积木' : '暂时旁路禁用'}
+                    className={`cs-icon-mini ${block.disabled ? 'cs-icon-mini--off' : ''}`}
+                    title={block.disabled ? '重新启用' : '暂时停用（不参与生成）'}
+                    aria-label={block.disabled ? '重新启用积木' : '暂时停用积木'}
+                    aria-pressed={block.disabled}
                     onClick={(e) => {
                       e.stopPropagation();
                       onToggleDisabled(block.id);
                     }}
                   >
-                    {block.disabled ? '○' : '●'}
+                    <UiIcon name={block.disabled ? 'ban' : 'eye-check'} size={12} />
                   </button>
                   {!isDetached && (
                     <button
                       type="button"
                       className="cs-icon-mini"
-                      title="移至游离草稿区"
+                      title="移到草稿区"
+                      aria-label="移到草稿区"
                       onClick={(e) => {
                         e.stopPropagation();
                         onDetach(block.id);
                       }}
                     >
-                      ⤴
+                      <UiIcon name="layers" size={12} />
                     </button>
                   )}
                   <button
                     type="button"
-                    className="cs-icon-mini"
-                    title="移除积木"
+                    className="cs-icon-mini cs-icon-mini--danger"
+                    title="移除"
+                    aria-label="移除积木"
                     onClick={(e) => {
                       e.stopPropagation();
                       onRemove(block.id);
                     }}
                   >
-                    ×
+                    <UiIcon name="close" size={12} />
                   </button>
                 </>
               )}
@@ -415,7 +429,9 @@ export function ScratchBlockCard({
         {/* Rejection Floating Bubble (for stack-level rejection targeting this block) */}
         {isBlockRejectedTarget && rejectedFeedback && (
           <div className="cs-reject-bubble" role="alert">
-            <span className="cs-reject-bubble-icon">⛔</span>
+            <span className="cs-reject-bubble-icon">
+              <UiIcon name="ban" size={13} />
+            </span>
             <span>{rejectedFeedback.reasonZh}</span>
           </div>
         )}
@@ -467,7 +483,7 @@ export function ScratchBlockCard({
                       <span className="cs-socket-label">{port.labelZh}</span>
                       {boundNode ? (
                         <span className="cs-socket-chip">
-                          ← {BLOCK_CATALOG[boundNode.kind].titleZh}
+                          ← {stripEmoji(BLOCK_CATALOG[boundNode.kind].titleZh)}
                         </span>
                       ) : (
                         <span className="cs-socket-placeholder">
@@ -476,7 +492,8 @@ export function ScratchBlockCard({
                       )}
                       {isRejectedPort && rejectedFeedback && (
                         <div className="cs-reject-bubble cs-reject-bubble--socket" role="alert">
-                          <span>⛔ {rejectedFeedback.reasonZh}</span>
+                          <UiIcon name="ban" size={12} />
+                          <span>{rejectedFeedback.reasonZh}</span>
                         </div>
                       )}
                     </div>
@@ -538,7 +555,10 @@ export function ScratchBlockCard({
               >
                 <div className="cs-diag-msg">
                   <strong>
-                    {diag.severity === 'BLOCK' ? '⛔' : diag.severity === 'WARN' ? '⚠' : 'ℹ'}{' '}
+                    <UiIcon
+                      name={diag.severity === 'BLOCK' ? 'ban' : diag.severity === 'WARN' ? 'alert' : 'info'}
+                      size={12}
+                    />
                     {diag.code}
                   </strong>{' '}
                   {diag.messageZh}
@@ -727,7 +747,7 @@ function renderBlockControls({
           >
             <span>配套组件：Qwen3-VL 编码器</span>
             <span>·</span>
-            <span>⬡ Qwen 统一 VAE</span>
+            <span>Qwen 统一 VAE</span>
           </div>
         </div>
       );
@@ -795,7 +815,7 @@ function renderBlockControls({
             )}
           </div>
           <label className="cs-ctrl-label cs-ctrl-label--full">
-            <span>⬡ 外挂 VAE（可选，留空默认使用底座内置）</span>
+            <span>外挂 VAE（可选，留空则使用底座自带）</span>
             <input
               id={`cs-${block.id}-externalVaeName`}
               name={`cs-${block.id}-externalVaeName`}
@@ -889,7 +909,8 @@ function renderBlockControls({
                 data-action="block-open-lora-drawer"
                 onClick={() => onOpenLoraDrawer(effectiveArch)}
               >
-                ◈ 多源搜 LoRA
+                <UiIcon name="search" size={12} />
+                多源搜 LoRA
               </button>
             )}
           </div>
@@ -1026,7 +1047,10 @@ function renderBlockControls({
               />
             </label>
             <label className="cs-ctrl-label cs-ctrl-label--compact">
-              <span>CFG {isKrea2 && !cfgUnlocked ? '🔒' : ''}</span>
+              <span className="cs-ctrl-label-row">
+                CFG
+                {isKrea2 && !cfgUnlocked && <UiIcon name="lock" size={10} />}
+              </span>
               <input
                 id={`cs-${block.id}-cfg`}
                 name={`cs-${block.id}-cfg`}
@@ -1086,7 +1110,7 @@ function renderBlockControls({
                   }
                 }}
               />
-              <span>专家超驰解锁 CFG（速度减半；大遮罩局部重绘时仍将静态阻断）</span>
+              <span>手动解锁 CFG（生成速度约减半；大面积局部重绘时仍会拦截）</span>
             </label>
           )}
         </div>
@@ -1135,9 +1159,9 @@ function renderBlockControls({
           <span className="cs-vae-metric">
             <strong>VAEDecodeTiled</strong>
           </span>
-          <span className="cs-vae-metric cs-mono">tile_size = {RX9070XT_LOCKED_VAE_TILE_SIZE} 🔒</span>
-          <span className="cs-vae-metric cs-mono">overlap = {RX9070XT_LOCKED_VAE_OVERLAP} 🔒</span>
-          <span className="cs-vae-note">RX 9070 XT 16G 实测防 HIP 死锁硬锁定</span>
+          <span className="cs-vae-metric cs-mono">tile_size = {RX9070XT_LOCKED_VAE_TILE_SIZE}</span>
+          <span className="cs-vae-metric cs-mono">overlap = {RX9070XT_LOCKED_VAE_OVERLAP}</span>
+          <span className="cs-vae-note">已锁定安全分块，防止解码时显卡卡死</span>
         </div>
       );
 

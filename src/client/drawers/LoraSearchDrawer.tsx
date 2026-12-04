@@ -7,6 +7,7 @@ import {
   type ModelArch,
 } from '../../shared/index.js';
 import type { StudioStore, StudioStoreSnapshot } from '../store/index.js';
+import { UiIcon } from '../scratch/UiIcons.js';
 
 export interface LoraSearchDrawerProps {
   readonly store: StudioStore;
@@ -223,17 +224,20 @@ export function LoraSearchDrawer({
         <header className="cs-lora-drawer-head">
           <div className="cs-lora-head-title-wrap">
             <div className="cs-lora-head-title-row">
-              <span className="cs-lora-emblem" aria-hidden="true">◈</span>
+              <span className="cs-lora-emblem" aria-hidden="true">
+                <UiIcon name="lora" size={14} />
+              </span>
               <h2 className="cs-lora-head-title">多源搜 LoRA</h2>
               <span className="cs-lora-safe-pill cs-mono" title="仅允许 .safetensors 白名单格式">
                 ✓ 仅 .safetensors
               </span>
-              <span className="cs-lora-lock-pill" title="下载 LoRA 始终需要人工核对封面并确认，不受自动直出豁免">
-                🔒 人工确认
+              <span className="cs-lora-lock-pill" title="下载 LoRA 始终需要你核对封面并确认，自动直出模式下也一样">
+                <UiIcon name="lock" size={12} />
+                人工确认
               </span>
             </div>
             <p className="cs-lora-head-sub">
-              1500ms 代理前置探测 · 原子落盘 <code className="cs-mono">ComfyUI-Shared/models/loras</code> 并回挂画布
+              先检测网络连通性 · 确认后保存到 <code className="cs-mono">ComfyUI-Shared/models/loras</code> 并自动接入画布
             </p>
           </div>
           <button
@@ -243,7 +247,7 @@ export function LoraSearchDrawer({
             aria-label="关闭多源搜 LoRA 抽屉"
             onClick={() => store.closeLoraDrawer()}
           >
-            ✕
+            <UiIcon name="close" size={12} />
           </button>
         </header>
 
@@ -255,7 +259,7 @@ export function LoraSearchDrawer({
               className="cs-lora-search-input"
               data-lora-search-input="true"
               aria-label="搜索 LoRA 关键词"
-              placeholder="输入画风、光影或角色关键词，如 Kodak 500T / 细腻笔触…"
+              placeholder="关键词，如 Kodak 500T / 细腻笔触"
               value={lora.query}
               onChange={(e) => store.setLoraQuery(e.target.value)}
             />
@@ -265,7 +269,14 @@ export function LoraSearchDrawer({
               data-action="lora-run-search"
               disabled={lora.isSearching}
             >
-              {lora.isSearching ? '检索中…' : '🔍 搜索'}
+              {lora.isSearching ? (
+                '检索中…'
+              ) : (
+                <>
+                  <UiIcon name="search" size={12} />
+                  搜索
+                </>
+              )}
             </button>
           </div>
 
@@ -300,7 +311,8 @@ export function LoraSearchDrawer({
                 className={`cs-lora-chip-btn ${!lora.domesticOnly ? 'cs-lora-chip-btn--active' : ''}`}
                 onClick={() => store.setLoraDomesticOnly(false, true)}
               >
-                🌐 全网多源
+                <UiIcon name="globe" size={12} />
+                全网多源
               </button>
               <button
                 type="button"
@@ -309,17 +321,24 @@ export function LoraSearchDrawer({
                 className={`cs-lora-chip-btn ${lora.domesticOnly ? 'cs-lora-chip-btn--domestic-active' : ''}`}
                 onClick={() => store.setLoraDomesticOnly(true, true)}
               >
-                🇨🇳 仅国内源
+                仅国内源
               </button>
               <button
                 type="button"
                 className="cs-lora-chip-btn"
                 data-action="lora-reprobe"
                 disabled={lora.isProbing}
-                title="执行 1500ms 代理与多源前置连通性探测"
+                title="重新检测各下载源与代理是否可连通（约 1.5 秒）"
                 onClick={() => void store.probeLoraConnectivity(lora.domesticOnly)}
               >
-                {lora.isProbing ? '探测中…' : '↻ 探测'}
+                {lora.isProbing ? (
+                  '检测中…'
+                ) : (
+                  <>
+                    <UiIcon name="refresh" size={12} />
+                    检测网络
+                  </>
+                )}
               </button>
             </div>
           </div>
@@ -328,7 +347,7 @@ export function LoraSearchDrawer({
         {/* 3. 1500ms Preflight Connectivity Strip & Proxy Alert Banner */}
         <div className="cs-lora-body-scroll">
           {lora.proxyProbe && (
-            <section className="cs-lora-probe-section" aria-label="1500ms 多源连通性探测结果">
+            <section className="cs-lora-probe-section" aria-label="下载源连通性检测结果">
               <div className="cs-lora-probe-pills">
                 {(lora.proxyProbe.sources ?? []).map((src) => {
                   const meta = SOURCE_LABELS[src.source];
@@ -352,7 +371,7 @@ export function LoraSearchDrawer({
                 })}
                 {lora.domesticOnly && (
                   <span className="cs-lora-probe-pill cs-lora-probe-pill--cn">
-                    🇨🇳 已启用仅国内源直连模式
+                    已切换为仅国内源
                   </span>
                 )}
               </div>
@@ -364,10 +383,13 @@ export function LoraSearchDrawer({
                   data-lora-proxy-alert="true"
                 >
                   <div className="cs-lora-proxy-alert-text">
-                    <strong>⚠ 连接 Civitai / HuggingFace 需要开启代理</strong>
+                    <strong>
+                      <UiIcon name="alert" size={12} />
+                      连接 Civitai / HuggingFace 需要开启代理
+                    </strong>
                     <span>
                       {lora.proxyProbe.noticeZh ??
-                        '1500ms 前置探测未连通海外源，可在 DSH 插件设置中填入本地代理地址 proxyUrl，避免长时间卡死。'}
+                        '暂时连不上海外源，可在插件设置中填写代理地址（proxyUrl），或直接改搜国内源。'}
                     </span>
                   </div>
                   <div className="cs-lora-proxy-alert-actions">
@@ -377,7 +399,8 @@ export function LoraSearchDrawer({
                       data-action="lora-switch-domestic"
                       onClick={() => void store.switchToDomesticOnlyAndSearch()}
                     >
-                      🇨🇳 一键仅搜国内源（ModelScope / LiblibAI）
+                      <UiIcon name="globe" size={12} />
+                      一键仅搜国内源（ModelScope / LiblibAI）
                     </button>
                   </div>
                 </div>
@@ -387,7 +410,7 @@ export function LoraSearchDrawer({
 
           {lora.lastErrorZh && (
             <div className="cs-lora-error-banner" role="alert">
-              ⛔ {lora.lastErrorZh}
+              <UiIcon name="alert" size={12} /> {lora.lastErrorZh}
             </div>
           )}
 
@@ -395,8 +418,11 @@ export function LoraSearchDrawer({
           {localDisplayList.length > 0 && (
             <section className="cs-lora-local-section" aria-label="本地已安装 LoRA">
               <div className="cs-lora-section-head">
-                <strong>📁 本地 ComfyUI-Shared 已就绪 ({localDisplayList.length})</strong>
-                <span className="cs-lora-section-hint">点击即可回挂至当前积木画布</span>
+                <strong>
+                  <UiIcon name="folder" size={12} />
+                  本地已有 LoRA ({localDisplayList.length})
+                </strong>
+                <span className="cs-lora-section-hint">点击即可接入当前积木画布</span>
               </div>
               <div className="cs-lora-local-list">
                 {localDisplayList.slice(0, 8).map((relPath) => {
@@ -434,7 +460,7 @@ export function LoraSearchDrawer({
                         title={
                           compat
                             ? '立即挂载到当前 Scratch 画布'
-                            : `架构隔离：与当前 ${chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 画布不兼容`
+                            : `底座不匹配：与当前 ${chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 画布不兼容`
                         }
                         onClick={() =>
                           void store.mountLocalLora(relPath, {
@@ -442,7 +468,7 @@ export function LoraSearchDrawer({
                           })
                         }
                       >
-                        {compat ? '＋ 挂载' : '架构隔离'}
+                        {compat ? '＋ 挂载' : '底座不匹配'}
                       </button>
                     </div>
                   );
@@ -455,7 +481,8 @@ export function LoraSearchDrawer({
           <section className="cs-lora-results-section" aria-label="多源在线候选 LoRA">
             <div className="cs-lora-section-head">
               <strong>
-                ◈ 在线候选 .safetensors ({lora.candidates.length})
+                <UiIcon name="lora" size={12} />
+                在线候选 ({lora.candidates.length})
               </strong>
               <span className="cs-lora-section-hint">
                 {lora.searchedSources.length > 0
@@ -477,10 +504,10 @@ export function LoraSearchDrawer({
                     ? '输入关键词搜索 ModelScope / LiblibAI / Civitai / HuggingFace，全部候选均需人工核对封面与底座后才会下载。'
                     : lora.proxyProbe?.domesticReachable === false ||
                         (lora.searchedSources.length === 0 && lora.sourceErrors.length > 0)
-                      ? `远程源连接阻断 (UNREACHABLE)：${lora.sourceErrors.map((e) => `${e.source}: ${e.message}`).join('；') || '网络或本机代理 TLS 握手异常'}（并非库内无匹配结果，请检查本机代理或 HTTPS 拦截设置）。`
+                      ? `无法连接下载源：${lora.sourceErrors.map((e) => `${e.source}: ${e.message}`).join('；') || '网络或本机代理异常'}。这并不代表没有匹配结果，请检查代理或 HTTPS 拦截设置。`
                       : lora.sourceErrors.length > 0
-                        ? `部分检索源请求异常（${lora.sourceErrors.map((e) => e.source).join(' / ')}），其余可用源未匹配到对应 .safetensors 候选。`
-                        : '可用检索源已正常连通（NO_MATCH），未匹配到符合 .safetensors 白名单的在线候选，请尝试精简关键词或切换架构筛选。'}
+                        ? `部分下载源暂时不可用（${lora.sourceErrors.map((e) => e.source).join(' / ')}），其余来源没有找到匹配的 .safetensors。`
+                        : '没有找到匹配的 .safetensors，试试更简短的关键词或切换底座筛选。'}
                 </p>
                 <div className="cs-lora-empty-actions">
                   <button
@@ -488,7 +515,8 @@ export function LoraSearchDrawer({
                     className="cs-lora-search-btn"
                     onClick={() => void store.searchLoras({ query: lora.query || 'film' })}
                   >
-                    🔍 立即检索推荐 LoRA
+                    <UiIcon name="search" size={12} />
+                    搜索推荐 LoRA
                   </button>
                 </div>
               </div>
@@ -583,7 +611,14 @@ export function LoraSearchDrawer({
                             data-action="copy-lora-triggers"
                             onClick={() => handleCopyTriggers(card.candidateId, card.triggerWords)}
                           >
-                            {copiedId === card.candidateId ? '✓ 已复制' : '📋 复制触发词'}
+                            {copiedId === card.candidateId ? (
+                              '✓ 已复制'
+                            ) : (
+                              <>
+                                <UiIcon name="copy" size={12} />
+                                复制触发词
+                              </>
+                            )}
                           </button>
                         </div>
                       )}
@@ -595,8 +630,8 @@ export function LoraSearchDrawer({
                             <div className="cs-lora-progress-head">
                               <span>
                                 {state === 'verifying'
-                                  ? '校验 .safetensors 文件头与 SHA-256…'
-                                  : `流式写入 .part (${pct}%)`}
+                                  ? '正在校验文件完整性…'
+                                  : `下载中 (${pct}%)`}
                               </span>
                               <span className="cs-mono">
                                 {formatFileSize(progress?.receivedBytes ?? 0)} /{' '}
@@ -615,7 +650,7 @@ export function LoraSearchDrawer({
                         {state === 'installed' && (
                           <div className="cs-lora-installed-row">
                             <span className="cs-lora-installed-badge">
-                              ✓ 已原子落盘
+                              ✓ 已保存
                             </span>
                             {card.installedRelPath && (
                               <code className="cs-lora-installed-path cs-mono">
@@ -624,7 +659,7 @@ export function LoraSearchDrawer({
                             )}
                             {card.installedBlockId ? (
                               <span className="cs-lora-mounted-tag">
-                                已回挂画布 #{card.installedBlockId}
+                                已接入画布 #{card.installedBlockId}
                               </span>
                             ) : (
                               card.installedRelPath &&
@@ -639,7 +674,7 @@ export function LoraSearchDrawer({
                                     })
                                   }
                                 >
-                                  ＋ 回挂画布
+                                  ＋ 接入画布
                                 </button>
                               )
                             )}
@@ -661,7 +696,8 @@ export function LoraSearchDrawer({
                               disabled={!card.confirmationToken}
                               onClick={() => store.openLoraConfirmTicket(card.candidateId)}
                             >
-                              🔒 核对封面并确认下载
+                              <UiIcon name="lock" size={12} />
+                              核对封面并确认下载
                             </button>
                           </div>
                         )}
@@ -686,7 +722,10 @@ export function LoraSearchDrawer({
             <div className="cs-lora-ticket-card">
               <div className="cs-lora-ticket-head">
                 <div>
-                  <span className="cs-lora-lock-pill">🔒 人工确认下载票据 · 不受自动直出豁免</span>
+                  <span className="cs-lora-lock-pill">
+                    <UiIcon name="lock" size={12} />
+                    人工确认下载票据 · 自动直出模式也需确认
+                  </span>
                   <h3 className="cs-lora-ticket-title">{confirmingCandidate.title}</h3>
                 </div>
                 <button
@@ -695,7 +734,7 @@ export function LoraSearchDrawer({
                   aria-label="关闭确认票据"
                   onClick={() => store.openLoraConfirmTicket(null)}
                 >
-                  ✕
+                  <UiIcon name="close" size={12} />
                 </button>
               </div>
 
@@ -719,7 +758,7 @@ export function LoraSearchDrawer({
                     </strong>
                   </div>
                   <div className="cs-lora-ticket-cell">
-                    <span className="cs-lora-ticket-label">安全白名单校验</span>
+                    <span className="cs-lora-ticket-label">安全校验</span>
                     <strong className="cs-lora-text-ok cs-mono">
                       ✓ .safetensors {confirmingCandidate.sha256 ? '· SHA-256' : '· 头部校验'}
                     </strong>
@@ -728,7 +767,9 @@ export function LoraSearchDrawer({
               </div>
 
               <div className="cs-lora-ticket-path-box">
-                <span className="cs-lora-ticket-label">原子落盘路径（先 .part 校验后原子重命名）</span>
+                <span className="cs-lora-ticket-label" title="先下载为临时 .part 文件，校验通过后再重命名，避免半截文件">
+                  保存位置（校验通过后才会写入）
+                </span>
                 <code className="cs-mono">
                   ComfyUI-Shared/models/loras/{confirmingCandidate.arch}/
                   {confirmingCandidate.filename ?? 'lora.safetensors'}
@@ -751,9 +792,14 @@ export function LoraSearchDrawer({
                         )
                       }
                     >
-                      {copiedId === `ticket-${confirmingCandidate.candidateId}`
-                        ? '✓ 已复制'
-                        : '📋 一键复制'}
+                      {copiedId === `ticket-${confirmingCandidate.candidateId}` ? (
+                        '✓ 已复制'
+                      ) : (
+                        <>
+                          <UiIcon name="copy" size={12} />
+                          一键复制
+                        </>
+                      )}
                     </button>
                   </div>
                   <div className="cs-lora-trigger-chips">
@@ -774,7 +820,7 @@ export function LoraSearchDrawer({
                       checked={confirmMountChecked}
                       onChange={(e) => setConfirmMountChecked(e.target.checked)}
                     />
-                    <span>下载完成后自动回挂到当前 Scratch 画布并前置注入触发词</span>
+                    <span>下载完成后自动接入当前画布，并把触发词加到提示词前</span>
                   </label>
                   {confirmMountChecked && (
                     <label className="cs-lora-ticket-weight">
@@ -794,7 +840,7 @@ export function LoraSearchDrawer({
                 <div className="cs-lora-ticket-incompat-warn" role="alert">
                   ⚠{' '}
                   {confirmingCandidate.incompatibleReasonZh ??
-                    `架构隔离：该 LoRA 与当前 ${chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 画布底座不同。确认下载后将安全落盘至 ComfyUI-Shared/models/loras/${confirmingCandidate.arch}/，不会污染当前积木链。`}
+                    `底座不匹配：该 LoRA 与当前 ${chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 画布底座不同。确认后只会保存到 ComfyUI-Shared/models/loras/${confirmingCandidate.arch}/，不会改动当前积木链。`}
                 </div>
               )}
 
@@ -814,11 +860,16 @@ export function LoraSearchDrawer({
                   disabled={isConfirmSubmitting}
                   onClick={() => void handleConfirmDownload()}
                 >
-                  {isConfirmSubmitting
-                    ? '正在流式下载与校验…'
-                    : confirmingArchCompatible && confirmMountChecked
-                      ? '✓ 确认下载 .safetensors 并挂载积木'
-                      : '✓ 确认下载 .safetensors 至 ComfyUI-Shared'}
+                  {isConfirmSubmitting ? (
+                    '正在下载并校验…'
+                  ) : (
+                    <>
+                      <UiIcon name="download" size={12} />
+                      {confirmingArchCompatible && confirmMountChecked
+                        ? '确认下载并接入画布'
+                        : '确认下载到 ComfyUI-Shared'}
+                    </>
+                  )}
                 </button>
               </div>
             </div>

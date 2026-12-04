@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import type { ToolCallViewProps } from '../../dsh-ambient.js';
 import { HARDWARE_TIER_PRESETS, type HardwareTierId } from '../../shared/index.js';
+import { UiIcon, type UiIconName } from '../scratch/UiIcons.js';
 
 export type ComfyToolViewCardProps = ToolCallViewProps & {
   readonly onOpenWorkbench?: () => void;
@@ -12,7 +13,7 @@ export type ComfyToolViewCardProps = ToolCallViewProps & {
 interface ParsedToolCardState {
   readonly state: 'running' | 'ok' | 'approval' | 'blocked' | 'error' | 'stopped';
   readonly titleZh: string;
-  readonly icon: string;
+  readonly icon: UiIconName;
   readonly accentClass: string;
   readonly statusLabelZh: string;
   readonly summaryText: string;
@@ -26,45 +27,45 @@ interface ParsedToolCardState {
   readonly requiresManualLock: boolean;
 }
 
-const TOOL_TITLES: Record<string, { titleZh: string; icon: string; accentClass: string }> = {
+const TOOL_TITLES: Record<string, { titleZh: string; icon: UiIconName; accentClass: string }> = {
   comfy_workspace_get: {
     titleZh: '读取积木画布',
-    icon: '🧱',
+    icon: 'grid',
     accentClass: 'cs-tv--model',
   },
   comfy_workspace_patch: {
     titleZh: '编辑 Scratch 积木',
-    icon: '✨',
+    icon: 'sparkle',
     accentClass: 'cs-tv--hat',
   },
   comfy_preset_manage: {
     titleZh: '管理自定义模板',
-    icon: '★',
+    icon: 'layers',
     accentClass: 'cs-tv--hat',
   },
   comfy_generate_submit: {
     titleZh: '提交生图任务',
-    icon: '🎬',
+    icon: 'image',
     accentClass: 'cs-tv--sampler',
   },
   comfy_queue_control: {
     titleZh: '队列与显存控制',
-    icon: '⚙',
+    icon: 'sliders',
     accentClass: 'cs-tv--vae',
   },
   comfy_lora_search: {
     titleZh: '检索候选 LoRA',
-    icon: '◈',
+    icon: 'lora',
     accentClass: 'cs-tv--lora',
   },
   comfy_train_prepare: {
     titleZh: '准备炼丹审批单',
-    icon: '🧪',
+    icon: 'flask',
     accentClass: 'cs-tv--image',
   },
   comfy_env_setup: {
     titleZh: '本地环境与精选底座向导',
-    icon: '🩺',
+    icon: 'cpu',
     accentClass: 'cs-tv--vae',
   },
 };
@@ -106,7 +107,7 @@ function extractResultText(props: ToolCallViewProps): string | null {
 function deriveToolCardState(props: ToolCallViewProps): ParsedToolCardState {
   const catalog = TOOL_TITLES[props.toolName] ?? {
     titleZh: props.toolName,
-    icon: '🧱',
+    icon: 'grid' as UiIconName,
     accentClass: 'cs-tv--model',
   };
 
@@ -166,7 +167,7 @@ function deriveToolCardState(props: ToolCallViewProps): ParsedToolCardState {
     meta.applied === false
   ) {
     state = 'blocked';
-    statusLabelZh = '红线拦截';
+    statusLabelZh = '已拦截';
   } else if (
     props.toolName === 'comfy_lora_search' ||
     props.toolName === 'comfy_train_prepare' ||
@@ -247,7 +248,7 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
       <div className="cs-tv-header">
         <div className="cs-tv-title-group">
           <span className="cs-tv-icon" aria-hidden="true">
-            {card.icon}
+            <UiIcon name={card.icon} size={14} />
           </span>
           <strong className="cs-tv-title">{card.titleZh}</strong>
           <span className={`cs-tv-badge cs-tv-badge--${card.state}`}>
@@ -264,7 +265,10 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
             <span className="cs-tv-chip">{card.changedCount} 块变更</span>
           )}
           {card.requiresManualLock && (
-            <span className="cs-tv-chip cs-tv-chip--lock">🔒 人工把关</span>
+            <span className="cs-tv-chip cs-tv-chip--lock">
+              <UiIcon name="lock" size={10} />
+              需你确认
+            </span>
           )}
         </div>
 
@@ -310,7 +314,8 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
               className="cs-tv-cta-btn"
               onClick={props.onOpenWorkbench}
             >
-              🔍 打开右侧 Comfy 积木工坊审阅并生成
+              <UiIcon name="eye-check" size={13} />
+              打开右侧 Comfy 积木工坊审阅并生成
             </button>
           </div>
         )}
@@ -321,7 +326,10 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
           <span>本地匹配：{String(card.meta.localMatchCount ?? 0)} 个</span>
           <span>在线候选：{String(card.meta.candidateCount ?? 0)} 个 (.safetensors)</span>
           {card.meta.requiresProxyNotice === true && (
-            <span className="cs-tv-risk-tag">⚠ 海外源需代理 · 可一键切国内源</span>
+            <span className="cs-tv-risk-tag">
+              <UiIcon name="alert" size={11} />
+              海外源需代理 · 可一键切国内源
+            </span>
           )}
           {(props.onOpenLoraDrawer || props.onOpenWorkbench) && (
             <button
@@ -329,7 +337,8 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
               className="cs-tv-cta-btn"
               onClick={props.onOpenLoraDrawer ?? props.onOpenWorkbench}
             >
-              ◈ 打开多源 LoRA 抽屉核对封面并确认下载
+              <UiIcon name="lora" size={13} />
+              打开多源 LoRA 抽屉核对封面并确认下载
             </button>
           )}
         </div>
@@ -344,7 +353,10 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
             云端预估：{String(card.meta.currency ?? 'USD')} {String(card.meta.estimatedAmount ?? 0)}
           </span>
           {card.meta.highOomRisk === true && (
-            <span className="cs-tv-risk-tag">⚠ 本地 8.7GB 页文件高危 · 推荐云端</span>
+            <span className="cs-tv-risk-tag">
+              <UiIcon name="alert" size={11} />
+              本地 8.7GB 页文件高危 · 推荐云端
+            </span>
           )}
           {(props.onOpenTrainingDrawer || props.onOpenWorkbench) && (
             <button
@@ -352,7 +364,8 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
               className="cs-tv-cta-btn"
               onClick={props.onOpenTrainingDrawer ?? props.onOpenWorkbench}
             >
-              🧪 打开炼丹抽屉筛选图集并人工审批
+              <UiIcon name="flask" size={13} />
+              打开炼丹抽屉筛选图集并人工审批
             </button>
           )}
         </div>
@@ -367,7 +380,8 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
               className="cs-tv-cta-btn"
               onClick={props.onOpenEnvDrawer ?? props.onOpenWorkbench}
             >
-              🩺 打开环境与精选底座抽屉查看详情并确认
+              <UiIcon name="cpu" size={13} />
+              打开环境与精选底座抽屉查看详情并确认
             </button>
           )}
         </div>
@@ -391,7 +405,7 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
                 alt={`ComfyUI 生成结果 #${idx + 1}`}
               />
               <span className="cs-tv-thumb-caption cs-mono">
-                ⬡ 512/64 {card.seed !== null ? `· #${card.seed}` : ''}
+                VAE 512/64 {card.seed !== null ? `· #${card.seed}` : ''}
               </span>
             </a>
           ))}

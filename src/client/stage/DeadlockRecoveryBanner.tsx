@@ -1,5 +1,6 @@
 import React from 'react';
 import { HARDWARE_TIER_PRESETS, type DeadlockRecoveryOffer } from '../../shared/index.js';
+import { UiIcon } from '../scratch/UiIcons.js';
 
 export interface DeadlockRecoveryBannerProps {
   readonly offer: DeadlockRecoveryOffer;
@@ -39,7 +40,7 @@ export function DeadlockRecoveryBanner({
       <div className="cs-deadlock-head">
         <div className="cs-deadlock-title-wrap">
           <span className="cs-deadlock-icon" aria-hidden="true">
-            ⚠
+            <UiIcon name="alert" size={15} />
           </span>
           <strong className="cs-deadlock-title">
             检测到 {displayGpu} 底层静默卡死，已自动重启后端（{recoveredSec}s 恢复就绪）
@@ -49,30 +50,30 @@ export function DeadlockRecoveryBanner({
           <button
             type="button"
             className="cs-deadlock-dismiss"
-            title="暂时收起恢复条"
-            aria-label="收起死锁恢复提示"
+            title="暂时收起"
+            aria-label="收起卡死恢复提示"
             onClick={() => onDismiss(offer.jobId)}
           >
-            ✕
+            <UiIcon name="close" size={12} />
           </button>
         )}
       </div>
 
       <p className="cs-deadlock-desc">
-        为避免相同随机种子在同一算子再次死锁，已按安全铁律停止重排原 Seed（
+        同一个 Seed 很可能在同一步再次卡住，因此没有自动重跑原 Seed（
         <span className="cs-mono cs-deadlock-forbidden">#{offer.forbiddenSeed}</span>）。
       </p>
 
       <div className="cs-deadlock-meta">
         <span className="cs-deadlock-chip cs-mono">
-          推荐新 Seed #{offer.suggestedSeed}
+          新 Seed #{offer.suggestedSeed}
         </span>
         <span className="cs-deadlock-chip">
           {isAlreadyLowestTier
-            ? `保持安全保底档：${nextTierLabel}`
+            ? `保持保底档：${nextTierLabel}`
             : `自动降档：${prevTierLabel} → ${nextTierLabel}`}
         </span>
-        <span className="cs-deadlock-chip cs-deadlock-chip--vae">⬡ Tile 512/64 🔒</span>
+        <span className="cs-deadlock-chip cs-deadlock-chip--vae">VAE 分块 512/64 已锁定</span>
       </div>
 
       <div className="cs-deadlock-actions">
@@ -83,7 +84,8 @@ export function DeadlockRecoveryBanner({
           disabled={busy}
           onClick={() => onRetryDowngrade(offer.jobId)}
         >
-          🎲 换新 Seed 并降一档安全重试
+          <UiIcon name="dice" size={13} />
+          换新 Seed 并降一档安全重试
         </button>
         <button
           type="button"

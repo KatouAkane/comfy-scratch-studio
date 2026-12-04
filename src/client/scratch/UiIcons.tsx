@@ -21,7 +21,31 @@ export type UiIconName =
   | 'activity'
   | 'compress'
   | 'expand'
-  | 'chevron-down';
+  | 'chevron-down'
+  | 'chevron-up'
+  | 'chevron-right'
+  | 'close'
+  | 'plus'
+  | 'minus'
+  | 'undo'
+  | 'redo'
+  | 'pip'
+  | 'popout'
+  | 'fullscreen'
+  | 'search'
+  | 'lora'
+  | 'magnet'
+  | 'alert'
+  | 'ban'
+  | 'check'
+  | 'wrench'
+  | 'sparkle'
+  | 'info'
+  | 'image'
+  | 'globe'
+  | 'refresh'
+  | 'copy'
+  | 'layers';
 
 export interface UiIconProps {
   readonly name: UiIconName;
@@ -212,6 +236,193 @@ export function UiIcon({ name, size = 14, className }: UiIconProps): React.React
       return (
         <svg {...common}>
           <path d="M4.2 6.2L8 10l3.8-3.8" />
+        </svg>
+      );
+
+    case 'chevron-up':
+      return (
+        <svg {...common}>
+          <path d="M4.2 9.8L8 6l3.8 3.8" />
+        </svg>
+      );
+
+    case 'chevron-right':
+      return (
+        <svg {...common}>
+          <path d="M6.2 4.2L10 8l-3.8 3.8" />
+        </svg>
+      );
+
+    case 'close':
+      return (
+        <svg {...common}>
+          <path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" />
+        </svg>
+      );
+
+    case 'plus':
+      return (
+        <svg {...common}>
+          <path d="M8 3.2v9.6M3.2 8h9.6" />
+        </svg>
+      );
+
+    case 'minus':
+      return (
+        <svg {...common}>
+          <path d="M3.2 8h9.6" />
+        </svg>
+      );
+
+    case 'undo':
+      return (
+        <svg {...common}>
+          <path d="M5.4 3.6L2.6 6.4l2.8 2.8" />
+          <path d="M2.8 6.4h6.6a3.6 3.6 0 0 1 0 7.2H6.6" />
+        </svg>
+      );
+
+    case 'redo':
+      return (
+        <svg {...common}>
+          <path d="M10.6 3.6l2.8 2.8-2.8 2.8" />
+          <path d="M13.2 6.4H6.6a3.6 3.6 0 0 0 0 7.2h2.8" />
+        </svg>
+      );
+
+    case 'pip':
+      return (
+        <svg {...common}>
+          <rect x="1.8" y="3" width="12.4" height="10" rx="1.8" />
+          <rect x="8.2" y="8" width="4.2" height="3.2" rx="0.8" fill="currentColor" stroke="none" />
+        </svg>
+      );
+
+    case 'popout':
+      return (
+        <svg {...common}>
+          <path d="M9.4 2.6h4v4M13.2 2.8L8 8" />
+          <path d="M11.6 9.4v2.8a1.2 1.2 0 0 1-1.2 1.2H3.8a1.2 1.2 0 0 1-1.2-1.2V5.6a1.2 1.2 0 0 1 1.2-1.2h2.8" />
+        </svg>
+      );
+
+    case 'fullscreen':
+      return (
+        <svg {...common}>
+          <path d="M2.6 6V2.6H6M10 2.6h3.4V6M13.4 10v3.4H10M6 13.4H2.6V10" />
+        </svg>
+      );
+
+    case 'search':
+      return (
+        <svg {...common}>
+          <circle cx="7" cy="7" r="4.4" />
+          <path d="M10.3 10.3l3.3 3.3" />
+        </svg>
+      );
+
+    case 'lora':
+      return (
+        <svg {...common}>
+          <path d="M8 1.8L13.6 8 8 14.2 2.4 8 8 1.8Z" />
+          <path d="M8 5.2L10.6 8 8 10.8 5.4 8 8 5.2Z" />
+        </svg>
+      );
+
+    case 'magnet':
+      return (
+        <svg {...common}>
+          <path d="M3.2 2.6v5a4.8 4.8 0 0 0 9.6 0v-5" />
+          <path d="M3.2 5.2h2.6M10.2 5.2h2.6M5.8 2.6v5a2.2 2.2 0 0 0 4.4 0v-5" />
+        </svg>
+      );
+
+    case 'alert':
+      return (
+        <svg {...common}>
+          <path d="M8 2.2l6 10.6H2L8 2.2Z" />
+          <path d="M8 6.4v3" />
+          <circle cx="8" cy="11.1" r="0.6" fill="currentColor" stroke="none" />
+        </svg>
+      );
+
+    case 'ban':
+      return (
+        <svg {...common}>
+          <circle cx="8" cy="8" r="5.8" />
+          <path d="M3.9 3.9l8.2 8.2" />
+        </svg>
+      );
+
+    case 'check':
+      return (
+        <svg {...common}>
+          <path d="M3 8.4l3.2 3.2L13 4.6" />
+        </svg>
+      );
+
+    case 'wrench':
+      return (
+        <svg {...common}>
+          <path d="M10.4 2.4a3.4 3.4 0 0 0-3.2 4.6L2.6 11.6a1.3 1.3 0 0 0 1.8 1.8L9 8.8a3.4 3.4 0 0 0 4.6-3.2l-2 2-2.2-.4-.4-2.2 2-2Z" />
+        </svg>
+      );
+
+    case 'sparkle':
+      return (
+        <svg {...common}>
+          <path d="M8 1.8l1.4 4.1 4.1 1.4-4.1 1.4L8 12.8 6.6 8.7 2.5 7.3l4.1-1.4L8 1.8Z" />
+          <path d="M12.6 11.2v2.6M11.3 12.5h2.6" />
+        </svg>
+      );
+
+    case 'info':
+      return (
+        <svg {...common}>
+          <circle cx="8" cy="8" r="5.8" />
+          <path d="M8 7.2v3.8" />
+          <circle cx="8" cy="5" r="0.6" fill="currentColor" stroke="none" />
+        </svg>
+      );
+
+    case 'image':
+      return (
+        <svg {...common}>
+          <rect x="2" y="2.8" width="12" height="10.4" rx="1.8" />
+          <circle cx="5.6" cy="6.2" r="1.1" />
+          <path d="M2.4 11.6l3.4-3.2 2.4 2.2 2.2-2 3.4 3.2" />
+        </svg>
+      );
+
+    case 'globe':
+      return (
+        <svg {...common}>
+          <circle cx="8" cy="8" r="5.8" />
+          <path d="M2.4 8h11.2M8 2.2c1.6 1.6 2.4 3.6 2.4 5.8S9.6 12.2 8 13.8C6.4 12.2 5.6 10.2 5.6 8S6.4 3.8 8 2.2Z" />
+        </svg>
+      );
+
+    case 'refresh':
+      return (
+        <svg {...common}>
+          <path d="M13 4.6v3h-3" />
+          <path d="M12.6 7.4A4.8 4.8 0 1 0 11.4 11.6" />
+        </svg>
+      );
+
+    case 'copy':
+      return (
+        <svg {...common}>
+          <rect x="5.4" y="5.4" width="8" height="8" rx="1.4" />
+          <path d="M10.6 5.4V3.8a1.2 1.2 0 0 0-1.2-1.2H3.8a1.2 1.2 0 0 0-1.2 1.2v5.6a1.2 1.2 0 0 0 1.2 1.2h1.6" />
+        </svg>
+      );
+
+    case 'layers':
+      return (
+        <svg {...common}>
+          <path d="M8 2.2l5.8 3L8 8.2l-5.8-3L8 2.2Z" />
+          <path d="M2.2 8.2L8 11.2l5.8-3M2.2 11.2L8 14.2l5.8-3" />
         </svg>
       );
   }

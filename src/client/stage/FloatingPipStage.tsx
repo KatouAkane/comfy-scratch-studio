@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { StudioStore, StudioStoreSnapshot } from '../store/index.js';
+import { UiIcon } from '../scratch/UiIcons.js';
 import { PreviewStagePanel } from './PreviewStagePanel.js';
 
 export interface FloatingPipStageProps {
@@ -115,37 +116,38 @@ export function FloatingPipStage({
           };
         }}
       >
-        <div className="cs-pip-dragbar-title">
-          <span aria-hidden="true">⧉</span>
+        <div className="cs-pip-dragbar-title" title="零端口原生模式：在当前窗口内悬浮，不额外占用端口">
+          <UiIcon name="pip" size={13} />
           <strong>画中画悬浮舞台</strong>
-          <span className="cs-pip-zero-port">零端口原生模式</span>
         </div>
         <div className="cs-pip-dragbar-actions">
           <button
             type="button"
-            className="cs-stage-mini-btn"
+            className="cs-stage-mini-btn cs-stage-mini-btn--text"
             title="停回工作台"
             onClick={() => store.setPipStageOpen(false)}
           >
-            ↙ 停回
+            停回
           </button>
           {onPopoutWindow && (
             <button
               type="button"
               className="cs-stage-mini-btn"
-              title="尝试打开外部独立窗口"
+              title="在独立窗口中预览"
+              aria-label="在独立窗口中预览"
               onClick={onPopoutWindow}
             >
-              ↗
+              <UiIcon name="popout" size={13} />
             </button>
           )}
           <button
             type="button"
             className="cs-stage-mini-btn"
             aria-label="关闭悬浮舞台"
+            title="关闭"
             onClick={() => store.setPipStageOpen(false)}
           >
-            ✕
+            <UiIcon name="close" size={12} />
           </button>
         </div>
       </div>

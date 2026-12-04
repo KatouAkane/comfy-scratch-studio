@@ -6,6 +6,7 @@ import {
   type QueueJobRecord,
 } from '../../shared/index.js';
 import type { StudioStore, StudioStoreSnapshot } from '../store/index.js';
+import { UiIcon } from '../scratch/UiIcons.js';
 import { DeadlockRecoveryBanner } from './DeadlockRecoveryBanner.js';
 
 export interface PreviewStagePanelProps {
@@ -23,21 +24,21 @@ export interface PreviewStagePanelProps {
 function formatJobStatusZh(status: QueueJobRecord['status']): string {
   switch (status) {
     case 'queued':
-      return '排队等待中';
+      return '排队中';
     case 'idle_queued':
-      return '闲时队列待跑';
+      return '闲时待跑';
     case 'submitting':
-      return '按需冷启 · 提交中';
+      return '正在启动';
     case 'running':
-      return '实时去噪中';
+      return '生成中';
     case 'succeeded':
-      return '出图完成';
+      return '已完成';
     case 'failed':
-      return '执行失败';
+      return '生成失败';
     case 'cancelled':
       return '已取消';
     case 'deadlocked_terminated':
-      return '静默卡死已终止';
+      return '卡死已终止';
   }
 }
 
@@ -147,7 +148,7 @@ export function PreviewStagePanel({
           ) : (
             <span className="cs-stage-status-pill cs-stage-status-pill--idle">
               <span className="cs-stage-status-dot" aria-hidden="true" />
-              {snapshot.health.backendState === 'cold_stopped' ? '0MB 冷态待命' : '舞台就绪'}
+              {snapshot.health.backendState === 'cold_stopped' ? '待命 · 不占显存' : '就绪'}
             </span>
           )}
         </div>
@@ -157,8 +158,9 @@ export function PreviewStagePanel({
             <>
               <button
                 type="button"
-                className={`cs-stage-mini-btn ${actualZoom ? 'cs-stage-mini-btn--active' : ''}`}
-                title="切换适应窗口 / 1:1 原图查看"
+                className={`cs-stage-mini-btn cs-stage-mini-btn--text ${actualZoom ? 'cs-stage-mini-btn--active' : ''}`}
+                title={actualZoom ? '切换为适应窗口' : '切换为 1:1 原始尺寸'}
+                aria-pressed={actualZoom}
                 onClick={() => setActualZoom((v) => !v)}
               >
                 {actualZoom ? '1:1' : '适应'}
@@ -166,10 +168,11 @@ export function PreviewStagePanel({
               <button
                 type="button"
                 className="cs-stage-mini-btn"
-                title="下载当前成图 PNG"
+                title="下载 PNG"
+                aria-label="下载当前成图"
                 onClick={handleDownload}
               >
-                ⬇
+                <UiIcon name="download" size={13} />
               </button>
             </>
           )}
@@ -178,10 +181,11 @@ export function PreviewStagePanel({
               type="button"
               className="cs-stage-mini-btn"
               data-stage-action="float"
-              title="浮窗 (Float)"
+              title="画中画浮窗"
+              aria-label="画中画浮窗"
               onClick={onFloatWindow}
             >
-              ⧉
+              <UiIcon name="pip" size={13} />
             </button>
           )}
           {onPopoutWindow && (
@@ -189,10 +193,11 @@ export function PreviewStagePanel({
               type="button"
               className="cs-stage-mini-btn"
               data-stage-action="popout"
-              title="独立窗口 (Pop-out)"
+              title="在独立窗口中预览"
+              aria-label="在独立窗口中预览"
               onClick={onPopoutWindow}
             >
-              ↗
+              <UiIcon name="popout" size={13} />
             </button>
           )}
           {variant !== 'pip' && onToggleFullscreen && (
@@ -200,10 +205,11 @@ export function PreviewStagePanel({
               type="button"
               className="cs-stage-mini-btn"
               data-stage-action="fullscreen"
-              title="全屏切换"
+              title="全屏"
+              aria-label="全屏"
               onClick={onToggleFullscreen}
             >
-              ⛶
+              <UiIcon name="fullscreen" size={13} />
             </button>
           )}
           {variant === 'dock' && onToggleCollapsed && (
@@ -211,10 +217,12 @@ export function PreviewStagePanel({
               type="button"
               className="cs-stage-mini-btn"
               data-stage-action="collapse-stage"
-              title={collapsed ? '展开预览舞台' : '折叠预览舞台'}
+              title={collapsed ? '展开预览' : '收起预览'}
+              aria-label={collapsed ? '展开预览' : '收起预览'}
+              aria-expanded={!collapsed}
               onClick={onToggleCollapsed}
             >
-              {collapsed ? '▾' : '▴'}
+              <UiIcon name={collapsed ? 'chevron-down' : 'chevron-up'} size={13} />
             </button>
           )}
         </div>
@@ -223,14 +231,17 @@ export function PreviewStagePanel({
       {/* Non-intrusive Option B Desktop Pop-out Guide Line */}
       {snapshot.popoutGuideNoticeZh && !collapsed && (
         <div className="cs-stage-guide-line" role="status" data-popout-guide="true">
-          <span className="cs-stage-guide-text">💡 {snapshot.popoutGuideNoticeZh}</span>
+          <span className="cs-stage-guide-text">
+            <UiIcon name="info" size={12} />
+            {snapshot.popoutGuideNoticeZh}
+          </span>
           <button
             type="button"
             className="cs-stage-guide-close"
             aria-label="关闭提示"
             onClick={() => store.setPopoutGuideNotice(null)}
           >
-            ✕
+            <UiIcon name="close" size={11} />
           </button>
         </div>
       )}
@@ -258,7 +269,10 @@ export function PreviewStagePanel({
       {snapshot.awaitingApprovalNotice && !collapsed && (
         <div className="cs-approval-banner" role="status" data-awaiting-approval="true">
           <div className="cs-approval-copy">
-            <strong>🔍 待人工审阅积木（已拦截静默出图）</strong>
+            <strong>
+              <UiIcon name="eye-check" size={13} />
+              积木已就绪，等你确认后生成
+            </strong>
             <span>{snapshot.awaitingApprovalNotice.summaryZh}</span>
           </div>
           <div className="cs-approval-actions">
@@ -268,7 +282,8 @@ export function PreviewStagePanel({
               disabled={!snapshot.compiled.ok || snapshot.isSubmitting}
               onClick={() => void store.submitGenerate('normal')}
             >
-              ▶ 确认无误 · 立即生成
+              <UiIcon name="play" size={10} />
+              确认并生成
             </button>
             <button
               type="button"
@@ -306,7 +321,7 @@ export function PreviewStagePanel({
           ) : (
             <div className="cs-stage-empty">
               <div className="cs-stage-empty-glyph" aria-hidden="true">
-                <span className="cs-stage-empty-hex">⬡</span>
+                <UiIcon name="image" size={22} />
               </div>
               {(() => {
                 const gpuDisplay =
@@ -319,15 +334,15 @@ export function PreviewStagePanel({
                   snapshot.health.backendState === 'starting' ||
                   snapshot.health.backendState === 'restarting';
                 const emptyTitle = !isLiveRunning
-                  ? `实时去噪舞台已就绪 · ${gpuDisplay}`
+                  ? '画面会在这里逐步浮现'
                   : isColdBooting
-                    ? `正在按需冷启 ComfyUI 后端（${gpuDisplay}），请稍候…`
-                    : `正在编码提示词并准备首帧去噪（${gpuDisplay}）…`;
+                    ? '正在启动生图引擎…'
+                    : '正在准备第一帧…';
                 const emptySub = !isLiveRunning
-                  ? `当前档位：${HARDWARE_TIER_PRESETS[snapshot.compiled.tier].labelZh} · 点击顶栏「▶ 生成」或由 DeepSeek 拼装积木`
+                  ? `${HARDWARE_TIER_PRESETS[snapshot.compiled.tier].labelZh} · ${gpuDisplay} · 点击「生成」或让 DeepSeek 帮你拼积木`
                   : isColdBooting
-                    ? `首次启动需加载模型权重至显存，就绪后将实时推送去噪画面 · 串行队列 (concurrency=1)`
-                    : `串行队列 (concurrency=1) · VAE Tiled 硬锁 ${RX9070XT_LOCKED_VAE_TILE_SIZE}/${RX9070XT_LOCKED_VAE_OVERLAP}`;
+                    ? `首次启动需把模型载入显存（${gpuDisplay}），就绪后将实时显示去噪画面`
+                    : `${gpuDisplay} · 单任务串行 · VAE 分块 ${RX9070XT_LOCKED_VAE_TILE_SIZE}/${RX9070XT_LOCKED_VAE_OVERLAP} 已锁定`;
                 return (
                   <>
                     <strong className="cs-stage-empty-title">{emptyTitle}</strong>
@@ -349,7 +364,8 @@ export function PreviewStagePanel({
                 title="取消当前任务"
                 onClick={() => void store.cancelJob(activeJob.jobId)}
               >
-                ✕ 取消
+                <UiIcon name="close" size={11} />
+                取消
               </button>
             )}
 
@@ -414,7 +430,7 @@ export function PreviewStagePanel({
         <div className="cs-stage-filmstrip" aria-label="历史出图胶片条" data-stage-filmstrip="true">
           {snapshot.jobs.length === 0 ? (
             <span className="cs-stage-filmstrip-empty">
-              历史出图胶片条 · 每次生成自动记录 Seed / 档位 / 成图，结束后自动 Auto-Purge 释放显存
+              生成记录会出现在这里，自动保留 Seed 与档位，方便回看和复现
             </span>
           ) : (
             snapshot.jobs.slice(0, 12).map((job) => {
@@ -433,11 +449,13 @@ export function PreviewStagePanel({
                       <img src={thumbUrl} alt={`Seed ${job.seed}`} className="cs-filmstrip-thumb" />
                     ) : (
                       <span className="cs-filmstrip-placeholder">
-                        {job.status === 'deadlocked_terminated'
-                          ? '⚠'
-                          : job.status === 'running'
-                            ? '⋯'
-                            : '⬡'}
+                        {job.status === 'deadlocked_terminated' ? (
+                          <UiIcon name="alert" size={14} />
+                        ) : job.status === 'running' ? (
+                          '⋯'
+                        ) : (
+                          <UiIcon name="image" size={14} />
+                        )}
                       </span>
                     )}
                   </div>

@@ -6,6 +6,7 @@ import type {
   TrainingJobStatus,
 } from '../../shared/index.js';
 import type { StudioStore, StudioStoreSnapshot, TrainingDrawerTab } from '../store/index.js';
+import { UiIcon } from '../scratch/UiIcons.js';
 
 export interface TrainingStudioDrawerProps {
   readonly store: StudioStore;
@@ -124,7 +125,7 @@ function DatasetImageCard({
           />
         ) : (
           <div className="cs-train-img-fallback" aria-hidden="true">
-            <span>🖼</span>
+            <UiIcon name="image" size={18} />
             <span className="cs-mono">{image.aspectLabel}</span>
           </div>
         )}
@@ -162,7 +163,7 @@ function DatasetImageCard({
             aria-label={`移除 ${image.filename}`}
             onClick={() => onRemove(image.imageId)}
           >
-            ✕
+            <UiIcon name="close" size={12} />
           </button>
         </div>
       </div>
@@ -347,20 +348,20 @@ export function TrainingStudioDrawer({
           <div className="cs-train-head-title-wrap">
             <div className="cs-train-head-title-row">
               <span className="cs-train-emblem" aria-hidden="true">
-                🧪
+                <UiIcon name="flask" size={14} />
               </span>
               <h2 className="cs-train-head-title">云端炼丹工坊</h2>
-              <span className="cs-train-cloud-pill">☁ ai-toolkit 优先</span>
+              <span className="cs-train-cloud-pill">ai-toolkit 云端优先</span>
               <span
                 className="cs-train-lock-pill"
-                title="炼丹启动永远不受「自动直出」模式豁免，必须人工核对图集、费用与风险后审批"
+                title="启动训练始终需要你核对图集、费用与风险后手动审批，「自动直出」模式也不例外"
               >
-                🔒 人工审批
+                <UiIcon name="lock" size={12} />
+                人工审批
               </span>
             </div>
             <p className="cs-train-head-sub">
-              20~40 张人工筛选网格 · RX 9070 XT 15.92GB/8.7GB 页文件预检 ·{' '}
-              <code className="cs-mono">.safetensors</code> 原子落盘验收
+              建议 20~40 张精选图 · 开训前检查显存与页文件 · 产物校验后自动保存
             </p>
           </div>
           <button
@@ -370,7 +371,7 @@ export function TrainingStudioDrawer({
             aria-label="关闭炼丹抽屉"
             onClick={() => store.closeTrainingDrawer()}
           >
-            ✕
+            <UiIcon name="close" size={12} />
           </button>
         </header>
 
@@ -395,7 +396,7 @@ export function TrainingStudioDrawer({
             <span className="cs-train-step-num">2</span>
             <span className="cs-train-step-text">费用与风险审批</span>
             <span className="cs-train-step-badge">
-              {session?.gridConfirmed ? '✓ 就绪' : '🔒 待确认'}
+              {session?.gridConfirmed ? '✓ 就绪' : '待确认'}
             </span>
           </button>
           <button
@@ -419,7 +420,8 @@ export function TrainingStudioDrawer({
         {/* Error banner */}
         {training.lastErrorZh && (
           <div className="cs-train-error-bar" role="alert">
-            <span>⛔ {training.lastErrorZh}</span>
+            <UiIcon name="alert" size={12} />
+            <span>{training.lastErrorZh}</span>
           </div>
         )}
 
@@ -433,7 +435,8 @@ export function TrainingStudioDrawer({
                 className="cs-train-primary-btn"
                 onClick={() => void store.updateTrainingSession({ createNew: true, baseArch: 'krea2' })}
               >
-                + 新建云端炼丹会话
+                <UiIcon name="plus" size={12} />
+                新建云端炼丹会话
               </button>
             </div>
           ) : activeTab === 'dataset' ? (
@@ -490,7 +493,7 @@ export function TrainingStudioDrawer({
                         type="button"
                         className="cs-train-mini-btn"
                         disabled={isRunning || session.images.length === 0}
-                        title="将当前触发词规范化注入到全部已导入图集 Caption"
+                        title="把当前触发词统一写入所有图片的打标"
                         onClick={() =>
                           void (async () => {
                             if (triggerDraft.trim() && triggerDraft.trim() !== session.triggerWord) {
@@ -500,14 +503,15 @@ export function TrainingStudioDrawer({
                           })()
                         }
                       >
-                        ✨ 同步打标
+                        <UiIcon name="sparkle" size={12} />
+                        同步打标
                       </button>
                     </div>
                   </div>
                 </div>
 
                 <div className="cs-train-slug-preview cs-mono">
-                  落盘路径：ComfyUI-Shared/models/loras/{session.baseArch}/{session.loraSlug}.safetensors
+                  保存位置：ComfyUI-Shared/models/loras/{session.baseArch}/{session.loraSlug}.safetensors
                 </div>
               </div>
 
@@ -539,8 +543,8 @@ export function TrainingStudioDrawer({
                   }}
                 />
                 <div className="cs-train-drop-head">
-                  <strong>多源图集采集（目标 20~40 张高质量参考图）</strong>
-                  <span className="cs-train-drop-hint">支持拖入本地 PNG/JPG/WebP 或一键联网补全</span>
+                  <strong>添加训练图（建议 20~40 张高质量参考图）</strong>
+                  <span className="cs-train-drop-hint">拖入本地 PNG / JPG / WebP，或一键联网补全</span>
                 </div>
                 <div className="cs-train-import-actions">
                   <button
@@ -550,7 +554,8 @@ export function TrainingStudioDrawer({
                     data-action="import-local-files"
                     onClick={() => fileInputRef.current?.click()}
                   >
-                    📂 拖入 / 选本地图
+                    <UiIcon name="upload" size={12} />
+                    选择本地图片
                   </button>
                   <button
                     type="button"
@@ -565,7 +570,14 @@ export function TrainingStudioDrawer({
                       })
                     }
                   >
-                    {training.isImporting ? '采集中…' : '🌐 AI 联网参考图 (+12)'}
+                    {training.isImporting ? (
+                      '采集中…'
+                    ) : (
+                      <>
+                        <UiIcon name="globe" size={12} />
+                        AI 联网参考图 (+12)
+                      </>
+                    )}
                   </button>
                   <button
                     type="button"
@@ -580,7 +592,8 @@ export function TrainingStudioDrawer({
                       })
                     }
                   >
-                    🔄 合成多角度补全 (+8)
+                    <UiIcon name="refresh" size={12} />
+                    合成多角度补全 (+8)
                   </button>
                   <button
                     type="button"
@@ -588,7 +601,8 @@ export function TrainingStudioDrawer({
                     disabled={isRunning || training.isImporting}
                     onClick={() => setShowFolderInput((v) => !v)}
                   >
-                    📁 本地目录
+                    <UiIcon name="folder" size={12} />
+                    本地目录
                   </button>
                 </div>
 
@@ -600,7 +614,7 @@ export function TrainingStudioDrawer({
                       type="text"
                       className="cs-train-text-input cs-mono"
                       value={folderPathDraft}
-                      placeholder="输入本地图集目录路径（自动读取同名 .txt 打标）"
+                      placeholder="图集目录（自动读取同名 .txt 打标）"
                       onChange={(e) => setFolderPathDraft(e.target.value)}
                     />
                     <button
@@ -632,8 +646,8 @@ export function TrainingStudioDrawer({
                       : includedCount < minRec
                         ? `距建议下限还差 ${minRec - includedCount} 张（仍可手动确认）`
                         : includedCount <= maxRec
-                          ? '✓ 已达 20~40 张黄金图集区间'
-                          : '图集偏多，可剔除重复角度以缩短云端费用'}
+                          ? '✓ 已在建议的 20~40 张范围内'
+                          : '图片偏多，剔除重复角度可降低云端费用'}
                   </span>
                 </div>
                 {session.images.length > 0 && (
@@ -656,8 +670,8 @@ export function TrainingStudioDrawer({
               {session.images.length === 0 ? (
                 <div className="cs-train-grid-empty">
                   <p>
-                    点击上方 <strong>「🌐 AI 联网参考图」</strong>、
-                    <strong>「🔄 合成多角度补全」</strong> 或拖入本地图片，快速组装 20~40 张图集并校对
+                    点击上方 <strong>「AI 联网参考图」</strong>、
+                    <strong>「合成多角度补全」</strong> 或拖入本地图片，快速凑齐 20~40 张图并校对
                     {session.baseArch === 'krea2' ? '自然语言' : ' Danbooru 标签'} Caption。
                   </p>
                 </div>
@@ -698,27 +712,27 @@ export function TrainingStudioDrawer({
               {/* Zero auto_run exemption notice */}
               <div className="cs-train-lock-banner" data-auto-run-guard="true">
                 <span className="cs-train-lock-icon" aria-hidden="true">
-                  🔒
+                  <UiIcon name="lock" size={16} />
                 </span>
                 <div>
                   <strong>强制人工审批铁律（不受「自动直出」豁免）</strong>
                   <p>
                     {workspace.gateMode === 'auto_run'
-                      ? '当前工作台顶栏处于「⚡ 自动直出」，但炼丹涉及云端算力扣费或高显存风险，必须由您核对以下四宫格与费用明细后手动点击审批。'
-                      : '请逐项核对目标底座、已筛选有效图集张数、预计耗时与云端费用明细后，手动点击审批启动训练。'}
+                      ? '当前处于「自动直出」模式，但训练会产生云端费用或占用大量显存，仍需你核对下方信息与费用后手动审批。'
+                      : '请核对目标底座、图片数量、预计耗时与云端费用，确认无误后手动审批开始训练。'}
                   </p>
                 </div>
               </div>
 
               {!session.gridConfirmed && (
                 <div className="cs-train-unconfirmed-banner">
-                  <span>⚠ 图集尚未完成人工筛选确认，未确认前无法解锁审批启动按钮。</span>
+                  <span>⚠ 图集尚未确认，确认后才能审批启动。</span>
                   <button
                     type="button"
                     className="cs-train-mini-btn"
                     onClick={() => store.setTrainingTab('dataset')}
                   >
-                    ← 返回确认图集网格
+                    ← 返回确认图集
                   </button>
                 </div>
               )}
@@ -733,10 +747,10 @@ export function TrainingStudioDrawer({
                   <span className="cs-train-metric-sub cs-mono">{session.triggerWord}</span>
                 </div>
                 <div className="cs-train-metric-cell">
-                  <span className="cs-train-metric-label">筛选有效图集</span>
+                  <span className="cs-train-metric-label">有效图片</span>
                   <strong className="cs-train-metric-val">{session.includedCount} 张</strong>
                   <span className="cs-train-metric-sub">
-                    {session.gridConfirmed ? '✓ 已人工确认网格' : '待第 1 步确认'}
+                    {session.gridConfirmed ? '✓ 图集已确认' : '待第 1 步确认'}
                   </span>
                 </div>
                 <div className="cs-train-metric-cell">
@@ -764,8 +778,11 @@ export function TrainingStudioDrawer({
               >
                 <div className="cs-train-panel-head">
                   <div>
-                    <strong>☁ 云端 ai-toolkit 训练（默认优先推荐）</strong>
-                    <span className="cs-train-rec-tag">0 本机显存/页文件占用</span>
+                    <strong>
+                      <UiIcon name="globe" size={12} />
+                      云端 ai-toolkit 训练（推荐）
+                    </strong>
+                    <span className="cs-train-rec-tag">不占用本机显存与页文件</span>
                   </div>
                   {isLocalMode && (
                     <button
@@ -873,7 +890,7 @@ export function TrainingStudioDrawer({
                       </span>
                     </div>
                     <div className="cs-train-cost-line">
-                      <span>临时卷存储与 .safetensors 权重回传</span>
+                      <span>临时存储与模型回传</span>
                       <span className="cs-mono">
                         {formatCurrencyAmount(cost.currency, cost.storageTransferAmount)}
                       </span>
@@ -893,7 +910,10 @@ export function TrainingStudioDrawer({
                 {/* Collapsible ostris/ai-toolkit YAML preview */}
                 <details className="cs-train-yaml-details">
                   <summary className="cs-train-yaml-summary">
-                    <span>📄 查看 ostris/ai-toolkit YAML 配置草案</span>
+                    <span>
+                      <UiIcon name="layers" size={12} />
+                      查看 ai-toolkit 训练配置（YAML）
+                    </span>
                     <span className="cs-train-yaml-hint">点击展开</span>
                   </summary>
                   <div className="cs-train-yaml-toolbar">
@@ -917,11 +937,14 @@ export function TrainingStudioDrawer({
                 data-local-risk-details="true"
               >
                 <summary className="cs-train-local-summary">
-                  <span>⚙ 高级预留：本机 ROCm 训练（RX 9070 XT 15.92GB 显存 + 8.7GB 页文件预检）</span>
+                  <span>
+                    <UiIcon name="cpu" size={12} />
+                    高级：本机 ROCm 训练（RX 9070 XT 15.92GB 显存 + 8.7GB 页文件预检）
+                  </span>
                   <span
                     className={`cs-train-risk-pill ${localRisk?.highOomRisk ? 'cs-train-risk-pill--critical' : 'cs-train-risk-pill--elevated'}`}
                   >
-                    {localRisk?.highOomRisk ? '⛔ 高危 OOM 预警' : '⚠ 显存/页文件高负载'}
+                    {localRisk?.highOomRisk ? '⚠ 显存不足风险高' : '⚠ 显存/页文件负载高'}
                   </span>
                 </summary>
 
@@ -952,9 +975,9 @@ export function TrainingStudioDrawer({
                       </div>
 
                       <div className="cs-train-hw-row">
-                        <span>Windows 系统页文件上限</span>
+                        <span>预计溢出到页文件</span>
                         <strong className="cs-mono">
-                          {formatBytesGb(localRisk.pagefileTotalBytes, 1)} vs 溢出压力{' '}
+                          {formatBytesGb(localRisk.pagefileTotalBytes, 1)} vs 需求{' '}
                           {formatBytesGb(localRisk.estimatedPagefilePressureBytes, 1)}
                         </strong>
                       </div>
@@ -989,7 +1012,8 @@ export function TrainingStudioDrawer({
                           void store.updateTrainingSession({ targetMode: 'cloud_ai_toolkit' })
                         }
                       >
-                        ☁ 保持云端 ai-toolkit（安全推荐）
+                        <UiIcon name="shield" size={12} />
+                        继续用云端训练（推荐）
                       </button>
                       <button
                         type="button"
@@ -1015,7 +1039,7 @@ export function TrainingStudioDrawer({
                           onChange={(e) => setAcknowledgedLocalRisk(e.target.checked)}
                         />
                         <span>
-                          我已知晓 RX 9070 XT 15.92GB 显存与 8.7GB 页文件高危 OOM 风险，并仅导出配置与图集供本机外部 ROCm 排查使用。
+                          我已了解 RX 9070 XT 15.92GB 显存与 8.7GB 页文件可能不足、训练易崩溃（OOM）的风险，仅导出配置与图集供本机 ROCm 自行训练。
                         </span>
                       </label>
                     )}
@@ -1053,7 +1077,7 @@ export function TrainingStudioDrawer({
                     data-training-cancel-alert="true"
                   >
                     {session.errorZh ??
-                      '⏳ 已向远端发送中止指令，正在持续轮询直至远端确认停止计费（未确认前不标为已取消）。'}
+                      '已发送中止指令，正在等待云端确认停止计费（确认前不会显示为已取消）。'}
                   </div>
                 )}
 
@@ -1090,11 +1114,11 @@ export function TrainingStudioDrawer({
                         className="cs-train-superseded-badge cs-mono"
                         data-artifact-superseded="true"
                       >
-                        ⚠ 同名权重已被新会话产物替换（已失效）
+                        ⚠ 同名模型已被新训练结果替换（已失效）
                       </span>
                     ) : (
                       <span className="cs-train-safe-badge cs-mono">
-                        ✓ .safetensors 格式 + 二进制头 + SHA-256 校验通过
+                        ✓ .safetensors 格式与 SHA-256 校验通过
                       </span>
                     )}
                     <span className="cs-train-arch-mini">
@@ -1114,7 +1138,7 @@ export function TrainingStudioDrawer({
 
                   {session.artifact.superseded ? (
                     <div className="cs-train-superseded-note">
-                      磁盘同名路径已由新会话（{session.artifact.supersededBySessionId ?? 'newer'}）覆盖，为防止错挂旧摘要权重，已禁止从此会话生成验收画布。
+                      磁盘上的同名文件已被新会话（{session.artifact.supersededBySessionId ?? 'newer'}）覆盖。为避免误用旧模型，已禁止从此会话生成验收画布。
                     </div>
                   ) : null}
 
@@ -1125,11 +1149,16 @@ export function TrainingStudioDrawer({
                     disabled={training.isBuildingCanvas || session.artifact.superseded === true}
                     onClick={() => void store.buildTrainingVerificationCanvas(0.8)}
                   >
-                    {session.artifact.superseded
-                      ? '⚠ 产物已被同名新权重替换（禁止错挂）'
-                      : training.isBuildingCanvas
-                        ? '正在组装验收画布…'
-                        : '🎨 一键生成含触发词验收画布（中档安全预设）'}
+                    {session.artifact.superseded ? (
+                      '⚠ 模型已被同名新文件替换，无法生成'
+                    ) : training.isBuildingCanvas ? (
+                      '正在组装验收画布…'
+                    ) : (
+                      <>
+                        <UiIcon name="sparkle" size={12} />
+                        一键生成含触发词验收画布（中档安全预设）
+                      </>
+                    )}
                   </button>
                 </div>
               )}
@@ -1137,7 +1166,7 @@ export function TrainingStudioDrawer({
               {/* Log Tail Console */}
               <div className="cs-train-log-wrap">
                 <div className="cs-train-log-head">
-                  <span>ai-toolkit 运行与安全校验日志</span>
+                  <span>训练与安全校验日志</span>
                   <span className="cs-mono">{session.logTail.length} 行</span>
                 </div>
                 <pre className="cs-train-log-box cs-mono">
@@ -1157,8 +1186,8 @@ export function TrainingStudioDrawer({
               <>
                 <span className="cs-train-footer-note">
                   {session.gridConfirmed
-                    ? '✓ 图集已确认，可直接核对审批单'
-                    : '确认网格后将生成加密一次性审批票据'}
+                    ? '✓ 图集已确认，可以核对审批单了'
+                    : '确认图集后进入审批单，需你手动批准才会开始训练'}
                 </span>
                 <button
                   type="button"
@@ -1167,7 +1196,9 @@ export function TrainingStudioDrawer({
                   disabled={isRunning || training.isLoading || session.includedCount === 0}
                   onClick={() => void store.confirmTrainingDatasetGrid()}
                 >
-                  ✓ 确认图集网格并进入审批单 →
+                  <UiIcon name="check" size={12} />
+                  确认图集，下一步
+                  <UiIcon name="chevron-right" size={12} />
                 </button>
               </>
             ) : activeTab === 'approval' ? (
@@ -1188,11 +1219,19 @@ export function TrainingStudioDrawer({
                     void store.approveAndStartTraining({ acknowledgedLocalRisk })
                   }
                 >
-                  {training.isSubmittingApproval
-                    ? '正在提交人工审批…'
-                    : isLocalMode
-                      ? '⚠ 已知风险 · 导出本机预留配置'
-                      : `🔒 人工审批并启动云端训练 (${formatCurrencyAmount(cost?.currency ?? 'USD', cost?.estimatedAmount)})`}
+                  {training.isSubmittingApproval ? (
+                    '正在提交审批…'
+                  ) : isLocalMode ? (
+                    <>
+                      <UiIcon name="alert" size={12} />
+                      已知风险 · 导出本机训练配置
+                    </>
+                  ) : (
+                    <>
+                      <UiIcon name="lock" size={12} />
+                      {`批准并开始云端训练 (${formatCurrencyAmount(cost?.currency ?? 'USD', cost?.estimatedAmount)})`}
+                    </>
+                  )}
                 </button>
               </>
             ) : (
@@ -1208,7 +1247,8 @@ export function TrainingStudioDrawer({
                     })
                   }
                 >
-                  + 新建下一炉炼丹
+                  <UiIcon name="plus" size={12} />
+                  新建下一炉炼丹
                 </button>
                 <button
                   type="button"

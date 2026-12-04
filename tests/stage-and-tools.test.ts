@@ -747,7 +747,8 @@ describe('T005: Preview Stage, Option B Pop-out, Deadlock Recovery & DeepSeek Ag
     );
     expect(wbHtml).toContain('实时去噪舞台');
     expect(wbHtml).toContain('检测到 RX 9070 XT 底层静默卡死，已自动重启后端（8s 恢复就绪）');
-    expect(wbHtml).toContain('🎲 换新 Seed 并降一档安全重试');
+    expect(wbHtml).toContain('换新 Seed 并降一档安全重试');
+    expect(wbHtml).toContain('data-action="retry-deadlock-downgrade"');
     expect(wbHtml).toContain('仅换新 Seed 原档重试');
     expect(wbHtml).toContain('⬡ Tile 512/64');
     expect(wbHtml).toContain('画中画悬浮舞台');
@@ -1234,7 +1235,8 @@ describe('T005: Preview Stage, Option B Pop-out, Deadlock Recovery & DeepSeek Ag
     );
     expect(workbenchHtml).toContain(`data-preset-card="${customId}"`);
     expect(workbenchHtml).toContain('★ 自定义');
-    expect(workbenchHtml).toContain('＋ 存为自定义模板');
+    expect(workbenchHtml).toContain('存为自定义模板');
+    expect(workbenchHtml).toContain('data-action="open-save-preset"');
 
     const toolCardHtml = renderToStaticMarkup(
       React.createElement(ComfyToolViewCard, {

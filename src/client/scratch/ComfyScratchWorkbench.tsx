@@ -36,6 +36,7 @@ import {
   type DragSessionState,
 } from './ScratchCanvas.js';
 import { UiIcon } from './UiIcons.js';
+import { stripEmoji, stripLeadingEmoji } from './display-copy.js';
 
 export interface ComfyScratchWorkbenchProps {
   readonly mode: 'right-dock' | 'main-wide';
@@ -127,6 +128,22 @@ export function ComfyScratchWorkbench({
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [computeMenuOpen]);
+
+  useEffect(() => {
+    if (mode !== 'right-dock' || !paletteOpenInCompact) return undefined;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPaletteOpenInCompact(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mode, paletteOpenInCompact]);
+
+  // Dock palette sheet overlays the canvas: slide it away once a tile drag actually starts
+  const dragFromPaletteActive =
+    dragSession?.active === true && dragSession.payload.source === 'palette';
+  useEffect(() => {
+    if (mode === 'right-dock' && dragFromPaletteActive) setPaletteOpenInCompact(false);
+  }, [mode, dragFromPaletteActive]);
 
   // Connect reference-counted Host SSE stream while mounted
   useEffect(() => {
@@ -356,11 +373,10 @@ export function ComfyScratchWorkbench({
                   title={info.estimatedHintZh}
                   onClick={() => store.setHardwareTier(tierId)}
                 >
-                  {tierId === 'safe_720p'
-                    ? '保底 720p'
-                    : tierId === 'balanced_864p'
-                      ? '中档 864p'
-                      : '高档 1080p'}
+                  <span className="cs-tier-name">
+                    {tierId === 'safe_720p' ? '保底' : tierId === 'balanced_864p' ? '中档' : '高档'}
+                  </span>
+                  {tierId === 'safe_720p' ? '720p' : tierId === 'balanced_864p' ? '864p' : '1080p'}
                 </button>
               );
             })}
@@ -385,8 +401,8 @@ export function ComfyScratchWorkbench({
               <span className="cs-env-pill-state">
                 {formatBackendStateZh(health.backendState, health)}
               </span>
-              <span className="cs-env-pill-sep" aria-hidden="true">·</span>
-              <span className="cs-env-pill-sub">环境/底座</span>
+              <span className="cs-env-pill-sep cs-pill-label" aria-hidden="true">·</span>
+              <span className="cs-env-pill-sub cs-pill-label">环境/底座</span>
               {snapshot.env.unreadAgentPlanCount > 0 && (
                 <span className="cs-lora-unread-badge">{snapshot.env.unreadAgentPlanCount}</span>
               )}
@@ -396,10 +412,12 @@ export function ComfyScratchWorkbench({
               type="button"
               className={`cs-pill cs-pill--action cs-pill--lora ${snapshot.lora.open ? 'cs-pill--lora-open' : ''}`}
               data-action="open-lora-drawer"
-              title="多源搜索风格 LoRA（支持国内源一键切换与封面确认下载）"
+              title="多源搜索风格 LoRA（支持仅搜国内源，核对封面后再下载）"
+              aria-label="搜 LoRA"
               onClick={() => store.openLoraDrawer()}
             >
-              <span>◈ 搜 LoRA</span>
+              <UiIcon name="lora" size={13} />
+              <span className="cs-pill-label">搜 LoRA</span>
               {snapshot.lora.unreadAgentPushCount > 0 && (
                 <span className="cs-lora-unread-badge">{snapshot.lora.unreadAgentPushCount}</span>
               )}
@@ -409,11 +427,12 @@ export function ComfyScratchWorkbench({
               type="button"
               className={`cs-pill cs-pill--action cs-pill--train ${snapshot.training.open ? 'cs-pill--train-open' : ''}`}
               data-action="open-training-drawer"
-              title="云端 ai-toolkit 优先训练专属风格/角色 LoRA"
+              title="训练专属风格 / 角色 LoRA（默认云端，开始前需你审批）"
+              aria-label="炼丹"
               onClick={() => store.openTrainingDrawer()}
             >
               <UiIcon name="flask" size={13} />
-              <span>炼丹</span>
+              <span className="cs-pill-label">炼丹</span>
               {snapshot.training.unreadAgentDraftCount > 0 && (
                 <span className="cs-train-unread-badge">
                   {snapshot.training.unreadAgentDraftCount}
@@ -430,11 +449,12 @@ export function ComfyScratchWorkbench({
                 className={`cs-pill cs-pill--action ${
                   idleState.awayModeEnabled || computeMenuOpen ? 'cs-pill--idle-on' : ''
                 }`}
-                title="显存释放、闲时自动队列与硬件护栏状态"
+                title="显存释放与闲时队列"
+                aria-label="算力与闲时队列"
                 onClick={() => setComputeMenuOpen((v) => !v)}
               >
                 <UiIcon name="sliders" size={13} />
-                <span>算力</span>
+                <span className="cs-pill-label">算力</span>
                 {health.idleQueueDepth > 0 && (
                   <span className="cs-compute-count">{health.idleQueueDepth}</span>
                 )}
@@ -445,9 +465,9 @@ export function ComfyScratchWorkbench({
                 <div className="cs-compute-popover" role="menu" aria-label="算力与闲时队列菜单">
                   <div className="cs-compute-pop-head">
                     <span className="cs-compute-pop-gpu">
-                      {health.gpuLabel ?? '自动硬件护航'}
+                      {health.gpuLabel ?? '自动识别显卡'}
                     </span>
-                    <span className="cs-vae-badge-inline">⬡ VAE 512/64 🔒</span>
+                    <span className="cs-vae-badge-inline">VAE 512/64 已锁定</span>
                   </div>
                   <button
                     type="button"
@@ -460,8 +480,8 @@ export function ComfyScratchWorkbench({
                   >
                     <UiIcon name="broom" size={14} />
                     <div className="cs-compute-pop-text">
-                      <strong>立即释放显存缓存</strong>
-                      <span>卸载已驻留模型，清空显存与虚拟内存占用</span>
+                      <strong>立即释放显存</strong>
+                      <span>卸载已加载的模型，把显存和内存还给其他程序</span>
                     </div>
                   </button>
                   <button
@@ -475,10 +495,10 @@ export function ComfyScratchWorkbench({
                     <UiIcon name="moon" size={14} />
                     <div className="cs-compute-pop-text">
                       <strong>
-                        闲时自动队列：{idleState.awayModeEnabled ? '已开启' : '未开启'}
+                        闲时队列：{idleState.awayModeEnabled ? '已开启' : '未开启'}
                       </strong>
                       <span>
-                        待跑 {health.idleQueueDepth} 项 · 电脑空闲时自动低优先级错峰跑图
+                        {health.idleQueueDepth > 0 ? `待跑 ${health.idleQueueDepth} 项 · ` : ''}离开电脑时以低优先级自动出图
                       </span>
                     </div>
                   </button>
@@ -496,7 +516,8 @@ export function ComfyScratchWorkbench({
                 className="cs-run-btn cs-run-btn--blocked"
                 onClick={() => store.fixGuardrails()}
               >
-                存在 {blockErrorCount} 项参数冲突 · 一键修复
+                <UiIcon name="wrench" size={12} />
+                {blockErrorCount} 项参数冲突 · 一键修复
               </button>
             ) : (
               <div className="cs-run-split">
@@ -514,7 +535,7 @@ export function ComfyScratchWorkbench({
                     {snapshot.isSubmitting
                       ? '提交中…'
                       : warnCount > 0
-                        ? `生成 (${warnCount} 提示)`
+                        ? `生成（${warnCount} 项提示）`
                         : '生成'}
                   </span>
                 </button>
@@ -525,7 +546,7 @@ export function ComfyScratchWorkbench({
                   className={`cs-run-btn cs-run-btn--split-idle ${
                     warnCount > 0 ? 'cs-run-btn--warn' : 'cs-run-btn--ready'
                   }`}
-                  title="加入闲时队列（离开电脑时自动错峰出图）"
+                  title="加入闲时队列（离开电脑时自动出图）"
                   aria-label="加入闲时队列"
                   onClick={() => void store.submitGenerate('idle')}
                 >
@@ -541,7 +562,9 @@ export function ComfyScratchWorkbench({
               <button
                 type="button"
                 className={`cs-icon-head-btn ${paletteOpenInCompact ? 'cs-icon-head-btn--active' : ''}`}
-                title={paletteOpenInCompact ? '收起积木箱' : '打开七色积木箱'}
+                title={paletteOpenInCompact ? '收起积木箱' : '打开积木箱'}
+                aria-label={paletteOpenInCompact ? '收起积木箱' : '打开积木箱'}
+                aria-pressed={paletteOpenInCompact}
                 onClick={() => setPaletteOpenInCompact((v) => !v)}
               >
                 <UiIcon name="grid" size={14} />
@@ -551,29 +574,32 @@ export function ComfyScratchWorkbench({
               type="button"
               className={`cs-icon-head-btn ${snapshot.pipStageOpen ? 'cs-icon-head-btn--active' : ''}`}
               data-header-action="float"
-              title="画中画浮窗 (Float)"
+              title="画中画浮窗"
+              aria-label="画中画浮窗"
               onClick={handleFloatStage}
             >
-              ⧉
+              <UiIcon name="pip" size={14} />
             </button>
             <button
               type="button"
               className="cs-icon-head-btn"
               data-header-action="popout"
-              title="独立预览窗口 (Pop-out)"
+              title="在独立窗口中预览"
+              aria-label="在独立窗口中预览"
               onClick={handlePopoutStage}
             >
-              ↗
+              <UiIcon name="popout" size={14} />
             </button>
             {onToggleFullscreen && (
               <button
                 type="button"
                 className="cs-icon-head-btn"
                 data-header-action="fullscreen"
-                title="全屏切换"
+                title="全屏"
+                aria-label="全屏"
                 onClick={onToggleFullscreen}
               >
-                ⛶
+                <UiIcon name="fullscreen" size={14} />
               </button>
             )}
           </div>
@@ -614,7 +640,7 @@ export function ComfyScratchWorkbench({
                 className="cs-env-banner-close"
                 onClick={() => store.dismissEnvBanner()}
               >
-                ✕
+                <UiIcon name="close" size={12} />
               </button>
             </div>
           </div>
@@ -642,13 +668,13 @@ export function ComfyScratchWorkbench({
               onClick={() => store.applyQuickPreset(presetId)}
             >
               <div className="cs-preset-card-top">
-                <strong className="cs-preset-card-title">{preset.labelZh}</strong>
+                <strong className="cs-preset-card-title">{stripLeadingEmoji(preset.labelZh)}</strong>
                 <span className={`cs-arch-pill cs-arch-pill--${preset.arch}`}>
                   {isKrea ? 'KREA 2 · 自然语言' : 'ILLUSTRIOUS · TAGS'}
                 </span>
               </div>
               <div className="cs-preset-card-desc" title={preset.summaryZh}>
-                {preset.summaryZh}
+                {stripEmoji(preset.summaryZh)}
               </div>
             </button>
           );
@@ -684,7 +710,7 @@ export function ComfyScratchWorkbench({
                   </span>
                 </div>
                 <div className="cs-preset-card-desc" title={preset.summaryZh}>
-                {preset.summaryZh}
+                {stripEmoji(preset.summaryZh)}
               </div>
               </button>
               <button
@@ -698,7 +724,7 @@ export function ComfyScratchWorkbench({
                   void store.deleteCustomPreset(preset.presetId);
                 }}
               >
-                ✕
+                <UiIcon name="close" size={11} />
               </button>
             </div>
           );
@@ -713,11 +739,13 @@ export function ComfyScratchWorkbench({
             onClick={openSavePresetForm}
           >
             <div className="cs-preset-card-top">
-              <strong className="cs-preset-card-title">＋ 存为自定义模板</strong>
-              <span className="cs-preset-custom-pill">持久保存</span>
+              <strong className="cs-preset-card-title">
+                <UiIcon name="plus" size={12} />
+                存为自定义模板
+              </strong>
             </div>
             <div className="cs-preset-card-desc">
-              保存当前底座、提示词与控图组合为快捷卡片
+              把当前底座、提示词与参数存成一张快捷卡片
             </div>
           </button>
         ) : (
@@ -734,7 +762,7 @@ export function ComfyScratchWorkbench({
                 type="text"
                 className="cs-preset-save-input"
                 data-input="preset-title"
-                placeholder="模板名称（如：雨夜电影光 · Krea2）"
+                placeholder="模板名称，如：雨夜电影光"
                 maxLength={48}
                 autoFocus
                 value={draftPresetTitle}
@@ -774,7 +802,7 @@ export function ComfyScratchWorkbench({
               type="text"
               className="cs-preset-save-input cs-preset-save-input--sub"
               data-input="preset-summary"
-              placeholder="副标题备注（选填，留空自动提取底座/分辨率/步数/LoRA）"
+              placeholder="备注（选填，留空将自动生成）"
               maxLength={96}
               value={draftPresetSummary}
               onChange={(e) => setDraftPresetSummary(e.target.value)}
@@ -831,7 +859,7 @@ export function ComfyScratchWorkbench({
         <div
           className={`cs-palette-host ${
             mode === 'right-dock' && !paletteOpenInCompact ? 'cs-palette-host--collapsed-narrow' : ''
-          }`}
+          } ${mode === 'right-dock' && paletteOpenInCompact ? 'cs-palette-host--sheet-open' : ''}`}
         >
           <BlockPalette
             activeCategory={snapshot.paletteCategory}
@@ -850,6 +878,14 @@ export function ComfyScratchWorkbench({
             }
           />
         </div>
+
+        {mode === 'right-dock' && paletteOpenInCompact && (
+          <div
+            className="cs-palette-scrim"
+            aria-hidden="true"
+            onPointerDown={() => setPaletteOpenInCompact(false)}
+          />
+        )}
 
         <div className="cs-canvas-host">
           <ScratchCanvas

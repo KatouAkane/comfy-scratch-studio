@@ -914,7 +914,7 @@ describe('T006: Multi-Source LoRA Hub, Proxy Preflight, .safetensors Security & 
       React.createElement(ComfyScratchWorkbench, { mode: 'main-wide', store }),
     );
     expect(workbenchHtml).toContain('data-action="open-lora-drawer"');
-    expect(workbenchHtml).toContain('◈ 搜 LoRA');
+    expect(workbenchHtml).toContain('搜 LoRA');
 
     const toolViewHtml = renderToStaticMarkup(
       React.createElement(ComfyToolViewCard, {

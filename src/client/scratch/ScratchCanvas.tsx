@@ -21,6 +21,7 @@ import type { PaletteTileSpec } from './BlockPalette.js';
 import { ScratchBlockCard, type SocketHoverFeedback } from './ScratchBlockCard.js';
 import { SlotGlyphIcon, categoryToGlyphType } from './SlotGlyphIcon.js';
 import { UiIcon } from './UiIcons.js';
+import { stripEmoji } from './display-copy.js';
 
 export type ActiveDragPayload =
   | {
@@ -102,6 +103,8 @@ export function ScratchCanvas({
   const canvasSurfaceRef = useRef<HTMLDivElement | null>(null);
   const [hoverTarget, setHoverTarget] = useState<HoverDropTarget | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  // The "all clear" row only appears after an explicit click, so the footer stays one line by default
+  const [inspectorTouched, setInspectorTouched] = useState(false);
 
   const { workspace, compiled, rejectedFeedback, zoom } = snapshot;
   const chainIds = useMemo(() => getActiveChainIds(workspace), [workspace]);
@@ -313,7 +316,8 @@ export function ScratchCanvas({
             <>
               <span className="cs-canvas-sep">·</span>
               <span className="cs-canvas-stat cs-canvas-stat--warn">
-                ⚠ {warnDiagnosticsCount} 项告警
+                <UiIcon name="alert" size={11} />
+                {warnDiagnosticsCount} 项提示
               </span>
             </>
           )}
@@ -337,36 +341,40 @@ export function ScratchCanvas({
           </button>
           <button
             type="button"
-            className="cs-toolbar-btn"
+            className="cs-toolbar-btn cs-toolbar-btn--icon"
             disabled={snapshot.pastCount === 0}
-            title={snapshot.lastUndoLabelZh ? `撤销：${snapshot.lastUndoLabelZh} (Ctrl+Z)` : '暂无可撤销操作'}
+            title={snapshot.lastUndoLabelZh ? `撤销：${snapshot.lastUndoLabelZh}（Ctrl+Z）` : '暂无可撤销的操作'}
+            aria-label="撤销"
             onClick={() => store.undo()}
           >
-            ↶ 撤销{snapshot.pastCount > 0 ? ` (${snapshot.pastCount})` : ''}
+            <UiIcon name="undo" size={13} />
+            {snapshot.pastCount > 0 && <span className="cs-toolbar-count">{snapshot.pastCount}</span>}
           </button>
           <button
             type="button"
-            className="cs-toolbar-btn"
+            className="cs-toolbar-btn cs-toolbar-btn--icon"
             disabled={snapshot.futureCount === 0}
-            title={snapshot.lastRedoLabelZh ? `重做：${snapshot.lastRedoLabelZh} (Ctrl+Y)` : '暂无可重做操作'}
+            title={snapshot.lastRedoLabelZh ? `重做：${snapshot.lastRedoLabelZh}（Ctrl+Y）` : '暂无可重做的操作'}
+            aria-label="重做"
             onClick={() => store.redo()}
           >
-            ↷ 重做
+            <UiIcon name="redo" size={13} />
           </button>
           <div className="cs-zoom-group" aria-label="画布缩放">
             <button
               type="button"
               className="cs-zoom-btn"
-              title="缩小画布"
+              title="缩小"
+              aria-label="缩小画布"
               disabled={zoom <= SCRATCH_SVG_GEOMETRY.minScale}
               onClick={() => store.setZoom(zoom - 0.1)}
             >
-              −
+              <UiIcon name="minus" size={12} />
             </button>
             <button
               type="button"
               className="cs-zoom-val cs-mono"
-              title="重置 100%"
+              title="重置为 100%"
               onClick={() => store.setZoom(1)}
             >
               {Math.round(zoom * 100)}%
@@ -374,11 +382,12 @@ export function ScratchCanvas({
             <button
               type="button"
               className="cs-zoom-btn"
-              title="放大画布"
+              title="放大"
+              aria-label="放大画布"
               disabled={zoom >= SCRATCH_SVG_GEOMETRY.maxScale}
               onClick={() => store.setZoom(zoom + 0.1)}
             >
-              +
+              <UiIcon name="plus" size={12} />
             </button>
           </div>
         </div>
@@ -480,11 +489,15 @@ export function ScratchCanvas({
                       .join(' ')}
                   >
                     {stackHover?.compatible && (
-                      <div className="cs-snap-ghost">🧲 松手磁吸拼接于此</div>
+                      <div className="cs-snap-ghost">
+                        <UiIcon name="magnet" size={12} />
+                        松手即可拼接到这里
+                      </div>
                     )}
                     {stackHover && !stackHover.compatible && (
                       <div className="cs-snap-reject-bar">
-                        ⛔ {stackHover.reasonZh ?? '架构或槽口不兼容，拒绝吸附'}
+                        <UiIcon name="ban" size={12} />
+                        {stackHover.reasonZh ?? '类型或底座不匹配，无法拼接'}
                       </div>
                     )}
                   </div>
@@ -497,10 +510,11 @@ export function ScratchCanvas({
           <section className="cs-detached-tray" aria-label="游离草稿积木区">
             <div className="cs-detached-head">
               <span className="cs-detached-title">
-                游离草稿区（不参与编译 · {workspace.detachedRootIds.length}）
+                草稿区
+                <span className="cs-detached-count">{workspace.detachedRootIds.length}</span>
               </span>
               <span className="cs-detached-hint">
-                可拖拽草稿积木至上方主链槽口或翡翠绿 ⬡ VAE 槽口验证磁吸校验
+                不参与生成 · 拖入上方主链即可接入
               </span>
             </div>
             {workspace.detachedRootIds.length > 0 ? (
@@ -561,7 +575,7 @@ export function ScratchCanvas({
               </div>
             ) : (
               <div className="cs-detached-empty">
-                点击左侧积木箱「草稿」或块头「⤴」可将积木暂存于此，拖拽即可测试磁吸与防呆拦截
+                在积木箱点「草稿」可先暂存积木，想好位置后再拖入主链
               </div>
             )}
           </section>
@@ -586,7 +600,7 @@ export function ScratchCanvas({
               aria-label="关闭提示"
               onClick={() => store.dismissUndoToast()}
             >
-              ×
+              <UiIcon name="close" size={11} />
             </button>
           </div>
         )}
@@ -605,13 +619,25 @@ export function ScratchCanvas({
           <button
             type="button"
             className="cs-inspector-toggle"
-            onClick={() => setInspectorOpen((v) => !v)}
+            aria-expanded={inspectorOpen && (inspectorTouched || compiled.diagnostics.length > 0)}
+            onClick={() => {
+              setInspectorTouched(true);
+              setInspectorOpen((v) => (inspectorTouched || compiled.diagnostics.length > 0 ? !v : true));
+            }}
           >
-            <span>{inspectorOpen ? '▾' : '▸'}</span>
+            <UiIcon
+              name={
+                inspectorOpen && (inspectorTouched || compiled.diagnostics.length > 0)
+                  ? 'chevron-down'
+                  : 'chevron-right'
+              }
+              size={12}
+            />
             <span className={compiled.ok ? 'cs-compile-ok' : 'cs-compile-block'}>
-              {compiled.ok ? '✓ 编译通过' : `⛔ 硬件红线阻断 (${blockDiagnosticsCount})`}
+              <UiIcon name={compiled.ok ? 'check' : 'ban'} size={12} />
+              {compiled.ok ? '可以生成' : `${blockDiagnosticsCount} 项参数冲突`}
             </span>
-            <span className="cs-inspector-summary">{compiled.summaryZh}</span>
+            <span className="cs-inspector-summary">{stripEmoji(compiled.summaryZh)}</span>
           </button>
 
           {!compiled.ok && (
@@ -620,10 +646,17 @@ export function ScratchCanvas({
               className="cs-fix-btn"
               onClick={() => store.fixGuardrails()}
             >
-              🛠 一键修复阻断
+              <UiIcon name="wrench" size={12} />
+              一键修复
             </button>
           )}
         </div>
+
+        {inspectorOpen && inspectorTouched && compiled.diagnostics.length === 0 && (
+          <div className="cs-inspector-empty" role="status">
+            没有需要处理的问题，所有安全护栏均已通过。
+          </div>
+        )}
 
         {inspectorOpen && compiled.diagnostics.length > 0 && (
           <div className="cs-inspector-list">
@@ -674,12 +707,12 @@ export function ScratchCanvas({
           />
           <span>
             {externalDrag.payload.source === 'block'
-              ? BLOCK_CATALOG[externalDrag.payload.block.kind].titleZh
-              : externalDrag.payload.tile.titleZh}
+              ? stripEmoji(BLOCK_CATALOG[externalDrag.payload.block.kind].titleZh)
+              : stripEmoji(externalDrag.payload.tile.titleZh)}
           </span>
           {hoverTarget && (
             <span className="cs-drag-ghost-tag">
-              {hoverTarget.compatible ? '🧲 可磁吸' : '⛔ 拒绝吸附'}
+              {hoverTarget.compatible ? '可拼接' : '不匹配'}
             </span>
           )}
         </div>
