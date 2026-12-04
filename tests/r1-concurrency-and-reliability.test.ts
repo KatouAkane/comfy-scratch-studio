@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
@@ -394,6 +395,21 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     expect(snap.find((j) => j.jobId === job3Id)?.retryForbiddenSameSeed).toBe(true);
     // ComfyUI POST /prompt received seed 77777 ONLY ONCE (Job 1), NEVER for Job 2 or Job 3, and DID receive 88888 (Job 4)!
     expect(submittedSeeds).toEqual([77777, 88888]);
+  });
+
+  it('accepts only an empty plain map or a single own history entry for the requested ID', async () => {
+    const entry = { status: { status_str: 'success', completed: true }, outputs: {} };
+    let payload: unknown = {};
+    const client = new ComfyClient({
+      getBaseUrl: () => 'http://localhost',
+      fetchImpl: async () => Object.assign(new Response(), { json: async () => payload }),
+    });
+    expect(await client.getHistory('constructor')).toBeNull();
+    for (payload of [Object.create({ p1: entry }), { p1: undefined }, [], { p1: entry, other: entry }]) {
+      await expect(client.getHistory('p1')).rejects.toThrow();
+    }
+    payload = { p1: entry };
+    expect(await client.getHistory('p1')).not.toBeNull();
   });
 
   it('R1-10: sends promptId on /interrupt, blocks Job B behind cancel fence until A terminal & /interrupt settle, and never settles cancelled during slow submitting', async () => {
@@ -1332,6 +1348,9 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     //     whitespace-padded queue tuple IDs MUST be rejected and NEVER release serial slot or Watchdog barrier!): ---
     {
       for (const unconfirmedHistPayload of [
+        { error: 'busy' },
+        { otherId: { status: { status_str: 'success', completed: true } } },
+        { p1: { status: { status_str: 'success', completed: true }, outputs: {} }, error: 'busy' },
         { p1: {} },
         { p1: { outputs: {} } },
         { p1: { status: {}, outputs: {} } },
@@ -1375,6 +1394,9 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       //      MUST NOT settle Job A or allow Job B to submit (both reconcile & Watchdog barrier paths)!
       let historyPhase: 'empty_entry_object' | 'confirmed_success' = 'empty_entry_object';
       let queuePhase: 'padded_id' | 'empty_valid' = 'empty_valid';
+      let foreignHistory: Record<string, unknown> | undefined;
+      let foreignPolls = 0;
+      let repeatedForeignHistory = createDeferred<void>();
       let histPolls = 0;
       const threeEmptyEntryPolls = createDeferred<void>();
       let paddedPolls = 0;
@@ -1407,6 +1429,10 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
           }
           if (url.includes('/history/')) {
             const pid = decodeURIComponent(url.slice(url.lastIndexOf('/history/') + '/history/'.length));
+            if (foreignHistory) {
+              if (++foreignPolls === 2) repeatedForeignHistory.resolve();
+              return Response.json(foreignHistory);
+            }
             if (historyPhase === 'empty_entry_object') {
               histPolls += 1;
               if (histPolls >= 3) threeEmptyEntryPolls.resolve();
@@ -1501,6 +1527,16 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
 
       // Once `/queue` is valid empty AND `/history/{pA}` contains a confirmed terminal `success` entry, A settles & B runs:
       queuePhase = 'empty_valid';
+      for (const payload of [{ error: 'busy' }, { otherId: {} }]) {
+        foreignHistory = payload;
+        foreignPolls = 0;
+        repeatedForeignHistory = createDeferred<void>();
+        await repeatedForeignHistory.promise;
+        expect(race11Submitted).toEqual([pA]);
+        expect(r11Sched.getJob(jBId)?.status).toBe('queued');
+        expect(['failed', 'succeeded', 'cancelled']).not.toContain(r11Sched.getJob(jAId)?.status);
+      }
+      foreignHistory = undefined;
       historyPhase = 'confirmed_success';
       await waitUntil(() => r11Sched.getJob(jAId)?.status === 'succeeded');
       expect(await race11SecondSubmitted.promise).toBeTruthy();
@@ -2096,6 +2132,7 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       const telemetryEntered = createDeferred<void>();
       const releaseTelemetry = createDeferred<void>();
 
+      let captionGate: { entered: Deferred<string>; release: Deferred<void> } | undefined;
       const raceIoHub = new TrainerHub({
         settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
         cloudWorkerBaseUrl: simInfo.baseUrl,
@@ -2111,6 +2148,13 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
           },
         } as unknown as ComfyClient,
         datasetFsOps: {
+          writeCaption: async (file, content) => {
+            if (captionGate) {
+              captionGate.entered.resolve(file);
+              await captionGate.release.promise;
+            }
+            await writeFile(file, content, 'utf8');
+          },
           removeFile: async (filePath) => {
             if (blockDeleteOnce && filePath.endsWith('.txt')) {
               blockDeleteOnce = false;
@@ -2180,6 +2224,28 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       });
       expect(raceIoHub.getSession(rSess.sessionId)?.images.map((i) => i.imageId)).toEqual([keepImg!.imageId]);
 
+      for (const action of ['update_caption', 'batch_sync_trigger'] as const) {
+        const ticket = (await raceIoHub.confirmDatasetGrid(rSess.sessionId)).ticket;
+        captionGate = { entered: createDeferred<string>(), release: createDeferred<void>() };
+        const editing = raceIoHub.curateDataset({
+          sessionId: rSess.sessionId, action, imageId: keepImg!.imageId, caption: 'updated caption',
+        });
+        const file = await captionGate.entered.promise;
+        try {
+          await expect(raceIoHub.confirmDatasetGrid(rSess.sessionId))
+            .rejects.toMatchObject({ code: 'DATASET_IO_FAILED', status: 409 });
+          await expect(raceIoHub.approveAndStartTraining({
+            sessionId: rSess.sessionId, ticketId: ticket.ticketId,
+            confirmationToken: ticket.confirmationToken!, userApproved: true,
+          })).rejects.toMatchObject({ code: 'DATASET_IO_FAILED', status: 409 });
+        } finally {
+          captionGate.release.resolve();
+          captionGate = undefined;
+        }
+        const edited = await editing;
+        expect(await readFile(file, 'utf8')).toBe(edited.images[0]!.caption);
+      }
+
       // Add a second image, pause `confirmDatasetGrid` inside `queryHardwareTelemetry()`, and inject a half-failed delete mid-await!
       const rImp2 = await raceIoHub.importDatasetImages({
         sessionId: rSess.sessionId,
@@ -2233,6 +2299,31 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       releaseTelemetry2.resolve();
       await expect(staleConfirm2).rejects.toMatchObject({ code: 'GRID_NOT_CONFIRMED', status: 409 });
       expect(raceIoHub.getSession(rSess.sessionId)?.gridConfirmed).toBe(false);
+
+      const oldEntered = createDeferred<void>();
+      const finishOld = createDeferred<void>();
+      (raceIoHub as unknown as { comfyClient: { getSystemStats: () => Promise<unknown> } }).comfyClient = {
+        getSystemStats: async () => {
+          oldEntered.resolve();
+          await finishOld.promise;
+          return { system: {}, devices: [] };
+        },
+      };
+      const stale = raceIoHub.confirmDatasetGrid(rSess.sessionId);
+      await oldEntered.promise;
+      await raceIoHub.curateDataset({
+        sessionId: rSess.sessionId, action: 'update_caption', imageId: keepImg!.imageId, caption: 'final',
+      });
+      blockTelemetry = false;
+      const fresh = await raceIoHub.confirmDatasetGrid(rSess.sessionId);
+      finishOld.resolve();
+      await expect(stale).rejects.toMatchObject({ code: 'GRID_NOT_CONFIRMED', status: 409 });
+      expect(raceIoHub.getSession(rSess.sessionId)?.ticket).toEqual(fresh.ticket);
+      const started = await raceIoHub.approveAndStartTraining({
+        sessionId: rSess.sessionId, ticketId: fresh.ticket.ticketId,
+        confirmationToken: fresh.ticket.confirmationToken!, userApproved: true,
+      });
+      expect(started.remoteJobId).toBeTruthy();
     }
   });
 
@@ -3233,6 +3324,11 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     // `approveAndStartTraining` MUST all reject with 409 so the original `clientJobKey` is NEVER overwritten!
     {
       let capturedOriginalKey = '';
+      let acknowledgeCreate = false;
+      const pollFailed = createDeferred<void>();
+      const retryDisconnected = createDeferred<void>();
+      let disconnectPoll = false;
+      const cancellationPaths: string[] = [];
       let jobCreateCount = 0;
       let workerPhase: 'transient_503' | 'running' | 'cancelled' = 'transient_503';
       let cancelledViaOriginalKey = false;
@@ -3264,6 +3360,10 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         if (req.method === 'POST' && u.pathname === '/ai-toolkit/jobs') {
           jobCreateCount += 1;
           capturedOriginalKey = (JSON.parse(bodyStr) as { clientJobKey?: string }).clientJobKey ?? '';
+          if (acknowledgeCreate) {
+            res.end(JSON.stringify({ remoteJobId: 'job_original_billing_1', status: 'running' }));
+            return;
+          }
           req.socket.destroy();
           return;
         }
@@ -3287,6 +3387,15 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
           return;
         }
         if (req.method === 'GET' && u.pathname === '/ai-toolkit/jobs/job_original_billing_1') {
+          if (disconnectPoll) {
+            req.socket.destroy();
+            return;
+          }
+          if (workerPhase === 'transient_503') {
+            res.statusCode = 503;
+            res.end();
+            return;
+          }
           res.statusCode = 200;
           res.setHeader('content-type', 'application/json');
           res.end(
@@ -3305,6 +3414,7 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
           (u.pathname === `/ai-toolkit/jobs/by-key/${capturedOriginalKey}/cancel` ||
             u.pathname === '/ai-toolkit/jobs/job_original_billing_1/cancel')
         ) {
+          cancellationPaths.push(u.pathname);
           cancelledViaOriginalKey = true;
           workerPhase = 'cancelled';
           res.statusCode = 200;
@@ -3319,6 +3429,10 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       const hub = new TrainerHub({
         settings: { comfySharedDir: tmpRoot, cloudTrainerApiKey: '' },
         cloudWorkerBaseUrl: protectKeyWorker.baseUrl,
+        onSessionUpdated: (snap) => {
+          if (acknowledgeCreate && snap.errorZh?.includes('503')) pollFailed.resolve();
+          if (disconnectPoll && snap.errorZh && !snap.errorZh.includes('503')) retryDisconnected.resolve();
+        },
         pollIntervalMs: 25,
         cancelTimeoutMs: 250,
       });
@@ -3377,6 +3491,34 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
           : await hub.waitForSessionSettlement(s.sessionId, 5_000);
       expect(settledCancel.status).toBe('cancelled');
       expect(cancelledViaOriginalKey).toBe(true);
+
+      acknowledgeCreate = true;
+      workerPhase = 'transient_503';
+      await hub.importDatasetImages({
+        sessionId: freshDraft.sessionId, mode: 'local_drop',
+        files: [{ filename: 'again.png', base64: png.toString('base64') }],
+      });
+      const approved = (await hub.confirmDatasetGrid(freshDraft.sessionId)).ticket;
+      const request = { sessionId: freshDraft.sessionId, ticketId: approved.ticketId,
+        confirmationToken: approved.confirmationToken!, userApproved: true };
+      const live = await hub.approveAndStartTraining(request);
+      const originalKey = capturedOriginalKey;
+      await pollFailed.promise;
+      disconnectPoll = true;
+      await retryDisconnected.promise;
+      const interrupted = hub.getSession(live.sessionId)!;
+      expect(interrupted.status).toBe('training_running');
+      expect(interrupted.remoteJobId).toBe('job_original_billing_1');
+      await expect(hub.confirmDatasetGrid(live.sessionId)).rejects.toMatchObject({ status: 409 });
+      await expect(hub.approveAndStartTraining(request)).rejects.toMatchObject({ status: 409 });
+      expect(hub['sessions'].get(live.sessionId)).toMatchObject({
+        remoteJobId: live.remoteJobId, clientJobKey: originalKey, jobOutcomeUncertain: true,
+      });
+      expect(jobCreateCount).toBe(2);
+      disconnectPoll = false;
+      const cancelled = await hub.cancelTraining(live.sessionId);
+      expect(cancelled.status).toBe('cancelled');
+      expect(cancellationPaths.at(-1)).toBe('/ai-toolkit/jobs/job_original_billing_1/cancel');
     }
   });
 
@@ -4339,10 +4481,22 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       expect(await readdir(outsideEscapeDir)).toEqual([]);
       await rm(pinnedDirPath, { recursive: true, force: true });
 
+      // A pre-existing publication directory writable by another principal is rejected untouched.
+      await mkdir(pinnedDirPath, { mode: 0o700 });
+      if (process.platform === 'win32') {
+        execFileSync('icacls.exe', [pinnedDirPath, '/grant', '*S-1-5-19:(M)'],
+          { windowsHide: true, stdio: 'pipe' });
+      } else {
+        await chmod(pinnedDirPath, 0o770);
+      }
+      expect(await runSingleGuardJob()).toEqual({ status: 'failed', submitCalls: 0 });
+      expect(await readdir(pinnedDirPath)).toEqual([]);
+      await rm(pinnedDirPath, { recursive: true });
+
       // (b) `chmod` leaves file writable (silent no-op) OR rejects -> MUST fail closed BEFORE `submitPrompt`!
       const silentWritableChmodRun = await runSingleGuardJob({
-        chmod: async (targetPath) => {
-          await chmod(targetPath, 0o666);
+        chmod: async (handle) => {
+          await handle.chmod(0o666);
         },
       });
       expect(silentWritableChmodRun.status).toBe('failed');
@@ -4380,6 +4534,14 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       await writeFile(mutableWeightAbs, Buffer.alloc(guardBuf.buffer.length, 0xff));
       const pinnedAfterSourceMutate = await readFile(pinnedTargetAbs);
       expect(createHash('sha256').update(pinnedAfterSourceMutate).digest('hex')).toBe(guardSha);
+
+      // An independent read-only inode with stale bytes is rebuilt from the verified source.
+      await chmod(pinnedTargetAbs, 0o600);
+      await writeFile(pinnedTargetAbs, 'stale');
+      await chmod(pinnedTargetAbs, 0o444);
+      await writeFile(mutableWeightAbs, guardBuf.buffer);
+      expect(await runSingleGuardJob()).toEqual({ status: 'succeeded', submitCalls: 1 });
+      expect(await readFile(pinnedTargetAbs)).toEqual(guardBuf.buffer);
 
       // (d) R1-17 P1#6 (R1-V6): Selecting an ALREADY-pinned LoRA (`krea2/_pinned/<sha256>.safetensors`)
       //     MUST NOT self-deadlock on nested same-path commit locks and MUST reuse the verified `0o444` inode!
@@ -4486,6 +4648,41 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       expect(await readFile(outsideVictimPath, 'utf8')).toBe('intact-victim');
       await rm(pinnedDirPath, { recursive: true, force: true });
       await rename(movedPinnedBackup, pinnedDirPath);
+
+      // Report a different directory identity at acquisition, after the initial inspection.
+      let inspectedBeforeBind = false;
+      const acquisitionDrift = await runSingleGuardJob({
+        onBeforeTempCreate: async () => { inspectedBeforeBind = true; },
+        lstat: async (name, opts) => {
+          const st = await lstat(name, opts);
+          if (inspectedBeforeBind && name === kreaLorasDir) {
+            return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { ino: st.ino + 1n });
+          }
+          return st;
+        },
+      });
+      expect(acquisitionDrift).toEqual({ status: 'failed', submitCalls: 0 });
+      expect(await readdir(outsideEscapeDir)).toEqual(['victim_do_not_touch.txt']);
+      expect(await readdir(pinnedDirPath)).toEqual([]);
+
+      let renamedPart = '';
+      let chmodBoundToHandle = false;
+      const leafDrift = await runSingleGuardJob({
+        chmod: async (handle, mode) => {
+          expect((await handle.stat({ bigint: true })).nlink).toBe(1n);
+          await handle.chmod(mode);
+          chmodBoundToHandle = true;
+        },
+        onBeforePublishRename: async (_dir, part) => {
+          renamedPart = part + '.original';
+          await rename(part, renamedPart);
+          await writeFile(part, 'replacement');
+        },
+      });
+      expect(chmodBoundToHandle).toBe(true);
+      expect(leafDrift).toEqual({ status: 'failed', submitCalls: 0 });
+      expect(await readFile(renamedPart.slice(0, -'.original'.length), 'utf8')).toBe('replacement');
+      expect(Number((await stat(renamedPart)).mode) & 0o222).toBe(0);
 
       // (e2) During `onBeforePublishRename`, verify Windows NTFS kernel `EPERM` blocks renaming `pinnedDirPath`
       //      while directory-pin handle is held, AND simulated directory `(dev, ino)` drift aborts publish cleanly!

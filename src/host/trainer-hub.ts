@@ -254,6 +254,7 @@ interface InternalTrainingSession {
   lockGeneration: number;
   /** R1-12: Monotonic dataset mutation counter incremented before/after every dataset edit/delete/import commit to guard async `confirmDatasetGrid`. */
   datasetMutationSeq: number;
+  pendingDatasetIo: number;
   cancelRequested: boolean;
   activeUploadAbort: AbortController | null;
   progressStep: number;
@@ -1391,6 +1392,7 @@ export class TrainerHub {
       jobOutcomeUncertain: false,
       lockGeneration: 0,
       datasetMutationSeq: 0,
+      pendingDatasetIo: 0,
       cancelRequested: false,
       activeUploadAbort: null,
       progressStep: 0,
@@ -1987,6 +1989,20 @@ export class TrainerHub {
 
   async curateDataset(request: DatasetCurateRequest): Promise<TrainingSessionSnapshot> {
     const session = this.ensureSession(request.sessionId);
+    const writesFiles = request.action === 'update_caption' ||
+      request.action === 'batch_sync_trigger' || request.action === 'remove_image';
+    if (writesFiles) session.pendingDatasetIo += 1;
+    try {
+      return await this.applyDatasetEdit(session, request);
+    } finally {
+      if (writesFiles) session.pendingDatasetIo -= 1;
+    }
+  }
+
+  private async applyDatasetEdit(
+    session: InternalTrainingSession,
+    request: DatasetCurateRequest,
+  ): Promise<TrainingSessionSnapshot> {
     if (this.isSessionBusyOrUncertain(session)) {
       throw new TrainerHubError(
         'TRAINING_ALREADY_RUNNING',
@@ -2325,10 +2341,10 @@ export class TrainerHub {
       );
     }
 
-    if (session.images.some((img) => img.pendingDelete)) {
+    if (session.pendingDatasetIo > 0 || session.images.some((img) => img.pendingDelete)) {
       throw new TrainerHubError(
         'DATASET_IO_FAILED',
-        '图集中存在上次删除未完成待清理的图片记录，请先重试删除后再确认网格。',
+        '图集文件操作尚未完成，请在写入或删除完成后重新确认。',
         409,
       );
     }
@@ -2358,16 +2374,14 @@ export class TrainerHub {
         409,
       );
     }
-    if (session.images.some((img) => img.pendingDelete)) {
-      this.invalidateGridApproval(session);
+    if (session.pendingDatasetIo > 0 || session.images.some((img) => img.pendingDelete)) {
       throw new TrainerHubError(
         'DATASET_IO_FAILED',
-        '确认网格期间检测到图片删除未完成待清理，已拒绝签发审批票据，请先重试清理。',
+        '确认期间图集文件操作尚未完成，请稍后重新确认。',
         409,
       );
     }
     if (session.datasetMutationSeq !== entryMutationSeq) {
-      this.invalidateGridApproval(session);
       throw new TrainerHubError(
         'GRID_NOT_CONFIRMED',
         '确认网格期间图集内容发生并发变更，请重新核对最新筛选网格后再确认。',
@@ -2376,7 +2390,6 @@ export class TrainerHub {
     }
     const postIncluded = session.images.filter((img) => img.included && !img.pendingDelete);
     if (postIncluded.length === 0) {
-      this.invalidateGridApproval(session);
       throw new TrainerHubError(
         'DATASET_EMPTY',
         '筛选网格中至少需要保留 1 张有效图片（建议 20~40 张）后才可生成炼丹审批单。',
@@ -2467,10 +2480,10 @@ export class TrainerHub {
       );
     }
 
-    if (session.images.some((img) => img.pendingDelete)) {
+    if (session.pendingDatasetIo > 0 || session.images.some((img) => img.pendingDelete)) {
       throw new TrainerHubError(
         'DATASET_IO_FAILED',
-        '图集中存在删除失败待重试清理的图片记录，请先完成清理后再启动训练。',
+        '图集文件操作尚未完成，请在写入或删除完成后再启动训练。',
         409,
       );
     }
@@ -3093,6 +3106,8 @@ export class TrainerHub {
       return;
     }
 
+    const pollGeneration = session.lockGeneration;
+    let remoteCompleted = false;
     const wasCancelling = session.status === 'cancelling' || session.cancelRequested;
 
     try {
@@ -3206,6 +3221,7 @@ export class TrainerHub {
       const rawBuf = await readSafeStreamToBuffer(resp, 2 * 1024 * 1024, {
         totalTimeoutMs: DEFAULT_TRAINER_REQUEST_TIMEOUT_MS,
       });
+      if (session.lockGeneration !== pollGeneration || this.isDefinitivelyTerminal(session)) return;
       const data = asRecord(JSON.parse(rawBuf.toString('utf8')) as unknown);
       if (
         !session.remoteJobId &&
@@ -3214,7 +3230,11 @@ export class TrainerHub {
       ) {
         session.remoteJobId = data.remoteJobId.trim();
       }
-      const remoteStatus = typeof data.status === 'string' ? data.status : 'running';
+      const remoteStatus = data.status;
+      if (typeof remoteStatus !== 'string' ||
+          !['queued', 'running', 'cancelling', 'completed', 'failed', 'cancelled'].includes(remoteStatus)) {
+        throw new Error('云端训练状态响应缺少有效的作业状态');
+      }
       if (typeof data.progressStep === 'number' && Number.isFinite(data.progressStep)) {
         session.progressStep = data.progressStep;
       }
@@ -3264,6 +3284,7 @@ export class TrainerHub {
         wasCancelling || session.cancelRequested || session.status === 'cancelling';
 
       if (remoteStatus === 'completed') {
+        remoteCompleted = true;
         session.jobOutcomeUncertain = false;
         session.cancelRequested = false;
         if (nowCancelling) {
@@ -3297,6 +3318,7 @@ export class TrainerHub {
         }
       }
       session.jobOutcomeUncertain = false;
+      session.errorZh = null;
 
       if (
         nowCancelling &&
@@ -3328,13 +3350,13 @@ export class TrainerHub {
       this.emitSession(session);
       this.schedulePoll(sessionId);
     } catch (err) {
-      if (session.status === 'cancelling' || session.jobOutcomeUncertain) {
+      if (session.lockGeneration !== pollGeneration || this.isDefinitivelyTerminal(session)) return;
+      if (!remoteCompleted && (session.remoteJobId !== null || session.clientJobKey !== null || session.jobSubmitEntered)) {
+        session.jobOutcomeUncertain = true;
         const msg = err instanceof Error ? err.message : '远端状态轮询异常';
-        if (session.status === 'cancelling') {
-          session.errorZh = `取消待确认期间轮询异常（${msg}），远端可能仍在计费，正在持续重试轮询…`;
-          session.logTail.push(`[WARN] ${session.errorZh}`);
-          this.emitSession(session);
-        }
+        session.errorZh = `轮询异常（${msg}），正在按原作业身份重试。`;
+        session.logTail = [...session.logTail, `[WARN] ${session.errorZh}`].slice(-24);
+        this.emitSession(session);
         this.schedulePoll(sessionId);
         return;
       }

@@ -17,9 +17,10 @@
 - [x] **R1-V3** 终审残余缺陷彻底清零（基线 `16107dd` → `c798ba4`，12 项返工）
 - [x] **R1-V4** 终态复核残余 8 项彻底清零（基线 `c798ba4` → `9209236`，3 P0 + 4 P1 + 1 P2 全闭环）
 - [x] **R1-V5** 只读终审残余 7 项彻底清零（基线 `9209236` → `36463d0`，3 P0 + 4 P1 闭环）
-- [x] **R1-V6** 只读终审残余 9 项彻底清零（基线 `36463d0`，1 P0 + 7 P1 + 1 P2 一次性闭环：`getHistory` 与 `QueueScheduler` 仅对已确认终态历史结算并拒绝缺状态/非布尔 `completed`/进行中记录与含首尾空白的队列元组保锁、`validateUploadedInputImageReceipt` 补齐含上标 `¹²³` 串口/并口及 DOS 设备名全集、`remove_image` 首处 `await` 前撤销审批票据并置 `pendingDelete` 且 `confirmDatasetGrid` 跨遥测 `await` 复核图集版本、`isSessionBusyOrUncertain` 保护 `jobOutcomeUncertain` 远端追踪键不被重复审批覆盖、`_pinned` 读写拆分为单层锁并支持同上下文重入 + Windows 哨兵文件句柄内核锁目录 / Linux `procfs` 描述符绑定 `fchmod(0o444)` 与受控清理、`R1-09` 改由可控虚拟时钟驱动消除冷态抖动；连续两轮删 `dist` 冷态 `npm run check` 14 套件 76 测试全绿）
+- [x] **R1-V6** 只读终审残余 9 项彻底清零（基线 `36463d0` → `eb882a4`，1 P0 + 7 P1 + 1 P2 闭环）
+- [x] **R1-V7 & R1-V7-FIX** 红队终审收官与最后 6 项彻底清零（`eb882a4` → 最新提交，`GPT-6.2 Astra` 施工 + `Carbon High` 独立双轨盲审通过：收紧 `/history/<id>` 严格空映射契约、运行态轮询瞬断保留远端身份与未决保护、Windows 无写/删共享目录句柄 + 宿主独占受保护 DACL / Linux `procfs` 描述符发布与句柄级 `chmod`、`pendingDatasetIo` 封死标签写盘期签票获批竞争、过期确认不误撤新票据；连续两轮删 `dist` 冷态 `npm run check` 14 套件 77 测试全绿，**`R1-01`～`R1-21` 全量 21/21 `CLOSED`**）
 
 ## 当前指针
 
-- **最新完成**：`R1-V6 只读终审全部 9 项残余问题清零`（1 P0 + 7 P1 + 1 P2 全闭环 + 确定性对抗单测补齐 + 连续两轮删 `dist` 冷态 `npm run check` 14 套件 76 测试一次全绿）
-- **下一单**：`R1-V7`（Codex 只读终态盖章核验 `36463d0..<HEAD>`，确认全量 `R1-01`～`R1-21` 21/21 `CLOSED`）
+- **最新完成**：`R1-V7-FIX 全仓红队盲审全量收官`（`R1-01`～`R1-21` **21/21 `CLOSED`**，代码与安全里程碑 `T000`～`T007` + `R1` 全部完成）
+- **下一阶段**：`T008` 本机 `dsh`（DSH NEXT 桌面端）插件挂载打包、使用文档与 DeepSeek 本体实聊验收（及后续挂载真实 RX 9070 XT 16G ComfyUI 联调）

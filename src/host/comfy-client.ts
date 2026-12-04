@@ -601,8 +601,16 @@ export class ComfyClient {
         throw new Error('GET /history returned invalid non-object JSON payload');
       }
       const map = rawMap as Record<string, unknown>;
-      if (!(promptId in map) || map[promptId] === undefined) {
+      const proto = Object.getPrototypeOf(map);
+      if (proto !== Object.prototype && proto !== null) {
+        throw new Error('GET /history returned a non-plain map');
+      }
+      const keys = Object.keys(map);
+      if (keys.length === 0) {
         return null;
+      }
+      if (keys.length !== 1 || !Object.prototype.hasOwnProperty.call(map, promptId) || map[promptId] === undefined) {
+        throw new Error(`GET /history/${promptId} returned unexpected top-level keys`);
       }
       const rawEntry = map[promptId];
       if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {

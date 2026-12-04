@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import http, { type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http';
 import https from 'node:https';
 import net, { type AddressInfo } from 'node:net';
@@ -1424,6 +1424,8 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
     await mkdir(subDir, { recursive: true });
     const nestedFile = path.join(subDir, 'nested_safe.png');
     await writeFile(nestedFile, normalPng);
+    // Give the sibling mutation a distinct starting mtime even within one filesystem clock tick.
+    await utimes(subDir, new Date(0), new Date(0));
     await expect(
       readFileWithinRealRoot(outputDir, nestedFile, {
         onBetweenVerifyPasses: async () => {

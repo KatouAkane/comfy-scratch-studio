@@ -1,8 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import dns from 'node:dns/promises';
 import { constants as fsConstants, createWriteStream, type Stats, type BigIntStats, type WriteStream } from 'node:fs';
-import { access, chmod, lstat, mkdir, open, realpath, rename, rm, stat, unlink, type FileHandle } from 'node:fs/promises';
+import { access, lstat, mkdir, open, realpath, rename, rm, stat, unlink, type FileHandle } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -2827,7 +2829,7 @@ export function subscribeCommittedWeights(listener: WeightCommittedListener): ()
 }
 
 export interface PinImmutableFileFsOps {
-  readonly chmod?: (targetPath: string, mode: number) => Promise<void>;
+  readonly chmod?: (handle: FileHandle, mode: number) => Promise<void>;
   readonly lstat?: (targetPath: string, opts: { bigint: true }) => Promise<BigIntStats>;
   readonly stat?: (targetPath: string, opts: { bigint: true }) => Promise<BigIntStats>;
   /** Optional deterministic hook invoked right before opening temp files inside `pinnedDir`. */
@@ -2840,24 +2842,125 @@ function isReadOnlyStatMode(mode: bigint | number): boolean {
   return (Number(mode) & 0o222) === 0;
 }
 
-interface VerifiedDirStamp {
-  readonly path: string;
-  readonly dev: bigint;
-  readonly ino: bigint;
+type DirectoryIdentity = Pick<BigIntStats, 'dev' | 'ino'>;
+
+function sameIdentity(a: DirectoryIdentity, b: DirectoryIdentity): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
 }
 
-/**
- * R1-17 P1: Materializes or reuses a content-addressed immutable read-only file
- * (`<arch>/_pinned/<sha256>.safetensors`) strictly within `realpath(rootDir)`:
- * - Walks/creates every intermediate directory segment from `realRoot` non-followingly (`lstat`),
- *   rejecting symlinks and Windows directory junctions so `_pinned` can NEVER escape `rootDir`
- * - Binds temp creation, `FileHandle.chmod(0o444)` (`fchmod`), atomic `rename`, and failure cleanup
- *   to verified directory & `(dev, ino)` file identities (holding a kernel directory-pin handle on
- *   Windows so NTFS blocks parent `rename`/`rmdir` with `EPERM`, and using `/proc/self/fd/<dirFd>`
- *   descriptor-relative operations on Linux)
- * - Verifies parent directory chain BEFORE opening any temp handle AND while the handle is 0 bytes
- *   BEFORE writing a single payload byte, and gates cleanup on verified directory + `(dev, ino)` match
- */
+// Hold native directory handles without write/delete sharing from the volume down.
+// Pin each component before inspecting its attributes or creating its child.
+const windowsPinScript = `
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class DirectoryPin {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  public static extern SafeFileHandle CreateFileW(string path, uint access, uint sharing,
+    System.IntPtr security, uint disposition, uint flags, System.IntPtr template);
+}
+"@
+$held = [Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]]::new()
+function Hold-Directory([string]$name) {
+  # FILE_READ_ATTRIBUTES, FILE_SHARE_READ, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+  $h = [DirectoryPin]::CreateFileW($name, 128, 1, [IntPtr]::Zero, 3, 0x02200000, [IntPtr]::Zero)
+  if ($h.IsInvalid) { throw 'Directory pin failed' }
+  $held.Add($h)
+  $attributes = [IO.File]::GetAttributes($name)
+  if (!$attributes.HasFlag([IO.FileAttributes]::Directory) -or
+      $attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw 'Invalid directory' }
+}
+$chain = [Collections.Generic.Stack[string]]::new()
+$parent = [IO.DirectoryInfo]::new($env:DSH_PIN_PARENT)
+while ($parent.Parent) {
+  $chain.Push($parent.FullName)
+  $parent = $parent.Parent
+}
+foreach ($name in $chain) { Hold-Directory $name }
+[Console]::WriteLine('parent')
+if ([Console]::ReadLine() -ne 'bind') { exit }
+$dir = [IO.Path]::Combine($env:DSH_PIN_PARENT, '_pinned')
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+if (![IO.Directory]::Exists($dir)) {
+  $acl = New-Object Security.AccessControl.DirectorySecurity
+  $acl.SetOwner($sid)
+  $acl.SetAccessRuleProtection($true, $false)
+  $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+    $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+  [IO.Directory]::CreateDirectory($dir, $acl) | Out-Null
+}
+Hold-Directory $dir
+$acl = [IO.Directory]::GetAccessControl($dir)
+$trusted = @($sid.Value, 'S-1-5-18', 'S-1-5-32-544')
+$descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+if ($null -eq $descriptor.DiscretionaryAcl) { exit 1 }
+if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) { exit 1 }
+foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+  if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin $trusted -and
+      (([int]$ace.FileSystemRights -band 0x500D0156) -ne 0)) { exit 1 }
+}
+[Console]::WriteLine('bound')
+[Console]::ReadLine() | Out-Null
+`;
+
+async function withControlledPinDirectory<T>(
+  parent: string,
+  parentIdentity: DirectoryIdentity,
+  verifyParent: () => Promise<void>,
+  run: (dir: string) => Promise<T>,
+): Promise<T> {
+  if (process.platform === 'win32') {
+    const child = spawn(path.win32.join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell',
+      'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand',
+      Buffer.from(windowsPinScript, 'utf16le').toString('base64')], {
+      env: { ...process.env, DSH_PIN_PARENT: parent }, cwd: process.env.SystemRoot!,
+      windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    child.once('error', () => lines.close());
+    const reader = lines[Symbol.asyncIterator]();
+    try {
+      if ((await reader.next()).value !== 'parent') throw new Error('无法固定权重父目录。');
+      await verifyParent();
+      child.stdin.write('bind\n');
+      if ((await reader.next()).value !== 'bound') throw new Error('固化目录必须由宿主独占写入。');
+      return await run(path.join(parent, '_pinned'));
+    } finally {
+      child.stdin.end();
+      await closed;
+      lines.close();
+    }
+  }
+
+  if (process.platform !== 'linux') throw new Error('当前平台无法安全固定权重目录。');
+  const flags = fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW;
+  const parentFd = await open(parent, flags);
+  try {
+    if (!sameIdentity(await parentFd.stat({ bigint: true }), parentIdentity)) {
+      throw new PathBoundaryViolationError('固化父目录身份已变化。');
+    }
+    await verifyParent();
+    const scoped = `/proc/self/fd/${parentFd.fd}/_pinned`;
+    await mkdir(scoped, { mode: 0o700 }).catch((err) => {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    });
+    const dirFd = await open(scoped, flags);
+    try {
+      const st = await dirFd.stat({ bigint: true });
+      if (st.uid !== BigInt(process.geteuid!()) || (st.mode & 0o022n) !== 0n) {
+        throw new Error('固化目录必须由宿主独占写入。');
+      }
+      return await run(`/proc/self/fd/${dirFd.fd}`);
+    } finally {
+      await dirFd.close();
+    }
+  } finally {
+    await parentFd.close();
+  }
+}
+
 export async function materializeImmutablePinnedFileWithinRealRoot(params: {
   readonly rootDir: string;
   readonly pinnedRelPath: string;
@@ -2865,501 +2968,132 @@ export async function materializeImmutablePinnedFileWithinRealRoot(params: {
   readonly expectedSha256: string;
   readonly fsOps?: PinImmutableFileFsOps;
 }): Promise<{ readonly pinnedAbsPath: string; readonly realPath: string }> {
-  const { rootDir, pinnedRelPath, expectedBytes } = params;
-  const expectedSha = params.expectedSha256.trim().toLowerCase();
-  if (rootDir.includes('\0') || pinnedRelPath.includes('\0')) {
-    throw new PathBoundaryViolationError('摘要固化路径包含非法空字节，已拒绝写入。');
+  const { pinnedRelPath, expectedBytes, expectedSha256, fsOps } = params;
+  const segments = pinnedRelPath.split('/');
+  const leaf = segments.pop();
+  if (!/^[a-f0-9]{64}$/.test(expectedSha256) || leaf !== `${expectedSha256}.safetensors` ||
+      segments.pop() !== '_pinned' ||
+      segments.some((s) => !s || s === '.' || s === '..' || s !== s.trim() || /[\\:\0]/.test(s))) {
+    throw new PathBoundaryViolationError('非法的摘要固化路径。');
   }
-  if (
-    pinnedRelPath.startsWith('/') ||
-    pinnedRelPath.endsWith('/') ||
-    pinnedRelPath.includes('\\') ||
-    pinnedRelPath.includes(':') ||
-    path.posix.isAbsolute(pinnedRelPath) ||
-    path.win32.isAbsolute(pinnedRelPath)
-  ) {
-    throw new PathBoundaryViolationError(`非法的相对摘要固化路径：${pinnedRelPath}`);
-  }
-
-  const relSegments = pinnedRelPath.split('/');
-  if (
-    relSegments.length < 2 ||
-    relSegments.some((seg) => !seg || seg === '.' || seg === '..' || seg !== seg.trim())
-  ) {
-    throw new PathBoundaryViolationError(`非法的摘要固化路径分段：${pinnedRelPath}`);
-  }
-
-  const resolvedRoot = path.resolve(rootDir);
-  const customChmodFn = params.fsOps?.chmod;
-  const lstatFn =
-    params.fsOps?.lstat ?? ((p: string, opts: { bigint: true }) => lstat(p, opts));
-  const statFn = params.fsOps?.stat ?? ((p: string, opts: { bigint: true }) => stat(p, opts));
-
-  const rootPreLstat = await lstatFn(resolvedRoot, { bigint: true }).catch((err) => {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === 'ENOENT') {
-      throw new PathBoundaryViolationError(`共享权重根目录不存在：${resolvedRoot}`);
-    }
+  const root = path.resolve(params.rootDir);
+  const parent = path.join(root, ...segments);
+  const pinnedDir = path.join(parent, '_pinned');
+  const target = path.join(pinnedDir, leaf);
+  const inspect = fsOps?.lstat ?? lstat;
+  const follow = fsOps?.stat ?? stat;
+  const opts = { bigint: true } as const;
+  const readOptional = async (name: string) => inspect(name, opts).catch((err) => {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw err;
   });
-  if (rootPreLstat.isSymbolicLink() || !rootPreLstat.isDirectory()) {
-    throw new PathBoundaryViolationError(
-      '共享权重根目录包含符号链接或目录联接（Junction），已拒绝固化不可变副本。',
-    );
-  }
-  const initialRealRoot = await realpath(resolvedRoot);
-  const lockTarget = path.join(initialRealRoot, ...relSegments);
 
-  return await withFileCommitLock(lockTarget, async () => {
-    const rootLstat = await lstatFn(resolvedRoot, { bigint: true }).catch((err) => {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'ENOENT') {
-        throw new PathBoundaryViolationError(`共享权重根目录不存在：${resolvedRoot}`);
+  return withFileCommitLock(target, async () => {
+    const stamps = new Map<string, DirectoryIdentity>();
+    const checkDirectory = async (name: string) => {
+      const st = await inspect(name, opts);
+      const previous = stamps.get(name);
+      if (!st.isDirectory() || st.isSymbolicLink() || (previous && !sameIdentity(previous, st)) ||
+          path.relative(name, await realpath(name)) !== '') {
+        throw new PathBoundaryViolationError('权重目录链已变化或包含目录联接。');
       }
-      throw err;
-    });
-    if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
-      throw new PathBoundaryViolationError(
-        '共享权重根目录包含符号链接或目录联接（Junction），已拒绝固化不可变副本。',
-      );
-    }
-
-    const realRoot = await realpath(resolvedRoot);
-    const sameRootPath = (a: string, b: string): boolean =>
-      process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
-
-    const verifyAndEnsureDirChain = async (options?: {
-      readonly allowCreateMissing?: boolean;
-      readonly expectedStamps?: readonly VerifiedDirStamp[];
-    }): Promise<{
-      readonly pinnedDir: string;
-      readonly dirStamps: readonly VerifiedDirStamp[];
-    }> => {
-      const currentResolvedRootReal = await realpath(resolvedRoot);
-      if (!sameRootPath(currentResolvedRootReal, realRoot)) {
-        throw new PathBoundaryViolationError(
-          '共享权重根目录在固化期间发生并发重绑定，已拦截写入。',
-        );
-      }
-
-      const stamps: VerifiedDirStamp[] = [];
-      const rootRealStat = await lstatFn(realRoot, { bigint: true });
-      if (rootRealStat.isSymbolicLink() || !rootRealStat.isDirectory()) {
-        throw new PathBoundaryViolationError('共享权重真实根目录不是常规目录，已拒绝固化。');
-      }
-      stamps.push({ path: realRoot, dev: rootRealStat.dev, ino: rootRealStat.ino });
-
-      let curDir = realRoot;
-      for (let i = 0; i < relSegments.length - 1; i += 1) {
-        curDir = path.join(curDir, relSegments[i]!);
-        let st: BigIntStats;
-        try {
-          st = await lstatFn(curDir, { bigint: true });
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException)?.code;
-          if (code !== 'ENOENT' || options?.allowCreateMissing === false) {
-            if (code === 'ENOENT' || code === 'ENOTDIR') {
-              throw new PathBoundaryViolationError(
-                '固化 _pinned 摘要权重期间目录链缺失或被并发移除，已拦截写入。',
-              );
-            }
-            throw err;
-          }
-          await mkdir(curDir);
-          st = await lstatFn(curDir, { bigint: true });
-        }
-        if (st.isSymbolicLink() || !st.isDirectory()) {
-          throw new PathBoundaryViolationError(
-            `检测到摘要权重目录段「${relSegments[i]}」为符号链接或目录联接（Junction），已拦截越界写入。`,
-          );
-        }
-        stamps.push({ path: curDir, dev: st.dev, ino: st.ino });
-      }
-
-      const realPinnedDir = await realpath(curDir);
-      if (!sameRootPath(realPinnedDir, curDir) || !isPathInsideRoot(realRoot, realPinnedDir, { allowEqual: false })) {
-        throw new PathBoundaryViolationError(
-          '检测到 _pinned 目录链真实路径逃逸出受控权重根目录，已拦截写入。',
-        );
-      }
-
-      if (options?.expectedStamps) {
-        if (
-          stamps.length !== options.expectedStamps.length ||
-          stamps.some(
-            (s, idx) =>
-              s.dev !== options.expectedStamps![idx]!.dev ||
-              s.ino !== options.expectedStamps![idx]!.ino,
-          )
-        ) {
-          throw new PathBoundaryViolationError(
-            '固化 _pinned 摘要权重期间目录链发生并发替换（dev/ino 变更），已中止操作。',
-          );
-        }
-      }
-
-      return { pinnedDir: curDir, dirStamps: stamps };
+      stamps.set(name, st);
+      return st;
     };
-
-    const chainBefore = await verifyAndEnsureDirChain({ allowCreateMissing: true });
-    const leafName = relSegments[relSegments.length - 1]!;
-    const expectedCanonicalTarget = path.join(chainBefore.pinnedDir, leafName);
-    if (!isPathInsideRoot(realRoot, expectedCanonicalTarget, { allowEqual: false })) {
-      throw new PathBoundaryViolationError('摘要目标路径超出权重根目录边界，已拒绝写入。');
-    }
-
-    // 1. Check whether an existing pinned artifact satisfies ALL identity + read-only + digest invariants
-    let existingLeafLstat: BigIntStats | null = null;
-    try {
-      existingLeafLstat = await lstatFn(expectedCanonicalTarget, { bigint: true });
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== 'ENOENT') throw err;
-    }
-
-    if (existingLeafLstat) {
-      if (existingLeafLstat.isSymbolicLink() || !existingLeafLstat.isFile()) {
-        throw new PathBoundaryViolationError(
-          '已存在的 _pinned 目标为符号链接、重解析点或非常规文件，已拒绝复用。',
-        );
-      }
-      const existingRealStat = await statFn(expectedCanonicalTarget, { bigint: true });
-      if (
-        existingRealStat.dev === existingLeafLstat.dev &&
-        existingRealStat.ino === existingLeafLstat.ino &&
-        existingRealStat.nlink === 1n &&
-        isReadOnlyStatMode(existingLeafLstat.mode) &&
-        isReadOnlyStatMode(existingRealStat.mode)
-      ) {
-        const verifiedRead = await readFileWithinRealRoot(realRoot, expectedCanonicalTarget);
-        if (verifiedRead) {
-          const readSha = createHash('sha256').update(verifiedRead.bytes).digest('hex');
-          await verifyAndEnsureDirChain({
-            allowCreateMissing: false,
-            expectedStamps: chainBefore.dirStamps,
-          });
-          const postLstat = await lstatFn(expectedCanonicalTarget, { bigint: true });
-          const postRealStat = await statFn(expectedCanonicalTarget, { bigint: true });
-          if (
-            readSha === expectedSha &&
-            postLstat.dev === existingLeafLstat.dev &&
-            postLstat.ino === existingLeafLstat.ino &&
-            postRealStat.dev === existingLeafLstat.dev &&
-            postRealStat.ino === existingLeafLstat.ino &&
-            postRealStat.nlink === 1n &&
-            isReadOnlyStatMode(postLstat.mode) &&
-            isReadOnlyStatMode(postRealStat.mode)
-          ) {
-            return {
-              pinnedAbsPath: expectedCanonicalTarget,
-              realPath: verifiedRead.realPath,
-            };
-          }
-        }
-      }
-    }
-
-    // 2. Publish a brand-new private (`nlink === 1`), verified read-only (`0o444`) inode
-    if (params.fsOps?.onBeforeTempCreate) {
-      await params.fsOps.onBeforeTempCreate(chainBefore.pinnedDir);
-    }
-
-    // Re-verify parent directory chain IMMEDIATELY before opening any handle so any pre-open swap
-    // is caught with ZERO files created and ZERO bytes written!
-    await verifyAndEnsureDirChain({
-      allowCreateMissing: false,
-      expectedStamps: chainBefore.dirStamps,
-    });
-
-    const noFollowFlag =
-      typeof (fsConstants as Record<string, number>).O_NOFOLLOW === 'number'
-        ? (fsConstants as Record<string, number>).O_NOFOLLOW!
-        : 0;
-    const oDirectoryFlag =
-      typeof (fsConstants as Record<string, number>).O_DIRECTORY === 'number'
-        ? (fsConstants as Record<string, number>).O_DIRECTORY!
-        : 0;
-    const createFlags =
-      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | noFollowFlag;
-
-    const tempLeafName = `.${leafName}.part.${randomUUID()}`;
-    const guardLeafName = `.dirguard.${randomUUID()}`;
-    const tempPart = path.join(chainBefore.pinnedDir, tempLeafName);
-    const guardPath = path.join(chainBefore.pinnedDir, guardLeafName);
-
-    let linuxPinnedDirHandle: FileHandle | null = null;
-    let winDirGuardHandle: FileHandle | null = null;
-    let verifiedGuardIdentity: { readonly dev: bigint; readonly ino: bigint } | null = null;
-    let verifiedPartIdentity: { readonly dev: bigint; readonly ino: bigint } | null = null;
-    let partCleaned = false;
-
-    const resolveScopedChildPath = (childLeaf: string): string =>
-      linuxPinnedDirHandle
-        ? `/proc/self/fd/${linuxPinnedDirHandle.fd}/${childLeaf}`
-        : path.join(chainBefore.pinnedDir, childLeaf);
-
-    const isDirChainStillIntact = async (): Promise<boolean> => {
-      try {
-        await verifyAndEnsureDirChain({
-          allowCreateMissing: false,
-          expectedStamps: chainBefore.dirStamps,
-        });
-        return true;
-      } catch {
-        return false;
+    const verifyParent = async () => {
+      let dir = root;
+      await checkDirectory(dir);
+      for (const segment of segments) {
+        dir = path.join(dir, segment);
+        await checkDirectory(dir);
       }
     };
+    await verifyParent();
+    const priorDir = await readOptional(pinnedDir);
+    if (priorDir) await checkDirectory(pinnedDir);
+    await fsOps?.onBeforeTempCreate?.(pinnedDir);
 
-    const cleanupPart = async (): Promise<void> => {
-      if (partCleaned || !verifiedPartIdentity) return;
-      partCleaned = true;
-      if (!(await isDirChainStillIntact())) {
-        return;
-      }
-      const scopedTemp = resolveScopedChildPath(tempLeafName);
-      const curSt = await lstatFn(scopedTemp, { bigint: true }).catch(() => null);
-      if (
-        !curSt ||
-        curSt.isSymbolicLink() ||
-        !curSt.isFile() ||
-        curSt.dev !== verifiedPartIdentity.dev ||
-        curSt.ino !== verifiedPartIdentity.ino
-      ) {
-        return;
-      }
-      await chmod(scopedTemp, 0o600).catch(() => {});
-      await unlink(scopedTemp).catch(() => {});
-    };
-
-    const releaseDirPinGuard = async (): Promise<void> => {
-      if (winDirGuardHandle) {
-        const h = winDirGuardHandle;
-        winDirGuardHandle = null;
-        await h.close().catch(() => {});
-        if (verifiedGuardIdentity && (await isDirChainStillIntact())) {
-          const gSt = await lstatFn(guardPath, { bigint: true }).catch(() => null);
-          if (
-            gSt &&
-            !gSt.isSymbolicLink() &&
-            gSt.isFile() &&
-            gSt.dev === verifiedGuardIdentity.dev &&
-            gSt.ino === verifiedGuardIdentity.ino
-          ) {
-            await unlink(guardPath).catch(() => {});
-          }
+    return withControlledPinDirectory(parent, stamps.get(parent)!, verifyParent, async (scope) => {
+      const verifyDirectory = async () => {
+        await verifyParent();
+        if (!sameIdentity(await checkDirectory(pinnedDir), await stat(scope, opts))) {
+          throw new PathBoundaryViolationError('固化目录与固定句柄不匹配。');
         }
-      }
-      if (linuxPinnedDirHandle) {
-        const dh = linuxPinnedDirHandle;
-        linuxPinnedDirHandle = null;
-        await dh.close().catch(() => {});
-      }
-    };
-
-    try {
-      // Pin the verified `_pinned` directory identity at the OS handle level:
-      // - On Linux: open directory fd with `O_DIRECTORY | O_NOFOLLOW` and operate via `/proc/self/fd/<dirFd>/<child>`
-      // - On Windows/other: hold an open exclusive 0-byte `guardHandle` inside `pinnedDir` (on Windows NTFS,
-      //   an open file handle without FILE_SHARE_DELETE causes kernel `EPERM` on any `rename`/`rmdir` of
-      //   `_pinned` or its ancestors across the entire write -> chmod -> close -> rename -> cleanup span!)
-      if (process.platform === 'linux' && oDirectoryFlag !== 0) {
-        linuxPinnedDirHandle = await open(
-          chainBefore.pinnedDir,
-          fsConstants.O_RDONLY | oDirectoryFlag | noFollowFlag,
-        );
-        const dirFdStat = await linuxPinnedDirHandle.stat({ bigint: true });
-        const expectedPinnedStamp = chainBefore.dirStamps[chainBefore.dirStamps.length - 1]!;
-        const dirFdReal = await realpath(`/proc/self/fd/${linuxPinnedDirHandle.fd}`);
-        if (
-          !dirFdStat.isDirectory() ||
-          dirFdStat.dev !== expectedPinnedStamp.dev ||
-          dirFdStat.ino !== expectedPinnedStamp.ino ||
-          dirFdReal !== chainBefore.pinnedDir
-        ) {
-          throw new PathBoundaryViolationError(
-            'Linux 目录描述符身份与受控 _pinned 目录不一致，已中止固化。',
-          );
-        }
-      } else {
-        winDirGuardHandle = await open(guardPath, createFlags, 0o600);
-        const guardOpenStat = await winDirGuardHandle.stat({ bigint: true });
-        await verifyAndEnsureDirChain({
-          allowCreateMissing: false,
-          expectedStamps: chainBefore.dirStamps,
-        });
-        const guardPathLstat = await lstatFn(guardPath, { bigint: true });
-        if (
-          guardPathLstat.isSymbolicLink() ||
-          !guardPathLstat.isFile() ||
-          guardOpenStat.dev !== guardPathLstat.dev ||
-          guardOpenStat.ino !== guardPathLstat.ino ||
-          guardOpenStat.nlink !== 1n
-        ) {
-          throw new PathBoundaryViolationError(
-            '目录锁定哨兵句柄身份校验失败，检测到并发目录替换，已拦截写入。',
-          );
-        }
-        verifiedGuardIdentity = { dev: guardOpenStat.dev, ino: guardOpenStat.ino };
-      }
-
-      const scopedTempPath = resolveScopedChildPath(tempLeafName);
-      const scopedTargetPath = resolveScopedChildPath(leafName);
-
-      let handle: FileHandle | null = await open(scopedTempPath, createFlags, 0o600);
-      try {
-        // Verify `(dev, ino)` & parent directory chain WHILE `tempPart` is STILL 0 BYTES (BEFORE writing payload!)
-        const openHandleStat = await handle.stat({ bigint: true });
-        await verifyAndEnsureDirChain({
-          allowCreateMissing: false,
-          expectedStamps: chainBefore.dirStamps,
-        });
-        const openPathLstat = await lstatFn(scopedTempPath, { bigint: true });
-        if (
-          !openHandleStat.isFile() ||
-          openPathLstat.isSymbolicLink() ||
-          !openPathLstat.isFile() ||
-          openPathLstat.dev !== openHandleStat.dev ||
-          openPathLstat.ino !== openHandleStat.ino ||
-          openHandleStat.nlink !== 1n
-        ) {
-          throw new PathBoundaryViolationError(
-            '临时摘要权重句柄与受控目录身份不匹配，已在写入前拦截。',
-          );
-        }
-        verifiedPartIdentity = { dev: openHandleStat.dev, ino: openHandleStat.ino };
-
-        await handle.writeFile(expectedBytes);
-        await handle.sync();
-        // Set read-only directly on the open kernel descriptor (`fchmod`) — NEVER by unverified path!
-        await handle.chmod(0o444);
-      } finally {
-        if (handle) {
-          const toClose = handle;
-          handle = null;
-          await toClose.close();
-        }
-      }
-
-      // Support optional unit-test `fsOps.chmod` fault-injection hook (with directory + inode verified before/after)
-      if (customChmodFn) {
-        await verifyAndEnsureDirChain({
-          allowCreateMissing: false,
-          expectedStamps: chainBefore.dirStamps,
-        });
-        const preCustomChmodStat = await lstatFn(scopedTempPath, { bigint: true });
-        if (
-          !verifiedPartIdentity ||
-          preCustomChmodStat.isSymbolicLink() ||
-          preCustomChmodStat.dev !== verifiedPartIdentity.dev ||
-          preCustomChmodStat.ino !== verifiedPartIdentity.ino
-        ) {
-          throw new PathBoundaryViolationError('设置只读权限前检测到临时文件身份变更，已中止发布。');
-        }
-        await customChmodFn(tempPart, 0o444);
-      }
-
-      const partLstat = await lstatFn(scopedTempPath, { bigint: true });
-      const partRealStat = await statFn(scopedTempPath, { bigint: true });
-      if (
-        !verifiedPartIdentity ||
-        partLstat.isSymbolicLink() ||
-        !partLstat.isFile() ||
-        partLstat.dev !== verifiedPartIdentity.dev ||
-        partLstat.ino !== verifiedPartIdentity.ino ||
-        partRealStat.dev !== verifiedPartIdentity.dev ||
-        partRealStat.ino !== verifiedPartIdentity.ino ||
-        partRealStat.nlink !== 1n ||
-        !isReadOnlyStatMode(partLstat.mode) ||
-        !isReadOnlyStatMode(partRealStat.mode)
-      ) {
-        throw new Error(
-          '无法为 _pinned 摘要权重确立只读独立文件属性（0o444 / nlink=1），已阻断不安全发布。',
-        );
-      }
-
-      if (params.fsOps?.onBeforePublishRename) {
-        await params.fsOps.onBeforePublishRename(chainBefore.pinnedDir, tempPart);
-      }
-
-      await verifyAndEnsureDirChain({
-        allowCreateMissing: false,
-        expectedStamps: chainBefore.dirStamps,
-      });
-      const preRenamePartLstat = await lstatFn(scopedTempPath, { bigint: true });
-      if (
-        preRenamePartLstat.isSymbolicLink() ||
-        !preRenamePartLstat.isFile() ||
-        preRenamePartLstat.dev !== verifiedPartIdentity.dev ||
-        preRenamePartLstat.ino !== verifiedPartIdentity.ino
-      ) {
-        throw new PathBoundaryViolationError(
-          '发布换名前检测到临时摘要文件身份变更，已中止发布。',
-        );
-      }
-
-      const curExistingLstat = await lstatFn(scopedTargetPath, { bigint: true }).catch((err) => {
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if (code === 'ENOENT') return null;
-        throw err;
-      });
-      if (curExistingLstat) {
-        if (curExistingLstat.isSymbolicLink() || !curExistingLstat.isFile()) {
-          throw new PathBoundaryViolationError(
-            '替换旧 _pinned 副本前检测到符号链接或非常规文件，已中止发布。',
-          );
-        }
-        const curExistingStat = await statFn(scopedTargetPath, { bigint: true });
-        if (
-          curExistingStat.dev === curExistingLstat.dev &&
-          curExistingStat.ino === curExistingLstat.ino &&
-          curExistingStat.nlink === 1n &&
-          isReadOnlyStatMode(curExistingStat.mode)
-        ) {
-          await chmod(scopedTargetPath, 0o600).catch(() => {});
-        }
-        await unlink(scopedTargetPath);
-      }
-
-      await rename(scopedTempPath, scopedTargetPath);
-      partCleaned = true;
-
-      await verifyAndEnsureDirChain({
-        allowCreateMissing: false,
-        expectedStamps: chainBefore.dirStamps,
-      });
-      const finalLstat = await lstatFn(scopedTargetPath, { bigint: true });
-      const finalRealStat = await statFn(scopedTargetPath, { bigint: true });
-      if (
-        finalLstat.isSymbolicLink() ||
-        !finalLstat.isFile() ||
-        finalLstat.dev !== verifiedPartIdentity.dev ||
-        finalLstat.ino !== verifiedPartIdentity.ino ||
-        finalRealStat.dev !== verifiedPartIdentity.dev ||
-        finalRealStat.ino !== verifiedPartIdentity.ino ||
-        finalRealStat.nlink !== 1n ||
-        !isReadOnlyStatMode(finalLstat.mode) ||
-        !isReadOnlyStatMode(finalRealStat.mode)
-      ) {
-        throw new Error('发布后核验 _pinned 摘要文件身份或只读权限失败，已拒绝提交。');
-      }
-
-      const finalVerifiedRead = await readFileWithinRealRoot(realRoot, expectedCanonicalTarget);
-      if (
-        !finalVerifiedRead ||
-        createHash('sha256').update(finalVerifiedRead.bytes).digest('hex') !== expectedSha
-      ) {
-        throw new Error('发布后复核 _pinned 摘要权重字节不一致，已拒绝提交。');
-      }
-
-      return {
-        pinnedAbsPath: expectedCanonicalTarget,
-        realPath: finalVerifiedRead.realPath,
       };
-    } catch (err) {
-      await cleanupPart();
-      throw err;
-    } finally {
-      await releaseDirPinGuard();
-    }
+      await verifyDirectory();
+      const destination = path.join(scope, leaf);
+      const existing = await readOptional(destination);
+      const verifyBytes = async (identity: DirectoryIdentity) => {
+        const bytes = await readFileWithinRealRoot(root, target);
+        const st = await inspect(destination, opts);
+        await verifyDirectory();
+        if (!bytes || !sameIdentity(st, identity) || !st.isFile() || st.nlink !== 1n ||
+            !isReadOnlyStatMode(st.mode)) {
+          throw new Error('固化权重身份、权限或字节摘要校验失败。');
+        }
+        if (createHash('sha256').update(bytes.bytes).digest('hex') !== expectedSha256) return null;
+        return { pinnedAbsPath: target, realPath: bytes.realPath };
+      };
+      if (existing && !existing.isFile()) throw new PathBoundaryViolationError('摘要目标不是普通文件。');
+      if (existing?.nlink === 1n && isReadOnlyStatMode(existing.mode)) {
+        const reusable = await verifyBytes(existing);
+        if (reusable) return reusable;
+      }
+
+      const part = path.join(scope, `.${leaf}.part.${randomUUID()}`);
+      const handle = await open(part, fsConstants.O_CREAT | fsConstants.O_EXCL |
+        fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
+      let published = false;
+      try {
+        const identity = await handle.stat(opts);
+        const checkPart = async () => {
+          const st = await handle.stat(opts);
+          const entry = await inspect(part, opts);
+          if (!st.isFile() || st.nlink !== 1n || !entry.isFile() || entry.nlink !== 1n ||
+              !sameIdentity(identity, st) || !sameIdentity(st, entry)) {
+            throw new PathBoundaryViolationError('临时权重文件身份已变化。');
+          }
+        };
+        try {
+          await checkPart();
+          await handle.writeFile(expectedBytes);
+          await handle.sync();
+          await checkPart();
+          if (fsOps?.chmod) await fsOps.chmod(handle, 0o444);
+          else await handle.chmod(0o444);
+          await fsOps?.onBeforePublishRename?.(pinnedDir, path.join(pinnedDir, path.basename(part)));
+          await verifyDirectory();
+          await checkPart();
+          if (!isReadOnlyStatMode((await follow(part, opts)).mode)) throw new Error('固化权重未设为只读。');
+          const current = await readOptional(destination);
+          if (existing ? !current || !sameIdentity(existing, current) : current) {
+            throw new PathBoundaryViolationError('发布目标身份已变化。');
+          }
+          // Windows cannot replace a read-only destination via rename. Only discard a
+          // verified single-link stale copy, after the replacement is ready to publish.
+          if (process.platform === 'win32' && current && isReadOnlyStatMode(current.mode)) {
+            if (!current.isFile() || current.nlink !== 1n) throw new Error('只读旧目标具有额外硬链接。');
+            await unlink(destination);
+          }
+          await rename(part, destination);
+          published = true;
+          const publishedFile = await verifyBytes(identity);
+          if (!publishedFile) throw new Error('固化权重发布后字节摘要不匹配。');
+          return publishedFile;
+        } finally {
+          if (!published) {
+            const st = await readOptional(part);
+            const held = await handle.stat(opts);
+            if (st?.isFile() && st.nlink === 1n && held.isFile() && held.nlink === 1n &&
+                sameIdentity(identity, st) && sameIdentity(identity, held)) {
+              await handle.chmod(0o600);
+              await unlink(part);
+            }
+          }
+        }
+      } finally {
+        await handle.close();
+      }
+    });
   });
 }
