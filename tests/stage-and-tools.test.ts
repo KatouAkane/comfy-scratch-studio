@@ -1,5 +1,8 @@
 import { EventEmitter } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { Context } from '@deepseek-ai/cordis';
@@ -22,6 +25,7 @@ import { COMFY_AGENT_TOOL_NAMES } from '../src/host/index.js';
 import { renderStandaloneStageHtml } from '../src/host/stage-page.js';
 import {
   buildPresetWorkspaceAst,
+  type CustomStylePresetRecord,
   type DeadlockRecoveryOffer,
   type QueueJobRecord,
   type ScratchWorkspaceAst,
@@ -251,10 +255,11 @@ afterEach(async () => {
 });
 
 describe('T005: Preview Stage, Option B Pop-out, Deadlock Recovery & DeepSeek Agent Tools', () => {
-  it('registers all 6 DeepSeek Agent Tools with dsh-tools JSON Schema compliance, pure-text render & clean disposal', async () => {
+  it('registers all 7 DeepSeek Agent Tools with dsh-tools JSON Schema compliance, pure-text render & clean disposal', async () => {
     const harness = createHostTestHarness();
     activeDisposers.push(() => harness.dispose());
 
+    expect(COMFY_AGENT_TOOL_NAMES).toHaveLength(7);
     expect([...harness.toolsByName.keys()].sort()).toEqual([...COMFY_AGENT_TOOL_NAMES].sort());
 
     for (const def of harness.toolsByName.values()) {
@@ -264,6 +269,8 @@ describe('T005: Preview Stage, Option B Pop-out, Deadlock Recovery & DeepSeek Ag
 
     expect(harness.toolsByName.get('comfy_workspace_get')?.isConcurrencySafe?.({})).toBe(true);
     expect(harness.toolsByName.get('comfy_lora_search')?.isConcurrencySafe?.({ query: 'film' })).toBe(true);
+    expect(harness.toolsByName.get('comfy_preset_manage')?.isConcurrencySafe?.({ action: 'list' })).toBe(true);
+    expect(harness.toolsByName.get('comfy_preset_manage')?.isConcurrencySafe?.({ action: 'save' })).toBe(false);
     expect(harness.toolsByName.get('comfy_workspace_patch')?.isConcurrencySafe?.({})).toBe(false);
     expect(harness.toolsByName.get('comfy_generate_submit')?.isConcurrencySafe?.({})).toBe(false);
 
@@ -1051,5 +1058,208 @@ describe('T005: Preview Stage, Option B Pop-out, Deadlock Recovery & DeepSeek Ag
     );
     const standaloneHtml = renderStandaloneStageHtml({ initialTheme: 'dark' });
     expect(standaloneHtml).toMatch(/\.pop-image\s*\{[^}]*width:\s*100%;[^}]*height:\s*100%;/s);
+  });
+
+  it('persists, applies, protects, and renders T010 custom workflow templates across Agent Tools, HTTP API, and Workbench UI', async () => {
+    const tmpSharedDir = await mkdtemp(path.join(os.tmpdir(), 'comfy-t010-presets-'));
+    activeDisposers.push(() => rm(tmpSharedDir, { recursive: true, force: true }));
+
+    const harness = createHostTestHarness({ comfySharedDir: tmpSharedDir });
+    activeDisposers.push(() => harness.dispose());
+
+    const signal = new AbortController().signal;
+    const patchTool = harness.toolsByName.get('comfy_workspace_patch')!;
+    const presetTool = harness.toolsByName.get('comfy_preset_manage')!;
+
+    // 1. Assemble an Illustrious + Pixel Art LoRA workflow via comfy_workspace_patch
+    const patchRes = (await patchTool.execute(
+      {
+        presetId: 'delicate_brush_anime_wallpaper',
+        positivePrompt: '1girl, rooftop sunset, pixel art, masterpiece, <lora:pixel>',
+        addLora: {
+          loraName: 'illustrious_pixel_art_xl.safetensors',
+          arch: 'illustrious',
+          strengthModel: 0.8,
+        },
+      },
+      { signal },
+    )) as { ok: boolean; applied: boolean };
+    expect(patchRes.ok).toBe(true);
+    expect(patchRes.applied).toBe(true);
+
+    // 2. Save via comfy_preset_manage (action='save') & verify pure-text render + disk persistence
+    const savedRes = (await presetTool.execute(
+      {
+        action: 'save',
+        labelZh: '像素黄昏壁纸 <Illustrious>',
+      },
+      { signal },
+    )) as {
+      ok: boolean;
+      activePresetId: string | null;
+      savedPreset: { presetId: string; arch: string; loraNames: string[]; summaryZh: string } | null;
+      submittedToQueue: boolean;
+    };
+    expect(savedRes.ok).toBe(true);
+    expect(savedRes.submittedToQueue).toBe(false);
+    expect(savedRes.savedPreset?.presetId).toMatch(/^custom_/);
+    expect(savedRes.savedPreset?.arch).toBe('illustrious');
+    expect(savedRes.savedPreset?.loraNames).toContain('illustrious_pixel_art_xl.safetensors');
+    const customId = savedRes.savedPreset!.presetId;
+
+    const renderedSaveText = (presetTool.output.render({ action: 'save' }, savedRes)[0] as { text: string }).text;
+    expect(renderedSaveText).toContain(customId);
+    expect(renderedSaveText).not.toMatch(/<[a-z]+/i);
+
+    const diskPath = path.join(tmpSharedDir, 'templates', 'custom-presets.json');
+    const diskJson = JSON.parse(await readFile(diskPath, 'utf8')) as {
+      schemaVersion: number;
+      presets: CustomStylePresetRecord[];
+    };
+    expect(diskJson.schemaVersion).toBe(1);
+    expect(diskJson.presets).toHaveLength(1);
+    expect(diskJson.presets[0]?.presetId).toBe(customId);
+    expect(diskJson.presets[0]?.workspace.gateMode).toBe('review_first');
+
+    // 3. Built-in presets are strictly protected against overwrite & deletion
+    const overwriteBuiltin = (await presetTool.execute(
+      {
+        action: 'save',
+        presetId: 'break_dimension_cinema_lighting',
+        labelZh: '非法覆盖官方预设',
+      },
+      { signal },
+    )) as { ok: boolean; messageZh: string };
+    expect(overwriteBuiltin.ok).toBe(false);
+    expect(overwriteBuiltin.messageZh).toContain('受保护');
+
+    const deleteBuiltin = (await presetTool.execute(
+      {
+        action: 'delete',
+        presetId: 'break_dimension_cinema_lighting',
+      },
+      { signal },
+    )) as { ok: boolean; messageZh: string };
+    expect(deleteBuiltin.ok).toBe(false);
+    expect(deleteBuiltin.messageZh).toContain('保护');
+
+    // 4. Switch to built-in Krea 2 preset, then re-apply saved custom template via comfy_workspace_patch by title
+    const backToKrea = (await presetTool.execute(
+      {
+        action: 'apply',
+        presetId: 'break_dimension_cinema_lighting',
+      },
+      { signal },
+    )) as { ok: boolean; activePresetId: string | null };
+    expect(backToKrea.ok).toBe(true);
+    expect(backToKrea.activePresetId).toBe('break_dimension_cinema_lighting');
+
+    const expandCustomViaPatch = (await patchTool.execute(
+      {
+        presetId: '像素黄昏壁纸 <Illustrious>',
+        tier: 'high_1080p',
+      },
+      { signal },
+    )) as {
+      ok: boolean;
+      applied: boolean;
+      presetStatus: string;
+      submittedToQueue: boolean;
+      summary: { arch: string; tier: string; gateMode: string; loraNames: string[] };
+    };
+    expect(expandCustomViaPatch.ok).toBe(true);
+    expect(expandCustomViaPatch.applied).toBe(true);
+    expect(expandCustomViaPatch.presetStatus).toBe('newly_applied');
+    expect(expandCustomViaPatch.submittedToQueue).toBe(false);
+    expect(expandCustomViaPatch.summary.arch).toBe('illustrious');
+    expect(expandCustomViaPatch.summary.tier).toBe('high_1080p');
+    expect(expandCustomViaPatch.summary.gateMode).toBe('review_first');
+    expect(expandCustomViaPatch.summary.loraNames).toContain('illustrious_pixel_art_xl.safetensors');
+
+    const unknownPresetPatch = (await patchTool.execute(
+      { presetId: 'custom_does_not_exist_999' },
+      { signal },
+    )) as { ok: boolean; applied: boolean; presetStatus: string };
+    expect(unknownPresetPatch.ok).toBe(false);
+    expect(unknownPresetPatch.applied).toBe(false);
+    expect(unknownPresetPatch.presetStatus).toBe('not_found');
+
+    // 5. Simulate DSH restart on same ComfyUI-Shared folder & test HTTP routes + sec-fetch-site fence
+    const restartedHarness = createHostTestHarness({ comfySharedDir: tmpSharedDir });
+    activeDisposers.push(() => restartedHarness.dispose());
+
+    const listResp = await restartedHarness.request('GET', '/comfy-scratch/api/presets');
+    expect(listResp.res.statusCode).toBe(200);
+    const listBody = listResp.res.json<{ ok: boolean; customPresets: CustomStylePresetRecord[] }>();
+    expect(listBody.ok).toBe(true);
+    expect(listBody.customPresets).toHaveLength(1);
+    expect(listBody.customPresets[0]?.presetId).toBe(customId);
+
+    const crossSiteSave = await restartedHarness.request(
+      'POST',
+      '/comfy-scratch/api/presets/save',
+      { labelZh: 'CSRF' },
+      { 'x-dsh-desktop-renderer': 'valid', 'sec-fetch-site': 'cross-site' },
+    );
+    expect(crossSiteSave.res.statusCode).toBe(403);
+
+    const httpSaveResp = await restartedHarness.request('POST', '/comfy-scratch/api/presets/save', {
+      labelZh: '雨夜霓虹人像 · Krea2',
+      summaryZh: 'Krea 2 · 雨窗光斑与 85mm 景深',
+    });
+    expect(httpSaveResp.res.statusCode).toBe(200);
+    const httpSaved = httpSaveResp.res.json<{
+      ok: boolean;
+      preset: CustomStylePresetRecord;
+      customPresets: CustomStylePresetRecord[];
+    }>();
+    expect(httpSaved.ok).toBe(true);
+    expect(httpSaved.customPresets).toHaveLength(2);
+
+    // 6. StudioStore + ComfyScratchWorkbench SSR + ComfyToolViewCard rendering
+    const uiStore = new StudioStore({
+      initialCustomPresets: httpSaved.customPresets,
+      transport: {},
+    });
+    uiStore.setGateMode('auto_run');
+    expect(uiStore.applyCustomPreset(customId)).toBe(true);
+    expect(uiStore.getSnapshot().activePresetId).toBe(customId);
+    // Preserves caller's gateMode rather than clobbering it
+    expect(uiStore.getSnapshot().workspace.gateMode).toBe('auto_run');
+
+    const workbenchHtml = renderToStaticMarkup(
+      React.createElement(ComfyScratchWorkbench, { mode: 'main-wide', store: uiStore }),
+    );
+    expect(workbenchHtml).toContain(`data-preset-card="${customId}"`);
+    expect(workbenchHtml).toContain('★ 自定义');
+    expect(workbenchHtml).toContain('＋ 存为自定义模板');
+
+    const toolCardHtml = renderToStaticMarkup(
+      React.createElement(ComfyToolViewCard, {
+        phase: 'result',
+        callId: 'tc-preset-1',
+        toolName: 'comfy_preset_manage',
+        block: {
+          kind: 'tool-result',
+          callId: 'tc-preset-1',
+          name: 'comfy_preset_manage',
+          content: presetTool.output.render({ action: 'save' }, savedRes),
+          meta: presetTool.output.presentationMeta?.({ action: 'save' }, savedRes) ?? {},
+          isError: false,
+        },
+      }),
+    );
+    expect(toolCardHtml).toContain('管理自定义模板');
+    expect(toolCardHtml).toContain('已完成');
+
+    // 7. Delete custom preset via HTTP and verify cleanup
+    const delResp = await restartedHarness.request('POST', '/comfy-scratch/api/presets/delete', {
+      presetId: customId,
+    });
+    expect(delResp.res.statusCode).toBe(200);
+    expect(
+      delResp.res.json<{ customPresets: CustomStylePresetRecord[] }>().customPresets,
+    ).toHaveLength(1);
+    uiStore.dispose();
   });
 });

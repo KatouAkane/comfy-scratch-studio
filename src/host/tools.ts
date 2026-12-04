@@ -18,6 +18,7 @@ import {
   RX9070XT_LOCKED_VAE_TILE_SIZE,
   type ComfyAgentToolName,
   type CompileOutput,
+  type CustomStylePresetRecord,
   type DeadlockRecoveryOffer,
   type HardwareBackendProfile,
   type HardwareTierId,
@@ -36,6 +37,10 @@ import {
 } from '../shared/index.js';
 import type { ComfyClient } from './comfy-client.js';
 import type { LoraHub } from './lora-hub.js';
+import {
+  PresetLibraryError,
+  type PresetLibrary,
+} from './preset-library.js';
 import type { ProcessManager } from './process-manager.js';
 import {
   SameSeedForbiddenError,
@@ -66,6 +71,7 @@ export interface HostToolsController {
   readonly queueScheduler: QueueScheduler;
   readonly loraHub?: LoraHub;
   readonly trainerHub?: TrainerHub;
+  readonly presetLibrary?: PresetLibrary;
   readonly resolveSharedDir?: () => Promise<string> | string;
   getWorkspace(): ScratchWorkspaceAst;
   setWorkspace(
@@ -83,6 +89,7 @@ export interface HostToolsController {
 export const COMFY_AGENT_TOOL_NAMES: readonly ComfyAgentToolName[] = [
   'comfy_workspace_get',
   'comfy_workspace_patch',
+  'comfy_preset_manage',
   'comfy_generate_submit',
   'comfy_queue_control',
   'comfy_lora_search',
@@ -794,8 +801,8 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
       properties: {
         presetId: {
           type: 'string',
-          enum: ['break_dimension_cinema_lighting', 'delicate_brush_anime_wallpaper'],
-          description: 'Optional built-in quick style preset to expand onto the canvas.',
+          description:
+            'Optional built-in quick preset ID (break_dimension_cinema_lighting / delicate_brush_anime_wallpaper) or saved custom_* preset ID / Chinese title to expand onto the canvas.',
         },
         tier: {
           type: 'string',
@@ -938,9 +945,10 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
       let working: ScratchWorkspaceAst = controller.getWorkspace();
       const changedIds = new Set<string>();
       const actions: string[] = [];
-      let presetStatus: 'newly_applied' | 'already_active' | 'not_requested' = 'not_requested';
+      let presetStatus: 'newly_applied' | 'already_active' | 'not_found' | 'not_requested' =
+        'not_requested';
 
-      // 1. Optional quick style preset (preserves user's current gateMode — never silently enables auto_run)
+      // 1. Optional quick or custom style preset (preserves user's current gateMode — never silently enables auto_run)
       if (isQuickStylePresetId(args.presetId)) {
         const presetId = args.presetId as QuickStylePresetId;
         const targetTier = isHardwareTierId(args.tier)
@@ -966,13 +974,56 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           actions.push(`预设「${QUICK_STYLE_PRESETS[presetId].labelZh}」已处于当前激活状态（幂等无变更）`);
         } else {
           presetStatus = 'newly_applied';
-          // Preserve existing deterministic seed only if not switching architecture? Preset expands fresh structure cleanly:
           working = expanded;
           changedIds.add(working.rootHatId);
           changedIds.add('model_1');
           changedIds.add('prompt_pos_1');
           changedIds.add('vae_1');
           actions.push(`展开预设「${QUICK_STYLE_PRESETS[presetId].labelZh}」`);
+        }
+      } else if (typeof args.presetId === 'string' && args.presetId.trim()) {
+        const requestedPreset = args.presetId.trim();
+        const customRecord = controller.presetLibrary
+          ? await controller.presetLibrary.findPreset(requestedPreset)
+          : null;
+        throwIfAborted(exec.signal);
+        if (!customRecord || !controller.presetLibrary) {
+          const fallbackCompiled = compileWorkspaceAst(working);
+          return {
+            ok: false,
+            applied: false,
+            presetStatus: 'not_found',
+            actionSummaryZh: `未找到预设模板「${requestedPreset}」`,
+            changedBlockIds: [],
+            rejectedReasonZh: `未找到预设模板「${requestedPreset}」（可先调用 comfy_preset_manage action="list" 查看内置与自定义模板）。`,
+            summary: summarizeWorkspaceForModel(working, fallbackCompiled),
+            submittedToQueue: false,
+          };
+        }
+        const beforeSummary = summarizeWorkspaceForModel(working, compileWorkspaceAst(working));
+        const expanded = controller.presetLibrary.instantiateWorkspace(customRecord, {
+          currentGateMode: working.gateMode,
+          ...(isHardwareTierId(args.tier) ? { tierOverride: args.tier } : {}),
+        });
+        const expandedSummary = summarizeWorkspaceForModel(expanded, compileWorkspaceAst(expanded));
+        const alreadySamePreset =
+          working.blocks[working.rootHatId]?.params.presetId === customRecord.presetId &&
+          beforeSummary.arch === expandedSummary.arch &&
+          beforeSummary.tier === expandedSummary.tier &&
+          beforeSummary.positivePrompt === expandedSummary.positivePrompt &&
+          beforeSummary.negativePrompt === expandedSummary.negativePrompt &&
+          JSON.stringify(beforeSummary.loraNames) === JSON.stringify(expandedSummary.loraNames);
+
+        if (alreadySamePreset) {
+          presetStatus = 'already_active';
+          actions.push(`自定义模板「${customRecord.labelZh}」已处于当前激活状态（幂等无变更）`);
+        } else {
+          presetStatus = 'newly_applied';
+          working = expanded;
+          for (const key of [working.rootHatId, 'model_1', 'prompt_pos_1', 'vae_1']) {
+            if (working.blocks[key]) changedIds.add(key);
+          }
+          actions.push(`展开自定义模板「${customRecord.labelZh}」(${customRecord.presetId})`);
         }
       } else if (isHardwareTierId(args.tier)) {
         const beforeTier = resolveHardwareTierId(working.blocks[working.rootHatId]?.params.tier);
@@ -2120,9 +2171,401 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
     },
   };
 
+  const serializeCustomPresetSummary = (item: CustomStylePresetRecord) => ({
+    presetId: item.presetId,
+    labelZh: item.labelZh,
+    summaryZh: item.summaryZh,
+    arch: item.arch,
+    defaultTier: item.defaultTier,
+    loraNames: [...item.loraNames],
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+  });
+
+  const buildBuiltInPresetsSummary = () =>
+    (Object.keys(QUICK_STYLE_PRESETS) as QuickStylePresetId[]).map((presetId) => {
+      const item = QUICK_STYLE_PRESETS[presetId];
+      return {
+        presetId,
+        labelZh: item.labelZh,
+        summaryZh: item.summaryZh,
+        arch: item.arch,
+        defaultTier: item.defaultTier,
+        protectedBuiltIn: true,
+      };
+    });
+
+  const presetManageTool: ToolDefinition = {
+    name: 'comfy_preset_manage',
+    description:
+      'List, save, apply, or delete persistent custom Scratch workflow templates stored in ComfyUI-Shared/templates/custom-presets.json. Built-in presets remain protected. Saving or applying a template NEVER flips gateMode to auto_run and NEVER starts image generation.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'save', 'apply', 'delete'],
+          description:
+            'Template library action: list all built-in and custom templates, save current Scratch canvas as a custom card, apply a template to the canvas, or delete a custom template.',
+        },
+        presetId: {
+          type: 'string',
+          description:
+            'Target preset ID or Chinese title (required for apply/delete; optional when updating a specific custom_* preset on save).',
+        },
+        labelZh: {
+          type: 'string',
+          description:
+            'Human-readable Chinese card title when action="save" (e.g., "雨夜霓虹电影光 · Krea2").',
+        },
+        summaryZh: {
+          type: 'string',
+          description:
+            'Optional subtitle shown on the template card when action="save". Auto-generated from arch/tier/steps/LoRA if omitted.',
+        },
+        tier: {
+          type: 'string',
+          enum: ['safe_720p', 'balanced_864p', 'high_1080p'],
+          description: 'Optional safety tier override when action="apply".',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          action: { type: 'string' },
+          messageZh: { type: 'string' },
+          activePresetId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+          builtInPresets: { type: 'array', items: { type: 'object' } },
+          customPresets: { type: 'array', items: { type: 'object' } },
+          savedPreset: { oneOf: [{ type: 'object' }, { type: 'null' }] },
+          deletedPresetId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+          submittedToQueue: { type: 'boolean' },
+        },
+        required: [
+          'ok',
+          'action',
+          'messageZh',
+          'activePresetId',
+          'builtInPresets',
+          'customPresets',
+          'savedPreset',
+          'deletedPresetId',
+          'submittedToQueue',
+        ],
+      },
+      render(_args, rawValue): ContentBlock[] {
+        const value = asRecord(rawValue);
+        const builtIns = Array.isArray(value.builtInPresets) ? value.builtInPresets : [];
+        const customs = Array.isArray(value.customPresets) ? value.customPresets : [];
+        const lines: string[] = [
+          `Preset Library [${String(value.action ?? '')}] (${value.ok === true ? 'OK' : 'REJECTED'}): ${sanitizeAngleBracketsForToolText(String(value.messageZh ?? ''))}`,
+          `Active Preset: ${typeof value.activePresetId === 'string' && value.activePresetId ? value.activePresetId : '(none / customized)'} | Built-in: ${builtIns.length} | Custom: ${customs.length}`,
+        ];
+        for (const rawItem of builtIns) {
+          const p = asRecord(rawItem);
+          lines.push(
+            `  [Built-in] ${String(p.presetId ?? '')} — ${sanitizeAngleBracketsForToolText(String(p.labelZh ?? ''))} (${String(p.arch ?? '')}, ${String(p.defaultTier ?? '')})`,
+          );
+        }
+        for (const rawItem of customs) {
+          const p = asRecord(rawItem);
+          const loras = Array.isArray(p.loraNames) && p.loraNames.length > 0 ? ` | LoRA=${(p.loraNames as string[]).join(',')}` : '';
+          lines.push(
+            `  [Custom] ${String(p.presetId ?? '')} — ${sanitizeAngleBracketsForToolText(String(p.labelZh ?? ''))} (${String(p.arch ?? '')}, ${String(p.defaultTier ?? '')}${loras}) :: ${sanitizeAngleBracketsForToolText(String(p.summaryZh ?? ''))}`,
+          );
+        }
+        return [{ type: 'text', text: lines.join('\n') }];
+      },
+      presentationMeta(_args, rawValue) {
+        const value = asRecord(rawValue);
+        const saved = asRecord(value.savedPreset);
+        const customs = Array.isArray(value.customPresets) ? value.customPresets : [];
+        return {
+          toolKind: 'preset_manage',
+          ok: value.ok === true,
+          applied: value.ok === true,
+          action: value.action ?? 'list',
+          messageZh: value.messageZh ?? '',
+          activePresetId: value.activePresetId ?? null,
+          customCount: customs.length,
+          ...(typeof saved.arch === 'string' ? { arch: saved.arch } : {}),
+          ...(typeof saved.defaultTier === 'string' ? { tier: saved.defaultTier } : {}),
+        };
+      },
+    },
+    isConcurrencySafe: (rawArgs) => asRecord(rawArgs).action === 'list',
+    async execute(rawArgs, exec: ToolRunContext) {
+      throwIfAborted(exec.signal);
+      const args = asRecord(rawArgs);
+      const action = typeof args.action === 'string' ? args.action : 'list';
+      const builtInPresets = buildBuiltInPresetsSummary();
+      const readActivePresetId = (ws: ScratchWorkspaceAst): string | null => {
+        const raw = ws.blocks[ws.rootHatId]?.params.presetId;
+        return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+      };
+
+      if (!controller.presetLibrary) {
+        return {
+          ok: false,
+          action,
+          messageZh: '当前宿主未挂载 PresetLibrary，无法管理持久化自定义模板。',
+          activePresetId: readActivePresetId(controller.getWorkspace()),
+          builtInPresets,
+          customPresets: [],
+          savedPreset: null,
+          deletedPresetId: null,
+          submittedToQueue: false,
+        };
+      }
+
+      try {
+        if (action === 'list') {
+          const list = await controller.presetLibrary.listPresets();
+          throwIfAborted(exec.signal);
+          return {
+            ok: true,
+            action: 'list',
+            messageZh: `已读取 ${builtInPresets.length} 个官方预设与 ${list.length} 个自定义模板。`,
+            activePresetId: readActivePresetId(controller.getWorkspace()),
+            builtInPresets,
+            customPresets: list.map(serializeCustomPresetSummary),
+            savedPreset: null,
+            deletedPresetId: null,
+            submittedToQueue: false,
+          };
+        }
+
+        if (action === 'save') {
+          const labelZh = typeof args.labelZh === 'string' ? args.labelZh : '';
+          const summaryZh = typeof args.summaryZh === 'string' ? args.summaryZh : undefined;
+          const presetId = typeof args.presetId === 'string' ? args.presetId : undefined;
+          const currentWs = controller.getWorkspace();
+          const saved = await controller.presetLibrary.savePreset({
+            workspace: currentWs,
+            labelZh,
+            ...(summaryZh !== undefined ? { summaryZh } : {}),
+            ...(presetId !== undefined ? { presetId } : {}),
+          });
+          throwIfAborted(exec.signal);
+
+          const rootHat = currentWs.blocks[currentWs.rootHatId];
+          const stampedWs: ScratchWorkspaceAst = rootHat
+            ? {
+                ...currentWs,
+                title: saved.preset.labelZh,
+                blocks: {
+                  ...currentWs.blocks,
+                  [currentWs.rootHatId]: {
+                    ...rootHat,
+                    params: {
+                      ...rootHat.params,
+                      presetId: saved.preset.presetId,
+                    },
+                  },
+                },
+                updatedAt: new Date().toISOString(),
+              }
+            : currentWs;
+
+          controller.broadcastSse('presets_updated', {
+            customPresets: saved.allPresets,
+          });
+          controller.setWorkspace(stampedWs, {
+            source: 'agent_tool',
+            changedBlockIds: [currentWs.rootHatId],
+            actionSummaryZh: `${saved.created ? '保存新自定义模板' : '更新自定义模板'}「${saved.preset.labelZh}」`,
+          });
+
+          return {
+            ok: true,
+            action: 'save',
+            messageZh: `已${saved.created ? '保存新' : '更新'}自定义模板「${saved.preset.labelZh}」（ID: ${saved.preset.presetId}），工作台顶部模板栏已同步出现该卡片。`,
+            activePresetId: saved.preset.presetId,
+            builtInPresets,
+            customPresets: saved.allPresets.map(serializeCustomPresetSummary),
+            savedPreset: serializeCustomPresetSummary(saved.preset),
+            deletedPresetId: null,
+            submittedToQueue: false,
+          };
+        }
+
+        if (action === 'apply') {
+          const target = typeof args.presetId === 'string' ? args.presetId.trim() : '';
+          if (!target) {
+            const list = await controller.presetLibrary.listPresets();
+            return {
+              ok: false,
+              action: 'apply',
+              messageZh: '请通过 presetId 指定要展开的模板 ID 或中文标题。',
+              activePresetId: readActivePresetId(controller.getWorkspace()),
+              builtInPresets,
+              customPresets: list.map(serializeCustomPresetSummary),
+              savedPreset: null,
+              deletedPresetId: null,
+              submittedToQueue: false,
+            };
+          }
+
+          const currentWs = controller.getWorkspace();
+          const tierOverride = isHardwareTierId(args.tier) ? args.tier : undefined;
+
+          if (isQuickStylePresetId(target)) {
+            const builtInMeta = QUICK_STYLE_PRESETS[target];
+            const expanded = buildPresetWorkspaceAst(target, {
+              workspaceId: currentWs.workspaceId,
+              gateMode: currentWs.gateMode,
+              tier: tierOverride ?? builtInMeta.defaultTier,
+            });
+            controller.setWorkspace(expanded, {
+              source: 'agent_tool',
+              changedBlockIds: [expanded.rootHatId, 'model_1', 'prompt_pos_1', 'vae_1'].filter(
+                (id) => Boolean(expanded.blocks[id]),
+              ),
+              actionSummaryZh: `切换至内置预设「${builtInMeta.labelZh}」`,
+            });
+            const list = await controller.presetLibrary.listPresets();
+            return {
+              ok: true,
+              action: 'apply',
+              messageZh: `已展开内置预设「${builtInMeta.labelZh}」（保留门禁模式 ${currentWs.gateMode}，未自动入队生图）。`,
+              activePresetId: target,
+              builtInPresets,
+              customPresets: list.map(serializeCustomPresetSummary),
+              savedPreset: null,
+              deletedPresetId: null,
+              submittedToQueue: false,
+            };
+          }
+
+          const customRecord = await controller.presetLibrary.findPreset(target);
+          throwIfAborted(exec.signal);
+          if (!customRecord) {
+            const list = await controller.presetLibrary.listPresets();
+            return {
+              ok: false,
+              action: 'apply',
+              messageZh: `未找到模板「${target}」。`,
+              activePresetId: readActivePresetId(currentWs),
+              builtInPresets,
+              customPresets: list.map(serializeCustomPresetSummary),
+              savedPreset: null,
+              deletedPresetId: null,
+              submittedToQueue: false,
+            };
+          }
+
+          const instantiated = controller.presetLibrary.instantiateWorkspace(customRecord, {
+            currentGateMode: currentWs.gateMode,
+            ...(tierOverride ? { tierOverride } : {}),
+          });
+          controller.setWorkspace(instantiated, {
+            source: 'agent_tool',
+            changedBlockIds: [instantiated.rootHatId, 'model_1', 'prompt_pos_1', 'vae_1'].filter(
+              (id) => Boolean(instantiated.blocks[id]),
+            ),
+            actionSummaryZh: `展开自定义模板「${customRecord.labelZh}」`,
+          });
+          const list = await controller.presetLibrary.listPresets();
+          return {
+            ok: true,
+            action: 'apply',
+            messageZh: `已展开自定义模板「${customRecord.labelZh}」（保留门禁模式 ${currentWs.gateMode}，未自动入队生图）。`,
+            activePresetId: customRecord.presetId,
+            builtInPresets,
+            customPresets: list.map(serializeCustomPresetSummary),
+            savedPreset: serializeCustomPresetSummary(customRecord),
+            deletedPresetId: null,
+            submittedToQueue: false,
+          };
+        }
+
+        if (action === 'delete') {
+          const target = typeof args.presetId === 'string' ? args.presetId.trim() : '';
+          const removed = await controller.presetLibrary.deletePreset(target);
+          throwIfAborted(exec.signal);
+          controller.broadcastSse('presets_updated', {
+            customPresets: removed.allPresets,
+          });
+          const currentWs = controller.getWorkspace();
+          const rootHat = currentWs.blocks[currentWs.rootHatId];
+          if (rootHat && rootHat.params.presetId === removed.deleted.presetId) {
+            controller.setWorkspace(
+              {
+                ...currentWs,
+                blocks: {
+                  ...currentWs.blocks,
+                  [currentWs.rootHatId]: {
+                    ...rootHat,
+                    params: {
+                      ...rootHat.params,
+                      presetId: '',
+                    },
+                  },
+                },
+                updatedAt: new Date().toISOString(),
+              },
+              {
+                source: 'agent_tool',
+                changedBlockIds: [currentWs.rootHatId],
+                actionSummaryZh: `删除自定义模板「${removed.deleted.labelZh}」`,
+              },
+            );
+          }
+          return {
+            ok: true,
+            action: 'delete',
+            messageZh: `已删除自定义模板「${removed.deleted.labelZh}」（ID: ${removed.deleted.presetId}）。`,
+            activePresetId: readActivePresetId(controller.getWorkspace()),
+            builtInPresets,
+            customPresets: removed.allPresets.map(serializeCustomPresetSummary),
+            savedPreset: null,
+            deletedPresetId: removed.deleted.presetId,
+            submittedToQueue: false,
+          };
+        }
+
+        const list = await controller.presetLibrary.listPresets();
+        return {
+          ok: false,
+          action,
+          messageZh: `未知模板操作 action="${action}"。`,
+          activePresetId: readActivePresetId(controller.getWorkspace()),
+          builtInPresets,
+          customPresets: list.map(serializeCustomPresetSummary),
+          savedPreset: null,
+          deletedPresetId: null,
+          submittedToQueue: false,
+        };
+      } catch (err) {
+        const list = await controller.presetLibrary.listPresets().catch(() => []);
+        const msg =
+          err instanceof PresetLibraryError || err instanceof Error
+            ? err.message
+            : '自定义模板操作异常';
+        return {
+          ok: false,
+          action,
+          messageZh: msg,
+          activePresetId: readActivePresetId(controller.getWorkspace()),
+          builtInPresets,
+          customPresets: list.map(serializeCustomPresetSummary),
+          savedPreset: null,
+          deletedPresetId: null,
+          submittedToQueue: false,
+        };
+      }
+    },
+  };
+
   return [
     workspaceGetTool,
     workspacePatchTool,
+    presetManageTool,
     generateSubmitTool,
     queueControlTool,
     loraSearchTool,

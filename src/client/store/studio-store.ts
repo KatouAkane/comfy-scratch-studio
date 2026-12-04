@@ -1,5 +1,6 @@
 import { compileWorkspaceAst, resolveHardwareTierId } from '../../compiler/index.js';
 import {
+  HARDWARE_TIER_PRESETS,
   QUICK_STYLE_PRESETS,
   SCRATCH_SVG_GEOMETRY,
   buildPresetWorkspaceAst,
@@ -8,6 +9,7 @@ import {
   type BlockModuleCategory,
   type BlockParamValue,
   type CompileOutput,
+  type CustomStylePresetRecord,
   type DeadlockRecoveryOffer,
   type ExecutionGateMode,
   type HardwareTierId,
@@ -22,6 +24,7 @@ import {
   type ProxyProbeStatus,
   type QueueJobRecord,
   type QuickStylePresetId,
+  type ScratchBlockNode,
   type ScratchWorkspaceAst,
   type SlotSnapCheckResult,
   type SseEventEnvelope,
@@ -152,7 +155,8 @@ export interface StudioStoreSnapshot {
   readonly statusMessageZh: string | null;
   readonly focusPromptBlockId: string | null;
   readonly dirtyFromPreset: boolean;
-  readonly activePresetId: QuickStylePresetId | null;
+  readonly activePresetId: string | null;
+  readonly customPresets: readonly CustomStylePresetRecord[];
   readonly selectedStageJobId: string | null;
   readonly selectedImageIndex: number;
   readonly livePreview: LivePreviewFrame | null;
@@ -166,7 +170,30 @@ export interface StudioStoreSnapshot {
 export interface StudioTransport {
   readonly fetchWorkspace?: () => Promise<{ workspace?: ScratchWorkspaceAst } | null>;
   readonly putWorkspace?: (workspace: ScratchWorkspaceAst) => Promise<void>;
-  readonly applyPreset?: (presetId: QuickStylePresetId, tier: HardwareTierId) => Promise<void>;
+  readonly applyPreset?: (presetId: string, tier?: HardwareTierId) => Promise<void>;
+  readonly fetchPresets?: () => Promise<{
+    readonly ok: boolean;
+    readonly customPresets?: readonly CustomStylePresetRecord[];
+  }>;
+  readonly saveCustomPreset?: (params: {
+    readonly workspace: ScratchWorkspaceAst;
+    readonly labelZh: string;
+    readonly summaryZh?: string;
+    readonly presetId?: string;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly created?: boolean;
+    readonly preset?: CustomStylePresetRecord;
+    readonly customPresets?: readonly CustomStylePresetRecord[];
+    readonly workspace?: ScratchWorkspaceAst;
+    readonly error?: string;
+  }>;
+  readonly deleteCustomPreset?: (presetId: string) => Promise<{
+    readonly ok: boolean;
+    readonly deletedPresetId?: string;
+    readonly customPresets?: readonly CustomStylePresetRecord[];
+    readonly error?: string;
+  }>;
   readonly submitQueue?: (params: {
     readonly workspace: ScratchWorkspaceAst;
     readonly targetQueue: 'normal' | 'idle';
@@ -313,6 +340,7 @@ export interface StudioTransport {
 
 export interface CreateStudioStoreOptions {
   readonly initialWorkspace?: ScratchWorkspaceAst;
+  readonly initialCustomPresets?: readonly CustomStylePresetRecord[];
   readonly maxUndoHistory?: number;
   readonly rejectFeedbackMs?: number;
   readonly undoToastMs?: number;
@@ -323,7 +351,10 @@ const DEFAULT_MAX_UNDO = 50;
 const DEFAULT_REJECT_MS = 2800;
 const DEFAULT_UNDO_TOAST_MS = 5000;
 
-function inferActivePresetId(ast: ScratchWorkspaceAst): QuickStylePresetId | null {
+function inferActivePresetId(
+  ast: ScratchWorkspaceAst,
+  customPresets: readonly CustomStylePresetRecord[],
+): string | null {
   const rootHat = ast.blocks[ast.rootHatId];
   const presetId = rootHat?.params.presetId;
   if (
@@ -331,6 +362,13 @@ function inferActivePresetId(ast: ScratchWorkspaceAst): QuickStylePresetId | nul
     presetId === 'delicate_brush_anime_wallpaper'
   ) {
     return presetId;
+  }
+  if (
+    typeof presetId === 'string' &&
+    presetId.trim() &&
+    customPresets.some((item) => item.presetId === presetId.trim())
+  ) {
+    return presetId.trim();
   }
   return null;
 }
@@ -416,8 +454,47 @@ export function createRelativeHostTransport(): StudioTransport {
       await fetch('comfy-scratch/api/workspace/preset', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ presetId, tier }),
+        body: JSON.stringify({ presetId, ...(tier ? { tier } : {}) }),
       });
+    },
+    async fetchPresets() {
+      if (typeof fetch !== 'function') return { ok: false };
+      const resp = await fetch('comfy-scratch/api/presets', { cache: 'no-store' });
+      if (!resp.ok) return { ok: false };
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly customPresets?: readonly CustomStylePresetRecord[];
+      };
+    },
+    async saveCustomPreset(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持保存模板请求' };
+      const resp = await fetch('comfy-scratch/api/presets/save', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly created?: boolean;
+        readonly preset?: CustomStylePresetRecord;
+        readonly customPresets?: readonly CustomStylePresetRecord[];
+        readonly workspace?: ScratchWorkspaceAst;
+        readonly error?: string;
+      };
+    },
+    async deleteCustomPreset(presetId) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持删除模板请求' };
+      const resp = await fetch('comfy-scratch/api/presets/delete', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ presetId }),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly deletedPresetId?: string;
+        readonly customPresets?: readonly CustomStylePresetRecord[];
+        readonly error?: string;
+      };
     },
     async submitQueue(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持提交请求' };
@@ -633,17 +710,19 @@ export function createRelativeHostTransport(): StudioTransport {
       }
       onStatus('connecting');
       const es = new EventSource('comfy-scratch/api/events');
-      const eventTypes: readonly SseEventEnvelope['type'][] = [
-        'snapshot',
-        'workspace_updated',
-        'job_progress',
-        'preview_frame',
-        'watchdog_deadlock',
-        'vram_purged',
-        'lora_candidates',
-        'lora_download_progress',
-        'training_status',
-      ];
+      const eventTypeMap: Record<SseEventEnvelope['type'], true> = {
+        snapshot: true,
+        workspace_updated: true,
+        presets_updated: true,
+        job_progress: true,
+        preview_frame: true,
+        watchdog_deadlock: true,
+        vram_purged: true,
+        lora_candidates: true,
+        lora_download_progress: true,
+        training_status: true,
+      };
+      const eventTypes = Object.keys(eventTypeMap) as SseEventEnvelope['type'][];
       const handleMessage = (raw: Event) => {
         const msg = raw as MessageEvent<string>;
         if (typeof msg.data !== 'string') return;
@@ -699,11 +778,12 @@ export class StudioStore {
   private statusMessageZh: string | null = null;
   private focusPromptBlockId: string | null = null;
   private dirtyFromPreset = false;
+  private customPresets: readonly CustomStylePresetRecord[] = [];
   private selectedStageJobId: string | null = null;
   private selectedImageIndex = 0;
   private livePreview: LivePreviewFrame | null = null;
   private pipStageOpen = false;
-  private popoutGuideNoticeZh: string | null = null;
+  private popoutGuideNoticeZh: string | null;
   private awaitingApprovalNotice: AwaitingApprovalNotice | null = null;
   private lora: LoraDrawerState = DEFAULT_LORA_STATE;
   private training: TrainingDrawerState = DEFAULT_TRAINING_STATE;
@@ -720,10 +800,12 @@ export class StudioStore {
   private cachedSnapshot: StudioStoreSnapshot;
 
   constructor(options: CreateStudioStoreOptions = {}) {
+    this.popoutGuideNoticeZh = null;
     this.maxUndo = options.maxUndoHistory ?? DEFAULT_MAX_UNDO;
     this.rejectFeedbackMs = options.rejectFeedbackMs ?? DEFAULT_REJECT_MS;
     this.undoToastMs = options.undoToastMs ?? DEFAULT_UNDO_TOAST_MS;
     this.transport = options.transport ?? createRelativeHostTransport();
+    this.customPresets = options.initialCustomPresets ? [...options.initialCustomPresets] : [];
     this.workspace =
       options.initialWorkspace ??
       buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
@@ -771,7 +853,8 @@ export class StudioStore {
       statusMessageZh: this.statusMessageZh,
       focusPromptBlockId: this.focusPromptBlockId,
       dirtyFromPreset: this.dirtyFromPreset,
-      activePresetId: inferActivePresetId(this.workspace),
+      activePresetId: inferActivePresetId(this.workspace, this.customPresets),
+      customPresets: this.customPresets,
       selectedStageJobId: this.selectedStageJobId,
       selectedImageIndex: this.selectedImageIndex,
       livePreview: this.livePreview,
@@ -982,6 +1065,196 @@ export class StudioStore {
     });
     this.lastSyncedUpdatedAt = nextAst.updatedAt;
     void this.transport.applyPreset?.(presetId, presetMeta.defaultTier).catch(() => {});
+  }
+
+  applyCustomPreset(presetId: string): boolean {
+    const record = this.customPresets.find((item) => item.presetId === presetId);
+    if (!record) return false;
+
+    const safeGate: ExecutionGateMode = this.workspace.gateMode;
+    const rootId = record.workspace.rootHatId;
+    const rootBlock = record.workspace.blocks[rootId];
+    const blocks: Record<string, ScratchBlockNode> = { ...record.workspace.blocks };
+    if (rootBlock) {
+      blocks[rootId] = {
+        ...rootBlock,
+        params: {
+          ...rootBlock.params,
+          presetId: record.presetId,
+          gateMode: safeGate,
+        },
+      };
+    }
+    const nextAst: ScratchWorkspaceAst = {
+      ...record.workspace,
+      workspaceId: this.workspace.workspaceId,
+      title: record.labelZh,
+      gateMode: safeGate,
+      blocks,
+      updatedAt: new Date().toISOString(),
+    };
+    const shouldShowUndoToast = this.dirtyFromPreset || this.past.length > 0;
+    const highlightIds = [rootId, 'model_1', 'prompt_pos_1', 'vae_1'].filter((id) =>
+      Boolean(nextAst.blocks[id]),
+    );
+    this.selectedBlockId = nextAst.blocks.prompt_pos_1 ? 'prompt_pos_1' : rootId;
+    this.commitWorkspace(nextAst, `切换自定义模板：${record.labelZh}`, {
+      syncHost: false,
+      markDirty: false,
+      focusPromptBlockId: nextAst.blocks.prompt_pos_1 ? 'prompt_pos_1' : null,
+      highlightBlockIds: highlightIds,
+      ...(shouldShowUndoToast
+        ? {
+            showUndoToastMessage: `已展开自定义模板「${record.labelZh}」，原画布已保留至撤销栈`,
+          }
+        : {}),
+    });
+    this.lastSyncedUpdatedAt = nextAst.updatedAt;
+    void this.transport.applyPreset?.(record.presetId).catch(() => {});
+    return true;
+  }
+
+  async saveCurrentAsCustomPreset(params: {
+    readonly labelZh: string;
+    readonly summaryZh?: string;
+    readonly presetId?: string;
+  }): Promise<{ readonly ok: boolean; readonly preset?: CustomStylePresetRecord; readonly error?: string }> {
+    const labelZh = params.labelZh.trim().slice(0, 48);
+    if (!labelZh) {
+      return { ok: false, error: '请输入自定义模板名称' };
+    }
+    if (!this.compiled.ok) {
+      return { ok: false, error: `当前画布存在红线或编译错误，请先修复后再存为模板` };
+    }
+
+    if (this.transport.saveCustomPreset) {
+      try {
+        const res = await this.transport.saveCustomPreset({
+          workspace: this.workspace,
+          labelZh,
+          ...(params.summaryZh?.trim() ? { summaryZh: params.summaryZh.trim() } : {}),
+          ...(params.presetId?.trim() ? { presetId: params.presetId.trim() } : {}),
+        });
+        if (!res.ok || !res.preset) {
+          return { ok: false, error: res.error ?? '保存自定义模板失败' };
+        }
+        if (Array.isArray(res.customPresets)) {
+          this.customPresets = res.customPresets;
+        } else {
+          const idx = this.customPresets.findIndex((p) => p.presetId === res.preset!.presetId);
+          this.customPresets =
+            idx >= 0
+              ? this.customPresets.map((p, i) => (i === idx ? res.preset! : p))
+              : [...this.customPresets, res.preset];
+        }
+        if (res.workspace) {
+          this.workspace = res.workspace;
+          this.compiled = compileWorkspaceAst(res.workspace);
+          this.lastSyncedUpdatedAt = res.workspace.updatedAt;
+        }
+        this.dirtyFromPreset = false;
+        this.flashStatus(
+          `已${res.created === false ? '更新' : '保存'}自定义模板「${res.preset.labelZh}」`,
+        );
+        this.emit();
+        return { ok: true, preset: res.preset };
+      } catch {
+        return { ok: false, error: '保存自定义模板请求异常' };
+      }
+    }
+
+    // Offline / in-memory fallback (unit tests without HTTP host)
+    const rawArch = inferWorkspaceChainArch(this.workspace);
+    const arch: Exclude<ModelArch, 'universal'> =
+      rawArch === 'illustrious' || this.compiled.arch === 'illustrious' ? 'illustrious' : 'krea2';
+    const defaultTier = resolveHardwareTierId(
+      this.workspace.blocks[this.workspace.rootHatId]?.params.tier,
+      'balanced_864p',
+    );
+    const loraNames = Object.values(this.workspace.blocks)
+      .filter((b) => b.kind === 'lora_stack_item' && !b.disabled)
+      .map((b) => String(b.params.loraName ?? '').trim())
+      .filter(Boolean);
+    const existing = this.customPresets.find(
+      (p) =>
+        (params.presetId && p.presetId === params.presetId) ||
+        p.labelZh.toLowerCase() === labelZh.toLowerCase(),
+    );
+    const targetId = existing?.presetId ?? `custom_${Date.now().toString(36)}`;
+    const nowIso = new Date().toISOString();
+    const tierDefaults =
+      arch === 'illustrious'
+        ? HARDWARE_TIER_PRESETS[defaultTier].illustrious
+        : HARDWARE_TIER_PRESETS[defaultTier].krea2;
+    const summaryZh =
+      params.summaryZh?.trim() ||
+      `${arch === 'krea2' ? 'Krea 2' : 'Illustrious'} · ${tierDefaults.width}×${tierDefaults.height} · ${tierDefaults.steps} 步`;
+    const rootHat = this.workspace.blocks[this.workspace.rootHatId];
+    const stampedWs: ScratchWorkspaceAst = rootHat
+      ? {
+          ...this.workspace,
+          title: labelZh,
+          blocks: {
+            ...this.workspace.blocks,
+            [this.workspace.rootHatId]: {
+              ...rootHat,
+              params: {
+                ...rootHat.params,
+                presetId: targetId,
+              },
+            },
+          },
+          updatedAt: nowIso,
+        }
+      : this.workspace;
+    const record: CustomStylePresetRecord = {
+      presetId: targetId,
+      labelZh,
+      summaryZh,
+      arch,
+      defaultTier,
+      loraNames,
+      createdAt: existing?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+      workspace: {
+        ...stampedWs,
+        gateMode: 'review_first',
+      },
+    };
+    this.customPresets = existing
+      ? this.customPresets.map((p) => (p.presetId === targetId ? record : p))
+      : [...this.customPresets, record];
+    this.workspace = stampedWs;
+    this.compiled = compileWorkspaceAst(stampedWs);
+    this.dirtyFromPreset = false;
+    this.flashStatus(`已保存自定义模板「${labelZh}」`);
+    this.emit();
+    return { ok: true, preset: record };
+  }
+
+  async deleteCustomPreset(presetId: string): Promise<{ readonly ok: boolean; readonly error?: string }> {
+    const target = presetId.trim();
+    if (!target) return { ok: false, error: '未指定要删除的模板 ID' };
+    if (this.transport.deleteCustomPreset) {
+      try {
+        const res = await this.transport.deleteCustomPreset(target);
+        if (!res.ok) {
+          return { ok: false, error: res.error ?? '删除自定义模板失败' };
+        }
+        this.customPresets = Array.isArray(res.customPresets)
+          ? res.customPresets
+          : this.customPresets.filter((p) => p.presetId !== target);
+        this.flashStatus('已删除自定义模板');
+        this.emit();
+        return { ok: true };
+      } catch {
+        return { ok: false, error: '删除自定义模板请求异常' };
+      }
+    }
+    this.customPresets = this.customPresets.filter((p) => p.presetId !== target);
+    this.flashStatus('已删除自定义模板');
+    this.emit();
+    return { ok: true };
   }
 
   setHardwareTier(tier: HardwareTierId): void {
@@ -2198,6 +2471,9 @@ export class StudioStore {
           session: payload.trainingSession as TrainingSessionSnapshot,
         };
       }
+      if (Array.isArray(payload.customPresets)) {
+        this.customPresets = payload.customPresets as CustomStylePresetRecord[];
+      }
       if (
         payload.workspace &&
         typeof payload.workspace === 'object' &&
@@ -2210,6 +2486,12 @@ export class StudioStore {
           this.compiled = compileWorkspaceAst(incoming);
         }
       }
+      this.emit();
+      return;
+    }
+
+    if (envelope.type === 'presets_updated' && Array.isArray(payload.customPresets)) {
+      this.customPresets = payload.customPresets as CustomStylePresetRecord[];
       this.emit();
       return;
     }
@@ -2490,6 +2772,17 @@ export class StudioStore {
             this.emit();
           },
         );
+      }
+      if (this.transport.fetchPresets) {
+        void this.transport
+          .fetchPresets()
+          .then((data) => {
+            if (data.ok && Array.isArray(data.customPresets)) {
+              this.customPresets = data.customPresets;
+              this.emit();
+            }
+          })
+          .catch(() => {});
       }
       if (this.transport.fetchWorkspace) {
         void this.transport

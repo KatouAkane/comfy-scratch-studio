@@ -8,7 +8,7 @@
 
 1. **七色类 Scratch 积木画布 + 双架构防呆磁吸**
    - 统一七类模块配色与翡翠绿统一 VAE 槽口；Krea 2 Turbo 与 Illustrious 跨架构错接时自动拒绝吸附并高亮提示。
-   - 内置「破次元电影感写真（Krea 2）」与「大师级二次元插画（Illustrious）」双快捷模板，支持撤销/重做与「自动直出 ↔ 先审积木再跑」顶栏门禁切换。
+   - 内置「打破次元壁·电影实拍光影（Krea 2）」与「细腻笔触·二次元壁纸（Illustrious）」双官方预设，并支持将任意底座 + 提示词 + 多 LoRA 组合一键存为持久化自定义模板卡片（落盘 `<ComfyUI-Shared>/templates/custom-presets.json`，升级插件不丢失），支持撤销/重做与「自动直出 ↔ 先审积木再跑」顶栏门禁切换。
 2. **RX 9070 XT 16G 三条实测崩溃红线静态拦截 + 三档安全预设**
    - 编译器前置 AST + 后置 `ComfyPromptGraph` 双重静态锁死：
      - `VAEDecodeTiled` 强制锁定 `tile_size = 512, overlap = 64`（阻断 `256/48` 引发的 HIP 静默死锁）；
@@ -69,14 +69,15 @@ npm run dsh:status
 
 ---
 
-## 三、DeepSeek 本体 6 个 Agent Tools 实聊验收清单
+## 三、DeepSeek 本体 7 个 Agent Tools 实聊验收清单
 
-启动 **DSH NEXT** 后，可在右侧栏或左侧导航打开 **Comfy Scratch 工作台**，并在任意聊天会话中用自然语言驱动以下 6 个工具验收：
+启动 **DSH NEXT** 后，可在右侧栏或左侧导航打开 **Comfy Scratch 工作台**，并在任意聊天会话中用自然语言驱动以下 7 个工具验收：
 
 | 工具名 | 实聊验收示例话术 | 预期行为 |
 | :--- | :--- | :--- |
 | `comfy_workspace_get` | 「查看我当前的 Comfy Scratch 积木画布配置和档位」 | 返回当前架构、档位预设、积木节点与连线摘要卡片 |
-| `comfy_workspace_patch` | 「帮我切到 Illustrious 二次元插画模板，加上发光蝴蝶和夜空粒子标签，用中档 864p」 | 画布实时刷新积木与 Danbooru 标签，跨架构或触碰三条红线时静态拦截提示 |
+| `comfy_workspace_patch` | 「帮我切到 Illustrious 二次元壁纸模板（或我存的自定义模板），加上发光蝴蝶和夜空粒子标签」 | 画布实时刷新积木与标签，跨架构或触碰三条红线时静态拦截提示 |
+| `comfy_preset_manage` | 「把当前这套底座和 LoRA 组合存成自定义模板，名字叫『雨夜电影光』」 | 原子写入 `ComfyUI-Shared/templates/custom-presets.json`，工作台顶部预设栏实时新增自定义卡片（内置预设受保护不可误删，且绝不静默出图） |
 | `comfy_generate_submit` | 「按当前画布提交生成一张图」 | `review_first` 模式下生成待人工确认卡片；点击确认（或切 `auto_run`）后右侧舞台实时展示去噪帧与最终成图 |
 | `comfy_queue_control` | 「查看当前出图队列和显存回收状态 / 开启离开电脑闲时队列」 | 查询/取消排队作业、手动触发 `POST /free` 显存释放或切换闲时队列策略 |
 | `comfy_lora_search` | 「帮我在国内源搜索适配 Krea 2 的电影感胶片光影 LoRA」 | 返回候选卡片（封面+底座+触发词+体积），**绝不静默下载**，需在抽屉人工点击确认后校验 `.safetensors` 落盘并挂入画布 |

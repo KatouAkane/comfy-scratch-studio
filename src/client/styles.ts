@@ -343,7 +343,7 @@ body[data-ds-dark-theme] .cs-studio-root {
 /* ---------------- 2. Dual Quick Style Preset Strip ---------------- */
 .cs-preset-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(268px, 1fr));
   gap: 8px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--cs-border-subtle);
@@ -405,11 +405,204 @@ body[data-ds-dark-theme] .cs-studio-root {
   font-size: 13px;
   font-weight: 700;
   color: var(--cs-text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .cs-preset-card-desc {
   font-size: 11.5px;
   color: var(--cs-text-secondary);
+}
+
+.cs-preset-card-wrap {
+  position: relative;
+  display: flex;
+  min-width: 0;
+}
+
+.cs-preset-card-wrap > .cs-preset-card {
+  width: 100%;
+}
+
+.cs-preset-card-top--custom {
+  padding-right: 24px;
+}
+
+.cs-preset-card-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.cs-preset-custom-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  background: rgba(234, 88, 12, 0.12);
+  color: #c2410c;
+  border: 1px solid rgba(234, 88, 12, 0.28);
+  white-space: nowrap;
+}
+
+body[data-ds-dark-theme] .cs-preset-custom-pill {
+  background: rgba(251, 146, 60, 0.16);
+  color: #fdba74;
+  border-color: rgba(251, 146, 60, 0.34);
+}
+
+.cs-preset-delete-btn {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  corner-shape: round;
+  border: 1px solid rgba(100, 116, 139, 0.28);
+  background: rgba(100, 116, 139, 0.1);
+  color: var(--cs-text-secondary);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.88;
+  transition: opacity 120ms ease, background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+body[data-ds-dark-theme] .cs-preset-delete-btn {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.cs-preset-card-wrap:hover .cs-preset-delete-btn,
+.cs-preset-delete-btn:focus-visible {
+  opacity: 1;
+}
+
+.cs-preset-delete-btn:hover {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.36);
+  color: #dc2626;
+}
+
+body[data-ds-dark-theme] .cs-preset-delete-btn:hover {
+  background: rgba(248, 113, 113, 0.2);
+  border-color: rgba(248, 113, 113, 0.42);
+  color: #fca5a5;
+}
+
+.cs-preset-card--add {
+  border-style: dashed;
+  border-color: var(--cs-border-strong);
+  background: transparent;
+}
+
+.cs-preset-card--add::before {
+  background: linear-gradient(180deg, #f59e0b, #10b981);
+  opacity: 0.72;
+}
+
+.cs-preset-card--add:hover {
+  border-style: solid;
+  border-color: var(--cs-accent-primary);
+  background: var(--cs-surface-elevated);
+}
+
+.cs-preset-save-form {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--dsw-radius-md, 12px);
+  border: 1px solid var(--cs-accent-primary);
+  background: var(--cs-surface-elevated);
+  box-shadow: 0 0 0 1px rgba(59, 91, 219, 0.16);
+  min-width: 0;
+}
+
+.cs-preset-save-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cs-preset-save-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--cs-border-strong);
+  background: var(--cs-surface-card);
+  color: var(--cs-text-primary);
+  font-size: 12px;
+  outline: none;
+}
+
+.cs-preset-save-input:focus {
+  border-color: var(--cs-accent-primary);
+}
+
+.cs-preset-save-input--sub {
+  height: 25px;
+  font-size: 11px;
+  color: var(--cs-text-secondary);
+}
+
+.cs-preset-save-btn {
+  flex-shrink: 0;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--cs-border-strong);
+  background: var(--cs-surface-card);
+  color: var(--cs-text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cs-preset-save-btn:hover:not(:disabled) {
+  background: var(--cs-surface-hover);
+}
+
+.cs-preset-save-btn--primary {
+  border-color: transparent;
+  background: var(--cs-accent-primary);
+  color: #ffffff;
+}
+
+.cs-preset-save-btn--primary:hover:not(:disabled) {
+  filter: brightness(1.07);
+  background: var(--cs-accent-primary);
+}
+
+.cs-preset-save-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.cs-preset-save-error {
+  font-size: 11px;
+  color: #dc2626;
+  line-height: 1.35;
+}
+
+body[data-ds-dark-theme] .cs-preset-save-error {
+  color: #fca5a5;
 }
 
 /* ---------------- 3. Adaptive Workbench Layout ---------------- */

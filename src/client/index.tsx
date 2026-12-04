@@ -25,6 +25,7 @@ const LEFT_PANEL_ID = 'comfy-scratch';
 export const COMFY_TOOLVIEW_KEYS: readonly ComfyAgentToolName[] = [
   'comfy_workspace_get',
   'comfy_workspace_patch',
+  'comfy_preset_manage',
   'comfy_generate_submit',
   'comfy_queue_control',
   'comfy_lora_search',

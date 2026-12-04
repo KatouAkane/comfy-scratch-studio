@@ -566,9 +566,22 @@ export interface EnvSnapshotManifest {
   readonly upscaleModels: readonly string[];
 }
 
+export interface CustomStylePresetRecord {
+  readonly presetId: string;
+  readonly labelZh: string;
+  readonly summaryZh: string;
+  readonly arch: Exclude<ModelArch, 'universal'>;
+  readonly defaultTier: HardwareTierId;
+  readonly loraNames: readonly string[];
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly workspace: ScratchWorkspaceAst;
+}
+
 export type SseEventType =
   | 'snapshot'
   | 'workspace_updated'
+  | 'presets_updated'
   | 'job_progress'
   | 'preview_frame'
   | 'watchdog_deadlock'
@@ -602,6 +615,7 @@ export interface HealthSnapshotPayload {
 export type ComfyAgentToolName =
   | 'comfy_workspace_get'
   | 'comfy_workspace_patch'
+  | 'comfy_preset_manage'
   | 'comfy_generate_submit'
   | 'comfy_queue_control'
   | 'comfy_lora_search'

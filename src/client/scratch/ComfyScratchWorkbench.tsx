@@ -82,6 +82,11 @@ export function ComfyScratchWorkbench({
   const [paletteOpenInCompact, setPaletteOpenInCompact] = useState(false);
   const [stageCollapsedInDock, setStageCollapsedInDock] = useState(false);
   const [dockStageHeight, setDockStageHeight] = useState(296);
+  const [saveFormOpen, setSaveFormOpen] = useState(false);
+  const [draftPresetTitle, setDraftPresetTitle] = useState('');
+  const [draftPresetSummary, setDraftPresetSummary] = useState('');
+  const [savePresetBusy, setSavePresetBusy] = useState(false);
+  const [savePresetError, setSavePresetError] = useState<string | null>(null);
   const resizeStateRef = useRef<{ startY: number; startHeight: number } | null>(null);
   const broadcastRef = useRef<StageBroadcastBridge | null>(null);
 
@@ -224,6 +229,36 @@ export function ComfyScratchWorkbench({
       arch: tile.arch,
       ...(tile.params ? { params: tile.params } : {}),
     });
+  };
+
+  const openSavePresetForm = (): void => {
+    const builtInTitles = new Set(Object.values(QUICK_STYLE_PRESETS).map((p) => p.labelZh));
+    if (!draftPresetTitle.trim() && workspace.title && !builtInTitles.has(workspace.title)) {
+      setDraftPresetTitle(workspace.title);
+    }
+    setSavePresetError(null);
+    setSaveFormOpen(true);
+  };
+
+  const handleSubmitSavePreset = async (): Promise<void> => {
+    if (savePresetBusy) return;
+    setSavePresetBusy(true);
+    setSavePresetError(null);
+    try {
+      const res = await store.saveCurrentAsCustomPreset({
+        labelZh: draftPresetTitle,
+        ...(draftPresetSummary.trim() ? { summaryZh: draftPresetSummary } : {}),
+      });
+      if (res.ok) {
+        setSaveFormOpen(false);
+        setDraftPresetTitle('');
+        setDraftPresetSummary('');
+      } else {
+        setSavePresetError(res.error ?? '保存模板失败');
+      }
+    } finally {
+      setSavePresetBusy(false);
+    }
   };
 
   return (
@@ -431,8 +466,8 @@ export function ComfyScratchWorkbench({
         </div>
       </header>
 
-      {/* 2. Dual Quick Style Preset Capsule Strip (DESIGN_TOKENS.md §4.2) */}
-      <section className="cs-preset-strip" aria-label="双快捷风格预设">
+      {/* 2. Quick Style & Persistent Custom Template Strip (DESIGN_TOKENS.md §4.2 + T010) */}
+      <section className="cs-preset-strip" aria-label="风格预设与自定义模板库">
         {QUICK_PRESET_ORDER.map((presetId) => {
           const preset = QUICK_STYLE_PRESETS[presetId];
           const selected = snapshot.activePresetId === presetId;
@@ -462,6 +497,144 @@ export function ComfyScratchWorkbench({
             </button>
           );
         })}
+
+        {snapshot.customPresets.map((preset) => {
+          const selected = snapshot.activePresetId === preset.presetId;
+          const isKrea = preset.arch === 'krea2';
+          return (
+            <div key={preset.presetId} className="cs-preset-card-wrap">
+              <button
+                type="button"
+                data-preset-card={preset.presetId}
+                data-preset-custom="true"
+                aria-pressed={selected}
+                className={[
+                  'cs-preset-card',
+                  'cs-preset-card--custom',
+                  isKrea ? 'cs-preset-card--krea2' : 'cs-preset-card--illustrious',
+                  selected ? 'cs-preset-card--active' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ')}
+                onClick={() => store.applyCustomPreset(preset.presetId)}
+              >
+                <div className="cs-preset-card-top cs-preset-card-top--custom">
+                  <strong className="cs-preset-card-title">{preset.labelZh}</strong>
+                  <span className="cs-preset-card-badges">
+                    <span className="cs-preset-custom-pill">★ 自定义</span>
+                    <span className={`cs-arch-pill cs-arch-pill--${preset.arch}`}>
+                      {isKrea ? 'KREA 2' : 'ILLUSTRIOUS'}
+                    </span>
+                  </span>
+                </div>
+                <div className="cs-preset-card-desc">{preset.summaryZh}</div>
+              </button>
+              <button
+                type="button"
+                className="cs-preset-delete-btn"
+                data-delete-preset={preset.presetId}
+                aria-label={`删除自定义模板 ${preset.labelZh}`}
+                title={`删除自定义模板「${preset.labelZh}」`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void store.deleteCustomPreset(preset.presetId);
+                }}
+              >
+                ✕
+              </button>
+            </div>
+          );
+        })}
+
+        {!saveFormOpen ? (
+          <button
+            type="button"
+            data-action="open-save-preset"
+            className="cs-preset-card cs-preset-card--add"
+            title="将当前积木画布（含底座、提示词、采样参数与 LoRA 链）存为持久自定义模板"
+            onClick={openSavePresetForm}
+          >
+            <div className="cs-preset-card-top">
+              <strong className="cs-preset-card-title">＋ 存为自定义模板</strong>
+              <span className="cs-preset-custom-pill">持久保存</span>
+            </div>
+            <div className="cs-preset-card-desc">
+              固定当前底座、提示词与 LoRA 组合，也可在对话中直接让 DSH 存模板
+            </div>
+          </button>
+        ) : (
+          <form
+            className="cs-preset-save-form"
+            data-testid="save-preset-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSubmitSavePreset();
+            }}
+          >
+            <div className="cs-preset-save-row">
+              <input
+                type="text"
+                className="cs-preset-save-input"
+                data-input="preset-title"
+                placeholder="模板名称（如：雨夜电影光 · Krea2）"
+                maxLength={48}
+                autoFocus
+                value={draftPresetTitle}
+                onChange={(e) => {
+                  setDraftPresetTitle(e.target.value);
+                  if (savePresetError) setSavePresetError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    setSaveFormOpen(false);
+                    setSavePresetError(null);
+                  }
+                }}
+              />
+              <button
+                type="submit"
+                data-action="confirm-save-preset"
+                disabled={savePresetBusy}
+                className="cs-preset-save-btn cs-preset-save-btn--primary"
+              >
+                {savePresetBusy ? '保存中…' : '保存'}
+              </button>
+              <button
+                type="button"
+                data-action="cancel-save-preset"
+                className="cs-preset-save-btn"
+                onClick={() => {
+                  setSaveFormOpen(false);
+                  setSavePresetError(null);
+                }}
+              >
+                取消
+              </button>
+            </div>
+            <input
+              type="text"
+              className="cs-preset-save-input cs-preset-save-input--sub"
+              data-input="preset-summary"
+              placeholder="副标题备注（选填，留空自动提取底座/分辨率/步数/LoRA）"
+              maxLength={96}
+              value={draftPresetSummary}
+              onChange={(e) => setDraftPresetSummary(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.stopPropagation();
+                  setSaveFormOpen(false);
+                  setSavePresetError(null);
+                }
+              }}
+            />
+            {savePresetError && (
+              <div className="cs-preset-save-error" role="alert">
+                {savePresetError}
+              </div>
+            )}
+          </form>
+        )}
       </section>
 
       {/* 3. Adaptive Workbench Body:

@@ -13,6 +13,7 @@ import {
 } from '../compiler/index.js';
 import type { LiveConfigValue } from '../dsh-ambient.js';
 import {
+  type CustomStylePresetRecord,
   type ExecutionGateMode,
   type HardwareBackendProfile,
   type HardwareTierId,
@@ -47,6 +48,7 @@ import {
   type AtomicReplaceFsOps,
   type DnsLookupFn,
 } from './network-security.js';
+import { PresetLibrary, PresetLibraryError } from './preset-library.js';
 import {
   ProcessManager,
   type ProcessPrioritySetter,
@@ -72,6 +74,7 @@ export * from './comfy-client.js';
 export * from './lora-hub.js';
 export * from './mask-inspector.js';
 export * from './network-security.js';
+export * from './preset-library.js';
 export * from './process-manager.js';
 export * from './watchdog.js';
 export * from './queue-scheduler.js';
@@ -214,6 +217,7 @@ export interface HostRuntimeInstance {
   readonly queueScheduler: QueueScheduler;
   readonly loraHub: LoraHub;
   readonly trainerHub: TrainerHub;
+  readonly presetLibrary: PresetLibrary;
   dispose(): Promise<void>;
 }
 
@@ -564,6 +568,11 @@ export function createHostRuntime(
       },
     });
 
+  const presetLibrary = new PresetLibrary({
+    resolveSharedDir: resolveEffectiveSharedDir,
+    ...(deps.now ? { now: deps.now } : {}),
+  });
+
   return {
     settings,
     comfyClient,
@@ -572,6 +581,7 @@ export function createHostRuntime(
     queueScheduler,
     loraHub,
     trainerHub,
+    presetLibrary,
     async dispose(): Promise<void> {
       trainerHub.dispose();
       watchdog.dispose();
@@ -937,9 +947,20 @@ export function apply(
     idleQueueDepth: runtime.queueScheduler.getIdleQueueDepth(),
   });
 
+  // Pre-warm custom presets asynchronously on startup so SSE snapshot has them ready immediately
+  void runtime.presetLibrary
+    .listPresets()
+    .then((loaded) => {
+      if (loaded.length > 0 && sseClients.size > 0) {
+        broadcastSse('presets_updated', { customPresets: loaded });
+      }
+    })
+    .catch(() => {});
+
   const buildSnapshotPayload = (): Record<string, unknown> => ({
     health: buildHealthSnapshot(),
     workspace: activeWorkspace,
+    customPresets: runtime.presetLibrary.getCachedList(),
     jobs: runtime.queueScheduler.getJobsSnapshot(),
     idleState: runtime.queueScheduler.getIdlePolicyState(),
     recoveryOffers: runtime.queueScheduler.getRecoveryOffersSnapshot(),
@@ -956,6 +977,7 @@ export function apply(
     queueScheduler: runtime.queueScheduler,
     loraHub: runtime.loraHub,
     trainerHub: runtime.trainerHub,
+    presetLibrary: runtime.presetLibrary,
     resolveSharedDir: () => runtime.queueScheduler.resolveEffectiveSharedDirSync(),
     getWorkspace: () => activeWorkspace,
     setWorkspace: (nextWorkspace, meta) => {
@@ -1067,18 +1089,164 @@ export function apply(
 
           if (method === 'POST' && pathname === `${API_PREFIX}/api/workspace/preset`) {
             const body = await readJsonBody(req);
-            const presetId = body.presetId as QuickStylePresetId | undefined;
-            if (!presetId || !Object.prototype.hasOwnProperty.call(QUICK_STYLE_PRESETS, presetId)) {
-              sendJson(res, 400, { ok: false, error: 'Unknown quick style presetId' });
+            const rawPresetId = typeof body.presetId === 'string' ? body.presetId.trim() : '';
+            const explicitTier = isHardwareTierId(body.tier) ? body.tier : undefined;
+
+            if (rawPresetId && Object.prototype.hasOwnProperty.call(QUICK_STYLE_PRESETS, rawPresetId)) {
+              const builtInId = rawPresetId as QuickStylePresetId;
+              const tier = explicitTier ?? QUICK_STYLE_PRESETS[builtInId].defaultTier ?? settings.defaultTier;
+              const expanded = hydrateWorkspaceForInstalledKreaWeights(
+                buildPresetWorkspaceAst(builtInId, {
+                  gateMode: activeWorkspace.gateMode,
+                  tier,
+                }),
+                runtime.queueScheduler.resolveEffectiveSharedDirSync(),
+                settings.simulatorMode,
+              );
+              const hostCompiled = await compileWorkspaceOnHost(expanded);
+              activeWorkspace = hostCompiled.workspace;
+              broadcastSse('workspace_updated', {
+                workspace: activeWorkspace,
+                compiled: hostCompiled.compiled,
+              });
+              sendJson(res, 200, {
+                ok: true,
+                workspace: activeWorkspace,
+                compiled: hostCompiled.compiled,
+              });
               return;
             }
-            const tier = isHardwareTierId(body.tier) ? body.tier : settings.defaultTier;
-            activeWorkspace = buildPresetWorkspaceAst(presetId, {
-              gateMode: activeWorkspace.gateMode,
-              tier,
+
+            if (rawPresetId) {
+              const customRecord = await runtime.presetLibrary.findPreset(rawPresetId);
+              if (customRecord) {
+                const instantiated = hydrateWorkspaceForInstalledKreaWeights(
+                  runtime.presetLibrary.instantiateWorkspace(customRecord, {
+                    currentGateMode: activeWorkspace.gateMode,
+                    ...(explicitTier ? { tierOverride: explicitTier } : {}),
+                  }),
+                  runtime.queueScheduler.resolveEffectiveSharedDirSync(),
+                  settings.simulatorMode,
+                );
+                const hostCompiled = await compileWorkspaceOnHost(instantiated);
+                activeWorkspace = hostCompiled.workspace;
+                broadcastSse('workspace_updated', {
+                  workspace: activeWorkspace,
+                  compiled: hostCompiled.compiled,
+                });
+                sendJson(res, 200, {
+                  ok: true,
+                  workspace: activeWorkspace,
+                  compiled: hostCompiled.compiled,
+                });
+                return;
+              }
+            }
+
+            sendJson(res, 400, { ok: false, error: 'Unknown quick or custom style presetId' });
+            return;
+          }
+
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/presets`) {
+            const customPresets = await runtime.presetLibrary.listPresets();
+            sendJson(res, 200, {
+              ok: true,
+              customPresets,
             });
-            broadcastSse('workspace_updated', { workspace: activeWorkspace });
-            sendJson(res, 200, { ok: true, workspace: activeWorkspace });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/presets/save`) {
+            const body = await readJsonBody(req);
+            const labelZh = typeof body.labelZh === 'string' ? body.labelZh : '';
+            const summaryZh = typeof body.summaryZh === 'string' ? body.summaryZh : undefined;
+            const presetId = typeof body.presetId === 'string' ? body.presetId : undefined;
+            const candidateWs = isScratchWorkspaceCandidate(body.workspace)
+              ? body.workspace
+              : activeWorkspace;
+
+            const saved = await runtime.presetLibrary.savePreset({
+              workspace: candidateWs,
+              labelZh,
+              ...(summaryZh !== undefined ? { summaryZh } : {}),
+              ...(presetId !== undefined ? { presetId } : {}),
+            });
+
+            // Stamp active workspace's rootHat presetId so the newly saved card highlights immediately
+            const rootHat = activeWorkspace.blocks[activeWorkspace.rootHatId];
+            if (rootHat) {
+              activeWorkspace = {
+                ...activeWorkspace,
+                title: saved.preset.labelZh,
+                blocks: {
+                  ...activeWorkspace.blocks,
+                  [activeWorkspace.rootHatId]: {
+                    ...rootHat,
+                    params: {
+                      ...rootHat.params,
+                      presetId: saved.preset.presetId,
+                    },
+                  },
+                },
+                updatedAt: new Date().toISOString(),
+              };
+            }
+            const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
+            activeWorkspace = hostCompiled.workspace;
+
+            broadcastSse('presets_updated', {
+              customPresets: saved.allPresets,
+            });
+            broadcastSse('workspace_updated', {
+              workspace: activeWorkspace,
+              compiled: hostCompiled.compiled,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              created: saved.created,
+              preset: saved.preset,
+              customPresets: saved.allPresets,
+              workspace: activeWorkspace,
+              compiled: hostCompiled.compiled,
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/presets/delete`) {
+            const body = await readJsonBody(req);
+            const presetId = typeof body.presetId === 'string' ? body.presetId : '';
+            const removed = await runtime.presetLibrary.deletePreset(presetId);
+            const rootHat = activeWorkspace.blocks[activeWorkspace.rootHatId];
+            if (rootHat && rootHat.params.presetId === removed.deleted.presetId) {
+              activeWorkspace = {
+                ...activeWorkspace,
+                blocks: {
+                  ...activeWorkspace.blocks,
+                  [activeWorkspace.rootHatId]: {
+                    ...rootHat,
+                    params: {
+                      ...rootHat.params,
+                      presetId: '',
+                    },
+                  },
+                },
+                updatedAt: new Date().toISOString(),
+              };
+              const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
+              activeWorkspace = hostCompiled.workspace;
+              broadcastSse('workspace_updated', {
+                workspace: activeWorkspace,
+                compiled: hostCompiled.compiled,
+              });
+            }
+            broadcastSse('presets_updated', {
+              customPresets: removed.allPresets,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              deletedPresetId: removed.deleted.presetId,
+              customPresets: removed.allPresets,
+            });
             return;
           }
 
@@ -1827,6 +1995,14 @@ export function apply(
             return;
           }
           if (err instanceof LoraHubError) {
+            sendJson(res, err.status, {
+              ok: false,
+              code: err.code,
+              error: err.message,
+            });
+            return;
+          }
+          if (err instanceof PresetLibraryError) {
             sendJson(res, err.status, {
               ok: false,
               code: err.code,

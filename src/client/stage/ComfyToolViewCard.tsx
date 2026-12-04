@@ -36,6 +36,11 @@ const TOOL_TITLES: Record<string, { titleZh: string; icon: string; accentClass: 
     icon: '✨',
     accentClass: 'cs-tv--hat',
   },
+  comfy_preset_manage: {
+    titleZh: '管理自定义模板',
+    icon: '★',
+    accentClass: 'cs-tv--hat',
+  },
   comfy_generate_submit: {
     titleZh: '提交生图任务',
     icon: '🎬',
