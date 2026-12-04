@@ -243,6 +243,91 @@ export function buildRelativeMediaViewUrl(image: ComfyOutputImageRef): string {
   return `comfy-scratch/api/media/view?${params.toString()}`;
 }
 
+function sharedModelFileExists(
+  sharedDir: string,
+  subdirs: readonly string[],
+  filename: string,
+): boolean {
+  if (!sharedDir || !filename) return false;
+  for (const sub of subdirs) {
+    try {
+      accessSync(path.join(sharedDir, 'models', sub, filename));
+      return true;
+    } catch {
+      // try next subdir
+    }
+  }
+  return false;
+}
+
+/**
+ * Adapts a compiled Krea 2 ComfyPromptGraph to real ComfyUI backend semantics (`simulatorMode === 'disabled'`):
+ * 1. Maps `CLIPLoader(qwen3vl*, type='qwen_image')` -> `type='krea2'` (`comfy.sd.CLIPType.KREA2`).
+ * 2. When `krea2_turbo_fp8_scaled.safetensors` is absent on disk and `krea2_turbo_nvfp4.safetensors` is installed
+ *    (RTX 50-series Blackwell 8GB/12GB hardware quantization), upgrades `unet_name` -> `krea2_turbo_nvfp4.safetensors`.
+ * 3. Preserves native pre-scaled quantization (`weight_dtype='default'`) for `nvfp4`/`fp8_scaled`/`int8`/`mxfp8`.
+ * 4. Sets `strength_clip=0` on Krea 2 `LoraLoader` nodes (official Krea 2 LoRAs are UNet-only weights).
+ */
+export function adaptComfyPromptForRealBackend(
+  prompt: ComfyPromptGraph,
+  sharedDir: string,
+  options?: { readonly normalizeWindowsBackslash?: boolean },
+): ComfyPromptGraph {
+  const hasKrea2Unet = Object.values(prompt).some((n) => n.class_type === 'UNETLoader');
+  const useWinSep = options?.normalizeWindowsBackslash === true;
+  const normWinRel = (val: unknown): unknown =>
+    useWinSep && typeof val === 'string' ? val.replace(/\//g, '\\') : val;
+
+  const nextGraph: Record<string, { class_type: string; inputs: Record<string, unknown> }> = {};
+  for (const [nodeId, spec] of Object.entries(prompt)) {
+    const inputs = { ...spec.inputs };
+    if (spec.class_type === 'CheckpointLoaderSimple' && typeof inputs.ckpt_name === 'string') {
+      inputs.ckpt_name = normWinRel(inputs.ckpt_name);
+    } else if (spec.class_type === 'VAELoader' && typeof inputs.vae_name === 'string') {
+      inputs.vae_name = normWinRel(inputs.vae_name);
+    } else if (spec.class_type === 'UNETLoader') {
+      let unetName = typeof inputs.unet_name === 'string' ? inputs.unet_name.trim() : '';
+      if (
+        unetName === 'krea2_turbo_fp8_scaled.safetensors' &&
+        !sharedModelFileExists(sharedDir, ['unet', 'diffusion_models'], unetName) &&
+        sharedModelFileExists(
+          sharedDir,
+          ['unet', 'diffusion_models'],
+          'krea2_turbo_nvfp4.safetensors',
+        )
+      ) {
+        unetName = 'krea2_turbo_nvfp4.safetensors';
+      }
+      inputs.unet_name = normWinRel(unetName);
+      const lower = unetName.toLowerCase();
+      if (
+        lower.includes('nvfp4') ||
+        lower.includes('fp8_scaled') ||
+        lower.includes('int8') ||
+        lower.includes('mxfp8')
+      ) {
+        inputs.weight_dtype = 'default';
+      }
+    } else if (spec.class_type === 'CLIPLoader') {
+      inputs.clip_name = normWinRel(inputs.clip_name);
+      const clipName = typeof inputs.clip_name === 'string' ? inputs.clip_name.toLowerCase() : '';
+      if (hasKrea2Unet && clipName.includes('qwen3vl') && inputs.type === 'qwen_image') {
+        inputs.type = 'krea2';
+      }
+    } else if (spec.class_type === 'LoraLoader') {
+      inputs.lora_name = normWinRel(inputs.lora_name);
+      if (hasKrea2Unet) {
+        inputs.strength_clip = 0;
+      }
+    }
+    nextGraph[nodeId] = {
+      class_type: spec.class_type,
+      inputs,
+    };
+  }
+  return nextGraph;
+}
+
 /**
  * Queries Windows user input idle duration via `GetLastInputInfo` (returns 0 on non-Windows or error).
  */
@@ -1572,7 +1657,22 @@ export class QueueScheduler {
 
     const beforeStats = await readStatsSafe();
     await this.comfyClient.freeMemory({ unloadModels: true, freeMemory: true });
-    const afterStats = await readStatsSafe();
+    let afterStats = await readStatsSafe();
+    if (this.settings.simulatorMode === 'disabled' && beforeStats) {
+      const beforeFree = beforeStats.devices?.[0]?.vram_free;
+      for (let i = 0; i < 5; i += 1) {
+        const currentFree = afterStats?.devices?.[0]?.vram_free;
+        if (
+          typeof beforeFree === 'number' &&
+          typeof currentFree === 'number' &&
+          currentFree - beforeFree >= 64 * 1024 * 1024
+        ) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 180));
+        afterStats = await readStatsSafe();
+      }
+    }
 
     if (this.modelLoadGeneration === observedGeneration && !this.activeRun) {
       this.modelsPotentiallyLoaded = false;
@@ -2245,11 +2345,41 @@ export class QueueScheduler {
         seed: entry.record.seed,
       });
 
+      let effectivePrompt = entry.comfyPrompt;
+      if (this.settings.simulatorMode === 'disabled') {
+        let normalizeWindowsBackslash = false;
+        if (process.platform === 'win32' && typeof this.comfyClient.getObjectInfo === 'function') {
+          try {
+            const loraInfo = await this.comfyClient.getObjectInfo('LoraLoader');
+            const choices =
+              ((loraInfo?.LoraLoader as Record<string, unknown> | undefined)?.input as
+                | Record<string, unknown>
+                | undefined)?.required;
+            const loraList = (choices as Record<string, unknown> | undefined)?.lora_name;
+            if (
+              Array.isArray(loraList) &&
+              Array.isArray(loraList[0]) &&
+              (loraList[0] as unknown[]).some((x) => typeof x === 'string' && x.includes('\\'))
+            ) {
+              normalizeWindowsBackslash = true;
+            }
+          } catch {
+            normalizeWindowsBackslash = false;
+          }
+        }
+        effectivePrompt = adaptComfyPromptForRealBackend(
+          entry.comfyPrompt,
+          await this.resolveEffectiveSharedDirAsync(),
+          { normalizeWindowsBackslash },
+        );
+      }
+      entry.comfyPrompt = effectivePrompt;
+
       this.modelsPotentiallyLoaded = true;
       this.modelLoadGeneration += 1;
       runControl.submitPhase = 'submitting';
       const submitReqPromise = this.comfyClient.submitPrompt({
-        prompt: entry.comfyPrompt,
+        prompt: effectivePrompt,
         clientId,
         promptId,
       });

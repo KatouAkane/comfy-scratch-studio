@@ -7,11 +7,14 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  adaptComfyPromptForRealBackend,
   ComfyClient,
   createHostRuntime,
   createHostSettingsReader,
   formatExtraModelPathsYaml,
+  NVIDIA_CUDA_VERIFIED_FLAGS,
   parseStdoutStepHeartbeat,
+  prepareComfyLaunchSpec,
   ProcessManager,
   RX9070XT_VERIFIED_ROCM_FLAGS,
   scanSharedModelsDir,
@@ -20,6 +23,7 @@ import {
   type ManagedChildProcessHandle,
   type ProcessPriorityLevel,
 } from '../src/host/index.js';
+import { compileWorkspaceAst } from '../src/compiler/index.js';
 import { buildPresetWorkspaceAst } from '../src/shared/index.js';
 
 class FakeChildProcess extends EventEmitter implements ManagedChildProcessHandle {
@@ -325,6 +329,44 @@ describe('Host ProcessManager, ComfyClient shared model scanner & 10-min Watchdo
       expect(runtime.processManager.state).toBe('cold_stopped');
     } finally {
       await runtime.dispose();
+    }
+  });
+
+  it('supports NVIDIA CUDA 8G launch profile (--preview-method auto) and Krea 2 NVFP4 real-ComfyUI graph adaptation', async () => {
+    const sandbox = await mkdtemp(path.join(os.tmpdir(), 'comfy-cuda-spec-'));
+    try {
+      const sharedDir = path.join(sandbox, 'ComfyUI-Shared');
+      await mkdir(path.join(sharedDir, 'models', 'unet'), { recursive: true });
+      await writeFile(
+        path.join(sharedDir, 'models', 'unet', 'krea2_turbo_nvfp4.safetensors'),
+        'nvfp4',
+      );
+
+      const cudaSpec = await prepareComfyLaunchSpec({
+        comfyBaseUrl: 'http://127.0.0.1:8188',
+        comfyInstallDir: path.join(sandbox, 'ComfyUI'),
+        comfySharedDir: sharedDir,
+        runtimeTempDir: path.join(sandbox, 'rt'),
+        hardwareProfile: 'cuda_nvidia',
+        pythonExecPath: 'C:\\custom\\python.exe',
+      });
+      expect(cudaSpec.pythonCommand).toBe('C:\\custom\\python.exe');
+      expect(cudaSpec.args).toEqual(expect.arrayContaining([...NVIDIA_CUDA_VERIFIED_FLAGS]));
+      expect(cudaSpec.args).not.toContain('--disable-dynamic-vram');
+      expect(cudaSpec.args).not.toContain('--disable-smart-memory');
+
+      const kreaAst = buildPresetWorkspaceAst('break_dimension_cinema_lighting');
+      const compiled = compileWorkspaceAst(kreaAst);
+      expect(compiled.ok).toBe(true);
+      const adapted = adaptComfyPromptForRealBackend(compiled.comfyPrompt!, sharedDir);
+
+      const unetNode = Object.values(adapted).find((n) => n.class_type === 'UNETLoader')!;
+      const clipNode = Object.values(adapted).find((n) => n.class_type === 'CLIPLoader')!;
+      expect(unetNode.inputs.unet_name).toBe('krea2_turbo_nvfp4.safetensors');
+      expect(unetNode.inputs.weight_dtype).toBe('default');
+      expect(clipNode.inputs.type).toBe('krea2');
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
     }
   });
 });

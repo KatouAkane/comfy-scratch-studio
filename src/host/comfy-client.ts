@@ -270,6 +270,9 @@ async function collectSafetensorsInDir(baseDir: string, currentRel = ''): Promis
   }
   const collected: string[] = [];
   for (const entry of entries) {
+    if (entry.isDirectory() && entry.name === '_pinned') {
+      continue;
+    }
     const relPath = currentRel ? `${currentRel}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
       collected.push(...(await collectSafetensorsInDir(baseDir, relPath)));
@@ -369,7 +372,9 @@ export function extractModelsFromObjectInfo(
     clipModels: readComboChoices(objectInfo, 'CLIPLoader', 'clip_name'),
     vaeModels: readComboChoices(objectInfo, 'VAELoader', 'vae_name'),
     checkpoints: readComboChoices(objectInfo, 'CheckpointLoaderSimple', 'ckpt_name'),
-    loras: readComboChoices(objectInfo, 'LoraLoader', 'lora_name'),
+    loras: readComboChoices(objectInfo, 'LoraLoader', 'lora_name').filter(
+      (x) => !/(^|[\\/])_pinned([\\/]|$)/i.test(x),
+    ),
     upscaleModels: readComboChoices(objectInfo, 'UpscaleModelLoader', 'model_name'),
   };
 }
@@ -510,10 +515,19 @@ export class ComfyClient {
 
       const parsed = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
       if (!resp.ok) {
-        const msg =
-          typeof parsed.error === 'string'
-            ? parsed.error
-            : `POST /prompt failed with HTTP ${resp.status}`;
+        let msg: string;
+        if (typeof parsed.error === 'string') {
+          msg = parsed.error;
+        } else if (parsed.error && typeof parsed.error === 'object') {
+          const errDetail = JSON.stringify(parsed.error);
+          const nodeErrDetail =
+            parsed.node_errors && typeof parsed.node_errors === 'object'
+              ? ` | node_errors=${JSON.stringify(parsed.node_errors)}`
+              : '';
+          msg = `POST /prompt failed with HTTP ${resp.status}: ${errDetail}${nodeErrDetail}`;
+        } else {
+          msg = `POST /prompt failed with HTTP ${resp.status}`;
+        }
         if (resp.status >= 400 && resp.status < 500 && resp.status !== 408 && resp.status !== 429) {
           throw new ComfyPromptRejectedError(msg, resp.status);
         }

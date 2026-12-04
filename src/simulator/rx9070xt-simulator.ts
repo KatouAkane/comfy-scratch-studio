@@ -467,7 +467,7 @@ export class Rx9070XtSimulator {
         input: {
           required: {
             clip_name: [snap.clipModels],
-            type: [['qwen_image', 'sdxl', 'stable_diffusion', 'flux']],
+            type: [['krea2', 'qwen_image', 'sdxl', 'stable_diffusion', 'flux']],
           },
         },
         output: ['CLIP'],

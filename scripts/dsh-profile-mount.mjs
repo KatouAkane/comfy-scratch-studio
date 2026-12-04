@@ -25,6 +25,8 @@ export const MANAGED_PATCH_START = '# >>> dsh-plugin-comfy-scratch managed-start
 export const MANAGED_PATCH_END = '# <<< dsh-plugin-comfy-scratch managed-end <<<';
 export const DEFAULT_WIN_SHARED_DIR = 'E:\\Comfy-Desktop\\ComfyUI-Shared';
 export const DEFAULT_WIN_INSTALL_DIR = 'E:\\Comfy-Desktop\\ComfyUI-Installs\\ComfyUI\\ComfyUI';
+export const DEFAULT_LAPTOP_SHARED_DIR = 'D:\\ai\\DSH\\comfyUI\\ComfyUI-Shared';
+export const DEFAULT_LAPTOP_INSTALL_DIR = 'D:\\ai\\DSH\\comfyUI\\ComfyUI';
 export const DEFAULT_COMFY_BASE_URL = 'http://127.0.0.1:8188';
 
 const defaultPluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -224,6 +226,12 @@ export function upsertManagedCordisPatch(existingYaml, patchConfig) {
   if (patchConfig.comfyBaseUrl) {
     configLines.push(`    comfyBaseUrl: ${JSON.stringify(patchConfig.comfyBaseUrl)}`);
   }
+  if (patchConfig.hardwareProfile) {
+    configLines.push(`    hardwareProfile: ${JSON.stringify(patchConfig.hardwareProfile)}`);
+  }
+  if (patchConfig.pythonExecPath) {
+    configLines.push(`    pythonExecPath: ${JSON.stringify(patchConfig.pythonExecPath)}`);
+  }
   configLines.push(MANAGED_PATCH_END);
 
   const block = `${configLines.join('\n')}\n`;
@@ -315,15 +323,33 @@ function resolveEffectiveBackendConfig(options, dshHome) {
   const explicitSharedDir = options.comfySharedDir ? path.resolve(options.comfySharedDir) : null;
   const explicitInstallDir = options.comfyInstallDir ? path.resolve(options.comfyInstallDir) : null;
   const defaultRealExists = existsSync(DEFAULT_WIN_SHARED_DIR);
+  const laptopRealExists =
+    existsSync(DEFAULT_LAPTOP_SHARED_DIR) &&
+    existsSync(path.join(DEFAULT_LAPTOP_INSTALL_DIR, 'main.py'));
+
+  const resolvedHwProfile =
+    options.hardwareProfile === 'cuda' || options.hardwareProfile === 'cuda_nvidia'
+      ? 'cuda_nvidia'
+      : options.hardwareProfile === 'rocm' || options.hardwareProfile === 'rocm_rx9070xt'
+        ? 'rocm_rx9070xt'
+        : undefined;
 
   if (requestedMode === 'real' || (requestedMode === 'auto' && defaultRealExists)) {
-    const sharedDir = explicitSharedDir ?? DEFAULT_WIN_SHARED_DIR;
-    const installDir = explicitInstallDir ?? DEFAULT_WIN_INSTALL_DIR;
+    const useLaptopFallback =
+      requestedMode === 'real' && !explicitSharedDir && !defaultRealExists && laptopRealExists;
+    const sharedDir =
+      explicitSharedDir ?? (useLaptopFallback ? DEFAULT_LAPTOP_SHARED_DIR : DEFAULT_WIN_SHARED_DIR);
+    const installDir =
+      explicitInstallDir ??
+      (useLaptopFallback ? DEFAULT_LAPTOP_INSTALL_DIR : DEFAULT_WIN_INSTALL_DIR);
+    const hw = resolvedHwProfile ?? (useLaptopFallback ? 'cuda_nvidia' : undefined);
     return {
       simulatorMode: 'disabled',
       comfySharedDir: sharedDir,
       comfyInstallDir: installDir,
       ...(options.comfyBaseUrl ? { comfyBaseUrl: options.comfyBaseUrl } : {}),
+      ...(hw ? { hardwareProfile: hw } : {}),
+      ...(options.pythonExecPath ? { pythonExecPath: options.pythonExecPath } : {}),
       reason:
         requestedMode === 'real'
           ? 'explicit --mode real'
@@ -734,6 +760,12 @@ function parseCliArgs(argv) {
       i += 1;
     } else if (arg === '--base-url' && rest[i + 1]) {
       opts.comfyBaseUrl = rest[i + 1];
+      i += 1;
+    } else if (arg === '--gpu' && rest[i + 1]) {
+      opts.hardwareProfile = rest[i + 1];
+      i += 1;
+    } else if (arg === '--python-exec' && rest[i + 1]) {
+      opts.pythonExecPath = rest[i + 1];
       i += 1;
     } else {
       throw new Error(`Unknown CLI argument: ${arg}`);

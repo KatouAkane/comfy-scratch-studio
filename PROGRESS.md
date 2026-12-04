@@ -21,8 +21,9 @@
 - [x] **R1-V7 & R1-V7-FIX** 红队终审收官与最后 6 项彻底清零（`eb882a4` → `b0ff2da`，`GPT-6.2 Astra` 施工 + `Carbon High` 独立双轨盲审通过，**`R1-01`～`R1-21` 全量 21/21 `CLOSED`**）
 - [x] **T008-A** 交付级 `README.md`、`npm pack` 产物核验与本机 `DSH NEXT` 安全可逆挂载/回滚脚本（已交付 `scripts/dsh-profile-mount.mjs` + `tests/dsh-profile-mount.test.ts`，自动识别 DSH 内置运行时、运行态 `DSH NEXT.exe` 防冲突拦截、SHA-256 基线快照备份、无 `E:` 盘自适应仿真器存储目录及一键无损卸载/逐字节回滚；冷态 `npm run check` 15 套件 79 测试全绿）
 - [x] **T008-B** DSH NEXT 实聊黑盒测试报告（`D1`～`D9`）与预览舞台视觉反馈（`V1`）全量闭环修复（补齐 `includeRawAst`/`includeModels` 完整渲染输出、提示词显式截断标记与长度统计、多词分词匹配与 `OK`/`NO_MATCH`/`UNREACHABLE` 三态网络诊断、`rx9070xt_twin` 动态端口及 `/system_stats` 实测溯源、手动/自动显存释放拆分与前后显存差值、预设幂等标识，以及舞台 `适应` 模式自动铺满样式；`npm run check` 全绿）
+- [x] **T009** 本机 RTX 5070 Laptop 8G（Blackwell `sm_120`）真机双架构全栈部署与实跑验收闭环（部署 `PyTorch 2.11+cu128` + `ComfyUI` + `19.8GB` Illustrious SDXL / Krea 2 Turbo NVFP4 / 双架构 LoRA 全套权重；新增 `cuda_nvidia` 启动档、Krea 2 真机节点与 Windows `_pinned` 路径自适应、异步 `/free` 显存回收差值采样；真卡实跑产出 `1728×972` 与 `1920×1080` 成图、捕获 24 帧实时去噪流并实测回收 `+4355.4MB` 显存，已挂载至 `DSH NEXT` 真机模式）
 
 ## 当前指针
 
-- **最新完成**：`T008-B 实聊黑盒报告 D1-D9 + 舞台自适应铺满 V1 全量修复并通过门禁`
-- **下一步操作**：退出正在运行的 `DSH NEXT` 后执行 `npm run dsh:mount` 热更新挂载包，重开 `DSH NEXT` 复验 D1～D9 与舞台铺满效果
+- **最新完成**：`T009 本机 RTX 5070 8G 真机双架构环境与 DSH NEXT 真机模式全量挂载就绪`（`npm run check` 全绿，空闲显存占用 `0 MiB`）
+- **开箱即用**：直接打开 **DSH NEXT** 即可在「Comfy 积木工坊」或聊天会话中驱动真实 RTX 5070 显卡生图（随时可通过 `npm run dsh:mount -- --mode twin` 切回仿真器或 `npm run dsh:unmount` 无损卸载）

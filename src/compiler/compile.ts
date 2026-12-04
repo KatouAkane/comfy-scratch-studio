@@ -225,10 +225,15 @@ export function compileWorkspaceAst(
       typeof modelBlock.params.unetName === 'string' && modelBlock.params.unetName.trim().length > 0
         ? modelBlock.params.unetName.trim()
         : String(BLOCK_CATALOG.model_krea2_loader.defaultParams.unetName);
-    const weightDtype =
+    const rawWeightDtype =
       typeof modelBlock.params.weightDtype === 'string' && modelBlock.params.weightDtype.trim().length > 0
         ? modelBlock.params.weightDtype.trim()
         : String(BLOCK_CATALOG.model_krea2_loader.defaultParams.weightDtype);
+    const lowerUnet = unetName.toLowerCase();
+    const weightDtype =
+      lowerUnet.includes('nvfp4') || lowerUnet.includes('int8') || lowerUnet.includes('mxfp8')
+        ? 'default'
+        : rawWeightDtype;
     const clipName =
       typeof modelBlock.params.clipName === 'string' && modelBlock.params.clipName.trim().length > 0
         ? modelBlock.params.clipName.trim()

@@ -19,6 +19,7 @@ import {
   type ComfyAgentToolName,
   type CompileOutput,
   type DeadlockRecoveryOffer,
+  type HardwareBackendProfile,
   type HardwareTierId,
   type LoraLocalScanStats,
   type LoraRemoteSearchStatus,
@@ -55,6 +56,7 @@ export interface HostToolsSettingsView {
   readonly defaultTier: HardwareTierId;
   readonly comfyBaseUrl?: string;
   readonly simulatorMode?: SimulatorMode;
+  readonly hardwareProfile?: HardwareBackendProfile;
 }
 
 export interface HostToolsController {
@@ -141,6 +143,7 @@ function bytesToMbText(bytes: number | null | undefined): string | null {
 interface BackendTruthReport {
   readonly backendState: string;
   readonly backendMode: 'rx9070xt_twin' | 'real_comfyui';
+  readonly hardwareProfile: HardwareBackendProfile;
   readonly configuredBaseUrl: string;
   readonly activeBaseUrl: string | null;
   readonly verification: 'cold_not_listening' | 'probed_system_stats' | 'declared_unreachable';
@@ -165,12 +168,15 @@ async function probeBackendTruth(
   const backendState = controller.processManager.state;
   const backendMode: 'rx9070xt_twin' | 'real_comfyui' =
     controller.settings.simulatorMode === 'rx9070xt_twin' ? 'rx9070xt_twin' : 'real_comfyui';
+  const hardwareProfile: HardwareBackendProfile =
+    controller.settings.hardwareProfile === 'cuda_nvidia' ? 'cuda_nvidia' : 'rocm_rx9070xt';
   const configuredBaseUrl = (controller.settings.comfyBaseUrl ?? 'http://127.0.0.1:8188').trim();
 
   if (backendState === 'cold_stopped') {
     return {
       backendState,
       backendMode,
+      hardwareProfile,
       configuredBaseUrl,
       activeBaseUrl: null,
       verification: 'cold_not_listening',
@@ -186,6 +192,7 @@ async function probeBackendTruth(
     return {
       backendState,
       backendMode,
+      hardwareProfile,
       configuredBaseUrl,
       activeBaseUrl,
       verification: 'declared_unreachable',
@@ -209,6 +216,7 @@ async function probeBackendTruth(
     return {
       backendState,
       backendMode,
+      hardwareProfile,
       configuredBaseUrl,
       activeBaseUrl,
       verification: 'probed_system_stats',
@@ -226,6 +234,7 @@ async function probeBackendTruth(
     return {
       backendState,
       backendMode,
+      hardwareProfile,
       configuredBaseUrl,
       activeBaseUrl,
       verification: 'declared_unreachable',
@@ -244,6 +253,7 @@ function formatBackendTruthLine(backendInfoRaw: unknown, fallbackState: string):
   const info = asRecord(backendInfoRaw);
   const state = String(info.backendState ?? fallbackState);
   const mode = String(info.backendMode ?? 'unknown');
+  const hw = typeof info.hardwareProfile === 'string' && info.hardwareProfile ? `, hw=${info.hardwareProfile}` : '';
   const verify = String(info.verification ?? 'declared');
   const activeUrl =
     typeof info.activeBaseUrl === 'string' && info.activeBaseUrl
@@ -252,7 +262,7 @@ function formatBackendTruthLine(backendInfoRaw: unknown, fallbackState: string):
   const vramFree = bytesToMbText(info.vramFreeBytes as number | null | undefined);
   const vramTotal = bytesToMbText(info.vramTotalBytes as number | null | undefined);
   const vramPart = vramFree ? `, vramFree=${vramFree}${vramTotal ? `/${vramTotal}` : ''}` : '';
-  return `${state} [mode=${mode}, endpoint=${activeUrl}, verify=${verify}${vramPart}]`;
+  return `${state} [mode=${mode}${hw}, endpoint=${activeUrl}, verify=${verify}${vramPart}]`;
 }
 
 function summarizeWorkspaceForModel(ast: ScratchWorkspaceAst, compiled: CompileOutput) {
@@ -1323,7 +1333,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           controller.queueScheduler,
           result.job.jobId,
           exec.signal,
-          120_000,
+          600_000,
         );
       }
 

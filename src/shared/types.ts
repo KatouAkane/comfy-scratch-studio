@@ -185,6 +185,8 @@ export interface HardwareTierSpec {
 
 export type SimulatorMode = 'disabled' | 'rx9070xt_twin';
 
+export type HardwareBackendProfile = 'rocm_rx9070xt' | 'cuda_nvidia';
+
 export type BackendProcessState =
   | 'cold_stopped'
   | 'starting'
@@ -587,6 +589,7 @@ export interface HealthSnapshotPayload {
   readonly plugin: 'dsh-plugin-comfy-scratch';
   readonly version: string;
   readonly simulatorMode: SimulatorMode;
+  readonly hardwareProfile?: HardwareBackendProfile;
   readonly backendState: BackendProcessState;
   readonly defaultGateMode: ExecutionGateMode;
   readonly defaultTier: HardwareTierId;

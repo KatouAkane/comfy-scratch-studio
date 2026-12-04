@@ -4,7 +4,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
-import type { BackendProcessState, SimulatorMode } from '../shared/index.js';
+import type { BackendProcessState, HardwareBackendProfile, SimulatorMode } from '../shared/index.js';
 import { Rx9070XtSimulator } from '../simulator/index.js';
 
 export type ProcessPriorityLevel = 'below_normal' | 'normal';
@@ -42,6 +42,8 @@ export interface ProcessManagerSettingsView {
   readonly comfySharedDir: string;
   readonly simulatorMode: SimulatorMode;
   readonly belowNormalPriority: boolean;
+  readonly hardwareProfile?: HardwareBackendProfile;
+  readonly pythonExecPath?: string;
 }
 
 export interface ProcessStepOutputEvent {
@@ -86,12 +88,16 @@ export const RX9070XT_VERIFIED_ROCM_FLAGS = [
   '--disable-smart-memory',
 ] as const;
 
+/** Verified NVIDIA CUDA flags (keeps CUDA dynamic VRAM / comfy-aimdo active for 8GB GPUs + streams live WS preview frames). */
+export const NVIDIA_CUDA_VERIFIED_FLAGS = ['--preview-method', 'auto'] as const;
+
 export function resolveDefaultPythonExecutable(comfyInstallDir: string): string {
   const candidates = [
     path.resolve(comfyInstallDir, '..', '.venv', 'Scripts', 'python.exe'),
     path.resolve(comfyInstallDir, '..', '..', 'python_embeded', 'python.exe'),
     path.resolve(comfyInstallDir, '.venv', 'Scripts', 'python.exe'),
     path.resolve(comfyInstallDir, '..', '.venv', 'bin', 'python'),
+    path.join(os.homedir(), '.dsh', 'comfy-cuda-venv', 'Scripts', 'python.exe'),
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
@@ -131,6 +137,8 @@ export async function prepareComfyLaunchSpec(params: {
   readonly comfyInstallDir: string;
   readonly comfySharedDir: string;
   readonly runtimeTempDir: string;
+  readonly hardwareProfile?: HardwareBackendProfile;
+  readonly pythonExecPath?: string;
   readonly resolvePythonExecutable?: (installDir: string) => string;
 }): Promise<ComfyLaunchSpec> {
   const parsedUrl = new URL(params.comfyBaseUrl);
@@ -148,13 +156,19 @@ export async function prepareComfyLaunchSpec(params: {
   const inputDir = path.join(params.runtimeTempDir, 'frozen_inputs');
   await mkdir(inputDir, { recursive: true, mode: 0o700 });
 
-  const pythonCommand = (params.resolvePythonExecutable ?? resolveDefaultPythonExecutable)(
-    params.comfyInstallDir,
-  );
+  const explicitPython = params.pythonExecPath?.trim() ?? '';
+  const pythonCommand = explicitPython
+    ? explicitPython
+    : (params.resolvePythonExecutable ?? resolveDefaultPythonExecutable)(params.comfyInstallDir);
+
+  const backendFlags =
+    params.hardwareProfile === 'cuda_nvidia'
+      ? NVIDIA_CUDA_VERIFIED_FLAGS
+      : RX9070XT_VERIFIED_ROCM_FLAGS;
 
   const args: string[] = [
     'main.py',
-    ...RX9070XT_VERIFIED_ROCM_FLAGS,
+    ...backendFlags,
     '--listen',
     listenHost,
     '--port',
@@ -375,7 +389,12 @@ export class ProcessManager {
     this.runtimeTempDir =
       options.runtimeTempDir ?? path.join(os.tmpdir(), 'comfy-scratch-runtime');
     this.coldStartTimeoutMs = Math.max(200, options.coldStartTimeoutMs ?? 60_000);
-    this.restartReadyTimeoutMs = Math.max(100, options.restartReadyTimeoutMs ?? 8_000);
+    const defaultRestartTimeout =
+      options.settings.hardwareProfile === 'cuda_nvidia' ? 30_000 : 8_000;
+    this.restartReadyTimeoutMs = Math.max(
+      100,
+      options.restartReadyTimeoutMs ?? defaultRestartTimeout,
+    );
     this.killVerifyTimeoutMs = Math.max(50, options.killVerifyTimeoutMs ?? 3_000);
     this.pollIntervalMs = Math.max(5, options.pollIntervalMs ?? 80);
     this.now = options.now ?? (() => Date.now());
@@ -739,6 +758,8 @@ export class ProcessManager {
         comfyInstallDir: this.settings.comfyInstallDir,
         comfySharedDir: this.settings.comfySharedDir,
         runtimeTempDir: this.runtimeTempDir,
+        ...(this.settings.hardwareProfile ? { hardwareProfile: this.settings.hardwareProfile } : {}),
+        ...(this.settings.pythonExecPath ? { pythonExecPath: this.settings.pythonExecPath } : {}),
         ...(this.resolvePythonExecutable
           ? { resolvePythonExecutable: this.resolvePythonExecutable }
           : {}),

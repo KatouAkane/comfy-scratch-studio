@@ -1,4 +1,4 @@
-import { accessSync } from 'node:fs';
+import { accessSync, existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,6 +13,7 @@ import {
 import type { LiveConfigValue } from '../dsh-ambient.js';
 import {
   type ExecutionGateMode,
+  type HardwareBackendProfile,
   type HardwareTierId,
   type HealthSnapshotPayload,
   type ModelArch,
@@ -97,6 +98,11 @@ export const Config = z.object({
     .union([z.const('disabled'), z.const('rx9070xt_twin')])
     .default('rx9070xt_twin')
     .volatile(),
+  hardwareProfile: z
+    .union([z.const('rocm_rx9070xt'), z.const('cuda_nvidia')])
+    .default('rocm_rx9070xt')
+    .volatile(),
+  pythonExecPath: z.string().default('').volatile(),
   defaultGateMode: z
     .union([z.const('review_first'), z.const('auto_run')])
     .default('review_first')
@@ -120,6 +126,8 @@ export interface HostPluginRawConfig {
   readonly comfyInstallDir?: LiveConfigValue<string>;
   readonly comfySharedDir?: LiveConfigValue<string>;
   readonly simulatorMode?: LiveConfigValue<SimulatorMode>;
+  readonly hardwareProfile?: LiveConfigValue<HardwareBackendProfile>;
+  readonly pythonExecPath?: LiveConfigValue<string>;
   readonly defaultGateMode?: LiveConfigValue<ExecutionGateMode>;
   readonly defaultTier?: LiveConfigValue<HardwareTierId>;
   readonly watchdogSilentMs?: LiveConfigValue<number>;
@@ -137,6 +145,8 @@ export interface ResolvedHostSettings {
   readonly comfyInstallDir: string;
   readonly comfySharedDir: string;
   readonly simulatorMode: SimulatorMode;
+  readonly hardwareProfile: HardwareBackendProfile;
+  readonly pythonExecPath: string;
   readonly defaultGateMode: ExecutionGateMode;
   readonly defaultTier: HardwareTierId;
   readonly watchdogSilentMs: number;
@@ -248,6 +258,15 @@ export function createHostSettingsReader(config?: HostPluginRawConfig): Resolved
     get simulatorMode(): SimulatorMode {
       const resolved = liveValue(raw.simulatorMode);
       return resolved === 'disabled' || resolved === 'rx9070xt_twin' ? resolved : 'rx9070xt_twin';
+    },
+    get hardwareProfile(): HardwareBackendProfile {
+      const resolved = liveValue(raw.hardwareProfile);
+      return resolved === 'cuda_nvidia' || resolved === 'rocm_rx9070xt'
+        ? resolved
+        : 'rocm_rx9070xt';
+    },
+    get pythonExecPath() {
+      return str(raw.pythonExecPath, '');
     },
     get defaultGateMode(): ExecutionGateMode {
       const resolved = liveValue(raw.defaultGateMode);
@@ -711,18 +730,58 @@ function isScratchWorkspaceCandidate(raw: unknown): raw is ScratchWorkspaceAst {
   );
 }
 
+function hydrateWorkspaceForInstalledKreaWeights(
+  ast: ScratchWorkspaceAst,
+  sharedDir: string,
+  simulatorMode: SimulatorMode,
+): ScratchWorkspaceAst {
+  if (simulatorMode !== 'disabled' || !sharedDir) return ast;
+  const hasFp8 =
+    existsSync(path.join(sharedDir, 'models', 'unet', 'krea2_turbo_fp8_scaled.safetensors')) ||
+    existsSync(
+      path.join(sharedDir, 'models', 'diffusion_models', 'krea2_turbo_fp8_scaled.safetensors'),
+    );
+  if (hasFp8) return ast;
+  const hasNvfp4 =
+    existsSync(path.join(sharedDir, 'models', 'unet', 'krea2_turbo_nvfp4.safetensors')) ||
+    existsSync(path.join(sharedDir, 'models', 'diffusion_models', 'krea2_turbo_nvfp4.safetensors'));
+  if (!hasNvfp4) return ast;
+
+  let mutated = false;
+  const nextBlocks: Record<string, (typeof ast.blocks)[string]> = { ...ast.blocks };
+  for (const [id, block] of Object.entries(ast.blocks)) {
+    if (
+      block.kind === 'model_krea2_loader' &&
+      (block.params.unetName === 'krea2_turbo_fp8_scaled.safetensors' || !block.params.unetName)
+    ) {
+      nextBlocks[id] = {
+        ...block,
+        params: {
+          ...block.params,
+          unetName: 'krea2_turbo_nvfp4.safetensors',
+          weightDtype: 'default',
+          clipType: 'krea2',
+        },
+      };
+      mutated = true;
+    }
+  }
+  return mutated ? { ...ast, blocks: nextBlocks } : ast;
+}
+
 export function apply(
   ctx: Context,
   config?: HostPluginRawConfig,
   runtimeDeps?: HostRuntimeDeps,
 ): void {
   const settings = createHostSettingsReader(config);
-  let activeWorkspace: ScratchWorkspaceAst = buildPresetWorkspaceAst(
-    'break_dimension_cinema_lighting',
-    {
+  let activeWorkspace: ScratchWorkspaceAst = hydrateWorkspaceForInstalledKreaWeights(
+    buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
       gateMode: settings.defaultGateMode,
       tier: settings.defaultTier,
-    },
+    }),
+    settings.comfySharedDir,
+    settings.simulatorMode,
   );
 
   let eventSeq = 0;
@@ -812,6 +871,7 @@ export function apply(
     plugin: name,
     version: PLUGIN_VERSION,
     simulatorMode: settings.simulatorMode,
+    hardwareProfile: settings.hardwareProfile,
     backendState: runtime.processManager.state,
     defaultGateMode: settings.defaultGateMode,
     defaultTier: settings.defaultTier,
@@ -842,7 +902,11 @@ export function apply(
     resolveSharedDir: () => runtime.queueScheduler.resolveEffectiveSharedDirSync(),
     getWorkspace: () => activeWorkspace,
     setWorkspace: (nextWorkspace, meta) => {
-      activeWorkspace = nextWorkspace;
+      activeWorkspace = hydrateWorkspaceForInstalledKreaWeights(
+        nextWorkspace,
+        settings.comfySharedDir,
+        settings.simulatorMode,
+      );
       const compiled = compileWorkspaceAst(activeWorkspace);
       broadcastSse('workspace_updated', {
         workspace: activeWorkspace,

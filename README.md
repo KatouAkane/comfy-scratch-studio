@@ -47,11 +47,15 @@ npm run dsh:status
   ```powershell
   npm run dsh:mount -- --mode twin
   ```
-- **切换接入真实 ComfyUI Desktop（ROCm）后端**：
+- **切换接入真实 ComfyUI（台式机 AMD RX 9070 XT ROCm 后端）**：
   ```powershell
-  npm run dsh:mount -- --mode real --shared-dir "E:\Comfy-Desktop\ComfyUI-Shared" --install-dir "E:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI"
+  npm run dsh:mount -- --mode real --gpu rocm --shared-dir "E:\Comfy-Desktop\ComfyUI-Shared" --install-dir "E:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI"
   ```
-  *(挂载后也可直接在 DSH NEXT 界面「设置 → 插件 → dsh-plugin-comfy-scratch」中免重启热切换 `simulatorMode` 与目录配置。)*
+- **切换接入真实 ComfyUI（笔记本 NVIDIA RTX 5070 8G CUDA / Blackwell NVFP4 后端）**：
+  ```powershell
+  npm run dsh:mount -- --mode real --gpu cuda --shared-dir "D:\ai\DSH\comfyUI\ComfyUI-Shared" --install-dir "D:\ai\DSH\comfyUI\ComfyUI" --python-exec "C:\Users\lenovo\.dsh\comfy-cuda-venv\Scripts\python.exe"
+  ```
+  *(挂载后也可直接在 DSH NEXT 界面「设置 → 插件 → dsh-plugin-comfy-scratch」中免重启热切换 `simulatorMode`、`hardwareProfile` 与目录配置。)*
 
 ### 3. 一键无损卸载 / 逐字节回滚基线
 - **常规干净卸载**（移除插件依赖、清理 `dsh.profile.bundles` 与 `cordis.patch.yml` 受管段，默认保留已下载的 LoRA 与出图资产）：

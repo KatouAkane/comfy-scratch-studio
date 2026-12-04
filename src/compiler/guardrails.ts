@@ -878,7 +878,10 @@ function inferComfyPromptArch(
   for (const node of Object.values(prompt)) {
     if (node.class_type === 'UNETLoader') {
       hasKrea2Loader = true;
-    } else if (node.class_type === 'CLIPLoader' && node.inputs.type === 'qwen_image') {
+    } else if (
+      node.class_type === 'CLIPLoader' &&
+      (node.inputs.type === 'qwen_image' || node.inputs.type === 'krea2')
+    ) {
       hasKrea2Loader = true;
     } else if (node.class_type === 'CheckpointLoaderSimple') {
       hasIllustriousLoader = true;

@@ -4,6 +4,8 @@ export const MANAGED_PATCH_START: string;
 export const MANAGED_PATCH_END: string;
 export const DEFAULT_WIN_SHARED_DIR: string;
 export const DEFAULT_WIN_INSTALL_DIR: string;
+export const DEFAULT_LAPTOP_SHARED_DIR: string;
+export const DEFAULT_LAPTOP_INSTALL_DIR: string;
 export const DEFAULT_COMFY_BASE_URL: string;
 
 export interface DshToolchainInfo {
@@ -20,6 +22,8 @@ export interface PlannedBackendConfig {
   readonly comfySharedDir: string;
   readonly comfyInstallDir?: string;
   readonly comfyBaseUrl?: string;
+  readonly hardwareProfile?: 'rocm_rx9070xt' | 'cuda_nvidia';
+  readonly pythonExecPath?: string;
   readonly reason: string;
 }
 
@@ -32,6 +36,8 @@ export interface DshProfileMountOptions {
   readonly comfySharedDir?: string;
   readonly comfyInstallDir?: string;
   readonly comfyBaseUrl?: string;
+  readonly hardwareProfile?: 'rocm' | 'cuda' | 'rocm_rx9070xt' | 'cuda_nvidia';
+  readonly pythonExecPath?: string;
   readonly dryRun?: boolean;
   readonly allowLiveProcess?: boolean;
   readonly restoreBaselineBackup?: boolean;
