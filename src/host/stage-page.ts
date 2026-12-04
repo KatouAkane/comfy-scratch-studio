@@ -321,7 +321,7 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
       <div class="pop-progress-track" id="progressTrack"><div class="pop-progress-fill" id="progressFill"></div></div>
       <img class="pop-image" id="stageImage" alt="ComfyUI 实时去噪预览" />
       <div class="pop-empty" id="emptyHint">
-        <strong>RX 9070 XT 16G 独立预览舞台已连接</strong>
+        <strong id="emptyHintTitle">独立预览舞台已连接</strong>
         <p style="margin:6px 0 0;">等待主工作台提交任务，运行期间将实时接收去噪预览帧与成图。</p>
       </div>
       <div class="pop-telemetry" id="telemetryPill">待命中 · ⬡ Tile ${RX9070XT_LOCKED_VAE_TILE_SIZE}/${RX9070XT_LOCKED_VAE_OVERLAP}</div>
@@ -342,6 +342,7 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
         selectedJobId: null,
         livePreviewByJob: new Map(),
         actualZoom: false,
+        gpuLabel: '',
       };
 
       const params = new URLSearchParams(window.location.search);
@@ -356,6 +357,7 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
       const $viewport = document.getElementById('viewport');
       const $stageImage = document.getElementById('stageImage');
       const $emptyHint = document.getElementById('emptyHint');
+      const $emptyHintTitle = document.getElementById('emptyHintTitle');
       const $progressTrack = document.getElementById('progressTrack');
       const $progressFill = document.getElementById('progressFill');
       const $telemetry = document.getElementById('telemetryPill');
@@ -395,10 +397,16 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
       }
 
       function render() {
+        if ($emptyHintTitle) {
+          $emptyHintTitle.textContent = state.gpuLabel
+            ? '独立预览舞台已连接 · ' + state.gpuLabel
+            : '独立预览舞台已连接';
+        }
         const offer = state.recoveryOffers[0] || null;
         if (offer) {
           const sec = Math.max(1, Math.round((offer.recoveredInMs || 8000) / 1000));
-          $recoveryTitle.textContent = '检测到 RX 9070 XT 底层静默卡死，已自动重启后端（' + sec + 's 恢复就绪）';
+          const gpuName = state.gpuLabel || 'RX 9070 XT';
+          $recoveryTitle.textContent = '检测到 ' + gpuName + ' 底层静默卡死，已自动重启后端（' + sec + 's 恢复就绪）';
           $recoveryDesc.textContent =
             '为避免相同随机种子在同一算子再次死锁，已按安全铁律停止重排原 Seed（#' +
             offer.forbiddenSeed +
@@ -505,6 +513,7 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
         if (!envelope || !envelope.payload) return;
         const p = envelope.payload;
         if (envelope.type === 'snapshot') {
+          if (p.health && typeof p.health.gpuLabel === 'string') state.gpuLabel = p.health.gpuLabel;
           if (Array.isArray(p.jobs)) state.jobs = p.jobs;
           if (Array.isArray(p.recoveryOffers)) state.recoveryOffers = p.recoveryOffers;
           render();

@@ -4,6 +4,7 @@ import { HARDWARE_TIER_PRESETS, type DeadlockRecoveryOffer } from '../../shared/
 export interface DeadlockRecoveryBannerProps {
   readonly offer: DeadlockRecoveryOffer;
   readonly busy?: boolean;
+  readonly gpuLabel?: string;
   readonly onRetryDowngrade: (jobId: string) => void;
   readonly onRetrySameTier: (jobId: string) => void;
   readonly onDismiss?: (jobId: string) => void;
@@ -17,6 +18,7 @@ export interface DeadlockRecoveryBannerProps {
 export function DeadlockRecoveryBanner({
   offer,
   busy = false,
+  gpuLabel,
   onRetryDowngrade,
   onRetrySameTier,
   onDismiss,
@@ -25,6 +27,7 @@ export function DeadlockRecoveryBanner({
   const prevTierLabel = HARDWARE_TIER_PRESETS[offer.previousTier].labelZh;
   const nextTierLabel = HARDWARE_TIER_PRESETS[offer.downgradedTier].labelZh;
   const isAlreadyLowestTier = offer.previousTier === offer.downgradedTier;
+  const displayGpu = gpuLabel?.trim() || 'RX 9070 XT';
 
   return (
     <section
@@ -39,7 +42,7 @@ export function DeadlockRecoveryBanner({
             ⚠
           </span>
           <strong className="cs-deadlock-title">
-            检测到 RX 9070 XT 底层静默卡死，已自动重启后端（{recoveredSec}s 恢复就绪）
+            检测到 {displayGpu} 底层静默卡死，已自动重启后端（{recoveredSec}s 恢复就绪）
           </strong>
         </div>
         {onDismiss && (

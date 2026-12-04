@@ -33,7 +33,7 @@ export const COMFY_TOOLVIEW_KEYS: readonly ComfyAgentToolName[] = [
 
 const CLIENT_DICT_ZH: Record<string, string> = {
   tabTitle: 'Comfy 积木工坊',
-  guideDesc: '类 Scratch 模块化拼装 Krea 2 / Illustrious，内置 RX 9070 XT 16G 防崩护栏',
+  guideDesc: '类 Scratch 模块化拼装 Krea 2 / Illustrious，内置显存防崩护栏与实时去噪舞台',
   panelLabel: 'Comfy 积木工坊',
   statusColdStopped: 'ComfyUI 未启动 (0MB)',
   statusReadyIdle: '后端就绪 · 空闲',
@@ -45,7 +45,7 @@ const CLIENT_DICT_ZH: Record<string, string> = {
 
 const CLIENT_DICT_EN: Record<string, string> = {
   tabTitle: 'Comfy Scratch',
-  guideDesc: 'Modular Scratch studio for Krea 2 & Illustrious with RX 9070 XT 16G guardrails',
+  guideDesc: 'Modular Scratch studio for Krea 2 & Illustrious with hardware guardrails and live denoising stage',
   panelLabel: 'Comfy Scratch',
   statusColdStopped: 'ComfyUI Stopped (0MB)',
   statusReadyIdle: 'Backend Ready · Idle',

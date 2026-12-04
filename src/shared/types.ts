@@ -590,6 +590,7 @@ export interface HealthSnapshotPayload {
   readonly version: string;
   readonly simulatorMode: SimulatorMode;
   readonly hardwareProfile?: HardwareBackendProfile;
+  readonly gpuLabel?: string;
   readonly backendState: BackendProcessState;
   readonly defaultGateMode: ExecutionGateMode;
   readonly defaultTier: HardwareTierId;

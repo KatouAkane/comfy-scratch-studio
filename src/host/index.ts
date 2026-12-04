@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { accessSync, existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
@@ -769,12 +770,35 @@ function hydrateWorkspaceForInstalledKreaWeights(
   return mutated ? { ...ast, blocks: nextBlocks } : ast;
 }
 
+function formatDetectedNvidiaGpuLabel(rawLine: string): string | null {
+  const firstLine = rawLine
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .find(Boolean);
+  if (!firstLine) return null;
+  const parts = firstLine.split(',').map((s) => s.trim());
+  const rawName = parts[0] ?? '';
+  if (!rawName) return null;
+  const shortName = rawName
+    .replace(/^NVIDIA\s+GeForce\s+/i, '')
+    .replace(/^NVIDIA\s+/i, '')
+    .replace(/\s+GPU$/i, '')
+    .trim();
+  const memMib = Number.parseFloat(parts[1] ?? '');
+  if (Number.isFinite(memMib) && memMib > 0) {
+    const gb = Math.max(1, Math.round(memMib / 1024));
+    return `${shortName} (${gb}G CUDA)`;
+  }
+  return `${shortName} (CUDA)`;
+}
+
 export function apply(
   ctx: Context,
   config?: HostPluginRawConfig,
   runtimeDeps?: HostRuntimeDeps,
 ): void {
   const settings = createHostSettingsReader(config);
+  let detectedCudaGpuLabel: string | null = null;
   let activeWorkspace: ScratchWorkspaceAst = hydrateWorkspaceForInstalledKreaWeights(
     buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
       gateMode: settings.defaultGateMode,
@@ -866,12 +890,45 @@ export function apply(
     };
   };
 
+  const resolveActiveGpuLabel = (): string => {
+    if (settings.simulatorMode === 'rx9070xt_twin') {
+      return 'RX 9070 XT 16G';
+    }
+    if (settings.hardwareProfile === 'cuda_nvidia') {
+      return detectedCudaGpuLabel ?? 'NVIDIA CUDA';
+    }
+    return 'RX 9070 XT 16G';
+  };
+
+  if (
+    process.platform === 'win32' &&
+    settings.simulatorMode === 'disabled' &&
+    settings.hardwareProfile === 'cuda_nvidia'
+  ) {
+    execFile(
+      'nvidia-smi',
+      ['--query-gpu=name,memory.total', '--format=csv,noheader,nounits'],
+      { windowsHide: true, timeout: 2_500 },
+      (err, stdout) => {
+        if (err || typeof stdout !== 'string') return;
+        const parsedLabel = formatDetectedNvidiaGpuLabel(stdout);
+        if (parsedLabel && parsedLabel !== detectedCudaGpuLabel) {
+          detectedCudaGpuLabel = parsedLabel;
+          if (buildSnapshotPayloadRef && sseClients.size > 0) {
+            broadcastSse('snapshot', buildSnapshotPayloadRef());
+          }
+        }
+      },
+    );
+  }
+
   const buildHealthSnapshot = (): HealthSnapshotPayload => ({
     ok: true,
     plugin: name,
     version: PLUGIN_VERSION,
     simulatorMode: settings.simulatorMode,
     hardwareProfile: settings.hardwareProfile,
+    gpuLabel: resolveActiveGpuLabel(),
     backendState: runtime.processManager.state,
     defaultGateMode: settings.defaultGateMode,
     defaultTier: settings.defaultTier,

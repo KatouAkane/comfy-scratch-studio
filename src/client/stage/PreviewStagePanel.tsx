@@ -243,6 +243,9 @@ export function PreviewStagePanel({
               key={offer.jobId}
               offer={offer}
               busy={snapshot.isSubmitting}
+              {...(snapshot.health.hardwareProfile === 'cuda_nvidia' && snapshot.health.gpuLabel
+                ? { gpuLabel: snapshot.health.gpuLabel }
+                : {})}
               onRetryDowngrade={(jobId) => void store.retryDeadlockedJob(jobId, 'downgrade')}
               onRetrySameTier={(jobId) => void store.retryDeadlockedJob(jobId, 'same_tier')}
               onDismiss={(jobId) => store.dismissRecoveryOffer(jobId)}
@@ -305,16 +308,33 @@ export function PreviewStagePanel({
               <div className="cs-stage-empty-glyph" aria-hidden="true">
                 <span className="cs-stage-empty-hex">⬡</span>
               </div>
-              <strong className="cs-stage-empty-title">
-                {isLiveRunning
-                  ? '正在按需冷启 RX 9070 XT 后端并等待首帧去噪…'
-                  : 'RX 9070 XT 16G 实时去噪舞台就绪'}
-              </strong>
-              <p className="cs-stage-empty-sub">
-                {isLiveRunning
-                  ? `串行队列 (concurrency=1) · VAE Tiled 硬锁 ${RX9070XT_LOCKED_VAE_TILE_SIZE}/${RX9070XT_LOCKED_VAE_OVERLAP}`
-                  : `当前档位：${HARDWARE_TIER_PRESETS[snapshot.compiled.tier].labelZh} · 点击顶栏「▶ 生成」或由 DeepSeek 拼装积木`}
-              </p>
+              {(() => {
+                const gpuDisplay =
+                  snapshot.health.gpuLabel ||
+                  (snapshot.health.hardwareProfile === 'cuda_nvidia'
+                    ? 'NVIDIA CUDA'
+                    : 'RX 9070 XT 16G');
+                const isColdBooting =
+                  snapshot.health.backendState === 'cold_stopped' ||
+                  snapshot.health.backendState === 'starting' ||
+                  snapshot.health.backendState === 'restarting';
+                const emptyTitle = !isLiveRunning
+                  ? `实时去噪舞台已就绪 · ${gpuDisplay}`
+                  : isColdBooting
+                    ? `正在按需冷启 ComfyUI 后端（${gpuDisplay}），请稍候…`
+                    : `正在编码提示词并准备首帧去噪（${gpuDisplay}）…`;
+                const emptySub = !isLiveRunning
+                  ? `当前档位：${HARDWARE_TIER_PRESETS[snapshot.compiled.tier].labelZh} · 点击顶栏「▶ 生成」或由 DeepSeek 拼装积木`
+                  : isColdBooting
+                    ? `首次启动需加载模型权重至显存，就绪后将实时推送去噪画面 · 串行队列 (concurrency=1)`
+                    : `串行队列 (concurrency=1) · VAE Tiled 硬锁 ${RX9070XT_LOCKED_VAE_TILE_SIZE}/${RX9070XT_LOCKED_VAE_OVERLAP}`;
+                return (
+                  <>
+                    <strong className="cs-stage-empty-title">{emptyTitle}</strong>
+                    <p className="cs-stage-empty-sub">{emptySub}</p>
+                  </>
+                );
+              })()}
             </div>
           )}
 
