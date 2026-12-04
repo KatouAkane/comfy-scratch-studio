@@ -187,6 +187,24 @@ export type SimulatorMode = 'disabled' | 'rx9070xt_twin';
 
 export type HardwareBackendProfile = 'rocm_rx9070xt' | 'cuda_nvidia';
 
+export type HardwareProfileSetting = HardwareBackendProfile | 'auto';
+
+export type ComfyDistroKind =
+  | 'akibanzu_launcher'
+  | 'portable_embeded'
+  | 'comfy_desktop'
+  | 'stability_matrix'
+  | 'dsh_managed_venv'
+  | 'custom_venv'
+  | 'simulator_twin'
+  | 'unconfigured';
+
+export type BackendOwnershipMode =
+  | 'simulator_twin'
+  | 'external_attached'
+  | 'managed_child'
+  | 'cold_unstarted';
+
 export type BackendProcessState =
   | 'cold_stopped'
   | 'starting'
@@ -588,7 +606,9 @@ export type SseEventType =
   | 'vram_purged'
   | 'lora_candidates'
   | 'lora_download_progress'
-  | 'training_status';
+  | 'training_status'
+  | 'bootstrap_progress'
+  | 'env_updated';
 
 export interface SseEventEnvelope<TPayload = unknown> {
   readonly seq: number;
@@ -602,7 +622,13 @@ export interface HealthSnapshotPayload {
   readonly plugin: 'dsh-plugin-comfy-scratch';
   readonly version: string;
   readonly simulatorMode: SimulatorMode;
+  readonly configuredHardwareProfile?: HardwareProfileSetting;
   readonly hardwareProfile?: HardwareBackendProfile;
+  readonly ownershipMode?: BackendOwnershipMode;
+  readonly distroKind?: ComfyDistroKind;
+  readonly distroLabelZh?: string;
+  readonly hasExistingLocalDistro?: boolean;
+  readonly canBootstrapLocalGpu?: boolean;
   readonly gpuLabel?: string;
   readonly backendState: BackendProcessState;
   readonly defaultGateMode: ExecutionGateMode;
@@ -619,7 +645,8 @@ export type ComfyAgentToolName =
   | 'comfy_generate_submit'
   | 'comfy_queue_control'
   | 'comfy_lora_search'
-  | 'comfy_train_prepare';
+  | 'comfy_train_prepare'
+  | 'comfy_env_setup';
 
 export type StagePopoutChannelMode = 'same_origin' | 'browser_auth' | 'native_float_only';
 
@@ -631,4 +658,256 @@ export interface StagePopoutInfoPayload {
   readonly stageUrl?: string;
   readonly authEntryUrl?: string;
   readonly hintZh: string;
+}
+
+export type DetectedGpuVendor = 'nvidia' | 'amd' | 'intel_or_igpu' | 'unknown';
+
+export interface DetectedGpuHardwareInfo {
+  readonly vendor: DetectedGpuVendor;
+  readonly modelName: string;
+  readonly vramTotalBytes: number;
+  readonly computeCapability?: string;
+  readonly isBlackwellSm120: boolean;
+  readonly isRdna3Or4: boolean;
+  readonly recommendedProfile: HardwareBackendProfile;
+  readonly recommendedKreaVariant: 'nvfp4' | 'fp8_scaled' | 'warn_low_vram';
+  readonly canBootstrapLocal: boolean;
+  readonly limitationReasonZh?: string;
+}
+
+export interface DiskVolumeSpaceInfo {
+  readonly mountPath: string;
+  readonly defaultInstallRoot: string;
+  readonly freeBytes: number;
+  readonly totalBytes: number;
+  readonly isSystemDrive: boolean;
+  readonly recommended: boolean;
+}
+
+export interface DiscoveredDistroCandidate {
+  readonly candidateId: string;
+  readonly distroKind: Exclude<ComfyDistroKind, 'simulator_twin' | 'unconfigured'>;
+  readonly labelZh: string;
+  readonly rootDir: string;
+  readonly comfyCodeDir: string;
+  readonly pythonExecPath: string;
+  readonly pythonExists: boolean;
+  readonly primaryAssetRoot: string;
+  readonly inPlaceAssetMode: boolean;
+  readonly extraModelConfigPath: string | null;
+  readonly extraModelRootsCount: number;
+  readonly detectedTorchBackend: 'cuda' | 'rocm' | 'cpu_or_unknown';
+  readonly detectedTorchVersion: string | null;
+  readonly recommendedHardwareProfile: HardwareBackendProfile;
+  readonly modelSummaryCount: number;
+}
+
+export interface EnvironmentDiagnosticReport {
+  readonly checkedAt: string;
+  readonly simulatorMode: SimulatorMode;
+  readonly configuredHardwareProfile: HardwareProfileSetting;
+  readonly effectiveHardwareProfile: HardwareBackendProfile;
+  readonly ownershipMode: BackendOwnershipMode;
+  readonly backendState: BackendProcessState;
+  readonly distroKind: ComfyDistroKind;
+  readonly distroLabelZh: string;
+  readonly gpuLabel: string;
+  readonly detectedGpu: DetectedGpuHardwareInfo;
+  readonly diskVolumes: readonly DiskVolumeSpaceInfo[];
+  readonly dshBundledPythonPath: string | null;
+  readonly dshBundledPythonReady: boolean;
+  readonly comfyBaseUrl: string;
+  readonly externalEndpointReachable: boolean;
+  readonly comfyCodeDir: string;
+  readonly mainPyExists: boolean;
+  readonly pythonExecPath: string;
+  readonly pythonExists: boolean;
+  readonly primaryAssetRoot: string;
+  readonly inPlaceAssetMode: boolean;
+  readonly extraModelPathsFile: string | null;
+  readonly mergedExtraRoots: readonly string[];
+  readonly detectedTorchBackend: 'cuda' | 'rocm' | 'cpu_or_unknown';
+  readonly detectedTorchVersion: string | null;
+  readonly modelCounts: {
+    readonly checkpoints: number;
+    readonly unet: number;
+    readonly clip: number;
+    readonly vae: number;
+    readonly loras: number;
+    readonly upscaleModels: number;
+  };
+  readonly installedModelFiles: {
+    readonly checkpoints: readonly string[];
+    readonly unetModels: readonly string[];
+    readonly clipModels: readonly string[];
+    readonly vaeModels: readonly string[];
+    readonly loras: readonly string[];
+    readonly upscaleModels: readonly string[];
+  };
+  readonly krea2Ready: boolean;
+  readonly illustriousReady: boolean;
+  readonly discoveredDistrosCount: number;
+  readonly warningsZh: readonly string[];
+  readonly tipsZh: readonly string[];
+}
+
+export type BootstrapModelCategory =
+  | 'anime_illustration'
+  | 'photoreal_oriental'
+  | 'fast_concept'
+  | 'multimodal_llm'
+  | 'essential_kit';
+
+export type BootstrapModelPackId =
+  | 'illustrious_xl_v20'
+  | 'noobai_xl_v11'
+  | 'animagine_xl_40'
+  | 'juggernaut_xl_v11'
+  | 'realvis_xl_v50'
+  | 'helloworld_xl_70'
+  | 'dreamshaper_xl_lightning'
+  | 'krea2_turbo_nvfp4'
+  | 'krea2_turbo_fp8'
+  | 'qwen_image_fp8'
+  | 'essential_upscale_vae_kit';
+
+export type ModelSubfolderKind =
+  | 'checkpoints'
+  | 'unet'
+  | 'clip'
+  | 'vae'
+  | 'upscale_models';
+
+export interface CuratedModelArtifactFile {
+  readonly artifactKey: string;
+  readonly subfolder: ModelSubfolderKind;
+  readonly filename: string;
+  readonly sizeBytes: number;
+  readonly sha256?: string;
+  readonly domesticUrl: string;
+  readonly fallbackUrl: string;
+  readonly sharedAcrossPacks?: boolean;
+}
+
+export interface CuratedModelPackSpec {
+  readonly packId: BootstrapModelPackId;
+  readonly category: BootstrapModelCategory;
+  readonly titleZh: string;
+  readonly subtitleZh: string;
+  readonly styleTagsZh: readonly string[];
+  readonly arch: ModelArch;
+  readonly minVramGbRecommended: number;
+  readonly requiresBlackwellNvfp4?: boolean;
+  readonly files: readonly CuratedModelArtifactFile[];
+  readonly nominalTotalBytes: number;
+  readonly canvasBinding?: {
+    readonly arch: Exclude<ModelArch, 'universal'>;
+    readonly ckptName?: string;
+    readonly externalVaeName?: string;
+    readonly unetName?: string;
+    readonly weightDtype?: string;
+    readonly clipName?: string;
+    readonly vaeName?: string;
+    readonly recommendedSteps?: number;
+    readonly recommendedCfg?: number;
+    readonly samplePromptZhOrTags: string;
+    readonly sampleTags?: readonly string[];
+  };
+}
+
+export type PackGpuFitBadgeKind =
+  | 'recommended_best'
+  | 'smooth_fit'
+  | 'blackwell_exclusive'
+  | 'swap_warning';
+
+export interface HydratedModelPackCard extends CuratedModelPackSpec {
+  readonly installed: boolean;
+  readonly partiallyInstalledCount: number;
+  readonly missingBytesToDownload: number;
+  readonly deduplicatedSharedBytesSaved: number;
+  readonly fitBadgeKind: PackGpuFitBadgeKind;
+  readonly fitBadgeZh: string;
+  readonly defaultRecommended: boolean;
+}
+
+export type BootstrapJobMode = 'full_engine_and_models' | 'models_only';
+
+export type BootstrapStageId =
+  | 'preflight'
+  | 'create_venv'
+  | 'fetch_comfy'
+  | 'install_torch_deps'
+  | 'download_models'
+  | 'smoke_verify';
+
+export type BootstrapJobStatus =
+  | 'idle'
+  | 'awaiting_confirmation'
+  | 'running'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
+
+export interface BootstrapMirrorStatus {
+  readonly pypiSourceLabelZh: string;
+  readonly pypiIndexUrl: string;
+  readonly modelMirrorLabelZh: string;
+  readonly domesticPreferred: boolean;
+  readonly requiresProxyWarning: boolean;
+  readonly noticeZh: string;
+}
+
+export interface BootstrapApprovalTicket {
+  readonly planId: string;
+  readonly mode: BootstrapJobMode;
+  readonly targetRootDir: string;
+  readonly comfyCodeDir: string;
+  readonly primaryAssetRoot: string;
+  readonly effectiveHardwareProfile: HardwareBackendProfile;
+  readonly gpuModelName: string;
+  readonly selectedPacks: readonly BootstrapModelPackId[];
+  readonly deduplicatedFilesCount: number;
+  readonly engineEstimatedBytes: number;
+  readonly modelsDownloadBytes: number;
+  readonly deduplicatedSavedBytes: number;
+  readonly totalRequiredBytes: number;
+  readonly safetyMarginBytes: number;
+  readonly targetFreeBytes: number;
+  readonly diskSpaceSufficient: boolean;
+  readonly diskCheckSummaryZh: string;
+  readonly mirrorStatus: BootstrapMirrorStatus;
+  readonly confirmationRequired: true;
+  readonly confirmationToken?: string;
+  readonly issuedAt: string;
+  readonly expiresAt: string;
+}
+
+export interface BootstrapStageProgress {
+  readonly stageId: BootstrapStageId;
+  readonly labelZh: string;
+  readonly status: 'pending' | 'running' | 'completed' | 'skipped' | 'failed';
+  readonly detailZh?: string;
+}
+
+export interface BootstrapJobSnapshot {
+  readonly jobId: string;
+  readonly mode: BootstrapJobMode;
+  readonly status: BootstrapJobStatus;
+  readonly targetRootDir: string;
+  readonly effectiveHardwareProfile: HardwareBackendProfile;
+  readonly selectedPacks: readonly BootstrapModelPackId[];
+  readonly currentStage: BootstrapStageId | null;
+  readonly overallPercent: number;
+  readonly downloadedBytes: number;
+  readonly totalDownloadBytes: number;
+  readonly speedBytesPerSec: number;
+  readonly activeFileLabel: string | null;
+  readonly stages: readonly BootstrapStageProgress[];
+  readonly logTail: readonly string[];
+  readonly ticket: BootstrapApprovalTicket | null;
+  readonly resumableCheckpointExists: boolean;
+  readonly errorZh: string | null;
+  readonly origin: 'ui' | 'agent_tool';
+  readonly updatedAt: string;
 }

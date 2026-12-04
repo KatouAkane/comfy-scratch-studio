@@ -1,0 +1,1061 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { readdir, statfs } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import type {
+  ComfyDistroKind,
+  DetectedGpuHardwareInfo,
+  DiskVolumeSpaceInfo,
+  DiscoveredDistroCandidate,
+  HardwareBackendProfile,
+  HardwareProfileSetting,
+} from '../shared/index.js';
+import { isPathInsideRoot } from './network-security.js';
+
+const GB = 1024 * 1024 * 1024;
+const MB = 1024 * 1024;
+
+export const DEFAULT_UNMOUNTED_DESKTOP_SHARED_LOWER = 'e:\\comfy-desktop\\comfyui-shared';
+export const DEFAULT_UNMOUNTED_DESKTOP_INSTALL_LOWER =
+  'e:\\comfy-desktop\\comfyui-installs\\comfyui\\comfyui';
+
+export interface ParsedExtraModelPaths {
+  readonly configPath: string;
+  readonly allRoots: readonly string[];
+  readonly checkpointsDirs: readonly string[];
+  readonly unetDirs: readonly string[];
+  readonly clipDirs: readonly string[];
+  readonly vaeDirs: readonly string[];
+  readonly lorasDirs: readonly string[];
+  readonly upscaleModelsDirs: readonly string[];
+}
+
+export interface ResolvedDistroLayout {
+  readonly distroKind: Exclude<ComfyDistroKind, 'simulator_twin'>;
+  readonly labelZh: string;
+  readonly packageRoot: string;
+  readonly comfyCodeDir: string;
+  readonly mainPyExists: boolean;
+  readonly pythonExecPath: string;
+  readonly pythonExists: boolean;
+  readonly primaryAssetRoot: string;
+  readonly inPlaceAssetMode: boolean;
+  readonly extraModelPaths: ParsedExtraModelPaths | null;
+  readonly detectedTorchBackend: 'cuda' | 'rocm' | 'cpu_or_unknown';
+  readonly detectedTorchVersion: string | null;
+}
+
+export interface ExecCommandRunner {
+  (cmd: string, args: readonly string[], timeoutMs: number): Promise<string | null>;
+}
+
+function defaultExecRunner(
+  cmd: string,
+  args: readonly string[],
+  timeoutMs: number,
+): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(
+      cmd,
+      [...args],
+      { windowsHide: true, timeout: timeoutMs, maxBuffer: 512 * 1024 },
+      (err, stdout) => {
+        if (err || typeof stdout !== 'string') {
+          resolve(null);
+          return;
+        }
+        resolve(stdout);
+      },
+    );
+  });
+}
+
+function safeFileExists(targetPath: string): boolean {
+  try {
+    return existsSync(targetPath) && statSync(targetPath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function safeDirExists(targetPath: string): boolean {
+  try {
+    return existsSync(targetPath) && statSync(targetPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isUncOrRemotePath(rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  return trimmed.startsWith('\\\\') || trimmed.startsWith('//') || /^[a-z]+:\/\//i.test(trimmed);
+}
+
+export function getDistroKindLabelZh(kind: ComfyDistroKind): string {
+  switch (kind) {
+    case 'akibanzu_launcher':
+      return '秋叶绘世整合包';
+    case 'portable_embeded':
+      return '官方便携版 / 社区整合包';
+    case 'comfy_desktop':
+      return '官方 ComfyUI Desktop';
+    case 'stability_matrix':
+      return 'Stability Matrix 包环境';
+    case 'dsh_managed_venv':
+      return 'DSH 本地自适应部署环境';
+    case 'custom_venv':
+      return '自定义 Python 虚拟环境';
+    case 'simulator_twin':
+      return '内置高保真仿真器';
+    case 'unconfigured':
+      return '未配置本地 ComfyUI';
+  }
+}
+
+/**
+ * Safely parses ComfyUI `extra_model_paths.yaml` (2-level YAML mapping + `|` multiline path lists)
+ * without executing code or traversing UNC shares / out-of-base relative escapes.
+ */
+export function parseExtraModelPathsYaml(
+  yamlContent: string,
+  configFilePath: string,
+  checkDirExists: (dirPath: string) => boolean = safeDirExists,
+): ParsedExtraModelPaths {
+  const configDir = path.dirname(path.resolve(configFilePath));
+  const sections = new Map<string, Record<string, string[]>>();
+
+  let currentSection: string | null = null;
+  let multilineKey: string | null = null;
+  let multilineIndent = 0;
+
+  const lines = yamlContent.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const withoutComment = rawLine.replace(/\s+#.*$/, '').replace(/^#.*$/, '');
+    if (!withoutComment.trim()) {
+      continue;
+    }
+
+    const indentMatch = /^(\s*)/.exec(withoutComment);
+    const indent = indentMatch ? indentMatch[1]!.length : 0;
+    const trimmed = withoutComment.trim();
+
+    if (multilineKey && currentSection && indent > multilineIndent) {
+      const bucket = sections.get(currentSection);
+      if (bucket) {
+        const cleanedVal = trimmed.replace(/^['"]|['"]$/g, '').trim();
+        if (cleanedVal) {
+          bucket[multilineKey] = [...(bucket[multilineKey] ?? []), cleanedVal];
+        }
+      }
+      continue;
+    }
+    multilineKey = null;
+
+    if (indent === 0 && trimmed.endsWith(':')) {
+      currentSection = trimmed.slice(0, -1).trim();
+      if (currentSection && !sections.has(currentSection)) {
+        sections.set(currentSection, {});
+      }
+      continue;
+    }
+
+    if (currentSection && indent > 0) {
+      const colonIdx = trimmed.indexOf(':');
+      if (colonIdx <= 0) continue;
+      const key = trimmed.slice(0, colonIdx).trim();
+      const rawVal = trimmed.slice(colonIdx + 1).trim();
+      const bucket = sections.get(currentSection)!;
+
+      if (rawVal === '|' || rawVal === '>' || rawVal === '|-' || rawVal === '>-') {
+        multilineKey = key;
+        multilineIndent = indent;
+        bucket[key] = bucket[key] ?? [];
+      } else {
+        const unquoted = rawVal.replace(/^['"]|['"]$/g, '').trim();
+        if (unquoted) {
+          bucket[key] = [...(bucket[key] ?? []), unquoted];
+        }
+      }
+    }
+  }
+
+  const checkpoints = new Set<string>();
+  const unet = new Set<string>();
+  const clip = new Set<string>();
+  const vae = new Set<string>();
+  const loras = new Set<string>();
+  const upscales = new Set<string>();
+  const allRoots = new Set<string>();
+
+  for (const [, kv] of sections) {
+    const rawBase = kv.base_path?.[0]?.trim() ?? '';
+    if (rawBase && isUncOrRemotePath(rawBase)) {
+      continue;
+    }
+    const baseDir = rawBase ? path.resolve(configDir, rawBase) : configDir;
+    if (rawBase && checkDirExists(baseDir)) {
+      allRoots.add(baseDir);
+    }
+
+    const resolveEntries = (keys: readonly string[], targetSet: Set<string>) => {
+      for (const key of keys) {
+        const entries = kv[key] ?? [];
+        for (const entry of entries) {
+          for (const sub of entry.split(/\r?\n/)) {
+            const cleaned = sub.trim();
+            if (!cleaned || isUncOrRemotePath(cleaned)) continue;
+            const resolved = path.resolve(baseDir, cleaned);
+            // Reject `..` traversal escaping explicit `base_path`
+            if (rawBase && !path.isAbsolute(cleaned)) {
+              if (!isPathInsideRoot(baseDir, resolved, { allowEqual: true })) {
+                continue;
+              }
+            }
+            if (checkDirExists(resolved)) {
+              targetSet.add(resolved);
+              allRoots.add(rawBase ? baseDir : resolved);
+            }
+          }
+        }
+      }
+    };
+
+    resolveEntries(['checkpoints'], checkpoints);
+    resolveEntries(['unet', 'diffusion_models'], unet);
+    resolveEntries(['clip', 'text_encoders'], clip);
+    resolveEntries(['vae'], vae);
+    resolveEntries(['loras'], loras);
+    resolveEntries(['upscale_models'], upscales);
+  }
+
+  return {
+    configPath: path.resolve(configFilePath),
+    allRoots: [...allRoots],
+    checkpointsDirs: [...checkpoints],
+    unetDirs: [...unet],
+    clipDirs: [...clip],
+    vaeDirs: [...vae],
+    lorasDirs: [...loras],
+    upscaleModelsDirs: [...upscales],
+  };
+}
+
+/**
+ * Zero-subprocess (<1ms) inspection of `torch/version.py` inside a Python environment
+ * to determine whether CUDA (`+cu`) or AMD ROCm (`+rocm` / `hip`) is installed.
+ */
+export function detectTorchRuntimeFromPython(pythonExecPath: string): {
+  readonly backend: 'cuda' | 'rocm' | 'cpu_or_unknown';
+  readonly version: string | null;
+} {
+  const trimmed = pythonExecPath.trim();
+  if (!trimmed) {
+    return { backend: 'cpu_or_unknown', version: null };
+  }
+
+  const pyDir = path.dirname(path.resolve(trimmed));
+  const candidateVersionFiles = [
+    // Portable / Akibanzu (`<root>/python/python.exe` -> `<root>/python/Lib/site-packages/torch/version.py`)
+    path.join(pyDir, 'Lib', 'site-packages', 'torch', 'version.py'),
+    // Windows venv (`<venv>/Scripts/python.exe` -> `<venv>/Lib/site-packages/torch/version.py`)
+    path.join(pyDir, '..', 'Lib', 'site-packages', 'torch', 'version.py'),
+    // Unix venv (`<venv>/bin/python` -> `<venv>/lib/python3.12/site-packages/torch/version.py`)
+    path.join(pyDir, '..', 'lib', 'python3.12', 'site-packages', 'torch', 'version.py'),
+    path.join(pyDir, '..', 'lib', 'python3.13', 'site-packages', 'torch', 'version.py'),
+    path.join(pyDir, '..', 'lib', 'python3.11', 'site-packages', 'torch', 'version.py'),
+  ];
+
+  for (const filePath of candidateVersionFiles) {
+    if (!safeFileExists(filePath)) continue;
+    try {
+      const text = readFileSync(filePath, 'utf8');
+      const verMatch = /__version__\s*=\s*['"]([^'"]+)['"]/.exec(text);
+      const cudaMatch = /cuda\s*=\s*(?:['"]([^'"]+)['"]|None)/.exec(text);
+      const hipMatch = /hip\s*=\s*(?:['"]([^'"]+)['"]|None)/.exec(text);
+
+      const version = verMatch?.[1]?.trim() ?? null;
+      const cudaVal = cudaMatch?.[1]?.trim() ?? null;
+      const hipVal = hipMatch?.[1]?.trim() ?? null;
+
+      if (hipVal || (version && /\+rocm/i.test(version))) {
+        return { backend: 'rocm', version };
+      }
+      if (cudaVal || (version && /\+cu\d+/i.test(version))) {
+        return { backend: 'cuda', version };
+      }
+      return { backend: 'cpu_or_unknown', version };
+    } catch {
+      continue;
+    }
+  }
+
+  return { backend: 'cpu_or_unknown', version: null };
+}
+
+function buildStabilityMatrixSyntheticExtraPaths(
+  packageRoot: string,
+): ParsedExtraModelPaths | null {
+  // Stability Matrix layout: `<MatrixData>/Packages/ComfyUI` + `<MatrixData>/Models/...`
+  const modelsRoot = path.resolve(packageRoot, '..', 'Models');
+  if (!safeDirExists(modelsRoot)) {
+    return null;
+  }
+  const existingSub = (names: readonly string[]): string[] =>
+    names.map((n) => path.join(modelsRoot, n)).filter((p) => safeDirExists(p));
+
+  const checkpointsDirs = existingSub(['StableDiffusion', 'checkpoints']);
+  const unetDirs = existingSub(['DiffusionModels', 'unet']);
+  const clipDirs = existingSub(['TextEncoders', 'clip']);
+  const vaeDirs = existingSub(['VAE', 'vae']);
+  const lorasDirs = existingSub(['Lora', 'LyCORIS', 'loras']);
+  const upscaleModelsDirs = existingSub(['ESRGAN', 'RealESRGAN', 'upscale_models']);
+
+  const hasAny =
+    checkpointsDirs.length +
+      unetDirs.length +
+      clipDirs.length +
+      vaeDirs.length +
+      lorasDirs.length +
+      upscaleModelsDirs.length >
+    0;
+  if (!hasAny) return null;
+
+  return {
+    configPath: modelsRoot,
+    allRoots: [modelsRoot],
+    checkpointsDirs,
+    unetDirs,
+    clipDirs,
+    vaeDirs,
+    lorasDirs,
+    upscaleModelsDirs,
+  };
+}
+
+/**
+ * Resolves any user-provided ComfyUI directory (outer package root OR inner `ComfyUI/` code folder)
+ * into normalized code dir, matched Python executable, in-place or shared asset root, and extra model paths.
+ */
+export function resolveDistroLayout(params: {
+  readonly comfyInstallDir: string;
+  readonly comfySharedDir?: string;
+  readonly pythonExecPath?: string;
+  readonly dshHome?: string;
+}): ResolvedDistroLayout {
+  const rawInstall = params.comfyInstallDir.trim();
+  const rawShared = (params.comfySharedDir ?? '').trim();
+  const explicitPython = (params.pythonExecPath ?? '').trim();
+  const dshHome = params.dshHome ?? path.join(os.homedir(), '.dsh');
+
+  if (!rawInstall) {
+    return {
+      distroKind: 'unconfigured',
+      labelZh: getDistroKindLabelZh('unconfigured'),
+      packageRoot: '',
+      comfyCodeDir: '',
+      mainPyExists: false,
+      pythonExecPath: explicitPython || (process.platform === 'win32' ? 'python.exe' : 'python3'),
+      pythonExists: explicitPython ? safeFileExists(explicitPython) : false,
+      primaryAssetRoot: rawShared || '',
+      inPlaceAssetMode: false,
+      extraModelPaths: null,
+      detectedTorchBackend: 'cpu_or_unknown',
+      detectedTorchVersion: null,
+    };
+  }
+
+  const resolvedInput = path.resolve(rawInstall);
+  let comfyCodeDir = resolvedInput;
+  let packageRoot = path.dirname(resolvedInput);
+
+  if (safeFileExists(path.join(resolvedInput, 'main.py'))) {
+    comfyCodeDir = resolvedInput;
+    packageRoot = path.dirname(resolvedInput);
+  } else if (safeFileExists(path.join(resolvedInput, 'ComfyUI', 'main.py'))) {
+    comfyCodeDir = path.join(resolvedInput, 'ComfyUI');
+    packageRoot = resolvedInput;
+  } else if (
+    safeFileExists(
+      path.join(resolvedInput, 'ComfyUI-Installs', 'ComfyUI', 'ComfyUI', 'main.py'),
+    )
+  ) {
+    comfyCodeDir = path.join(resolvedInput, 'ComfyUI-Installs', 'ComfyUI', 'ComfyUI');
+    packageRoot = resolvedInput;
+  }
+
+  const mainPyExists = safeFileExists(path.join(comfyCodeDir, 'main.py'));
+
+  // Detect distribution fingerprint
+  const hasQiuyeLauncher =
+    safeFileExists(path.join(packageRoot, '绘世启动器.exe')) ||
+    safeFileExists(path.join(packageRoot, 'AIGC启动器.exe')) ||
+    safeDirExists(path.join(packageRoot, '.launcher')) ||
+    (safeFileExists(path.join(packageRoot, 'python', 'python.exe')) &&
+      path.basename(comfyCodeDir).toLowerCase() === 'comfyui');
+
+  const singleEmbedPy = path.join(packageRoot, 'python_embeded', 'python.exe');
+  const doubleEmbedPy = path.resolve(comfyCodeDir, '..', '..', 'python_embeded', 'python.exe');
+  const hasPortableEmbed = safeFileExists(singleEmbedPy) || safeFileExists(doubleEmbedPy);
+
+  const dshBootstrapMarker =
+    safeFileExists(path.join(packageRoot, '.dsh-bootstrap-manifest.json')) ||
+    safeFileExists(path.join(packageRoot, '.bootstrap-checkpoint.json'));
+
+  const smVenvWin = path.join(comfyCodeDir, 'venv', 'Scripts', 'python.exe');
+  const smVenvUnix = path.join(comfyCodeDir, 'venv', 'bin', 'python');
+  const hasStabilityMatrix =
+    (safeFileExists(smVenvWin) || safeFileExists(smVenvUnix)) &&
+    (/stabilitymatrix/i.test(comfyCodeDir) ||
+      safeDirExists(path.resolve(packageRoot, '..', 'Models')));
+
+  const desktopRootCandidate =
+    /comfyui-installs/i.test(comfyCodeDir)
+      ? path.resolve(comfyCodeDir, '..', '..', '..')
+      : packageRoot;
+  const desktopSharedCandidate = path.join(desktopRootCandidate, 'ComfyUI-Shared');
+  const parentVenvWin = path.resolve(comfyCodeDir, '..', '.venv', 'Scripts', 'python.exe');
+  const parentVenvUnix = path.resolve(comfyCodeDir, '..', '.venv', 'bin', 'python');
+  const hasComfyDesktop =
+    !dshBootstrapMarker &&
+    (/comfyui-installs/i.test(comfyCodeDir) ||
+      (safeDirExists(desktopSharedCandidate) &&
+        (safeFileExists(parentVenvWin) || safeFileExists(parentVenvUnix))));
+
+  let distroKind: Exclude<ComfyDistroKind, 'simulator_twin'> = 'unconfigured';
+  if (hasQiuyeLauncher && mainPyExists) {
+    distroKind = 'akibanzu_launcher';
+  } else if (hasPortableEmbed && mainPyExists) {
+    distroKind = 'portable_embeded';
+  } else if (dshBootstrapMarker && mainPyExists) {
+    distroKind = 'dsh_managed_venv';
+  } else if (hasStabilityMatrix && mainPyExists) {
+    distroKind = 'stability_matrix';
+  } else if (hasComfyDesktop && mainPyExists) {
+    distroKind = 'comfy_desktop';
+  } else if (mainPyExists) {
+    distroKind = 'custom_venv';
+  }
+
+  // Resolve Python executable
+  const pythonCandidates: string[] = [];
+  if (explicitPython) {
+    pythonCandidates.push(path.resolve(explicitPython));
+  }
+  if (distroKind === 'akibanzu_launcher') {
+    pythonCandidates.push(
+      path.join(packageRoot, 'python', 'python.exe'),
+      path.join(packageRoot, 'python', 'bin', 'python'),
+    );
+  }
+  if (distroKind === 'portable_embeded') {
+    pythonCandidates.push(singleEmbedPy, doubleEmbedPy);
+  }
+  if (distroKind === 'stability_matrix') {
+    pythonCandidates.push(smVenvWin, smVenvUnix);
+  }
+  pythonCandidates.push(
+    parentVenvWin,
+    path.join(comfyCodeDir, '.venv', 'Scripts', 'python.exe'),
+    smVenvWin,
+    path.join(packageRoot, 'python', 'python.exe'),
+    singleEmbedPy,
+    doubleEmbedPy,
+    parentVenvUnix,
+    path.join(comfyCodeDir, '.venv', 'bin', 'python'),
+    smVenvUnix,
+    path.join(dshHome, 'comfy-cuda-venv', 'Scripts', 'python.exe'),
+  );
+
+  let resolvedPython = explicitPython
+    ? path.resolve(explicitPython)
+    : process.platform === 'win32'
+      ? 'python.exe'
+      : 'python3';
+  let pythonExists = false;
+  for (const cand of pythonCandidates) {
+    if (safeFileExists(cand)) {
+      resolvedPython = cand;
+      pythonExists = true;
+      break;
+    }
+  }
+
+  // Resolve primaryAssetRoot (User Decision A2: in-place `<ComfyUI>` for Qiuye/Portable when no custom shared dir)
+  const normalizedSharedLower = rawShared.replace(/\//g, '\\').toLowerCase();
+  const isDefaultPlaceholderShared =
+    !rawShared || normalizedSharedLower === DEFAULT_UNMOUNTED_DESKTOP_SHARED_LOWER;
+
+  let primaryAssetRoot: string;
+  let inPlaceAssetMode = false;
+
+  if (!isDefaultPlaceholderShared) {
+    primaryAssetRoot = path.resolve(rawShared);
+    inPlaceAssetMode =
+      path.resolve(primaryAssetRoot).toLowerCase() === path.resolve(comfyCodeDir).toLowerCase();
+  } else if (distroKind === 'comfy_desktop' && safeDirExists(desktopSharedCandidate)) {
+    primaryAssetRoot = desktopSharedCandidate;
+  } else if (
+    distroKind === 'dsh_managed_venv' &&
+    safeDirExists(path.join(packageRoot, 'ComfyUI-Shared'))
+  ) {
+    primaryAssetRoot = path.join(packageRoot, 'ComfyUI-Shared');
+  } else if (
+    distroKind === 'akibanzu_launcher' ||
+    distroKind === 'portable_embeded' ||
+    distroKind === 'stability_matrix' ||
+    distroKind === 'custom_venv'
+  ) {
+    const siblingShared = path.join(packageRoot, 'ComfyUI-Shared');
+    if (safeDirExists(siblingShared) && !safeDirExists(path.join(comfyCodeDir, 'models', 'checkpoints'))) {
+      primaryAssetRoot = siblingShared;
+    } else {
+      primaryAssetRoot = comfyCodeDir;
+      inPlaceAssetMode = true;
+    }
+  } else if (rawShared && safeDirExists(rawShared)) {
+    primaryAssetRoot = path.resolve(rawShared);
+  } else {
+    primaryAssetRoot = mainPyExists ? comfyCodeDir : rawShared || comfyCodeDir;
+    inPlaceAssetMode = mainPyExists;
+  }
+
+  // Parse existing `extra_model_paths.yaml` (if any) + Stability Matrix shared `Models/`
+  const yamlCandidates = [
+    path.join(comfyCodeDir, 'extra_model_paths.yaml'),
+    path.join(packageRoot, 'extra_model_paths.yaml'),
+  ];
+  let extraModelPaths: ParsedExtraModelPaths | null = null;
+  for (const yamlPath of yamlCandidates) {
+    if (safeFileExists(yamlPath)) {
+      try {
+        const content = readFileSync(yamlPath, 'utf8');
+        extraModelPaths = parseExtraModelPathsYaml(content, yamlPath);
+        break;
+      } catch {
+        // ignore unreadable YAML
+      }
+    }
+  }
+  if (!extraModelPaths && distroKind === 'stability_matrix') {
+    extraModelPaths = buildStabilityMatrixSyntheticExtraPaths(packageRoot);
+  }
+
+  const torchInfo = pythonExists
+    ? detectTorchRuntimeFromPython(resolvedPython)
+    : { backend: 'cpu_or_unknown' as const, version: null };
+
+  return {
+    distroKind,
+    labelZh: getDistroKindLabelZh(distroKind),
+    packageRoot,
+    comfyCodeDir,
+    mainPyExists,
+    pythonExecPath: resolvedPython,
+    pythonExists,
+    primaryAssetRoot,
+    inPlaceAssetMode,
+    extraModelPaths,
+    detectedTorchBackend: torchInfo.backend,
+    detectedTorchVersion: torchInfo.version,
+  };
+}
+
+/**
+ * Locates DSH NEXT's built-in official Python 3.12 (`cp312`) executable so 0-prerequisite
+ * local ComfyUI deployment works even on bare Windows machines without Python/Git installed.
+ */
+export function resolveDshBundledPython312(dshHome?: string): string | null {
+  const baseHome = dshHome ?? process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
+  const candidates = [
+    path.join(
+      baseHome,
+      'dsh-runtimes',
+      'dsh-next-primary-runtime',
+      'dependencies',
+      'python',
+      'python.exe',
+    ),
+    path.join(
+      baseHome,
+      'dsh-runtimes',
+      'dsh-next-primary-runtime',
+      'dependencies',
+      'python',
+      'bin',
+      'python3',
+    ),
+  ];
+  for (const cand of candidates) {
+    if (safeFileExists(cand)) {
+      return cand;
+    }
+  }
+  return null;
+}
+
+export function parseNvidiaSmiGpuOutput(rawStdout: string): DetectedGpuHardwareInfo | null {
+  const firstLine = rawStdout
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .find(Boolean);
+  if (!firstLine) return null;
+
+  const parts = firstLine.split(',').map((s) => s.trim());
+  const rawName = parts[0] ?? '';
+  if (!rawName) return null;
+
+  const memMib = Number.parseFloat(parts[1] ?? '');
+  const computeCap = parts[2]?.trim() ?? '';
+  const vramTotalBytes =
+    Number.isFinite(memMib) && memMib > 0 ? Math.round(memMib * MB) : 8 * GB;
+
+  const computeMajor = Number.parseInt(computeCap.split('.')[0] ?? '', 10);
+  const isBlackwellSm120 =
+    (Number.isFinite(computeMajor) && computeMajor >= 12) || /\bRTX\s*50\d{2}/i.test(rawName);
+
+  const canBootstrapLocal = vramTotalBytes >= 5.5 * GB;
+  const recommendedKreaVariant = isBlackwellSm120
+    ? 'nvfp4'
+    : vramTotalBytes >= 11.5 * GB
+      ? 'fp8_scaled'
+      : 'warn_low_vram';
+
+  return {
+    vendor: 'nvidia',
+    modelName: rawName,
+    vramTotalBytes,
+    ...(computeCap ? { computeCapability: computeCap } : {}),
+    isBlackwellSm120,
+    isRdna3Or4: false,
+    recommendedProfile: 'cuda_nvidia',
+    recommendedKreaVariant,
+    canBootstrapLocal,
+    ...(!canBootstrapLocal
+      ? {
+          limitationReasonZh: `检测到显存小于 6GB（${(vramTotalBytes / GB).toFixed(1)}GB），建议保持内置仿真器或连接外部算力实例`,
+        }
+      : {}),
+  };
+}
+
+function inferKnownAmdVramBytes(modelName: string, reportedBytes: number): number {
+  // Win32_VideoController.AdapterRAM is uint32 and caps >=4GB cards at ~4293918720 bytes!
+  if (/7900\s*XTX/i.test(modelName)) return 24 * GB;
+  if (/7900\s*XT\b/i.test(modelName)) return 20 * GB;
+  if (/9070|7900\s*GRE|7800\s*XT|6950\s*XT|6900\s*XT|6800/i.test(modelName)) return 16 * GB;
+  if (/7700\s*XT|6750\s*XT|6700\s*XT/i.test(modelName)) return 12 * GB;
+  if (/9060\s*XT.*16G|7600\s*XT/i.test(modelName)) return 16 * GB;
+  if (/7600|6650|6600/i.test(modelName)) return 8 * GB;
+  if (reportedBytes >= 4_000_000_000) return 16 * GB;
+  return Math.max(0, reportedBytes);
+}
+
+export function parseWindowsVideoControllerJson(rawJson: string): DetectedGpuHardwareInfo | null {
+  try {
+    const parsed = JSON.parse(rawJson.trim()) as unknown;
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    const records = items.filter(
+      (x): x is { Name?: unknown; AdapterRAM?: unknown } => Boolean(x && typeof x === 'object'),
+    );
+    if (records.length === 0) return null;
+
+    // Prefer discrete AMD or NVIDIA adapter over virtual/iGPU adapters
+    const findDiscrete = (re: RegExp) =>
+      records.find((r) => typeof r.Name === 'string' && re.test(r.Name));
+
+    const nvidiaRec = findDiscrete(/NVIDIA|GeForce|RTX|Quadro/i);
+    if (nvidiaRec && typeof nvidiaRec.Name === 'string') {
+      const name = nvidiaRec.Name.trim();
+      const rawRam = Number(nvidiaRec.AdapterRAM ?? 0);
+      const vramBytes = rawRam >= 4_000_000_000 ? 8 * GB : Math.max(0, rawRam);
+      const isBlackwell = /\bRTX\s*50\d{2}/i.test(name);
+      const canBootstrap = vramBytes >= 5.5 * GB;
+      return {
+        vendor: 'nvidia',
+        modelName: name,
+        vramTotalBytes: vramBytes,
+        isBlackwellSm120: isBlackwell,
+        isRdna3Or4: false,
+        recommendedProfile: 'cuda_nvidia',
+        recommendedKreaVariant: isBlackwell
+          ? 'nvfp4'
+          : vramBytes >= 11.5 * GB
+            ? 'fp8_scaled'
+            : 'warn_low_vram',
+        canBootstrapLocal: canBootstrap,
+      };
+    }
+
+    const amdDiscrete =
+      findDiscrete(/Radeon\s+RX\s+[6789]\d{2,3}/i) ??
+      findDiscrete(/AMD\s+Radeon(?!\s*\(TM\)\s*Graphics)/i);
+    if (amdDiscrete && typeof amdDiscrete.Name === 'string') {
+      const name = amdDiscrete.Name.trim();
+      const rawRam = Number(amdDiscrete.AdapterRAM ?? 0);
+      const vramBytes = inferKnownAmdVramBytes(name, Number.isFinite(rawRam) ? rawRam : 0);
+      const isRdna3Or4 = /RX\s*[79]\d{2,3}/i.test(name);
+      const canBootstrap = vramBytes >= 7.5 * GB && isRdna3Or4;
+      return {
+        vendor: 'amd',
+        modelName: name,
+        vramTotalBytes: vramBytes,
+        isBlackwellSm120: false,
+        isRdna3Or4,
+        recommendedProfile: 'rocm_rx9070xt',
+        recommendedKreaVariant: vramBytes >= 14 * GB ? 'fp8_scaled' : 'warn_low_vram',
+        canBootstrapLocal: canBootstrap,
+        ...(!canBootstrap
+          ? {
+              limitationReasonZh: isRdna3Or4
+                ? `检测到 AMD 显存不足 8GB，建议保持内置仿真器或连接外部实例`
+                : `Windows 原生 ROCm 一键部署重点面向 RX 7000 / RX 9000 系显卡；当前显卡（${name}）建议接入社区专用整合包或使用仿真器`,
+            }
+          : {}),
+      };
+    }
+
+    const firstName =
+      typeof records[0]?.Name === 'string' ? records[0].Name.trim() : 'Integrated Graphics';
+    return {
+      vendor: 'intel_or_igpu',
+      modelName: firstName,
+      vramTotalBytes: Number(records[0]?.AdapterRAM ?? 0) || 0,
+      isBlackwellSm120: false,
+      isRdna3Or4: false,
+      recommendedProfile: 'rocm_rx9070xt',
+      recommendedKreaVariant: 'warn_low_vram',
+      canBootstrapLocal: false,
+      limitationReasonZh: `当前仅检测到核显或非 CUDA/ROCm 独显（${firstName}），已自动启用内置零显存高保真仿真器`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function formatShortGpuBadgeLabel(gpu: DetectedGpuHardwareInfo): string {
+  if (gpu.vendor === 'unknown') {
+    return '未探测到独显';
+  }
+  const cleanName = gpu.modelName
+    .replace(/^NVIDIA\s+GeForce\s+/i, '')
+    .replace(/^NVIDIA\s+/i, '')
+    .replace(/^AMD\s+Radeon\s+/i, 'Radeon ')
+    .replace(/\s+Laptop\s+GPU$/i, '')
+    .replace(/\s+GPU$/i, '')
+    .trim();
+  const gb = gpu.vramTotalBytes > 0 ? Math.max(1, Math.round(gpu.vramTotalBytes / GB)) : 0;
+  const backendTag =
+    gpu.vendor === 'nvidia' ? 'CUDA' : gpu.vendor === 'amd' ? 'ROCm' : 'iGPU';
+  return gb > 0 ? `${cleanName} (${gb}G ${backendTag})` : `${cleanName} (${backendTag})`;
+}
+
+export async function detectLocalGpuHardware(options?: {
+  readonly execRunner?: ExecCommandRunner;
+  readonly platform?: NodeJS.Platform;
+}): Promise<DetectedGpuHardwareInfo> {
+  const runner = options?.execRunner ?? defaultExecRunner;
+  const platform = options?.platform ?? process.platform;
+
+  const nvidiaOut = await runner(
+    'nvidia-smi',
+    ['--query-gpu=name,memory.total,compute_cap', '--format=csv,noheader,nounits'],
+    2_000,
+  );
+  if (nvidiaOut) {
+    const parsedNvidia = parseNvidiaSmiGpuOutput(nvidiaOut);
+    if (parsedNvidia) {
+      return parsedNvidia;
+    }
+  }
+
+  if (platform === 'win32') {
+    const cimOut = await runner(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        'Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM | ConvertTo-Json -Compress',
+      ],
+      2_500,
+    );
+    if (cimOut) {
+      const parsedWin = parseWindowsVideoControllerJson(cimOut);
+      if (parsedWin) {
+        return parsedWin;
+      }
+    }
+  }
+
+  return {
+    vendor: 'unknown',
+    modelName: 'Unknown GPU',
+    vramTotalBytes: 0,
+    isBlackwellSm120: false,
+    isRdna3Or4: false,
+    recommendedProfile: 'rocm_rx9070xt',
+    recommendedKreaVariant: 'warn_low_vram',
+    canBootstrapLocal: false,
+    limitationReasonZh: '未能探测到可用 NVIDIA CUDA 或 AMD ROCm 独立显卡，默认使用内置仿真器',
+  };
+}
+
+/**
+ * Resolves `'auto'` hardware profile deterministically from:
+ * 1) Live ComfyUI `/system_stats` device name/type (if warm)
+ * 2) Installed Python `torch/version.py` build backend (`cuda` vs `rocm`)
+ * 3) Detected local GPU vendor (`nvidia` vs `amd`)
+ */
+export function resolveEffectiveHardwareProfile(params: {
+  readonly configured: HardwareProfileSetting;
+  readonly liveDeviceName?: string | null;
+  readonly detectedTorchBackend?: 'cuda' | 'rocm' | 'cpu_or_unknown';
+  readonly detectedGpu?: DetectedGpuHardwareInfo | null;
+}): HardwareBackendProfile {
+  if (params.configured === 'cuda_nvidia' || params.configured === 'rocm_rx9070xt') {
+    return params.configured;
+  }
+
+  const live = (params.liveDeviceName ?? '').trim();
+  if (live) {
+    if (/nvidia|geforce|rtx|gtx|quadro|tesla/i.test(live)) {
+      return 'cuda_nvidia';
+    }
+    if (/amd|radeon|gfx\d+|rocm/i.test(live)) {
+      return 'rocm_rx9070xt';
+    }
+  }
+
+  if (params.detectedTorchBackend === 'cuda') {
+    return 'cuda_nvidia';
+  }
+  if (params.detectedTorchBackend === 'rocm') {
+    return 'rocm_rx9070xt';
+  }
+
+  if (params.detectedGpu?.vendor === 'nvidia') {
+    return 'cuda_nvidia';
+  }
+  if (params.detectedGpu?.vendor === 'amd') {
+    return 'rocm_rx9070xt';
+  }
+
+  return 'rocm_rx9070xt';
+}
+
+export async function scanDiskVolumes(options?: {
+  readonly dshHome?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly candidateRoots?: readonly string[];
+  readonly statfsImpl?: (targetPath: string) => Promise<{ bavail: number; blocks: number; bsize: number }>;
+}): Promise<readonly DiskVolumeSpaceInfo[]> {
+  const platform = options?.platform ?? process.platform;
+  const dshHome = options?.dshHome ?? path.join(os.homedir(), '.dsh');
+  const statfsFn = options?.statfsImpl ?? ((p: string) => statfs(p));
+  const sysDrive = (process.env.SystemDrive ?? 'C:').toUpperCase().replace(/\\+$/, '');
+
+  const roots =
+    options?.candidateRoots ??
+    (platform === 'win32'
+      ? ['C:\\', 'D:\\', 'E:\\', 'F:\\', 'G:\\', 'H:\\'].filter((drv) => safeDirExists(drv))
+      : [os.homedir()]);
+
+  const rawVolumes: Array<Omit<DiskVolumeSpaceInfo, 'recommended'>> = [];
+  for (const mount of roots) {
+    try {
+      const stats = await statfsFn(mount);
+      const blockSize = Number(stats.bsize) || 4096;
+      const freeBytes = Math.max(0, Number(stats.bavail) * blockSize);
+      const totalBytes = Math.max(freeBytes, Number(stats.blocks) * blockSize);
+      const normalizedMount =
+        platform === 'win32' ? mount.slice(0, 2).toUpperCase() + '\\' : path.resolve(mount);
+      const isSystemDrive =
+        platform === 'win32'
+          ? normalizedMount.slice(0, 2).toUpperCase() === sysDrive
+          : normalizedMount === '/';
+      const defaultInstallRoot =
+        platform === 'win32' && !isSystemDrive
+          ? path.join(normalizedMount, 'DSH-ComfyUI')
+          : path.join(dshHome, 'storages', 'comfy-local');
+
+      rawVolumes.push({
+        mountPath: normalizedMount,
+        defaultInstallRoot,
+        freeBytes,
+        totalBytes,
+        isSystemDrive,
+      });
+    } catch {
+      continue;
+    }
+  }
+
+  if (rawVolumes.length === 0) {
+    return [];
+  }
+
+  // Recommend non-system drive with largest free space (>= 25GB), else largest drive overall
+  const nonSysRich = [...rawVolumes]
+    .filter((v) => !v.isSystemDrive && v.freeBytes >= 25 * GB)
+    .sort((a, b) => b.freeBytes - a.freeBytes)[0];
+  const bestOverall =
+    nonSysRich ?? [...rawVolumes].sort((a, b) => b.freeBytes - a.freeBytes)[0]!;
+
+  return rawVolumes.map((v) => ({
+    ...v,
+    recommended: v.mountPath === bestOverall.mountPath,
+  }));
+}
+
+function countQuickSafetensors(modelsParentDir: string): number {
+  const modelsDir = path.join(modelsParentDir, 'models');
+  if (!safeDirExists(modelsDir)) return 0;
+  let count = 0;
+  const subdirs = ['checkpoints', 'unet', 'diffusion_models', 'loras'];
+  for (const sub of subdirs) {
+    const dir = path.join(modelsDir, sub);
+    if (!safeDirExists(dir)) continue;
+    try {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isFile() && entry.name.toLowerCase().endsWith('.safetensors')) {
+          count += 1;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return count;
+}
+
+/**
+ * Bounded shallow scan (depth <= 2, 0 full-disk recursion) for existing ComfyUI distributions
+ * such as Akibanzu (秋叶绘世包), Official Portable / 黑鹤 / 机制罗包, ComfyUI Desktop, and Stability Matrix.
+ */
+export async function scanLocalComfyDistributions(options?: {
+  readonly configuredInstallDir?: string;
+  readonly configuredSharedDir?: string;
+  readonly customRootDir?: string;
+  readonly dshHome?: string;
+  readonly extraCandidateDirs?: readonly string[];
+}): Promise<readonly DiscoveredDistroCandidate[]> {
+  const dshHome = options?.dshHome ?? path.join(os.homedir(), '.dsh');
+  const candidateDirs = new Set<string>();
+
+  const pushIfNonEmpty = (p: string | undefined) => {
+    const trimmed = p?.trim();
+    if (trimmed && !isUncOrRemotePath(trimmed)) {
+      candidateDirs.add(path.resolve(trimmed));
+    }
+  };
+
+  pushIfNonEmpty(options?.customRootDir);
+  pushIfNonEmpty(options?.configuredInstallDir);
+  pushIfNonEmpty(path.join(dshHome, 'storages', 'comfy-local'));
+
+  if (options?.extraCandidateDirs) {
+    for (const dir of options.extraCandidateDirs) {
+      pushIfNonEmpty(dir);
+    }
+  } else if (process.platform === 'win32') {
+    const appData = process.env.APPDATA;
+    if (appData) {
+      pushIfNonEmpty(path.join(appData, 'StabilityMatrix', 'Packages', 'ComfyUI'));
+    }
+    for (const drv of ['C:\\', 'D:\\', 'E:\\', 'F:\\']) {
+      if (!safeDirExists(drv)) continue;
+      pushIfNonEmpty(path.join(drv, 'DSH-ComfyUI'));
+      pushIfNonEmpty(path.join(drv, 'Comfy-Desktop'));
+      pushIfNonEmpty(path.join(drv, 'ai', 'DSH', 'comfyUI'));
+
+      // Shallow level-1 folder match (`Comfy*`, `*aki*`, `*秋叶*`, `*绘世*`)
+      try {
+        const topEntries = await readdir(drv, { withFileTypes: true });
+        for (const entry of topEntries) {
+          if (!entry.isDirectory()) continue;
+          if (/comfy|aki|秋叶|秋葉|绘世/i.test(entry.name)) {
+            candidateDirs.add(path.join(drv, entry.name));
+          }
+        }
+      } catch {
+        // ignore protected drive root errors
+      }
+
+      const aiDir = path.join(drv, 'ai');
+      if (safeDirExists(aiDir)) {
+        try {
+          const aiEntries = await readdir(aiDir, { withFileTypes: true });
+          for (const entry of aiEntries) {
+            if (entry.isDirectory() && /comfy|aki|秋叶|秋葉|绘世/i.test(entry.name)) {
+              candidateDirs.add(path.join(aiDir, entry.name));
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  const seenCodeDirs = new Set<string>();
+  const discovered: DiscoveredDistroCandidate[] = [];
+
+  for (const dir of candidateDirs) {
+    if (!safeDirExists(dir)) continue;
+    const isConfiguredDir =
+      options?.configuredInstallDir &&
+      path.resolve(options.configuredInstallDir).toLowerCase() === dir.toLowerCase();
+
+    const layout = resolveDistroLayout({
+      comfyInstallDir: dir,
+      ...(isConfiguredDir && options?.configuredSharedDir
+        ? { comfySharedDir: options.configuredSharedDir }
+        : {}),
+      dshHome,
+    });
+    if (!layout.mainPyExists || layout.distroKind === 'unconfigured') {
+      continue;
+    }
+
+    const codeKey =
+      process.platform === 'win32'
+        ? layout.comfyCodeDir.toLowerCase()
+        : layout.comfyCodeDir;
+    if (seenCodeDirs.has(codeKey)) {
+      continue;
+    }
+    seenCodeDirs.add(codeKey);
+
+    const recommendedHardwareProfile: HardwareBackendProfile =
+      layout.detectedTorchBackend === 'cuda'
+        ? 'cuda_nvidia'
+        : layout.detectedTorchBackend === 'rocm'
+          ? 'rocm_rx9070xt'
+          : 'cuda_nvidia';
+
+    const candidateId =
+      'distro_' + createHash('sha256').update(codeKey).digest('hex').slice(0, 12);
+
+    discovered.push({
+      candidateId,
+      distroKind: layout.distroKind,
+      labelZh: layout.labelZh,
+      rootDir: layout.packageRoot,
+      comfyCodeDir: layout.comfyCodeDir,
+      pythonExecPath: layout.pythonExecPath,
+      pythonExists: layout.pythonExists,
+      primaryAssetRoot: layout.primaryAssetRoot,
+      inPlaceAssetMode: layout.inPlaceAssetMode,
+      extraModelConfigPath: layout.extraModelPaths?.configPath ?? null,
+      extraModelRootsCount: layout.extraModelPaths?.allRoots.length ?? 0,
+      detectedTorchBackend: layout.detectedTorchBackend,
+      detectedTorchVersion: layout.detectedTorchVersion,
+      recommendedHardwareProfile,
+      modelSummaryCount: countQuickSafetensors(layout.primaryAssetRoot),
+    });
+  }
+
+  return discovered;
+}

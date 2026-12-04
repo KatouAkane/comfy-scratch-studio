@@ -1,0 +1,1709 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import {
+  mkdir,
+  open,
+  readFile,
+  rm,
+  stat,
+  statfs,
+  writeFile,
+} from 'node:fs/promises';
+import path from 'node:path';
+import { inflateRawSync } from 'node:zlib';
+import { buildPresetWorkspaceAst, resolveHardwareTierId } from '../compiler/index.js';
+import {
+  computeDeduplicatedSelectionPlan,
+  CURATED_BASE_MODEL_PACK_MAP,
+  hydrateCuratedModelPacks,
+  isBootstrapModelPackId,
+  type BootstrapApprovalTicket,
+  type BootstrapJobMode,
+  type BootstrapJobSnapshot,
+  type BootstrapMirrorStatus,
+  type BootstrapModelPackId,
+  type BootstrapStageId,
+  type BootstrapStageProgress,
+  type CuratedModelArtifactFile,
+  type DetectedGpuHardwareInfo,
+  type HardwareBackendProfile,
+  type HydratedModelPackCard,
+  type ScratchBlockNode,
+  type ScratchWorkspaceAst,
+} from '../shared/index.js';
+import type { BootstrapSimulator } from '../simulator/index.js';
+import { resolveDshBundledPython312 } from './distro-detector.js';
+import { verifySafetensorsFile } from './lora-hub.js';
+import {
+  atomicReplaceFileWithBackup,
+  isPathInsideRoot,
+  performSafeHttpRequest,
+  recordCommittedWeightFile,
+  type DnsLookupFn,
+  type OutboundPolicy,
+} from './network-security.js';
+
+const GB = 1024 * 1024 * 1024;
+const MB = 1024 * 1024;
+
+export const ENGINE_ESTIMATED_BYTES_CUDA = Math.round(3.6 * GB);
+export const ENGINE_ESTIMATED_BYTES_ROCM = Math.round(4.2 * GB);
+export const FULL_ENGINE_SAFETY_MARGIN_BYTES = Math.round(4.0 * GB);
+export const MODELS_ONLY_SAFETY_MARGIN_BYTES = Math.round(1.0 * GB);
+const TICKET_TTL_MS = 30 * 60 * 1_000;
+const MAX_LOG_TAIL_LINES = 80;
+
+export const OFFICIAL_COMFY_RELEASE_ZIP_URLS = [
+  'https://ghfast.top/https://github.com/comfyanonymous/ComfyUI/archive/refs/tags/v0.3.27.zip',
+  'https://github.com/comfyanonymous/ComfyUI/archive/refs/tags/v0.3.27.zip',
+] as const;
+
+export const DEFAULT_BOOTSTRAP_ALLOWED_ORIGINS = [
+  'https://hf-mirror.com',
+  'https://huggingface.co',
+  'https://cdn-lfs.hf.co',
+  'https://cdn-lfs-us-1.hf.co',
+  'https://cas-bridge.xethub.hf.co',
+  'https://www.modelscope.cn',
+  'https://modelscope.cn',
+  'https://github.com',
+  'https://codeload.github.com',
+  'https://objects.githubusercontent.com',
+  'https://ghfast.top',
+  'https://pypi.tuna.tsinghua.edu.cn',
+  'https://mirrors.aliyun.com',
+  'https://pypi.org',
+  'https://download.pytorch.org',
+  'https://repo.radeon.com',
+] as const;
+
+/** AMD official Windows ROCm 7.2.1 Python 3.12 (`cp312`) wheels (verified for RX 9070 XT / RDNA 4 & 3). */
+export const AMD_WINDOWS_ROCM_CP312_WHEELS = [
+  'https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_core-7.2.1-py3-none-win_amd64.whl',
+  'https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_devel-7.2.1-py3-none-win_amd64.whl',
+  'https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/rocm_sdk_libraries_custom-7.2.1-py3-none-win_amd64.whl',
+  'https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl',
+  'https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torchaudio-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl',
+  'https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torchvision-0.24.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl',
+] as const;
+
+export type BootstrapErrorCode =
+  | 'E_BOOTSTRAP_CONFIRMATION_REQUIRED'
+  | 'E_BOOTSTRAP_INSUFFICIENT_DISK'
+  | 'E_BOOTSTRAP_ZIP_SLIP'
+  | 'E_BOOTSTRAP_BUSY'
+  | 'E_BOOTSTRAP_INVALID_PACK'
+  | 'E_BOOTSTRAP_INVALID_TARGET'
+  | 'E_BOOTSTRAP_MODEL_VERIFY'
+  | 'E_BOOTSTRAP_EXEC_FAILED';
+
+export class BootstrapError extends Error {
+  readonly code: BootstrapErrorCode;
+  readonly httpStatus: number;
+
+  constructor(code: BootstrapErrorCode, httpStatus: number, message: string) {
+    super(message);
+    this.name = 'BootstrapError';
+    this.code = code;
+    this.httpStatus = httpStatus;
+  }
+}
+
+interface StoredBootstrapTicket {
+  readonly ticket: BootstrapApprovalTicket;
+  readonly tokenSecret: string;
+  readonly expiresAtMs: number;
+}
+
+interface PersistedBootstrapCheckpoint {
+  readonly schemaVersion: 1;
+  readonly targetRootDir: string;
+  readonly hardwareProfile: HardwareBackendProfile;
+  readonly venvCreated: boolean;
+  readonly comfyExtracted: boolean;
+  readonly torchDepsInstalled: boolean;
+  readonly updatedAt: string;
+}
+
+export interface BootstrapSubprocessRunnerParams {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly signal: AbortSignal;
+  readonly onLine: (line: string) => void;
+}
+
+export type BootstrapSubprocessRunner = (
+  params: BootstrapSubprocessRunnerParams,
+) => Promise<void>;
+
+function computeCrc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc ^= buf[i]!;
+    for (let bit = 0; bit < 8; bit += 1) {
+      const mask = -(crc & 1);
+      crc = (crc >>> 1) ^ (0xedb88320 & mask);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Validates and extracts a standard PKZIP buffer (`STORE` or `DEFLATE`) into `destRootDir`
+ * while strictly blocking Zip-Slip (`..`, absolute paths, drive letters, null bytes, symlinks)
+ * BEFORE writing a single byte to disk.
+ */
+export async function extractZipBufferSafe(
+  zipBytes: Buffer,
+  destRootDir: string,
+  options?: { readonly stripSingleTopFolder?: boolean },
+): Promise<{ readonly extractedFilesCount: number }> {
+  const resolvedDest = path.resolve(destRootDir);
+  if (zipBytes.length < 22) {
+    throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, '压缩包体积异常，无法解析 ZIP 中央目录。');
+  }
+
+  // Locate End of Central Directory (EOCD: 0x06054b50) scanning backwards
+  let eocdOffset = -1;
+  const minSearch = Math.max(0, zipBytes.length - 65_557);
+  for (let pos = zipBytes.length - 22; pos >= minSearch; pos -= 1) {
+    if (zipBytes.readUInt32LE(pos) === 0x06054b50) {
+      eocdOffset = pos;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, '未找到合法的 ZIP EOCD 签名，拒绝解压。');
+  }
+
+  const totalEntries = zipBytes.readUInt16LE(eocdOffset + 10);
+  const centralDirSize = zipBytes.readUInt32LE(eocdOffset + 12);
+  const centralDirOffset = zipBytes.readUInt32LE(eocdOffset + 16);
+  if (centralDirOffset + centralDirSize > eocdOffset) {
+    throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, 'ZIP 中央目录偏移越界，拒绝解压。');
+  }
+
+  interface ValidatedZipItem {
+    readonly rawEntryName: string;
+    readonly strippedRelPosix: string;
+    readonly isDirectory: boolean;
+    readonly method: number;
+    readonly expectedCrc32: number;
+    readonly compressedSize: number;
+    readonly uncompressedSize: number;
+    readonly localHeaderOffset: number;
+  }
+
+  const rawItems: Array<{
+    readonly rawEntryName: string;
+    readonly normalizedSegments: readonly string[];
+    readonly isDirectory: boolean;
+    readonly method: number;
+    readonly expectedCrc32: number;
+    readonly compressedSize: number;
+    readonly uncompressedSize: number;
+    readonly localHeaderOffset: number;
+  }> = [];
+
+  let cursor = centralDirOffset;
+  for (let idx = 0; idx < totalEntries; idx += 1) {
+    if (cursor + 46 > centralDirOffset + centralDirSize) {
+      throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, 'ZIP 中央目录条目截断，拒绝解压。');
+    }
+    if (zipBytes.readUInt32LE(cursor) !== 0x02014b50) {
+      throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, 'ZIP 中央目录条目签名损坏，拒绝解压。');
+    }
+
+    const method = zipBytes.readUInt16LE(cursor + 10);
+    const expectedCrc32 = zipBytes.readUInt32LE(cursor + 16);
+    const compressedSize = zipBytes.readUInt32LE(cursor + 20);
+    const uncompressedSize = zipBytes.readUInt32LE(cursor + 24);
+    const nameLen = zipBytes.readUInt16LE(cursor + 28);
+    const extraLen = zipBytes.readUInt16LE(cursor + 30);
+    const commentLen = zipBytes.readUInt16LE(cursor + 32);
+    const externalAttr = zipBytes.readUInt32LE(cursor + 38);
+    const localHeaderOffset = zipBytes.readUInt32LE(cursor + 42);
+
+    const nameEnd = cursor + 46 + nameLen;
+    if (nameEnd > centralDirOffset + centralDirSize) {
+      throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, 'ZIP 文件名字段越界，拒绝解压。');
+    }
+    const rawEntryName = zipBytes.subarray(cursor + 46, nameEnd).toString('utf8');
+    cursor = nameEnd + extraLen + commentLen;
+
+    // 1. Block symlinks (`S_IFLNK = 0o120000`)
+    const unixModeType = (externalAttr >>> 16) & 0o170000;
+    if (unixModeType === 0o120000) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_ZIP_SLIP',
+        422,
+        `安全拦截（Zip-Slip）：检测到 ZIP 符号链接条目「${rawEntryName}」，已拒绝解压。`,
+      );
+    }
+
+    // 2. Block null bytes, absolute slashes, drive letters, and `..` segments BEFORE any normalization collapse!
+    if (
+      !rawEntryName ||
+      rawEntryName.includes('\0') ||
+      rawEntryName.startsWith('/') ||
+      rawEntryName.startsWith('\\') ||
+      /^[a-zA-Z]:/.test(rawEntryName)
+    ) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_ZIP_SLIP',
+        422,
+        `安全拦截（Zip-Slip）：非法绝对路径或驱动器条目「${rawEntryName}」，已拒绝解压。`,
+      );
+    }
+
+    const unified = rawEntryName.replace(/\\/g, '/');
+    const isDirectory = unified.endsWith('/');
+    const segments = unified.split('/').filter((s) => s.length > 0);
+    for (const seg of segments) {
+      if (seg === '..' || seg === '.') {
+        throw new BootstrapError(
+          'E_BOOTSTRAP_ZIP_SLIP',
+          422,
+          `安全拦截（Zip-Slip）：检测到路径穿越片段「${rawEntryName}」，已拒绝解压。`,
+        );
+      }
+    }
+    if (segments.length === 0) continue;
+
+    rawItems.push({
+      rawEntryName,
+      normalizedSegments: segments,
+      isDirectory,
+      method,
+      expectedCrc32,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+    });
+  }
+
+  // Detect optional single shared top-level directory (e.g. `ComfyUI-0.3.27/...`)
+  let sharedTopSegment: string | null = null;
+  if (options?.stripSingleTopFolder !== false && rawItems.length > 0) {
+    const firstTop = rawItems[0]!.normalizedSegments[0]!;
+    const allUnderSameTop = rawItems.every(
+      (item) =>
+        item.normalizedSegments[0] === firstTop &&
+        (item.normalizedSegments.length > 1 || item.isDirectory),
+    );
+    if (allUnderSameTop) {
+      sharedTopSegment = firstTop;
+    }
+  }
+
+  const validated: ValidatedZipItem[] = [];
+  for (const item of rawItems) {
+    const effectiveSegs =
+      sharedTopSegment && item.normalizedSegments[0] === sharedTopSegment
+        ? item.normalizedSegments.slice(1)
+        : item.normalizedSegments;
+    if (effectiveSegs.length === 0) continue;
+
+    const strippedRelPosix = effectiveSegs.join('/');
+    const targetPath = path.resolve(resolvedDest, ...effectiveSegs);
+    if (!isPathInsideRoot(resolvedDest, targetPath, { allowEqual: false })) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_ZIP_SLIP',
+        422,
+        `安全拦截（Zip-Slip）：解压目标路径越界「${item.rawEntryName}」。`,
+      );
+    }
+
+    validated.push({
+      rawEntryName: item.rawEntryName,
+      strippedRelPosix,
+      isDirectory: item.isDirectory,
+      method: item.method,
+      expectedCrc32: item.expectedCrc32,
+      compressedSize: item.compressedSize,
+      uncompressedSize: item.uncompressedSize,
+      localHeaderOffset: item.localHeaderOffset,
+    });
+  }
+
+  // Pass 2: Extract only after ALL entries in the archive passed validation
+  await mkdir(resolvedDest, { recursive: true });
+  let extractedFilesCount = 0;
+
+  for (const item of validated) {
+    const outPath = path.resolve(resolvedDest, ...item.strippedRelPosix.split('/'));
+    if (item.isDirectory) {
+      await mkdir(outPath, { recursive: true });
+      continue;
+    }
+
+    if (item.localHeaderOffset + 30 > zipBytes.length) {
+      throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, 'ZIP 本地文件头越界。');
+    }
+    if (zipBytes.readUInt32LE(item.localHeaderOffset) !== 0x04034b50) {
+      throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, 'ZIP 本地文件头签名损坏。');
+    }
+
+    const localNameLen = zipBytes.readUInt16LE(item.localHeaderOffset + 26);
+    const localExtraLen = zipBytes.readUInt16LE(item.localHeaderOffset + 28);
+    const dataStart = item.localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + item.compressedSize;
+    if (dataEnd > zipBytes.length) {
+      throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, 'ZIP 压缩数据体越界。');
+    }
+
+    const rawSlice = zipBytes.subarray(dataStart, dataEnd);
+    let plainBytes: Buffer;
+    if (item.method === 0) {
+      plainBytes = rawSlice;
+    } else if (item.method === 8) {
+      plainBytes = inflateRawSync(rawSlice, { maxOutputLength: Math.max(1024, item.uncompressedSize + 64) });
+    } else {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_ZIP_SLIP',
+        422,
+        `不支持的 ZIP 压缩算法（method=${item.method}）。`,
+      );
+    }
+
+    if (plainBytes.length !== item.uncompressedSize) {
+      throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, `ZIP 条目长度校验不匹配（${item.rawEntryName}）。`);
+    }
+    if (computeCrc32(plainBytes) !== item.expectedCrc32) {
+      throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, `ZIP 条目 CRC32 校验失败（${item.rawEntryName}）。`);
+    }
+
+    await mkdir(path.dirname(outPath), { recursive: true });
+    await writeFile(outPath, plainBytes);
+    extractedFilesCount += 1;
+  }
+
+  return { extractedFilesCount };
+}
+
+async function resolveExistingAncestorForStatfs(targetPath: string): Promise<string> {
+  let cur = path.resolve(targetPath);
+  while (true) {
+    if (existsSync(cur)) {
+      return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      return cur;
+    }
+    cur = parent;
+  }
+}
+
+async function computeFileSha256(filePath: string): Promise<string> {
+  const fh = await open(filePath, 'r');
+  try {
+    const hash = createHash('sha256');
+    const buf = Buffer.alloc(256 * 1024);
+    let pos = 0;
+    while (true) {
+      const { bytesRead } = await fh.read(buf, 0, buf.length, pos);
+      if (bytesRead <= 0) break;
+      hash.update(buf.subarray(0, bytesRead));
+      pos += bytesRead;
+    }
+    return hash.digest('hex');
+  } finally {
+    await fh.close();
+  }
+}
+
+function defaultRunSubprocess(params: BootstrapSubprocessRunnerParams): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (params.signal.aborted) {
+      reject(new Error('Bootstrap cancelled before subprocess spawn'));
+      return;
+    }
+
+    const child: ChildProcess = spawn(params.command, [...params.args], {
+      cwd: params.cwd,
+      env: params.env ?? process.env,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const killTree = () => {
+      if (!child.pid) {
+        child.kill('SIGKILL');
+        return;
+      }
+      if (process.platform === 'win32') {
+        const tk = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+        tk.unref();
+      } else {
+        child.kill('SIGKILL');
+      }
+    };
+
+    const onAbort = () => {
+      killTree();
+    };
+    params.signal.addEventListener('abort', onAbort, { once: true });
+
+    const pipeLines = (stream: NodeJS.ReadableStream | null) => {
+      if (!stream) return;
+      let remainder = '';
+      stream.setEncoding('utf8');
+      stream.on('data', (chunk: string) => {
+        remainder += chunk;
+        const lines = remainder.split(/\r?\n/);
+        remainder = lines.pop() ?? '';
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (trimmed) params.onLine(trimmed);
+        }
+      });
+      stream.on('end', () => {
+        if (remainder.trim()) params.onLine(remainder.trim());
+      });
+    };
+
+    pipeLines(child.stdout);
+    pipeLines(child.stderr);
+
+    child.on('error', (err) => {
+      params.signal.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+    child.on('exit', (code) => {
+      params.signal.removeEventListener('abort', onAbort);
+      if (params.signal.aborted) {
+        reject(new Error('部署任务已被用户取消'));
+        return;
+      }
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(
+          new BootstrapError(
+            'E_BOOTSTRAP_EXEC_FAILED',
+            500,
+            `命令执行失败（exit=${String(code)}）：${path.basename(params.command)} ${params.args.slice(0, 3).join(' ')}`,
+          ),
+        );
+      }
+    });
+  });
+}
+
+function buildInitialStages(mode: BootstrapJobMode): BootstrapStageProgress[] {
+  if (mode === 'models_only') {
+    return [
+      { stageId: 'preflight', labelZh: '1. 磁盘与镜像源预检', status: 'pending' },
+      { stageId: 'download_models', labelZh: '2. 精选底座断点续传与校验', status: 'pending' },
+      { stageId: 'smoke_verify', labelZh: '3. 刷新模型目录与画布就绪', status: 'pending' },
+    ];
+  }
+  return [
+    { stageId: 'preflight', labelZh: '1. 硬件、盘符与镜像源预检', status: 'pending' },
+    { stageId: 'create_venv', labelZh: '2. 复用 DSH Python 3.12 创建隔离环境', status: 'pending' },
+    { stageId: 'fetch_comfy', labelZh: '3. 获取并安全校验 ComfyUI 稳定版源码', status: 'pending' },
+    { stageId: 'install_torch_deps', labelZh: '4. 按显卡架构安装 CUDA/ROCm PyTorch 与依赖', status: 'pending' },
+    { stageId: 'download_models', labelZh: '5. 流式断点续传精选 .safetensors 底座', status: 'pending' },
+    { stageId: 'smoke_verify', labelZh: '6. 冒烟自检并热切换本地真机模式', status: 'pending' },
+  ];
+}
+
+export interface BootstrapProvisionerOptions {
+  readonly getProxyUrl: () => string;
+  readonly getInstalledModelFiles: (assetRootDir: string) => Promise<{
+    readonly checkpoints: readonly string[];
+    readonly unetModels: readonly string[];
+    readonly clipModels: readonly string[];
+    readonly vaeModels: readonly string[];
+    readonly upscaleModels: readonly string[];
+  }>;
+  readonly detectGpu: () => Promise<DetectedGpuHardwareInfo>;
+  readonly getDefaultTargetRoot: () => Promise<string>;
+  readonly getCurrentActiveAssetRoot: () => string;
+  readonly onActivateProvisionedEnv?: (params: {
+    readonly comfyCodeDir: string;
+    readonly primaryAssetRoot: string;
+    readonly pythonExecPath: string;
+    readonly hardwareProfile: HardwareBackendProfile;
+    readonly selectedPacks: readonly BootstrapModelPackId[];
+  }) => Promise<void>;
+  readonly onProgress?: (snapshot: BootstrapJobSnapshot) => void;
+  readonly simulator?: BootstrapSimulator;
+  readonly resolveSimulator?: () => Promise<BootstrapSimulator | null>;
+  readonly subprocessRunner?: BootstrapSubprocessRunner;
+  readonly statfsImpl?: (targetPath: string) => Promise<{ bavail: number; blocks: number; bsize: number }>;
+  readonly dshHome?: string;
+  readonly dnsLookup?: DnsLookupFn;
+  readonly allowedOutboundOrigins?: readonly string[];
+  readonly fetchImpl?: typeof fetch;
+  readonly maxResumeRetriesPerFile?: number;
+  readonly now?: () => number;
+}
+
+export class BootstrapProvisioner {
+  private readonly opts: BootstrapProvisionerOptions;
+  private readonly now: () => number;
+  private readonly subprocessRunner: BootstrapSubprocessRunner;
+  private readonly statfsFn: (targetPath: string) => Promise<{ bavail: number; blocks: number; bsize: number }>;
+  private readonly tickets = new Map<string, StoredBootstrapTicket>();
+  private currentJob: BootstrapJobSnapshot | null = null;
+  private activeAbortController: AbortController | null = null;
+  private activeRunPromise: Promise<BootstrapJobSnapshot> | null = null;
+
+  constructor(options: BootstrapProvisionerOptions) {
+    this.opts = options;
+    this.now = options.now ?? (() => Date.now());
+    this.subprocessRunner = options.subprocessRunner ?? defaultRunSubprocess;
+    this.statfsFn = options.statfsImpl ?? ((p: string) => statfs(p));
+  }
+
+  getActiveJob(): BootstrapJobSnapshot | null {
+    return this.currentJob;
+  }
+
+  /** Strips `confirmationToken` so LLM Agent Tools can NEVER auto-confirm bootstrap downloads. */
+  sanitizeJobForAgent(snapshot: BootstrapJobSnapshot | null): BootstrapJobSnapshot | null {
+    if (!snapshot) return null;
+    if (!snapshot.ticket) return snapshot;
+    const { confirmationToken: _stripped, ...safeTicket } = snapshot.ticket;
+    void _stripped;
+    return {
+      ...snapshot,
+      ticket: safeTicket,
+    };
+  }
+
+  async getHydratedCatalog(params?: {
+    readonly selectedPackIds?: readonly BootstrapModelPackId[];
+    readonly targetAssetRoot?: string;
+  }): Promise<{
+    readonly gpu: DetectedGpuHardwareInfo;
+    readonly packs: readonly HydratedModelPackCard[];
+  }> {
+    const gpu = await this.opts.detectGpu();
+    const assetRoot = params?.targetAssetRoot?.trim() || this.opts.getCurrentActiveAssetRoot();
+    const installedFiles = assetRoot
+      ? await this.opts.getInstalledModelFiles(assetRoot)
+      : { checkpoints: [], unetModels: [], clipModels: [], vaeModels: [], upscaleModels: [] };
+
+    const packs = hydrateCuratedModelPacks({
+      gpu,
+      installedFiles,
+      ...(params?.selectedPackIds ? { selectedPackIds: params.selectedPackIds } : {}),
+    });
+    return { gpu, packs };
+  }
+
+  private async resolveActiveSimulator(): Promise<BootstrapSimulator | null> {
+    if (this.opts.simulator) {
+      await this.opts.simulator.start();
+      return this.opts.simulator;
+    }
+    if (this.opts.resolveSimulator) {
+      return await this.opts.resolveSimulator();
+    }
+    return null;
+  }
+
+  private buildOutboundPolicy(simOrigin?: string): OutboundPolicy {
+    const origins = new Set<string>(
+      this.opts.allowedOutboundOrigins ?? DEFAULT_BOOTSTRAP_ALLOWED_ORIGINS,
+    );
+    if (simOrigin) {
+      origins.add(new URL(simOrigin).origin);
+    }
+    return {
+      allowedOrigins: origins,
+      ...(this.opts.dnsLookup ? { dnsLookup: this.opts.dnsLookup } : {}),
+    };
+  }
+
+  async probeMirrors(): Promise<BootstrapMirrorStatus> {
+    const sim = await this.resolveActiveSimulator();
+    if (sim) {
+      return {
+        pypiSourceLabelZh: '清华 TUNA 镜像源（仿真器高速通道）',
+        pypiIndexUrl: 'https://pypi.tuna.tsinghua.edu.cn/simple',
+        modelMirrorLabelZh: '国内高速镜像源（HF-Mirror / 魔搭）',
+        domesticPreferred: true,
+        requiresProxyWarning: false,
+        noticeZh: '镜像探测正常：优先走国内高速源并支持 HTTP Range 断点续传',
+      };
+    }
+
+    const proxyUrl = this.opts.getProxyUrl().trim();
+    const policy = this.buildOutboundPolicy();
+
+    const quickCheck = async (url: string): Promise<boolean> => {
+      try {
+        const resp = await performSafeHttpRequest({
+          url,
+          method: 'HEAD',
+          policy,
+          timeoutMs: 1_500,
+          ...(proxyUrl ? { proxyUrl } : {}),
+          ...(this.opts.fetchImpl ? { fetchImpl: this.opts.fetchImpl } : {}),
+        });
+        resp.bodyStream.destroy();
+        resp.dispose();
+        return resp.status >= 200 && resp.status < 500;
+      } catch {
+        return false;
+      }
+    };
+
+    const [tunaOk, hfMirrorOk, officialHfOk] = await Promise.all([
+      quickCheck('https://pypi.tuna.tsinghua.edu.cn/simple/'),
+      quickCheck('https://hf-mirror.com/'),
+      quickCheck('https://huggingface.co/'),
+    ]);
+
+    const domesticPreferred = tunaOk || hfMirrorOk || !officialHfOk;
+    const requiresProxyWarning = !hfMirrorOk && !officialHfOk && !proxyUrl;
+
+    return {
+      pypiSourceLabelZh: tunaOk ? '清华大学 TUNA PyPI 镜像' : '官方 PyPI 源',
+      pypiIndexUrl: tunaOk
+        ? 'https://pypi.tuna.tsinghua.edu.cn/simple'
+        : 'https://pypi.org/simple',
+      modelMirrorLabelZh: hfMirrorOk ? '国内 HF-Mirror 高速源' : 'HuggingFace 官方源',
+      domesticPreferred,
+      requiresProxyWarning,
+      noticeZh: requiresProxyWarning
+        ? '当前网络访问模型源受阻，建议检查网络连接或在插件设置配置 HTTP 代理后再启动部署'
+        : domesticPreferred
+          ? '已自动优选国内高速镜像源（TUNA + HF-Mirror），支持断点续传'
+          : '海外官方源直连畅通，支持断点续传',
+    };
+  }
+
+  async preparePlan(params: {
+    readonly mode?: BootstrapJobMode;
+    readonly targetRootDir?: string;
+    readonly hardwareProfile?: HardwareBackendProfile;
+    readonly selectedPacks?: readonly BootstrapModelPackId[];
+    readonly origin?: 'ui' | 'agent_tool';
+  }): Promise<BootstrapJobSnapshot> {
+    if (this.currentJob?.status === 'running') {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_BUSY',
+        409,
+        '当前已有正在运行的本地部署/底座下载任务，请等待完成或先取消当前任务。',
+      );
+    }
+
+    const mode: BootstrapJobMode = params.mode ?? 'full_engine_and_models';
+    const rawSelected = params.selectedPacks ?? [];
+    const selectedPacks: BootstrapModelPackId[] = [];
+    for (const id of rawSelected) {
+      if (!isBootstrapModelPackId(id)) {
+        throw new BootstrapError('E_BOOTSTRAP_INVALID_PACK', 400, `未知的底座模型包 ID：${String(id)}`);
+      }
+      if (!selectedPacks.includes(id)) {
+        selectedPacks.push(id);
+      }
+    }
+
+    if (mode === 'models_only' && selectedPacks.length === 0) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_INVALID_PACK',
+        400,
+        '仅下载底座模式下请至少勾选 1 款精选模型包。',
+      );
+    }
+
+    const gpu = await this.opts.detectGpu();
+    const effectiveHardwareProfile: HardwareBackendProfile =
+      params.hardwareProfile ?? gpu.recommendedProfile;
+
+    let targetRootDir: string;
+    let comfyCodeDir: string;
+    let primaryAssetRoot: string;
+
+    if (mode === 'models_only') {
+      const currentAsset = this.opts.getCurrentActiveAssetRoot().trim();
+      const rawCustom = params.targetRootDir?.trim();
+      primaryAssetRoot = path.resolve(rawCustom || currentAsset || (await this.opts.getDefaultTargetRoot()));
+      targetRootDir = primaryAssetRoot;
+      comfyCodeDir = primaryAssetRoot;
+    } else {
+      const defaultRoot = await this.opts.getDefaultTargetRoot();
+      const chosen = (params.targetRootDir ?? '').trim() || defaultRoot;
+      if (chosen.startsWith('\\\\') || chosen.startsWith('//')) {
+        throw new BootstrapError(
+          'E_BOOTSTRAP_INVALID_TARGET',
+          400,
+          '禁止在远程 UNC 网络共享目录上部署本地 Python 虚拟环境，请选择本地磁盘路径。',
+        );
+      }
+      targetRootDir = path.resolve(chosen);
+      comfyCodeDir = path.join(targetRootDir, 'ComfyUI');
+      primaryAssetRoot = path.join(targetRootDir, 'ComfyUI-Shared');
+    }
+
+    const installedFiles = await this.opts.getInstalledModelFiles(primaryAssetRoot);
+    const dedupPlan = computeDeduplicatedSelectionPlan({
+      selectedPackIds: selectedPacks,
+      installedFiles,
+    });
+
+    const checkpoint = await this.readCheckpoint(targetRootDir);
+    const engineAlreadyReady =
+      mode === 'models_only' ||
+      Boolean(checkpoint?.venvCreated && checkpoint?.comfyExtracted && checkpoint?.torchDepsInstalled);
+
+    const engineEstimatedBytes =
+      mode === 'models_only' || engineAlreadyReady
+        ? 0
+        : effectiveHardwareProfile === 'cuda_nvidia'
+          ? ENGINE_ESTIMATED_BYTES_CUDA
+          : ENGINE_ESTIMATED_BYTES_ROCM;
+
+    const safetyMarginBytes =
+      mode === 'models_only' ? MODELS_ONLY_SAFETY_MARGIN_BYTES : FULL_ENGINE_SAFETY_MARGIN_BYTES;
+    const totalRequiredBytes = engineEstimatedBytes + dedupPlan.modelsDownloadBytes;
+
+    const statAnchor = await resolveExistingAncestorForStatfs(targetRootDir);
+    let targetFreeBytes = 100 * GB;
+    try {
+      const fsInfo = await this.statfsFn(statAnchor);
+      targetFreeBytes = Math.max(0, Number(fsInfo.bavail) * (Number(fsInfo.bsize) || 4096));
+    } catch {
+      // fallback if synthetic path in virtual environment
+    }
+
+    const diskSpaceSufficient = targetFreeBytes >= totalRequiredBytes + safetyMarginBytes;
+    const reqGb = ((totalRequiredBytes + safetyMarginBytes) / GB).toFixed(1);
+    const freeGb = (targetFreeBytes / GB).toFixed(1);
+    const diskCheckSummaryZh = diskSpaceSufficient
+      ? `磁盘空间充足：可用 ${freeGb} GB ≥ 预计占用含安全余量 ${reqGb} GB`
+      : `磁盘剩余空间不足：当前可用 ${freeGb} GB，至少需要 ${reqGb} GB（含安全余量），请切换其他盘符或减少勾选模型包`;
+
+    const mirrorStatus = await this.probeMirrors();
+    const nowMs = this.now();
+    const planId = 'bplan_' + randomBytes(8).toString('hex');
+    const tokenSecret = randomBytes(24).toString('hex');
+    const issuedAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + TICKET_TTL_MS).toISOString();
+
+    const ticket: BootstrapApprovalTicket = {
+      planId,
+      mode,
+      targetRootDir,
+      comfyCodeDir,
+      primaryAssetRoot,
+      effectiveHardwareProfile,
+      gpuModelName: gpu.modelName,
+      selectedPacks,
+      deduplicatedFilesCount: dedupPlan.orderedUniqueFiles.length,
+      engineEstimatedBytes,
+      modelsDownloadBytes: dedupPlan.modelsDownloadBytes,
+      deduplicatedSavedBytes: dedupPlan.deduplicatedSavedBytes,
+      totalRequiredBytes,
+      safetyMarginBytes,
+      targetFreeBytes,
+      diskSpaceSufficient,
+      diskCheckSummaryZh,
+      mirrorStatus,
+      confirmationRequired: true,
+      confirmationToken: tokenSecret,
+      issuedAt,
+      expiresAt,
+    };
+
+    this.tickets.set(planId, {
+      ticket,
+      tokenSecret,
+      expiresAtMs: nowMs + TICKET_TTL_MS,
+    });
+
+    const snapshot: BootstrapJobSnapshot = {
+      jobId: planId,
+      mode,
+      status: 'awaiting_confirmation',
+      targetRootDir,
+      effectiveHardwareProfile,
+      selectedPacks,
+      currentStage: null,
+      overallPercent: 0,
+      downloadedBytes: 0,
+      totalDownloadBytes: dedupPlan.modelsDownloadBytes,
+      speedBytesPerSec: 0,
+      activeFileLabel: null,
+      stages: buildInitialStages(mode),
+      logTail: [
+        `[${issuedAt}] 已生成${mode === 'models_only' ? '精选底座补装' : '本地全自动适配部署'}方案，等待人工确认后启动…`,
+      ],
+      ticket,
+      resumableCheckpointExists: Boolean(checkpoint),
+      errorZh: diskSpaceSufficient ? null : diskCheckSummaryZh,
+      origin: params.origin ?? 'ui',
+      updatedAt: issuedAt,
+    };
+
+    this.currentJob = snapshot;
+    this.opts.onProgress?.(snapshot);
+    return snapshot;
+  }
+
+  async startApprovedBootstrap(params: {
+    readonly planId: string;
+    readonly confirmationToken: string;
+    readonly userConfirmed: boolean;
+  }): Promise<BootstrapJobSnapshot> {
+    if (params.userConfirmed !== true || !params.confirmationToken?.trim()) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_CONFIRMATION_REQUIRED',
+        403,
+        '安全拦截：启动本地环境部署或下载大型底座模型必须经过人工点击确认（缺少 confirmationToken）。',
+      );
+    }
+
+    if (this.currentJob?.status === 'running') {
+      throw new BootstrapError('E_BOOTSTRAP_BUSY', 409, '已有部署任务正在运行中。');
+    }
+
+    const stored = this.tickets.get(params.planId);
+    if (!stored || this.now() > stored.expiresAtMs) {
+      this.tickets.delete(params.planId);
+      throw new BootstrapError(
+        'E_BOOTSTRAP_CONFIRMATION_REQUIRED',
+        403,
+        '安全拦截：部署确认票据不存在或已过期，请重新生成确认单后再点击启动。',
+      );
+    }
+
+    const expectedBuf = Buffer.from(stored.tokenSecret, 'utf8');
+    const providedBuf = Buffer.from(params.confirmationToken.trim(), 'utf8');
+    if (
+      expectedBuf.length !== providedBuf.length ||
+      !timingSafeEqual(expectedBuf, providedBuf)
+    ) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_CONFIRMATION_REQUIRED',
+        403,
+        '安全拦截：部署确认票据签名不匹配，拒绝未授权自动下载。',
+      );
+    }
+
+    if (!stored.ticket.diskSpaceSufficient) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_INSUFFICIENT_DISK',
+        409,
+        stored.ticket.diskCheckSummaryZh,
+      );
+    }
+
+    // Consume single-use ticket immediately
+    this.tickets.delete(params.planId);
+
+    const ac = new AbortController();
+    this.activeAbortController = ac;
+    const { confirmationToken: _used, ...consumedTicket } = stored.ticket;
+    void _used;
+
+    const runningSnapshot: BootstrapJobSnapshot = {
+      jobId: stored.ticket.planId,
+      mode: stored.ticket.mode,
+      status: 'running',
+      targetRootDir: stored.ticket.targetRootDir,
+      effectiveHardwareProfile: stored.ticket.effectiveHardwareProfile,
+      selectedPacks: stored.ticket.selectedPacks,
+      currentStage: 'preflight',
+      overallPercent: 2,
+      downloadedBytes: 0,
+      totalDownloadBytes: stored.ticket.modelsDownloadBytes,
+      speedBytesPerSec: 0,
+      activeFileLabel: null,
+      stages: buildInitialStages(stored.ticket.mode),
+      logTail: [`[${new Date(this.now()).toISOString()}] 人工确认通过，开始执行本地自适应部署流水线…`],
+      ticket: consumedTicket,
+      resumableCheckpointExists: Boolean(await this.readCheckpoint(stored.ticket.targetRootDir)),
+      errorZh: null,
+      origin: 'ui',
+      updatedAt: new Date(this.now()).toISOString(),
+    };
+
+    this.currentJob = runningSnapshot;
+    this.opts.onProgress?.(runningSnapshot);
+
+    const runPromise = this.executePipeline(consumedTicket, ac.signal).finally(() => {
+      if (this.activeAbortController === ac) {
+        this.activeAbortController = null;
+      }
+      if (this.activeRunPromise === runPromise) {
+        this.activeRunPromise = null;
+      }
+    });
+    this.activeRunPromise = runPromise;
+
+    return runningSnapshot;
+  }
+
+  async waitForIdle(): Promise<BootstrapJobSnapshot | null> {
+    if (this.activeRunPromise) {
+      await this.activeRunPromise.catch(() => {});
+    }
+    return this.currentJob;
+  }
+
+  async cancelActiveBootstrap(): Promise<BootstrapJobSnapshot | null> {
+    if (this.activeAbortController) {
+      this.activeAbortController.abort(new Error('Cancelled by user'));
+    }
+    if (this.activeRunPromise) {
+      await this.activeRunPromise.catch(() => {});
+    }
+    return this.currentJob;
+  }
+
+  /**
+   * Binds an installed curated base model pack directly onto a `ScratchWorkspaceAst`,
+   * preserving `gateMode` & `tier` while switching to the pack's architecture and optimal defaults.
+   */
+  applyInstalledPackToWorkspace(
+    currentWorkspace: ScratchWorkspaceAst,
+    packId: BootstrapModelPackId,
+  ): ScratchWorkspaceAst {
+    const spec = CURATED_BASE_MODEL_PACK_MAP[packId];
+    if (!spec || !spec.canvasBinding) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_INVALID_PACK',
+        400,
+        `组件包「${packId}」属于通用超分/VAE配套工具包，已自动供所有画布超分节点调用，无需单独设为画布主底座。`,
+      );
+    }
+
+    const binding = spec.canvasBinding;
+    const basePresetId =
+      binding.arch === 'krea2'
+        ? 'break_dimension_cinema_lighting'
+        : 'delicate_brush_anime_wallpaper';
+
+    const activeTier = resolveHardwareTierId(
+      currentWorkspace.blocks[currentWorkspace.rootHatId]?.params.tier,
+    );
+    const freshAst = buildPresetWorkspaceAst(basePresetId, {
+      gateMode: currentWorkspace.gateMode,
+      tier: activeTier,
+    });
+
+    const nextBlocks: Record<string, ScratchBlockNode> = { ...freshAst.blocks };
+    for (const [id, block] of Object.entries(nextBlocks)) {
+      if (binding.arch === 'krea2' && block.kind === 'model_krea2_loader') {
+        nextBlocks[id] = {
+          ...block,
+          params: {
+            ...block.params,
+            ...(binding.unetName ? { unetName: binding.unetName } : {}),
+            ...(binding.weightDtype ? { weightDtype: binding.weightDtype } : {}),
+            ...(binding.clipName ? { clipName: binding.clipName } : {}),
+            ...(binding.vaeName ? { vaeName: binding.vaeName } : {}),
+          },
+        };
+      } else if (binding.arch === 'illustrious' && block.kind === 'model_illustrious_loader') {
+        nextBlocks[id] = {
+          ...block,
+          params: {
+            ...block.params,
+            ...(binding.ckptName ? { ckptName: binding.ckptName } : {}),
+            ...(binding.externalVaeName !== undefined
+              ? { externalVaeName: binding.externalVaeName }
+              : {}),
+          },
+        };
+      } else if (block.kind === 'sampler_single_pass') {
+        nextBlocks[id] = {
+          ...block,
+          params: {
+            ...block.params,
+            ...(binding.recommendedSteps !== undefined ? { steps: binding.recommendedSteps } : {}),
+            ...(binding.recommendedCfg !== undefined ? { cfg: binding.recommendedCfg } : {}),
+          },
+        };
+      } else if (block.kind === 'prompt_positive') {
+        nextBlocks[id] = {
+          ...block,
+          params: {
+            ...block.params,
+            text: binding.samplePromptZhOrTags,
+            tags: binding.sampleTags ? [...binding.sampleTags] : [],
+          },
+        };
+      }
+    }
+
+    return {
+      ...freshAst,
+      title: `🎯 ${spec.titleZh.split('·')[0]!.trim()}`,
+      blocks: nextBlocks,
+    };
+  }
+
+  private pushLog(line: string): void {
+    if (!this.currentJob) return;
+    const nextLogs = [...this.currentJob.logTail, line].slice(-MAX_LOG_TAIL_LINES);
+    this.currentJob = {
+      ...this.currentJob,
+      logTail: nextLogs,
+      updatedAt: new Date(this.now()).toISOString(),
+    };
+    this.opts.onProgress?.(this.currentJob);
+  }
+
+  private updateStage(
+    stageId: BootstrapStageId,
+    status: BootstrapStageProgress['status'],
+    overallPercent: number,
+    extra?: Partial<
+      Pick<
+        BootstrapJobSnapshot,
+        'downloadedBytes' | 'totalDownloadBytes' | 'speedBytesPerSec' | 'activeFileLabel' | 'resumableCheckpointExists'
+      >
+    > & { readonly detailZh?: string },
+  ): void {
+    if (!this.currentJob) return;
+    const stages = this.currentJob.stages.map((s) =>
+      s.stageId === stageId
+        ? {
+            ...s,
+            status,
+            ...(extra?.detailZh !== undefined ? { detailZh: extra.detailZh } : {}),
+          }
+        : s,
+    );
+    this.currentJob = {
+      ...this.currentJob,
+      currentStage: stageId,
+      overallPercent: Math.max(0, Math.min(100, Math.round(overallPercent))),
+      stages,
+      ...(extra?.downloadedBytes !== undefined ? { downloadedBytes: extra.downloadedBytes } : {}),
+      ...(extra?.totalDownloadBytes !== undefined
+        ? { totalDownloadBytes: extra.totalDownloadBytes }
+        : {}),
+      ...(extra?.speedBytesPerSec !== undefined
+        ? { speedBytesPerSec: extra.speedBytesPerSec }
+        : {}),
+      ...(extra?.activeFileLabel !== undefined ? { activeFileLabel: extra.activeFileLabel } : {}),
+      ...(extra?.resumableCheckpointExists !== undefined
+        ? { resumableCheckpointExists: extra.resumableCheckpointExists }
+        : {}),
+      updatedAt: new Date(this.now()).toISOString(),
+    };
+    this.opts.onProgress?.(this.currentJob);
+  }
+
+  private async readCheckpoint(
+    targetRootDir: string,
+  ): Promise<PersistedBootstrapCheckpoint | null> {
+    const cpPath = path.join(targetRootDir, '.bootstrap-checkpoint.json');
+    if (!existsSync(cpPath)) return null;
+    try {
+      const raw = JSON.parse(await readFile(cpPath, 'utf8')) as Partial<PersistedBootstrapCheckpoint>;
+      if (raw && raw.schemaVersion === 1) {
+        return {
+          schemaVersion: 1,
+          targetRootDir,
+          hardwareProfile: raw.hardwareProfile ?? 'cuda_nvidia',
+          venvCreated: Boolean(raw.venvCreated),
+          comfyExtracted: Boolean(raw.comfyExtracted),
+          torchDepsInstalled: Boolean(raw.torchDepsInstalled),
+          updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  private async saveCheckpoint(
+    targetRootDir: string,
+    patch: Partial<Omit<PersistedBootstrapCheckpoint, 'schemaVersion' | 'targetRootDir' | 'updatedAt'>> & {
+      readonly hardwareProfile: HardwareBackendProfile;
+    },
+  ): Promise<PersistedBootstrapCheckpoint> {
+    const prev = await this.readCheckpoint(targetRootDir);
+    const next: PersistedBootstrapCheckpoint = {
+      schemaVersion: 1,
+      targetRootDir,
+      hardwareProfile: patch.hardwareProfile,
+      venvCreated: patch.venvCreated ?? prev?.venvCreated ?? false,
+      comfyExtracted: patch.comfyExtracted ?? prev?.comfyExtracted ?? false,
+      torchDepsInstalled: patch.torchDepsInstalled ?? prev?.torchDepsInstalled ?? false,
+      updatedAt: new Date(this.now()).toISOString(),
+    };
+    await mkdir(targetRootDir, { recursive: true });
+    await writeFile(
+      path.join(targetRootDir, '.bootstrap-checkpoint.json'),
+      JSON.stringify(next, null, 2),
+      'utf8',
+    );
+    return next;
+  }
+
+  private async executePipeline(
+    ticket: Omit<BootstrapApprovalTicket, 'confirmationToken'>,
+    signal: AbortSignal,
+  ): Promise<BootstrapJobSnapshot> {
+    const sim = await this.resolveActiveSimulator();
+    const simOrigin = sim?.baseUrl || undefined;
+    const policy = this.buildOutboundPolicy(simOrigin);
+    const proxyUrl = simOrigin ? '' : this.opts.getProxyUrl().trim();
+
+    try {
+      // Stage 1: Preflight
+      this.updateStage('preflight', 'running', 5, { detailZh: '核验目录写入权限与磁盘余量' });
+      await mkdir(ticket.primaryAssetRoot, { recursive: true });
+      for (const sub of ['checkpoints', 'unet', 'diffusion_models', 'clip', 'text_encoders', 'vae', 'loras', 'upscale_models']) {
+        await mkdir(path.join(ticket.primaryAssetRoot, 'models', sub), { recursive: true });
+      }
+      await mkdir(path.join(ticket.primaryAssetRoot, 'output'), { recursive: true });
+      await mkdir(path.join(ticket.primaryAssetRoot, 'input'), { recursive: true });
+      this.updateStage('preflight', 'completed', 10, { detailZh: '目录初始化就绪' });
+
+      const venvPythonPath =
+        process.platform === 'win32'
+          ? path.join(ticket.targetRootDir, '.venv', 'Scripts', 'python.exe')
+          : path.join(ticket.targetRootDir, '.venv', 'bin', 'python');
+
+      if (ticket.mode === 'full_engine_and_models') {
+        let cp = await this.readCheckpoint(ticket.targetRootDir);
+
+        // Stage 2: Create isolated `.venv` using DSH bundled Python 3.12 (`cp312`)
+        if (cp?.venvCreated && existsSync(venvPythonPath)) {
+          this.updateStage('create_venv', 'skipped', 22, {
+            detailZh: '检测到已完成断点：复用已有隔离 .venv',
+          });
+          this.pushLog('✓ 跳过 .venv 创建（已存在有效断点检查点）');
+        } else {
+          this.updateStage('create_venv', 'running', 15, {
+            detailZh: '基于 DSH Python 3.12 创建隔离虚拟环境',
+          });
+          if (sim) {
+            await new Promise((r) => setTimeout(r, sim.stepTickMs));
+            await mkdir(path.dirname(venvPythonPath), { recursive: true });
+            await writeFile(venvPythonPath, '#!/usr/bin/env python3\n', 'utf8');
+            const siteTorchDir =
+              process.platform === 'win32'
+                ? path.join(ticket.targetRootDir, '.venv', 'Lib', 'site-packages', 'torch')
+                : path.join(ticket.targetRootDir, '.venv', 'lib', 'python3.12', 'site-packages', 'torch');
+            await mkdir(siteTorchDir, { recursive: true });
+            const verContent =
+              ticket.effectiveHardwareProfile === 'cuda_nvidia'
+                ? "__version__ = '2.11.0+cu128'\ncuda = '12.8'\nhip = None\n"
+                : "__version__ = '2.9.1+rocm7.2.1'\ncuda = None\nhip = '7.2.1'\n";
+            await writeFile(path.join(siteTorchDir, 'version.py'), verContent, 'utf8');
+            this.pushLog('✓ [仿真器] 已初始化隔离 .venv 与 PyTorch 运行时标记');
+          } else {
+            const basePython =
+              resolveDshBundledPython312(this.opts.dshHome) ??
+              (process.platform === 'win32' ? 'python.exe' : 'python3');
+            this.pushLog(`正在调用基础解释器创建隔离虚拟环境：${basePython}`);
+            await this.subprocessRunner({
+              command: basePython,
+              args: ['-m', 'venv', path.join(ticket.targetRootDir, '.venv')],
+              cwd: ticket.targetRootDir,
+              signal,
+              onLine: (l) => this.pushLog(l),
+            });
+            await this.subprocessRunner({
+              command: venvPythonPath,
+              args: ['-m', 'pip', 'install', '--upgrade', 'pip', '-i', ticket.mirrorStatus.pypiIndexUrl],
+              cwd: ticket.targetRootDir,
+              signal,
+              onLine: (l) => this.pushLog(l),
+            });
+          }
+          cp = await this.saveCheckpoint(ticket.targetRootDir, {
+            hardwareProfile: ticket.effectiveHardwareProfile,
+            venvCreated: true,
+          });
+          this.updateStage('create_venv', 'completed', 22, {
+            resumableCheckpointExists: true,
+            detailZh: '隔离 .venv 创建完成',
+          });
+        }
+
+        // Stage 3: Fetch & Safe-Extract Official ComfyUI Release ZIP (Zip-Slip Guarded)
+        const mainPyTarget = path.join(ticket.comfyCodeDir, 'main.py');
+        if (cp?.comfyExtracted && existsSync(mainPyTarget)) {
+          this.updateStage('fetch_comfy', 'skipped', 36, {
+            detailZh: '检测到已完成断点：复用已解压 ComfyUI 源码',
+          });
+          this.pushLog('✓ 跳过源码下载（ComfyUI/main.py 已就绪）');
+        } else {
+          this.updateStage('fetch_comfy', 'running', 28, {
+            detailZh: '正在下载并校验官方稳定版 ComfyUI 源码归档',
+          });
+          const releaseUrls = simOrigin
+            ? [`${simOrigin}/releases/comfyui-stable.zip`]
+            : [...OFFICIAL_COMFY_RELEASE_ZIP_URLS];
+          const zipBytes = await this.downloadSmallBufferWithFallback(releaseUrls, policy, proxyUrl, signal);
+          const extracted = await extractZipBufferSafe(zipBytes, ticket.comfyCodeDir, {
+            stripSingleTopFolder: true,
+          });
+          this.pushLog(`✓ 已安全校验并解压 ComfyUI 源码（${extracted.extractedFilesCount} 个文件，零路径穿越）`);
+          cp = await this.saveCheckpoint(ticket.targetRootDir, {
+            hardwareProfile: ticket.effectiveHardwareProfile,
+            comfyExtracted: true,
+          });
+          this.updateStage('fetch_comfy', 'completed', 38, {
+            resumableCheckpointExists: true,
+            detailZh: `已解压 ${extracted.extractedFilesCount} 个源码文件`,
+          });
+        }
+
+        // Stage 4: Install GPU-matched PyTorch (CUDA cu128 vs AMD Windows ROCm cp312) + requirements.txt
+        if (cp?.torchDepsInstalled) {
+          this.updateStage('install_torch_deps', 'skipped', 58, {
+            detailZh: '检测到已完成断点：复用已安装的 GPU PyTorch 与依赖',
+          });
+          this.pushLog('✓ 跳过依赖安装（GPU PyTorch 与 requirements 已完成）');
+        } else {
+          this.updateStage('install_torch_deps', 'running', 45, {
+            detailZh:
+              ticket.effectiveHardwareProfile === 'cuda_nvidia'
+                ? '正在安装 PyTorch CUDA 12.8 (兼容 RTX 30/40/50 系) 与依赖'
+                : '正在安装 AMD 官方 Windows ROCm cp312 轮子与依赖',
+          });
+          if (sim) {
+            await new Promise((r) => setTimeout(r, sim.stepTickMs));
+            this.pushLog(
+              ticket.effectiveHardwareProfile === 'cuda_nvidia'
+                ? '✓ [仿真器] 已安装 torch+cu128 与 ComfyUI 核心依赖'
+                : '✓ [仿真器] 已安装 AMD Windows ROCm 7.2.1 cp312 轮子与核心依赖',
+            );
+          } else {
+            if (ticket.effectiveHardwareProfile === 'cuda_nvidia') {
+              await this.subprocessRunner({
+                command: venvPythonPath,
+                args: [
+                  '-m',
+                  'pip',
+                  'install',
+                  'torch',
+                  'torchvision',
+                  'torchaudio',
+                  '--index-url',
+                  'https://download.pytorch.org/whl/cu128',
+                ],
+                cwd: ticket.comfyCodeDir,
+                signal,
+                onLine: (l) => this.pushLog(l),
+              });
+            } else {
+              await this.subprocessRunner({
+                command: venvPythonPath,
+                args: ['-m', 'pip', 'install', '--no-cache-dir', ...AMD_WINDOWS_ROCM_CP312_WHEELS],
+                cwd: ticket.comfyCodeDir,
+                signal,
+                onLine: (l) => this.pushLog(l),
+              });
+            }
+            await this.subprocessRunner({
+              command: venvPythonPath,
+              args: [
+                '-m',
+                'pip',
+                'install',
+                '-r',
+                path.join(ticket.comfyCodeDir, 'requirements.txt'),
+                '-i',
+                ticket.mirrorStatus.pypiIndexUrl,
+              ],
+              cwd: ticket.comfyCodeDir,
+              signal,
+              onLine: (l) => this.pushLog(l),
+            });
+          }
+          await this.saveCheckpoint(ticket.targetRootDir, {
+            hardwareProfile: ticket.effectiveHardwareProfile,
+            torchDepsInstalled: true,
+          });
+          this.updateStage('install_torch_deps', 'completed', 58, {
+            resumableCheckpointExists: true,
+            detailZh: 'GPU PyTorch 与核心依赖安装完成',
+          });
+        }
+      }
+
+      // Stage 5: Resumable `.safetensors` Base Model Downloads (HTTP Range 206 + Header & SHA-256 Verify)
+      const installedNow = await this.opts.getInstalledModelFiles(ticket.primaryAssetRoot);
+      const dedupPlan = computeDeduplicatedSelectionPlan({
+        selectedPackIds: ticket.selectedPacks,
+        installedFiles: installedNow,
+      });
+
+      if (dedupPlan.orderedUniqueFiles.length === 0) {
+        this.updateStage('download_models', 'skipped', 92, {
+          detailZh:
+            ticket.selectedPacks.length === 0
+              ? '未勾选额外底座模型（仅部署引擎）'
+              : '所选底座与共享组件均已在本地就绪，无需重复下载',
+        });
+      } else {
+        this.updateStage('download_models', 'running', 60, {
+          totalDownloadBytes: dedupPlan.modelsDownloadBytes,
+          downloadedBytes: 0,
+          detailZh: `准备下载 ${dedupPlan.orderedUniqueFiles.length} 个去重后的 .safetensors 权重文件`,
+        });
+
+        let completedFilesBytes = 0;
+        for (const file of dedupPlan.orderedUniqueFiles) {
+          if (signal.aborted) {
+            throw new Error('部署任务已被用户取消');
+          }
+          const destPath = path.join(ticket.primaryAssetRoot, 'models', file.subfolder, file.filename);
+          await mkdir(path.dirname(destPath), { recursive: true });
+
+          const candidateUrls = simOrigin
+            ? [`${simOrigin}/models/${file.subfolder}/${file.filename}`]
+            : ticket.mirrorStatus.domesticPreferred
+              ? [file.domesticUrl, file.fallbackUrl]
+              : [file.fallbackUrl, file.domesticUrl];
+
+          this.pushLog(`开始下载权重：${file.subfolder}/${file.filename}（支持 HTTP Range 断点续传）`);
+          const actualBytes = await this.downloadSafetensorsWithResume({
+            file,
+            destPath,
+            candidateUrls,
+            policy,
+            proxyUrl,
+            signal,
+            onBytesProgress: (currentFileBytes, speedBps) => {
+              const aggregate = completedFilesBytes + currentFileBytes;
+              const ratio =
+                dedupPlan.modelsDownloadBytes > 0
+                  ? Math.min(1, aggregate / dedupPlan.modelsDownloadBytes)
+                  : 1;
+              this.updateStage('download_models', 'running', 60 + ratio * 32, {
+                downloadedBytes: aggregate,
+                totalDownloadBytes: dedupPlan.modelsDownloadBytes,
+                speedBytesPerSec: speedBps,
+                activeFileLabel: file.filename,
+                detailZh: `正在下载 ${file.filename}`,
+              });
+            },
+          });
+
+          completedFilesBytes += simOrigin ? file.sizeBytes : actualBytes;
+          this.pushLog(`✓ 权重校验落盘完成：${file.filename}（.safetensors 头部与张量区间核验通过）`);
+        }
+
+        this.updateStage('download_models', 'completed', 92, {
+          downloadedBytes: dedupPlan.modelsDownloadBytes,
+          totalDownloadBytes: dedupPlan.modelsDownloadBytes,
+          speedBytesPerSec: 0,
+          activeFileLabel: null,
+          detailZh: `已完成 ${dedupPlan.orderedUniqueFiles.length} 个权重文件校验落盘`,
+        });
+      }
+
+      // Stage 6: Smoke Verify & Persist/Activate Environment
+      this.updateStage('smoke_verify', 'running', 96, {
+        detailZh: '写入部署清单并同步工作台可用模型',
+      });
+
+      if (ticket.mode === 'full_engine_and_models') {
+        await writeFile(
+          path.join(ticket.targetRootDir, '.dsh-bootstrap-manifest.json'),
+          JSON.stringify(
+            {
+              schemaVersion: 1,
+              deployedAt: new Date(this.now()).toISOString(),
+              hardwareProfile: ticket.effectiveHardwareProfile,
+              comfyCodeDir: ticket.comfyCodeDir,
+              primaryAssetRoot: ticket.primaryAssetRoot,
+              pythonExecPath: venvPythonPath,
+              installedPacks: ticket.selectedPacks,
+            },
+            null,
+            2,
+          ),
+          'utf8',
+        );
+
+        if (!sim) {
+          await this.subprocessRunner({
+            command: venvPythonPath,
+            args: [
+              '-c',
+              'import torch; print("PyTorch:", torch.__version__, "GPU_Available:", torch.cuda.is_available())',
+            ],
+            cwd: ticket.comfyCodeDir,
+            signal,
+            onLine: (l) => this.pushLog(l),
+          });
+        }
+
+        if (this.opts.onActivateProvisionedEnv) {
+          await this.opts.onActivateProvisionedEnv({
+            comfyCodeDir: ticket.comfyCodeDir,
+            primaryAssetRoot: ticket.primaryAssetRoot,
+            pythonExecPath: venvPythonPath,
+            hardwareProfile: ticket.effectiveHardwareProfile,
+            selectedPacks: ticket.selectedPacks,
+          });
+        }
+      } else if (this.opts.onActivateProvisionedEnv && ticket.selectedPacks.length > 0) {
+        // Refresh workspace defaults when installing new packs in `models_only` mode
+        await this.opts.onActivateProvisionedEnv({
+          comfyCodeDir: ticket.comfyCodeDir,
+          primaryAssetRoot: ticket.primaryAssetRoot,
+          pythonExecPath: '',
+          hardwareProfile: ticket.effectiveHardwareProfile,
+          selectedPacks: ticket.selectedPacks,
+        });
+      }
+
+      this.updateStage('smoke_verify', 'completed', 100, {
+        detailZh: '自检通过 · 已就绪（0MB 待命）',
+      });
+      this.pushLog('🎉 全部阶段完成！已就绪并保持空闲 0MB 显存待命。');
+
+      const doneSnapshot: BootstrapJobSnapshot = {
+        ...this.currentJob!,
+        status: 'completed',
+        currentStage: 'smoke_verify',
+        overallPercent: 100,
+        speedBytesPerSec: 0,
+        activeFileLabel: null,
+        errorZh: null,
+        updatedAt: new Date(this.now()).toISOString(),
+      };
+      this.currentJob = doneSnapshot;
+      this.opts.onProgress?.(doneSnapshot);
+      return doneSnapshot;
+    } catch (err) {
+      const isCancelled = signal.aborted;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (this.currentJob) {
+        const failedStage = this.currentJob.currentStage;
+        const stages = this.currentJob.stages.map((s) =>
+          s.stageId === failedStage && s.status === 'running'
+            ? { ...s, status: isCancelled ? ('pending' as const) : ('failed' as const) }
+            : s,
+        );
+        const cpNow = await this.readCheckpoint(ticket.targetRootDir);
+        const finalSnap: BootstrapJobSnapshot = {
+          ...this.currentJob,
+          status: isCancelled ? 'cancelled' : 'failed',
+          stages,
+          speedBytesPerSec: 0,
+          activeFileLabel: null,
+          resumableCheckpointExists: Boolean(cpNow),
+          errorZh: isCancelled ? '已暂停/取消（已完成的阶段与断点文件已安全保留，可随时继续）' : errMsg,
+          logTail: [...this.currentJob.logTail, `✗ ${errMsg}`].slice(-MAX_LOG_TAIL_LINES),
+          updatedAt: new Date(this.now()).toISOString(),
+        };
+        this.currentJob = finalSnap;
+        this.opts.onProgress?.(finalSnap);
+        return finalSnap;
+      }
+      throw err;
+    }
+  }
+
+  private async downloadSmallBufferWithFallback(
+    urls: readonly string[],
+    policy: OutboundPolicy,
+    proxyUrl: string,
+    signal: AbortSignal,
+  ): Promise<Buffer> {
+    let lastError: unknown = null;
+    for (const url of urls) {
+      try {
+        const resp = await performSafeHttpRequest({
+          url,
+          method: 'GET',
+          policy,
+          timeoutMs: 120_000,
+          signal,
+          ...(proxyUrl ? { proxyUrl } : {}),
+          ...(this.opts.fetchImpl ? { fetchImpl: this.opts.fetchImpl } : {}),
+        });
+        if (resp.status < 200 || resp.status >= 300) {
+          resp.bodyStream.destroy();
+          resp.dispose();
+          throw new Error(`HTTP ${resp.status} from ${url}`);
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        const maxZipBytes = 250 * MB;
+        try {
+          for await (const chunk of resp.bodyStream) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+            total += buf.length;
+            if (total > maxZipBytes) {
+              throw new Error('源码压缩包超出 250MB 安全上限');
+            }
+            chunks.push(buf);
+          }
+        } finally {
+          resp.dispose();
+        }
+        return Buffer.concat(chunks);
+      } catch (err) {
+        if (signal.aborted) throw err;
+        lastError = err;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('下载源码压缩包失败');
+  }
+
+  private async downloadSafetensorsWithResume(params: {
+    readonly file: CuratedModelArtifactFile;
+    readonly destPath: string;
+    readonly candidateUrls: readonly string[];
+    readonly policy: OutboundPolicy;
+    readonly proxyUrl: string;
+    readonly signal: AbortSignal;
+    readonly onBytesProgress: (receivedBytes: number, speedBps: number) => void;
+  }): Promise<number> {
+    if (!params.file.filename.toLowerCase().endsWith('.safetensors')) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_MODEL_VERIFY',
+        422,
+        `严禁下载非 .safetensors 权重格式：${params.file.filename}`,
+      );
+    }
+
+    const resumePath = `${params.destPath}.resume`;
+    const maxRetries = Math.max(1, this.opts.maxResumeRetriesPerFile ?? 3);
+    let lastErr: unknown = null;
+
+    for (const url of params.candidateUrls) {
+      for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+        if (params.signal.aborted) {
+          throw new Error('下载已取消');
+        }
+
+        let existingOffset = 0;
+        try {
+          const st = await stat(resumePath);
+          if (st.isFile() && st.size > 0) {
+            existingOffset = st.size;
+          }
+        } catch {
+          existingOffset = 0;
+        }
+
+        const startedAtMs = this.now();
+
+        try {
+          const headers: Record<string, string> = {};
+          if (existingOffset > 0) {
+            headers.Range = `bytes=${existingOffset}-`;
+          }
+
+          const resp = await performSafeHttpRequest({
+            url,
+            method: 'GET',
+            headers,
+            policy: params.policy,
+            timeoutMs: 3_600_000,
+            signal: params.signal,
+            ...(params.proxyUrl ? { proxyUrl: params.proxyUrl } : {}),
+            ...(this.opts.fetchImpl ? { fetchImpl: this.opts.fetchImpl } : {}),
+          });
+
+          if (resp.status !== 200 && resp.status !== 206) {
+            resp.bodyStream.destroy();
+            resp.dispose();
+            throw new Error(`HTTP ${resp.status} 下载失败`);
+          }
+
+          const isPartial206 = existingOffset > 0 && resp.status === 206;
+          if (!isPartial206 && existingOffset > 0) {
+            await rm(resumePath, { force: true });
+          }
+          const baseOffset = isPartial206 ? existingOffset : 0;
+          const contentLen = Number.parseInt(resp.headers['content-length'] ?? '', 10);
+          const expectedBodyLen =
+            Number.isFinite(contentLen) && contentLen >= 0 ? contentLen : null;
+
+          let receivedInAttempt = 0;
+          const maxModelBytes = 25 * GB;
+          const fh = await open(resumePath, isPartial206 ? 'a' : 'w');
+          try {
+            for await (const rawChunk of resp.bodyStream) {
+              if (params.signal.aborted) {
+                throw new Error('下载已取消');
+              }
+              const chunk = Buffer.isBuffer(rawChunk)
+                ? rawChunk
+                : Buffer.from(rawChunk as Uint8Array);
+              receivedInAttempt += chunk.length;
+              if (baseOffset + receivedInAttempt > maxModelBytes) {
+                throw new Error('权重文件超出 25GB 安全上限');
+              }
+              await fh.write(chunk);
+              const elapsedSec = Math.max(0.05, (this.now() - startedAtMs) / 1_000);
+              const speedBps = Math.round(receivedInAttempt / elapsedSec);
+              params.onBytesProgress(baseOffset + receivedInAttempt, speedBps);
+            }
+          } finally {
+            await fh.close().catch(() => {});
+            resp.dispose();
+          }
+
+          if (expectedBodyLen !== null && receivedInAttempt < expectedBodyLen) {
+            throw new Error(
+              `连接中途断开（已保存断点 ${baseOffset + receivedInAttempt} bytes，准备断点续传）`,
+            );
+          }
+
+          // Strict binary `.safetensors` header & tensor bounds verification BEFORE atomic replace!
+          let verifiedHeader: Awaited<ReturnType<typeof verifySafetensorsFile>>;
+          try {
+            verifiedHeader = await verifySafetensorsFile(resumePath);
+          } catch (verifyErr) {
+            await rm(resumePath, { force: true });
+            throw new BootstrapError(
+              'E_BOOTSTRAP_MODEL_VERIFY',
+              422,
+              verifyErr instanceof Error ? verifyErr.message : String(verifyErr),
+            );
+          }
+
+          const sha256 = await computeFileSha256(resumePath);
+          if (params.file.sha256 && sha256.toLowerCase() !== params.file.sha256.toLowerCase()) {
+            await rm(resumePath, { force: true });
+            throw new BootstrapError(
+              'E_BOOTSTRAP_MODEL_VERIFY',
+              422,
+              `权重 SHA-256 校验不一致：${params.file.filename}`,
+            );
+          }
+
+          await atomicReplaceFileWithBackup(resumePath, params.destPath);
+          recordCommittedWeightFile({
+            absolutePath: params.destPath,
+            sha256,
+            ownerId: params.file.artifactKey,
+            source: 'bootstrap_provisioner',
+          });
+          return verifiedHeader.sizeBytes;
+        } catch (err) {
+          if (err instanceof BootstrapError && err.code === 'E_BOOTSTRAP_MODEL_VERIFY') {
+            throw err;
+          }
+          lastErr = err;
+          if (params.signal.aborted) {
+            throw err;
+          }
+        }
+      }
+    }
+
+    throw lastErr instanceof Error ? lastErr : new Error(`下载模型 ${params.file.filename} 失败`);
+  }
+}

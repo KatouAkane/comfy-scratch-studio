@@ -57,7 +57,15 @@ export interface ScratchBlockCardProps {
   readonly onRemove: (blockId: string) => void;
   readonly onQuickSnapDetached?: (blockId: string) => void;
   readonly localLoras?: readonly string[];
+  readonly localModels?: {
+    readonly checkpoints: readonly string[];
+    readonly unetModels: readonly string[];
+    readonly clipModels: readonly string[];
+    readonly vaeModels: readonly string[];
+    readonly upscaleModels: readonly string[];
+  };
   readonly onOpenLoraDrawer?: (arch: ModelArch) => void;
+  readonly onOpenEnvModelsDrawer?: () => void;
 }
 
 const SAMPLE_LORA_SUGGESTIONS: Readonly<Record<ModelArch, readonly string[]>> = {
@@ -128,7 +136,9 @@ export function ScratchBlockCard({
   onRemove,
   onQuickSnapDetached,
   localLoras = [],
+  localModels,
   onOpenLoraDrawer,
+  onOpenEnvModelsDrawer,
 }: ScratchBlockCardProps): React.ReactElement {
   const spec = BLOCK_CATALOG[block.kind];
   const variant = getBlockShapeVariant(block.kind);
@@ -458,7 +468,9 @@ export function ScratchBlockCard({
               onUpdateParam,
               onSwitchTier,
               localLoras,
+              ...(localModels ? { localModels } : {}),
               ...(onOpenLoraDrawer ? { onOpenLoraDrawer } : {}),
+              ...(onOpenEnvModelsDrawer ? { onOpenEnvModelsDrawer } : {}),
             })}
 
             {/* Typed Output Port Pills */}
@@ -520,7 +532,15 @@ interface RenderControlsArgs {
   readonly onUpdateParam: (blockId: string, key: string, value: BlockParamValue) => void;
   readonly onSwitchTier: (tier: HardwareTierId) => void;
   readonly localLoras: readonly string[];
+  readonly localModels?: {
+    readonly checkpoints: readonly string[];
+    readonly unetModels: readonly string[];
+    readonly clipModels: readonly string[];
+    readonly vaeModels: readonly string[];
+    readonly upscaleModels: readonly string[];
+  };
   readonly onOpenLoraDrawer?: (arch: ModelArch) => void;
+  readonly onOpenEnvModelsDrawer?: () => void;
 }
 
 function renderBlockControls({
@@ -534,7 +554,9 @@ function renderBlockControls({
   onUpdateParam,
   onSwitchTier,
   localLoras,
+  localModels,
   onOpenLoraDrawer,
+  onOpenEnvModelsDrawer,
 }: RenderControlsArgs): React.ReactElement | null {
   switch (block.kind) {
     case 'hat_workflow_entry': {
@@ -584,12 +606,48 @@ function renderBlockControls({
       );
     }
 
-    case 'model_krea2_loader':
+    case 'model_krea2_loader': {
+      const unetSuggestions = [
+        ...new Set([
+          ...(localModels?.unetModels ?? []),
+          'krea2_turbo_fp8_scaled.safetensors',
+          'krea2_turbo_nvfp4.safetensors',
+          'qwen_image_fp8_e4m3fn.safetensors',
+        ]),
+      ];
       return (
         <div className="cs-ctrl-stack">
-          <div className="cs-kv-line">
-            <span className="cs-kv-key">UNet FP8</span>
-            <code className="cs-kv-code">{String(block.params.unetName ?? '')}</code>
+          <div className="cs-ctrl-row">
+            <label className="cs-ctrl-label cs-ctrl-label--grow">
+              <span>多模态 UNet 底座 (.safetensors)</span>
+              <input
+                id={`cs-${block.id}-unetName`}
+                name={`cs-${block.id}-unetName`}
+                type="text"
+                list={`cs-unet-list-${block.id}`}
+                className="cs-well-input cs-mono"
+                value={String(block.params.unetName ?? '')}
+                onChange={(e) => onUpdateParam(block.id, 'unetName', e.target.value)}
+              />
+              <datalist id={`cs-unet-list-${block.id}`}>
+                {unetSuggestions.map((item) => (
+                  <option key={item} value={item} />
+                ))}
+              </datalist>
+            </label>
+            {onOpenEnvModelsDrawer && (
+              <button
+                type="button"
+                className="cs-lora-block-search-btn"
+                title="打开精选底座库（Krea 2 NVFP4/FP8、Qwen-Image 等）"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenEnvModelsDrawer();
+                }}
+              >
+                📥 精选底座
+              </button>
+            )}
           </div>
           <div className="cs-kv-line">
             <span className="cs-kv-key">Qwen3VL CLIP</span>
@@ -601,35 +659,83 @@ function renderBlockControls({
           </div>
         </div>
       );
+    }
 
-    case 'model_illustrious_loader':
+    case 'model_illustrious_loader': {
+      const ckptSuggestions = [
+        ...new Set([
+          ...(localModels?.checkpoints ?? []),
+          'Illustrious-XL-v2.0.safetensors',
+          'NoobAI-XL-v1.1.safetensors',
+          'Animagine-XL-4.0-Opt.safetensors',
+          'Juggernaut-XL-v11.safetensors',
+          'RealVisXL_V5.0_fp16.safetensors',
+          'LEOSAM_HelloWorldXL_v7.0.safetensors',
+          'DreamShaperXL_Lightning.safetensors',
+          'illustrious_xl_v11.safetensors',
+        ]),
+      ];
+      const vaeSuggestions = [
+        ...new Set([
+          ...(localModels?.vaeModels ?? []),
+          'sdxl_vae_fp16fix.safetensors',
+        ]),
+      ];
       return (
         <div className="cs-ctrl-stack">
-          <label className="cs-ctrl-label cs-ctrl-label--full">
-            <span>SDXL Checkpoint (.safetensors)</span>
-            <input
-              id={`cs-${block.id}-ckptName`}
-              name={`cs-${block.id}-ckptName`}
-              type="text"
-              className="cs-well-input cs-mono"
-              value={String(block.params.ckptName ?? '')}
-              onChange={(e) => onUpdateParam(block.id, 'ckptName', e.target.value)}
-            />
-          </label>
+          <div className="cs-ctrl-row">
+            <label className="cs-ctrl-label cs-ctrl-label--grow">
+              <span>SDXL 底座 Checkpoint (.safetensors)</span>
+              <input
+                id={`cs-${block.id}-ckptName`}
+                name={`cs-${block.id}-ckptName`}
+                type="text"
+                list={`cs-ckpt-list-${block.id}`}
+                className="cs-well-input cs-mono"
+                value={String(block.params.ckptName ?? '')}
+                onChange={(e) => onUpdateParam(block.id, 'ckptName', e.target.value)}
+              />
+              <datalist id={`cs-ckpt-list-${block.id}`}>
+                {ckptSuggestions.map((item) => (
+                  <option key={item} value={item} />
+                ))}
+              </datalist>
+            </label>
+            {onOpenEnvModelsDrawer && (
+              <button
+                type="button"
+                className="cs-lora-block-search-btn"
+                title="打开精选底座库（二次元三强、好莱坞写实、东方国风、闪电原画等）"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenEnvModelsDrawer();
+                }}
+              >
+                📥 精选底座
+              </button>
+            )}
+          </div>
           <label className="cs-ctrl-label cs-ctrl-label--full">
             <span>⬡ 外挂 VAE (留空沿用底座内置)</span>
             <input
               id={`cs-${block.id}-externalVaeName`}
               name={`cs-${block.id}-externalVaeName`}
               type="text"
+              list={`cs-vae-list-${block.id}`}
               className="cs-well-input cs-mono"
-              placeholder="sdxl_vae.safetensors (可选)"
+              placeholder="sdxl_vae_fp16fix.safetensors (可选)"
               value={String(block.params.externalVaeName ?? '')}
               onChange={(e) => onUpdateParam(block.id, 'externalVaeName', e.target.value)}
             />
+            <datalist id={`cs-vae-list-${block.id}`}>
+              {vaeSuggestions.map((item) => (
+                <option key={item} value={item} />
+              ))}
+            </datalist>
           </label>
         </div>
       );
+    }
 
     case 'lora_stack_item': {
       const loraName = String(block.params.loraName ?? '');
@@ -1011,37 +1117,72 @@ function renderBlockControls({
     }
 
     case 'image_pixel_upscale': {
-      const mode = String(block.params.mode ?? 'scale_by');
+      const rawMode = String(block.params.mode ?? 'scale_by');
+      const mode = rawMode === 'esrgan_model' ? 'upscale_model' : rawMode;
       const scaleBy = Number(block.params.scaleBy ?? 1.5);
+      const upscaleModelName = String(
+        block.params.upscaleModelName ??
+          (effectiveArch === 'illustrious' ? '4x-AnimeSharp.safetensors' : '4x-UltraSharp.safetensors'),
+      );
+      const upscaleSuggestions = [
+        ...new Set([
+          ...(localModels?.upscaleModels ?? []),
+          '4x-UltraSharp.safetensors',
+          '4x-AnimeSharp.safetensors',
+        ]),
+      ];
       return (
-        <div className="cs-ctrl-row cs-ctrl-row--wrap">
-          <label className="cs-ctrl-label cs-ctrl-label--grow">
-            <span>放大方式</span>
-            <select
-              id={`cs-${block.id}-mode`}
-              name={`cs-${block.id}-mode`}
-              className="cs-well-select"
-              value={mode}
-              onChange={(e) => onUpdateParam(block.id, 'mode', e.target.value)}
-            >
-              <option value="scale_by">纯像素插值 (ImageScaleBy)</option>
-              <option value="esrgan_model">纯超分模型 (ESRGAN)</option>
-            </select>
-          </label>
-          <label className="cs-ctrl-label cs-ctrl-label--compact">
-            <span>倍率</span>
-            <select
-              id={`cs-${block.id}-scaleBy`}
-              name={`cs-${block.id}-scaleBy`}
-              className="cs-well-select cs-mono"
-              value={String(scaleBy)}
-              onChange={(e) => onUpdateParam(block.id, 'scaleBy', Number(e.target.value))}
-            >
-              <option value="1.25">1.25x</option>
-              <option value="1.5">1.5x</option>
-              <option value="2">2.0x</option>
-            </select>
-          </label>
+        <div className="cs-ctrl-stack">
+          <div className="cs-ctrl-row cs-ctrl-row--wrap">
+            <label className="cs-ctrl-label cs-ctrl-label--grow">
+              <span>放大方式</span>
+              <select
+                id={`cs-${block.id}-mode`}
+                name={`cs-${block.id}-mode`}
+                className="cs-well-select"
+                value={mode}
+                onChange={(e) => onUpdateParam(block.id, 'mode', e.target.value)}
+              >
+                <option value="scale_by">纯像素插值 (ImageScaleBy)</option>
+                <option value="upscale_model">纯超分模型 (ESRGAN / UltraSharp)</option>
+              </select>
+            </label>
+            {mode === 'scale_by' && (
+              <label className="cs-ctrl-label cs-ctrl-label--compact">
+                <span>倍率</span>
+                <select
+                  id={`cs-${block.id}-scaleBy`}
+                  name={`cs-${block.id}-scaleBy`}
+                  className="cs-well-select cs-mono"
+                  value={String(scaleBy)}
+                  onChange={(e) => onUpdateParam(block.id, 'scaleBy', Number(e.target.value))}
+                >
+                  <option value="1.25">1.25x</option>
+                  <option value="1.5">1.5x</option>
+                  <option value="2">2.0x</option>
+                </select>
+              </label>
+            )}
+          </div>
+          {mode === 'upscale_model' && (
+            <label className="cs-ctrl-label cs-ctrl-label--full">
+              <span>超分模型 (.safetensors)</span>
+              <input
+                id={`cs-${block.id}-upscaleModelName`}
+                name={`cs-${block.id}-upscaleModelName`}
+                type="text"
+                list={`cs-upscale-list-${block.id}`}
+                className="cs-well-input cs-mono"
+                value={upscaleModelName}
+                onChange={(e) => onUpdateParam(block.id, 'upscaleModelName', e.target.value)}
+              />
+              <datalist id={`cs-upscale-list-${block.id}`}>
+                {upscaleSuggestions.map((item) => (
+                  <option key={item} value={item} />
+                ))}
+              </datalist>
+            </label>
+          )}
         </div>
       );
     }

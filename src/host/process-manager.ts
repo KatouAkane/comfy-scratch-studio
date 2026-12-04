@@ -4,8 +4,14 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
-import type { BackendProcessState, HardwareBackendProfile, SimulatorMode } from '../shared/index.js';
+import type {
+  BackendOwnershipMode,
+  BackendProcessState,
+  HardwareBackendProfile,
+  SimulatorMode,
+} from '../shared/index.js';
 import { Rx9070XtSimulator } from '../simulator/index.js';
+import { resolveDistroLayout } from './distro-detector.js';
 
 export type ProcessPriorityLevel = 'below_normal' | 'normal';
 
@@ -92,19 +98,7 @@ export const RX9070XT_VERIFIED_ROCM_FLAGS = [
 export const NVIDIA_CUDA_VERIFIED_FLAGS = ['--preview-method', 'auto'] as const;
 
 export function resolveDefaultPythonExecutable(comfyInstallDir: string): string {
-  const candidates = [
-    path.resolve(comfyInstallDir, '..', '.venv', 'Scripts', 'python.exe'),
-    path.resolve(comfyInstallDir, '..', '..', 'python_embeded', 'python.exe'),
-    path.resolve(comfyInstallDir, '.venv', 'Scripts', 'python.exe'),
-    path.resolve(comfyInstallDir, '..', '.venv', 'bin', 'python'),
-    path.join(os.homedir(), '.dsh', 'comfy-cuda-venv', 'Scripts', 'python.exe'),
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  return process.platform === 'win32' ? 'python.exe' : 'python3';
+  return resolveDistroLayout({ comfyInstallDir }).pythonExecPath;
 }
 
 export function formatExtraModelPathsYaml(comfySharedDir: string): string {
@@ -145,12 +139,20 @@ export async function prepareComfyLaunchSpec(params: {
   const listenHost = parsedUrl.hostname || '127.0.0.1';
   const listenPort = parsedUrl.port ? Number(parsedUrl.port) : 8188;
 
+  const layout = resolveDistroLayout({
+    comfyInstallDir: params.comfyInstallDir,
+    comfySharedDir: params.comfySharedDir,
+    ...(params.pythonExecPath ? { pythonExecPath: params.pythonExecPath } : {}),
+  });
+  const effectiveCodeDir = layout.mainPyExists ? layout.comfyCodeDir : params.comfyInstallDir;
+  const effectiveAssetRoot = layout.primaryAssetRoot || params.comfySharedDir;
+
   await mkdir(params.runtimeTempDir, { recursive: true, mode: 0o700 });
   const extraModelPathsFile = path.join(params.runtimeTempDir, 'extra_model_paths.yaml');
-  await writeFile(extraModelPathsFile, formatExtraModelPathsYaml(params.comfySharedDir), 'utf8');
+  await writeFile(extraModelPathsFile, formatExtraModelPathsYaml(effectiveAssetRoot), 'utf8');
 
-  const outputDir = path.join(params.comfySharedDir, 'output');
-  const userInputDir = path.join(params.comfySharedDir, 'input');
+  const outputDir = path.join(effectiveAssetRoot, 'output');
+  const userInputDir = path.join(effectiveAssetRoot, 'input');
   // R1-07 P0: Mount ComfyUI `--input-directory` onto a host-private write-isolated directory
   // (`runtimeTempDir/frozen_inputs`) rather than shared `ComfyUI-Shared/input`!
   const inputDir = path.join(params.runtimeTempDir, 'frozen_inputs');
@@ -159,12 +161,23 @@ export async function prepareComfyLaunchSpec(params: {
   const explicitPython = params.pythonExecPath?.trim() ?? '';
   const pythonCommand = explicitPython
     ? explicitPython
-    : (params.resolvePythonExecutable ?? resolveDefaultPythonExecutable)(params.comfyInstallDir);
+    : params.resolvePythonExecutable
+      ? params.resolvePythonExecutable(effectiveCodeDir)
+      : layout.pythonExecPath;
 
   const backendFlags =
     params.hardwareProfile === 'cuda_nvidia'
       ? NVIDIA_CUDA_VERIFIED_FLAGS
       : RX9070XT_VERIFIED_ROCM_FLAGS;
+
+  const extraConfigArgs: string[] = ['--extra-model-paths-config', extraModelPathsFile];
+  if (
+    layout.extraModelPaths &&
+    existsSync(layout.extraModelPaths.configPath) &&
+    layout.extraModelPaths.configPath.toLowerCase().endsWith('.yaml')
+  ) {
+    extraConfigArgs.push('--extra-model-paths-config', layout.extraModelPaths.configPath);
+  }
 
   const args: string[] = [
     'main.py',
@@ -173,8 +186,7 @@ export async function prepareComfyLaunchSpec(params: {
     listenHost,
     '--port',
     String(listenPort),
-    '--extra-model-paths-config',
-    extraModelPathsFile,
+    ...extraConfigArgs,
     '--output-directory',
     outputDir,
     '--input-directory',
@@ -184,7 +196,7 @@ export async function prepareComfyLaunchSpec(params: {
   return {
     pythonCommand,
     args,
-    cwd: params.comfyInstallDir,
+    cwd: effectiveCodeDir,
     extraModelPathsFile,
     outputDir,
     inputDir,
@@ -422,11 +434,19 @@ export class ProcessManager {
     if (this.settings.simulatorMode === 'rx9070xt_twin' && sim && sim.getTelemetrySnapshot().running) {
       return sim.outputDir;
     }
-    return path.join(this.settings.comfySharedDir, 'output');
+    const layout = resolveDistroLayout({
+      comfyInstallDir: this.settings.comfyInstallDir,
+      comfySharedDir: this.settings.comfySharedDir,
+    });
+    return path.join(layout.primaryAssetRoot || this.settings.comfySharedDir, 'output');
   }
 
   get activeInputDir(): string {
-    return path.join(this.settings.comfySharedDir, 'input');
+    const layout = resolveDistroLayout({
+      comfyInstallDir: this.settings.comfyInstallDir,
+      comfySharedDir: this.settings.comfySharedDir,
+    });
+    return path.join(layout.primaryAssetRoot || this.settings.comfySharedDir, 'input');
   }
 
   /** R1-07: Host-private write-isolated directory where immutable `_frozen_masks/` snapshots reside. */
@@ -436,6 +456,53 @@ export class ProcessManager {
 
   get isExternalUnmanagedInstance(): boolean {
     return this.managedExternalInstance;
+  }
+
+  get ownershipMode(): BackendOwnershipMode {
+    if (this.settings.simulatorMode === 'rx9070xt_twin') {
+      return 'simulator_twin';
+    }
+    if (this.managedExternalInstance && this.currentState !== 'cold_stopped') {
+      return 'external_attached';
+    }
+    if (this.childProcess || this.lastManagedPid !== null || this.currentState === 'starting') {
+      return 'managed_child';
+    }
+    return 'cold_unstarted';
+  }
+
+  /**
+   * Non-intrusive peaceful probe for an already running external ComfyUI instance (e.g. 绘世启动器 on :8188).
+   * - Never spawns a child process.
+   * - If an attached external instance was closed by the user while idle, cleanly detaches back to `cold_stopped`.
+   */
+  async probeExternalAttach(timeoutMs = 800): Promise<boolean> {
+    if (this.settings.simulatorMode === 'rx9070xt_twin' || this.transitionPromise) {
+      return false;
+    }
+    if (this.childProcess || this.lastManagedPid !== null) {
+      return false;
+    }
+
+    const baseUrl = this.settings.comfyBaseUrl.trim().replace(/\/+$/, '');
+    const reachable = await this.probeReadyFn(timeoutMs);
+
+    if (reachable) {
+      if (this.currentState === 'cold_stopped' || this.currentState === 'error') {
+        this.resolvedBaseUrl = baseUrl;
+        this.managedExternalInstance = true;
+        this.currentGeneration += 1;
+        this.setState('ready_idle');
+      }
+      return true;
+    }
+
+    if (this.managedExternalInstance && this.currentState === 'ready_idle') {
+      this.managedExternalInstance = false;
+      this.resolvedBaseUrl = '';
+      this.setState('cold_stopped');
+    }
+    return false;
   }
 
   get pid(): number | undefined {
@@ -595,7 +662,7 @@ export class ProcessManager {
 
       if (this.managedExternalInstance) {
         throw new Error(
-          `无法自动强杀重启外部非托管 ComfyUI 实例（${this.activeBaseUrl}）：该实例非本插件拉起，缺少受托管 PID；请手动关闭外部 ComfyUI 进程后重新启动以完成死锁恢复。`,
+          `[E_EXTERNAL_INSTANCE_MANUAL_RESTART_REQUIRED] 当前和平附着的是外部非托管 ComfyUI 启动器实例（${this.activeBaseUrl}，如绘世启动器/手动开启的 ComfyUI）：为保护你的外部环境，插件不会强杀外部进程；请在外部启动器中点击「重启」后，再回到此处点击换新 Seed 降档重试。`,
         );
       }
 

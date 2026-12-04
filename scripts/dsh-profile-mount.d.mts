@@ -22,7 +22,7 @@ export interface PlannedBackendConfig {
   readonly comfySharedDir: string;
   readonly comfyInstallDir?: string;
   readonly comfyBaseUrl?: string;
-  readonly hardwareProfile?: 'rocm_rx9070xt' | 'cuda_nvidia';
+  readonly hardwareProfile?: 'auto' | 'rocm_rx9070xt' | 'cuda_nvidia';
   readonly pythonExecPath?: string;
   readonly reason: string;
 }
@@ -36,7 +36,8 @@ export interface DshProfileMountOptions {
   readonly comfySharedDir?: string;
   readonly comfyInstallDir?: string;
   readonly comfyBaseUrl?: string;
-  readonly hardwareProfile?: 'rocm' | 'cuda' | 'rocm_rx9070xt' | 'cuda_nvidia';
+  readonly distroDir?: string;
+  readonly hardwareProfile?: 'auto' | 'rocm' | 'cuda' | 'rocm_rx9070xt' | 'cuda_nvidia';
   readonly pythonExecPath?: string;
   readonly dryRun?: boolean;
   readonly allowLiveProcess?: boolean;
@@ -91,5 +92,13 @@ export function unmountPluginFromDshProfile(options?: DshProfileMountOptions): P
   readonly profileDir: string;
   readonly restoreBaselineBackup?: boolean;
   readonly restoredBaseline?: boolean;
+  readonly statusAfter?: DshProfileStatusReport;
+}>;
+export function fastSyncPluginToDshProfile(options?: DshProfileMountOptions): Promise<{
+  readonly dryRun: boolean;
+  readonly fastSync?: boolean;
+  readonly syncedFiles?: number;
+  readonly profileDir: string;
+  readonly targetModuleDir?: string;
   readonly statusAfter?: DshProfileStatusReport;
 }>;

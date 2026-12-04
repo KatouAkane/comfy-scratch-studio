@@ -6,6 +6,7 @@ export type ComfyToolViewCardProps = ToolCallViewProps & {
   readonly onOpenWorkbench?: () => void;
   readonly onOpenLoraDrawer?: () => void;
   readonly onOpenTrainingDrawer?: () => void;
+  readonly onOpenEnvDrawer?: () => void;
 };
 
 interface ParsedToolCardState {
@@ -60,6 +61,11 @@ const TOOL_TITLES: Record<string, { titleZh: string; icon: string; accentClass: 
     titleZh: '准备炼丹审批单',
     icon: '🧪',
     accentClass: 'cs-tv--image',
+  },
+  comfy_env_setup: {
+    titleZh: '本地环境与精选底座向导',
+    icon: '🩺',
+    accentClass: 'cs-tv--vae',
   },
 };
 
@@ -161,7 +167,11 @@ function deriveToolCardState(props: ToolCallViewProps): ParsedToolCardState {
   ) {
     state = 'blocked';
     statusLabelZh = '红线拦截';
-  } else if (props.toolName === 'comfy_lora_search' || props.toolName === 'comfy_train_prepare') {
+  } else if (
+    props.toolName === 'comfy_lora_search' ||
+    props.toolName === 'comfy_train_prepare' ||
+    (props.toolName === 'comfy_env_setup' && meta.autoRunExemptBlocked === true)
+  ) {
     state = 'approval';
     statusLabelZh = '需人工确认';
   } else if (statusStr === 'succeeded') {
@@ -343,6 +353,21 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
               onClick={props.onOpenTrainingDrawer ?? props.onOpenWorkbench}
             >
               🧪 打开炼丹抽屉筛选图集并人工审批
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* T011: Environment & Base Model Bootstrap CTA (NEVER silent install) */}
+      {props.toolName === 'comfy_env_setup' && props.phase === 'result' && (
+        <div className="cs-tv-train-grid">
+          {(props.onOpenEnvDrawer || props.onOpenWorkbench) && (
+            <button
+              type="button"
+              className="cs-tv-cta-btn"
+              onClick={props.onOpenEnvDrawer ?? props.onOpenWorkbench}
+            >
+              🩺 打开环境与精选底座抽屉查看详情并确认
             </button>
           )}
         </div>

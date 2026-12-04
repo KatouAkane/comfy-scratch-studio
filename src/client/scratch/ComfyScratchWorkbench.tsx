@@ -6,10 +6,15 @@ import {
   QUICK_STYLE_PRESETS,
   inferWorkspaceChainArch,
   type BackendProcessState,
+  type HealthSnapshotPayload,
   type HardwareTierId,
   type QuickStylePresetId,
 } from '../../shared/index.js';
-import { LoraSearchDrawer, TrainingStudioDrawer } from '../drawers/index.js';
+import {
+  EnvironmentSetupDrawer,
+  LoraSearchDrawer,
+  TrainingStudioDrawer,
+} from '../drawers/index.js';
 import {
   createStageBroadcastBridge,
   detectCurrentDarkTheme,
@@ -50,10 +55,21 @@ const QUICK_PRESET_ORDER: readonly QuickStylePresetId[] = [
   'delicate_brush_anime_wallpaper',
 ];
 
-function formatBackendStateZh(state: BackendProcessState): string {
+function formatBackendStateZh(
+  state: BackendProcessState,
+  health?: HealthSnapshotPayload,
+): string {
+  if (health?.ownershipMode === 'external_attached') {
+    return '🔗 已附着外部实例 (:8188)';
+  }
   switch (state) {
     case 'cold_stopped':
-      return 'ComfyUI 未启动 (0MB)';
+      if (health?.simulatorMode === 'rx9070xt_twin') {
+        return '仿真器待命 (0MB)';
+      }
+      return health?.distroKind === 'akibanzu_launcher'
+        ? '未启动 (0MB · 秋叶包)'
+        : 'ComfyUI 未启动 (0MB)';
     case 'starting':
       return '按需冷启中…';
     case 'ready_idle':
@@ -329,13 +345,35 @@ export function ComfyScratchWorkbench({
         <div className="cs-header-right">
           {/* PC-Liberation Status Pill + Quick Purge / Idle Queue */}
           <div className="cs-liberation-group">
-            <span className="cs-pill cs-pill--status" title="按需冷启：拼积木零显存占用">
+            <button
+              type="button"
+              className="cs-pill cs-pill--status cs-pill--clickable"
+              data-action="open-env-status-pill"
+              title={
+                health.ownershipMode === 'external_attached'
+                  ? '已和平连接绘世启动器/外部 ComfyUI（空闲仅调 /free，绝不误关启动器）· 点击打开环境体检'
+                  : '按需冷启：拼积木零显存占用 · 点击打开环境兼容与精选底座库'
+              }
+              onClick={() => store.openEnvDrawer()}
+            >
               <span
                 className={`cs-dot cs-dot--${health.backendState}`}
                 aria-hidden="true"
               />
-              <span>{formatBackendStateZh(health.backendState)}</span>
-            </span>
+              <span>{formatBackendStateZh(health.backendState, health)}</span>
+            </button>
+            <button
+              type="button"
+              className={`cs-pill cs-pill--action cs-pill--env ${snapshot.env.open ? 'cs-pill--lora-open' : ''}`}
+              data-action="open-env-drawer"
+              title="一键接入秋叶整合包 / 零环境自动适配部署 / 五大分类精选底座库"
+              onClick={() => store.openEnvDrawer()}
+            >
+              🩺 环境/底座
+              {snapshot.env.unreadAgentPlanCount > 0 && (
+                <span className="cs-lora-unread-badge">{snapshot.env.unreadAgentPlanCount}</span>
+              )}
+            </button>
             <span className="cs-vae-badge" title="RX 9070 XT 红线 1：全局锁死 VAEDecodeTiled 512/64">
               ⬡ VAE 512/64 🔒
             </span>
@@ -465,6 +503,47 @@ export function ComfyScratchWorkbench({
           </div>
         </div>
       </header>
+
+      {/* T011: Smart Non-Intrusive First-Time Local Onboarding Guidance Banner (0 Silent Downloads!) */}
+      {health.simulatorMode === 'rx9070xt_twin' &&
+        !snapshot.env.bannerDismissed &&
+        (health.hasExistingLocalDistro || health.canBootstrapLocalGpu) && (
+          <div className="cs-env-guidance-banner" data-testid="env-guidance-banner">
+            <div className="cs-env-guidance-text">
+              {health.hasExistingLocalDistro ? (
+                <span>
+                  ✨ 检测到本机已安装 ComfyUI 环境（如秋叶绘世包 / 真机目录），支持 0 流量无损原位接入
+                </span>
+              ) : (
+                <span>
+                  🚀 检测到本机显卡 <strong>{health.gpuLabel ?? '可用独显'}</strong>，免预装 Python/Git 即可一键自动适配部署本地真机与 10+ 款精选底座
+                </span>
+              )}
+            </div>
+            <div className="cs-env-guidance-actions">
+              <button
+                type="button"
+                data-action="banner-open-env"
+                className="cs-pill cs-pill--action cs-pill--env-cta"
+                onClick={() =>
+                  store.openEnvDrawer({
+                    tab: health.hasExistingLocalDistro ? 'existing' : 'bootstrap',
+                  })
+                }
+              >
+                {health.hasExistingLocalDistro ? '📂 立即一键接入' : '⚡ 查看部署与底座方案'}
+              </button>
+              <button
+                type="button"
+                aria-label="关闭环境提示条"
+                className="cs-env-banner-close"
+                onClick={() => store.dismissEnvBanner()}
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
 
       {/* 2. Quick Style & Persistent Custom Template Strip (DESIGN_TOKENS.md §4.2 + T010) */}
       <section className="cs-preset-strip" aria-label="风格预设与自定义模板库">
@@ -717,6 +796,9 @@ export function ComfyScratchWorkbench({
 
       {/* T007: Cloud-First ai-toolkit LoRA Training Curation & Approval Drawer */}
       <TrainingStudioDrawer store={store} snapshot={snapshot} />
+
+      {/* T011: Distro Compatibility, Peaceful Attach & Auto-Adaptive Bootstrap Drawer */}
+      <EnvironmentSetupDrawer store={store} snapshot={snapshot} />
     </div>
   );
 }

@@ -24,6 +24,7 @@ import type {
 } from '../shared/index.js';
 import {
   ComfyPromptRejectedError,
+  extractModelsFromObjectInfo,
   isConfirmedTerminalHistoryEntry,
   isValidComfyQueueEntry,
   validateUploadedInputImageReceipt,
@@ -165,6 +166,7 @@ export interface QueueSchedulerOptions {
   readonly getActiveInputDir?: () => string;
   readonly getActiveFrozenInputDir?: () => string;
   readonly resolveSharedDir?: () => Promise<string> | string;
+  readonly resolveExtraLoraDirs?: () => readonly string[];
   readonly getCurrentGateMode?: () => ExecutionGateMode;
   readonly getSystemIdleMs?: () => Promise<number> | number;
   readonly idlePollIntervalMs?: number;
@@ -422,6 +424,7 @@ export class QueueScheduler {
   private readonly getActiveInputDirFn?: () => string;
   private readonly getActiveFrozenInputDirFn?: () => string;
   private readonly resolveSharedDirFn?: () => Promise<string> | string;
+  private readonly resolveExtraLoraDirsFn?: () => readonly string[];
   private readonly getCurrentGateModeFn?: () => ExecutionGateMode;
   private readonly getSystemIdleMs: () => Promise<number> | number;
   private readonly idlePollIntervalMs: number;
@@ -493,6 +496,7 @@ export class QueueScheduler {
       this.getActiveFrozenInputDirFn = options.getActiveFrozenInputDir;
     }
     if (options.resolveSharedDir) this.resolveSharedDirFn = options.resolveSharedDir;
+    if (options.resolveExtraLoraDirs) this.resolveExtraLoraDirsFn = options.resolveExtraLoraDirs;
     if (options.getCurrentGateMode) this.getCurrentGateModeFn = options.getCurrentGateMode;
     this.getSystemIdleMs = options.getSystemIdleMs ?? queryWindowsSystemIdleMs;
     this.idlePollIntervalMs = Math.max(25, options.idlePollIntervalMs ?? 5_000);
@@ -991,12 +995,28 @@ export class QueueScheduler {
             }
           }
 
-          const read = await readFileWithinRealRoot(lorasBase, candidatePath).catch((err) => {
+          let read = await readFileWithinRealRoot(lorasBase, candidatePath).catch((err) => {
             if (err instanceof PathBoundaryViolationError) {
               throw err;
             }
             return null;
           });
+
+          if (!read && this.resolveExtraLoraDirsFn) {
+            for (const extraDir of this.resolveExtraLoraDirsFn()) {
+              const resolvedExtraRoot = path.resolve(extraDir);
+              const extraCandidate = path.resolve(resolvedExtraRoot, loraName);
+              if (!isPathInsideRoot(resolvedExtraRoot, extraCandidate, { allowEqual: false })) {
+                continue;
+              }
+              read = await readFileWithinRealRoot(resolvedExtraRoot, extraCandidate).catch(
+                () => null,
+              );
+              if (read) {
+                break;
+              }
+            }
+          }
 
           if (!read) {
             if (expectedSha) {
@@ -2084,7 +2104,34 @@ export class QueueScheduler {
         runControl.finish('failed', pinnedLoras.error);
         return;
       }
-      const hasPinnedLoras = Object.keys(pinnedLoras.pinnedLoraPaths).length > 0;
+      const effectivePinnedMap: Record<string, string> = { ...pinnedLoras.pinnedLoraPaths };
+      if (
+        this.processManager.isExternalUnmanagedInstance &&
+        Object.keys(effectivePinnedMap).length > 0 &&
+        typeof this.comfyClient.getObjectInfo === 'function'
+      ) {
+        try {
+          const objInfo = await this.comfyClient.getObjectInfo();
+          const remoteChoices = extractModelsFromObjectInfo(objInfo, '').loras;
+          if (remoteChoices.length > 0) {
+            const normSet = new Set(remoteChoices.map((x) => x.replace(/\\/g, '/')));
+            for (const [blockId, pinnedRel] of Object.entries(effectivePinnedMap)) {
+              if (normSet.has(pinnedRel)) continue;
+              const rawLora = String(
+                entry.workspaceSnapshot.blocks[blockId]?.params.loraName ?? '',
+              )
+                .trim()
+                .replace(/\\/g, '/');
+              if (rawLora && normSet.has(rawLora)) {
+                effectivePinnedMap[blockId] = rawLora;
+              }
+            }
+          }
+        } catch {
+          // keep default pinned map when `/object_info` is unavailable
+        }
+      }
+      const hasPinnedLoras = Object.keys(effectivePinnedMap).length > 0;
 
       const preSubmitMask = await this.resolveMaskMetricsForWorkspaceAsync(entry.workspaceSnapshot);
       if (preSubmitMask.measuredMasks) {
@@ -2172,7 +2219,7 @@ export class QueueScheduler {
             seedOverride: entry.record.seed,
             measuredMasks: boundMeasuredMasks,
             requireHostMaskMeasurement: true,
-            ...(hasPinnedLoras ? { pinnedLoraPaths: pinnedLoras.pinnedLoraPaths } : {}),
+            ...(hasPinnedLoras ? { pinnedLoraPaths: effectivePinnedMap } : {}),
           });
           if (!boundCompiled.ok || !boundCompiled.comfyPrompt) {
             runControl.finish('failed', boundCompiled.summaryZh);
@@ -2185,7 +2232,7 @@ export class QueueScheduler {
       } else if (hasPinnedLoras) {
         const loraPinnedCompiled = compileWorkspaceAst(entry.workspaceSnapshot, {
           seedOverride: entry.record.seed,
-          pinnedLoraPaths: pinnedLoras.pinnedLoraPaths,
+          pinnedLoraPaths: effectivePinnedMap,
         });
         if (!loraPinnedCompiled.ok || !loraPinnedCompiled.comfyPrompt) {
           runControl.finish('failed', loraPinnedCompiled.summaryZh);

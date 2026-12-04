@@ -21,6 +21,17 @@ async function main() {
   }
 
   await esbuild.build({
+    entryPoints: [path.join(rootDir, 'src', 'host', 'index.ts')],
+    outfile: path.join(distDir, 'host', 'index.js'),
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: ['node22'],
+    legalComments: 'none',
+    external: ['@deepseek-ai/*'],
+  });
+
+  await esbuild.build({
     entryPoints: [path.join(rootDir, 'src', 'client', 'index.tsx')],
     outfile: path.join(distDir, 'client.js'),
     bundle: true,
@@ -56,7 +67,7 @@ async function main() {
     },
   });
 
-  console.log('[build] Dual-face build complete: dist/host/index.js + dist/client.js');
+  console.log('[build] Dual-face single-file bundles complete: dist/host/index.js + dist/client.js');
 }
 
 main().catch((err) => {

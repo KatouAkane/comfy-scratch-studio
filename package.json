@@ -20,7 +20,10 @@
     "./locale/*.json": "./locale/*.json"
   },
   "files": [
-    "dist",
+    "dist/host/index.js",
+    "dist/host/index.d.ts",
+    "dist/client.js",
+    "dist/client/index.d.ts",
     "locale",
     "cordis.patch.yml",
     "README.md",
@@ -55,6 +58,7 @@
     "check": "npm run typecheck && npm run test && npm run build && npm run verify:bundle && npm run test:postbuild",
     "dsh:status": "node scripts/dsh-profile-mount.mjs status",
     "dsh:mount": "node scripts/dsh-profile-mount.mjs mount",
+    "dsh:fast-sync": "node scripts/dsh-profile-mount.mjs fast-sync",
     "dsh:unmount": "node scripts/dsh-profile-mount.mjs unmount"
   },
   "peerDependencies": {

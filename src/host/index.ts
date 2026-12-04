@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { accessSync, existsSync } from 'node:fs';
+import { accessSync, existsSync, readFileSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,9 +14,17 @@ import {
 } from '../compiler/index.js';
 import type { LiveConfigValue } from '../dsh-ambient.js';
 import {
+  isBootstrapModelPackId,
+  type BootstrapJobSnapshot,
+  type BootstrapModelPackId,
   type CustomStylePresetRecord,
+  type DetectedGpuHardwareInfo,
+  type DiscoveredDistroCandidate,
+  type DiskVolumeSpaceInfo,
+  type EnvironmentDiagnosticReport,
   type ExecutionGateMode,
   type HardwareBackendProfile,
+  type HardwareProfileSetting,
   type HardwareTierId,
   type HealthSnapshotPayload,
   type ModelArch,
@@ -27,11 +36,27 @@ import {
   type StagePopoutInfoPayload,
 } from '../shared/index.js';
 import {
+  BootstrapSimulator,
   LoraHubSimulator,
   TrainerCloudSimulator,
   type Rx9070XtSimulator,
 } from '../simulator/index.js';
-import { ComfyClient } from './comfy-client.js';
+import {
+  BootstrapError,
+  BootstrapProvisioner,
+  type BootstrapSubprocessRunner,
+} from './bootstrap-provisioner.js';
+import { ComfyClient, scanMergedModelsCatalog } from './comfy-client.js';
+import {
+  detectLocalGpuHardware,
+  formatShortGpuBadgeLabel,
+  getDistroKindLabelZh,
+  resolveDistroLayout,
+  resolveDshBundledPython312,
+  resolveEffectiveHardwareProfile,
+  scanDiskVolumes,
+  scanLocalComfyDistributions,
+} from './distro-detector.js';
 import {
   LoraHub,
   LoraHubError,
@@ -71,6 +96,8 @@ import {
 import { SilentDeadlockWatchdog } from './watchdog.js';
 
 export * from './comfy-client.js';
+export * from './distro-detector.js';
+export * from './bootstrap-provisioner.js';
 export * from './lora-hub.js';
 export * from './mask-inspector.js';
 export * from './network-security.js';
@@ -103,8 +130,8 @@ export const Config = z.object({
     .default('rx9070xt_twin')
     .volatile(),
   hardwareProfile: z
-    .union([z.const('rocm_rx9070xt'), z.const('cuda_nvidia')])
-    .default('rocm_rx9070xt')
+    .union([z.const('auto'), z.const('rocm_rx9070xt'), z.const('cuda_nvidia')])
+    .default('auto')
     .volatile(),
   pythonExecPath: z.string().default('').volatile(),
   defaultGateMode: z
@@ -125,12 +152,21 @@ export const Config = z.object({
   cloudTrainerApiKey: z.string().default('').role('secret').volatile(),
 });
 
+export interface RuntimeEnvOverrides {
+  simulatorMode?: SimulatorMode;
+  comfyInstallDir?: string;
+  comfySharedDir?: string;
+  pythonExecPath?: string;
+  hardwareProfile?: HardwareProfileSetting;
+  comfyBaseUrl?: string;
+}
+
 export interface HostPluginRawConfig {
   readonly comfyBaseUrl?: LiveConfigValue<string>;
   readonly comfyInstallDir?: LiveConfigValue<string>;
   readonly comfySharedDir?: LiveConfigValue<string>;
   readonly simulatorMode?: LiveConfigValue<SimulatorMode>;
-  readonly hardwareProfile?: LiveConfigValue<HardwareBackendProfile>;
+  readonly hardwareProfile?: LiveConfigValue<HardwareProfileSetting>;
   readonly pythonExecPath?: LiveConfigValue<string>;
   readonly defaultGateMode?: LiveConfigValue<ExecutionGateMode>;
   readonly defaultTier?: LiveConfigValue<HardwareTierId>;
@@ -149,6 +185,7 @@ export interface ResolvedHostSettings {
   readonly comfyInstallDir: string;
   readonly comfySharedDir: string;
   readonly simulatorMode: SimulatorMode;
+  readonly configuredHardwareProfile: HardwareProfileSetting;
   readonly hardwareProfile: HardwareBackendProfile;
   readonly pythonExecPath: string;
   readonly defaultGateMode: ExecutionGateMode;
@@ -207,6 +244,13 @@ export interface HostRuntimeDeps {
   readonly trainerMaxArtifactBytes?: number;
   readonly trainerReadTimeoutMs?: number;
   readonly trainerFileOps?: AtomicReplaceFsOps;
+  readonly bootstrapProvisioner?: BootstrapProvisioner;
+  readonly bootstrapSimulator?: BootstrapSimulator;
+  readonly bootstrapSubprocessRunner?: BootstrapSubprocessRunner;
+  readonly gpuDetector?: () => Promise<DetectedGpuHardwareInfo>;
+  readonly diskScanner?: () => Promise<readonly DiskVolumeSpaceInfo[]>;
+  readonly distroScanner?: (customRootDir?: string) => Promise<readonly DiscoveredDistroCandidate[]>;
+  readonly dshHome?: string;
 }
 
 export interface HostRuntimeInstance {
@@ -218,6 +262,10 @@ export interface HostRuntimeInstance {
   readonly loraHub: LoraHub;
   readonly trainerHub: TrainerHub;
   readonly presetLibrary: PresetLibrary;
+  readonly bootstrapProvisioner: BootstrapProvisioner;
+  inspectEnvironment(): Promise<EnvironmentDiagnosticReport>;
+  scanLocalDistros(customRootDir?: string): Promise<readonly DiscoveredDistroCandidate[]>;
+  applyEnvironmentOverrides(patch: RuntimeEnvOverrides): Promise<EnvironmentDiagnosticReport>;
   dispose(): Promise<void>;
 }
 
@@ -235,7 +283,14 @@ export function liveValue<T>(value: LiveConfigValue<T> | undefined): T | undefin
   return value as T | undefined;
 }
 
-export function createHostSettingsReader(config?: HostPluginRawConfig): ResolvedHostSettings {
+export function createHostSettingsReader(
+  config?: HostPluginRawConfig,
+  options?: {
+    readonly getOverrides?: () => RuntimeEnvOverrides;
+    readonly getDetectedGpu?: () => DetectedGpuHardwareInfo | null;
+    readonly dshHome?: string;
+  },
+): ResolvedHostSettings {
   const raw = config ?? {};
   const str = (v: LiveConfigValue<string> | undefined, fallback: string): string => {
     const resolved = liveValue(v);
@@ -252,25 +307,54 @@ export function createHostSettingsReader(config?: HostPluginRawConfig): Resolved
 
   return {
     get comfyBaseUrl() {
+      const ov = options?.getOverrides?.().comfyBaseUrl;
+      if (typeof ov === 'string' && ov.trim()) return ov.trim();
       return str(raw.comfyBaseUrl, 'http://127.0.0.1:8188');
     },
     get comfyInstallDir() {
+      const ov = options?.getOverrides?.().comfyInstallDir;
+      if (typeof ov === 'string' && ov.trim()) return ov.trim();
       return str(raw.comfyInstallDir, 'E:\\Comfy-Desktop\\ComfyUI-Installs\\ComfyUI\\ComfyUI');
     },
     get comfySharedDir() {
+      const ov = options?.getOverrides?.().comfySharedDir;
+      if (typeof ov === 'string' && ov.trim()) return ov.trim();
       return str(raw.comfySharedDir, 'E:\\Comfy-Desktop\\ComfyUI-Shared');
     },
     get simulatorMode(): SimulatorMode {
+      const ov = options?.getOverrides?.().simulatorMode;
+      if (ov === 'disabled' || ov === 'rx9070xt_twin') return ov;
       const resolved = liveValue(raw.simulatorMode);
       return resolved === 'disabled' || resolved === 'rx9070xt_twin' ? resolved : 'rx9070xt_twin';
     },
-    get hardwareProfile(): HardwareBackendProfile {
+    get configuredHardwareProfile(): HardwareProfileSetting {
+      const ov = options?.getOverrides?.().hardwareProfile;
+      if (ov === 'auto' || ov === 'cuda_nvidia' || ov === 'rocm_rx9070xt') return ov;
       const resolved = liveValue(raw.hardwareProfile);
-      return resolved === 'cuda_nvidia' || resolved === 'rocm_rx9070xt'
+      return resolved === 'auto' || resolved === 'cuda_nvidia' || resolved === 'rocm_rx9070xt'
         ? resolved
         : 'rocm_rx9070xt';
     },
+    get hardwareProfile(): HardwareBackendProfile {
+      const configured = this.configuredHardwareProfile;
+      if (configured === 'cuda_nvidia' || configured === 'rocm_rx9070xt') {
+        return configured;
+      }
+      const layout = resolveDistroLayout({
+        comfyInstallDir: this.comfyInstallDir,
+        comfySharedDir: this.comfySharedDir,
+        pythonExecPath: this.pythonExecPath,
+        ...(options?.dshHome ? { dshHome: options.dshHome } : {}),
+      });
+      return resolveEffectiveHardwareProfile({
+        configured,
+        detectedTorchBackend: layout.detectedTorchBackend,
+        detectedGpu: options?.getDetectedGpu?.() ?? null,
+      });
+    },
     get pythonExecPath() {
+      const ov = options?.getOverrides?.().pythonExecPath;
+      if (typeof ov === 'string') return ov.trim();
       return str(raw.pythonExecPath, '');
     },
     get defaultGateMode(): ExecutionGateMode {
@@ -380,10 +464,19 @@ export function createHostRuntime(
     },
   });
 
+  const resolveCurrentDistroLayout = () =>
+    resolveDistroLayout({
+      comfyInstallDir: settings.comfyInstallDir,
+      comfySharedDir: settings.comfySharedDir,
+      pythonExecPath: settings.pythonExecPath,
+      ...(deps.dshHome ? { dshHome: deps.dshHome } : {}),
+    });
+
   const resolveEffectiveSharedDir = (): string => {
     const configured = settings.comfySharedDir.trim();
     if (settings.simulatorMode !== 'rx9070xt_twin') {
-      return configured;
+      const layout = resolveCurrentDistroLayout();
+      return layout.primaryAssetRoot || configured;
     }
     const isDefaultWindowsPath =
       configured.replace(/\//g, '\\').toLowerCase() === 'e:\\comfy-desktop\\comfyui-shared';
@@ -406,6 +499,7 @@ export function createHostRuntime(
     processManager,
     watchdog,
     resolveSharedDir: resolveEffectiveSharedDir,
+    resolveExtraLoraDirs: () => resolveCurrentDistroLayout().extraModelPaths?.lorasDirs ?? [],
     ...(deps.getCurrentGateMode ? { getCurrentGateMode: deps.getCurrentGateMode } : {}),
     ...(deps.cancelConfirmTimeoutMs !== undefined
       ? { cancelConfirmTimeoutMs: deps.cancelConfirmTimeoutMs }
@@ -573,6 +667,267 @@ export function createHostRuntime(
     ...(deps.now ? { now: deps.now } : {}),
   });
 
+  let cachedGpuPromise: Promise<DetectedGpuHardwareInfo> | null = null;
+  const detectGpuCached = (): Promise<DetectedGpuHardwareInfo> => {
+    if (deps.gpuDetector) {
+      return deps.gpuDetector();
+    }
+    if (!cachedGpuPromise) {
+      cachedGpuPromise = detectLocalGpuHardware();
+    }
+    return cachedGpuPromise;
+  };
+
+  const scanDisksFn = (): Promise<readonly DiskVolumeSpaceInfo[]> =>
+    deps.diskScanner
+      ? deps.diskScanner()
+      : scanDiskVolumes(deps.dshHome ? { dshHome: deps.dshHome } : undefined);
+
+  const scanLocalDistros = (
+    customRootDir?: string,
+  ): Promise<readonly DiscoveredDistroCandidate[]> =>
+    deps.distroScanner
+      ? deps.distroScanner(customRootDir)
+      : scanLocalComfyDistributions({
+          configuredInstallDir: settings.comfyInstallDir,
+          configuredSharedDir: settings.comfySharedDir,
+          ...(customRootDir ? { customRootDir } : {}),
+          ...(deps.dshHome ? { dshHome: deps.dshHome } : {}),
+        });
+
+  let runtimeOverridesCallback: ((patch: RuntimeEnvOverrides) => Promise<void>) | null = null;
+  let ownedBootstrapSimulator: BootstrapSimulator | null = null;
+  let bootstrapSimulatorStartPromise: Promise<BootstrapSimulator> | null = null;
+
+  const resolveBootstrapSimulator =
+    deps.bootstrapSimulator || deps.bootstrapSubprocessRunner
+      ? undefined
+      : async (): Promise<BootstrapSimulator | null> => {
+          if (settings.simulatorMode !== 'rx9070xt_twin') {
+            return null;
+          }
+          if (!bootstrapSimulatorStartPromise) {
+            ownedBootstrapSimulator = new BootstrapSimulator();
+            bootstrapSimulatorStartPromise = ownedBootstrapSimulator
+              .start()
+              .then(() => ownedBootstrapSimulator!);
+          }
+          return await bootstrapSimulatorStartPromise;
+        };
+
+  const bootstrapProvisioner =
+    deps.bootstrapProvisioner ??
+    new BootstrapProvisioner({
+      getProxyUrl: () => settings.proxyUrl,
+      detectGpu: detectGpuCached,
+      getDefaultTargetRoot: async () => {
+        const vols = await scanDisksFn();
+        const rec = vols.find((v) => v.recommended) ?? vols[0];
+        if (rec) return rec.defaultInstallRoot;
+        return deps.runtimeTempDir
+          ? path.join(deps.runtimeTempDir, 'dsh-comfy-local')
+          : path.join(os.homedir(), '.dsh', 'storages', 'comfy-local');
+      },
+      getCurrentActiveAssetRoot: resolveEffectiveSharedDir,
+      getInstalledModelFiles: async (assetRootDir) => {
+        const layout = resolveCurrentDistroLayout();
+        const isSameAssetRoot =
+          path.resolve(assetRootDir).toLowerCase() ===
+          path.resolve(resolveEffectiveSharedDir()).toLowerCase();
+        const cat = await scanMergedModelsCatalog(assetRootDir, {
+          ...(isSameAssetRoot && settings.simulatorMode !== 'rx9070xt_twin'
+            ? {
+                comfyCodeDir: layout.comfyCodeDir,
+                extraModelPaths: layout.extraModelPaths,
+              }
+            : {}),
+        });
+        return {
+          checkpoints: cat.checkpoints,
+          unetModels: cat.unetModels,
+          clipModels: cat.clipModels,
+          vaeModels: cat.vaeModels,
+          upscaleModels: cat.upscaleModels,
+        };
+      },
+      onActivateProvisionedEnv: async (provisioned) => {
+        if (provisioned.pythonExecPath && runtimeOverridesCallback) {
+          await runtimeOverridesCallback({
+            simulatorMode: 'disabled',
+            comfyInstallDir: provisioned.comfyCodeDir,
+            comfySharedDir: provisioned.primaryAssetRoot,
+            pythonExecPath: provisioned.pythonExecPath,
+            hardwareProfile: provisioned.hardwareProfile,
+          });
+        } else {
+          callbacks?.onStateSnapshotChange?.();
+        }
+      },
+      onProgress: (snap: BootstrapJobSnapshot) => {
+        callbacks?.onSseBroadcast?.('bootstrap_progress', snap);
+      },
+      ...(deps.bootstrapSimulator ? { simulator: deps.bootstrapSimulator } : {}),
+      ...(resolveBootstrapSimulator ? { resolveSimulator: resolveBootstrapSimulator } : {}),
+      ...(deps.bootstrapSubprocessRunner
+        ? { subprocessRunner: deps.bootstrapSubprocessRunner }
+        : {}),
+      ...(deps.dshHome ? { dshHome: deps.dshHome } : {}),
+      ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
+      ...(deps.allowedOutboundOrigins ? { allowedOutboundOrigins: deps.allowedOutboundOrigins } : {}),
+      ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+      ...(deps.now ? { now: deps.now } : {}),
+    });
+
+  const inspectEnvironment = async (): Promise<EnvironmentDiagnosticReport> => {
+    if (settings.simulatorMode === 'disabled') {
+      await processManager.probeExternalAttach(700).catch(() => false);
+    }
+
+    const [gpu, diskVolumes, distros] = await Promise.all([
+      detectGpuCached(),
+      scanDisksFn(),
+      scanLocalDistros().catch(() => [] as readonly DiscoveredDistroCandidate[]),
+    ]);
+
+    const layout = resolveCurrentDistroLayout();
+    const isSim = settings.simulatorMode === 'rx9070xt_twin';
+    const effectiveAssetRoot = resolveEffectiveSharedDir();
+    const backendWarm =
+      processManager.state === 'ready_idle' || processManager.state === 'executing';
+
+    const catalog = await comfyClient.discoverModels(effectiveAssetRoot, {
+      queryObjectInfo: backendWarm,
+      ...(!isSim
+        ? {
+            comfyCodeDir: layout.comfyCodeDir,
+            extraModelPaths: layout.extraModelPaths,
+          }
+        : {}),
+    });
+
+    const bundledPy = resolveDshBundledPython312(deps.dshHome);
+    const effectiveHw = settings.hardwareProfile;
+    const ownershipMode = processManager.ownershipMode;
+    const distroKind = isSim ? 'simulator_twin' : layout.distroKind;
+    const distroLabelZh = getDistroKindLabelZh(distroKind);
+    const gpuLabel = isSim
+      ? 'RX 9070 XT 16G (仿真器孪生)'
+      : gpu.vendor !== 'unknown'
+        ? formatShortGpuBadgeLabel(gpu)
+        : effectiveHw === 'cuda_nvidia'
+          ? 'NVIDIA CUDA'
+          : 'AMD ROCm';
+
+    const krea2Ready =
+      isSim ||
+      (catalog.unetModels.length > 0 &&
+        catalog.clipModels.length > 0 &&
+        catalog.vaeModels.length > 0);
+    const illustriousReady = isSim || catalog.checkpoints.length > 0;
+
+    const warningsZh: string[] = [];
+    const tipsZh: string[] = [];
+
+    if (!isSim && ownershipMode !== 'external_attached') {
+      if (!layout.mainPyExists) {
+        warningsZh.push(
+          `当前配置的 ComfyUI 目录未找到 main.py（${settings.comfyInstallDir}），可在「接入已有整合包」或「一键自动部署」中修复。`,
+        );
+      } else if (!layout.pythonExists) {
+        warningsZh.push(
+          `未找到匹配的 Python 解释器（${layout.pythonExecPath}），请检查整合包完整性或使用一键自动部署。`,
+        );
+      }
+    }
+
+    if (ownershipMode === 'external_attached') {
+      tipsZh.push(
+        `已和平附着外部运行实例（${processManager.activeBaseUrl}）：空闲仅发送 POST /free 释放显存，退出 DSH 绝不关闭你的启动器。`,
+      );
+    } else if (isSim && distros.length > 0) {
+      tipsZh.push(
+        `检测到本机已有 ${distros.length} 个 ComfyUI 环境（含 ${distros[0]!.labelZh}），支持 0 流量一键无损接入。`,
+      );
+    } else if (isSim && gpu.canBootstrapLocal) {
+      tipsZh.push(
+        `检测到 ${gpu.modelName}，支持复用 DSH 内置 Python 3.12 一键部署本地真机环境并按需下载精选底座。`,
+      );
+    }
+
+    if (layout.extraModelPaths && layout.extraModelPaths.allRoots.length > 0) {
+      tipsZh.push(
+        `已合并读取 extra_model_paths.yaml 中的 ${layout.extraModelPaths.allRoots.length} 个外部共享模型目录。`,
+      );
+    }
+
+    return {
+      checkedAt: new Date(deps.now ? deps.now() : Date.now()).toISOString(),
+      simulatorMode: settings.simulatorMode,
+      configuredHardwareProfile: settings.configuredHardwareProfile,
+      effectiveHardwareProfile: effectiveHw,
+      ownershipMode,
+      backendState: processManager.state,
+      distroKind,
+      distroLabelZh,
+      gpuLabel,
+      detectedGpu: gpu,
+      diskVolumes,
+      dshBundledPythonPath: bundledPy,
+      dshBundledPythonReady: Boolean(bundledPy),
+      comfyBaseUrl: settings.comfyBaseUrl,
+      externalEndpointReachable: ownershipMode === 'external_attached',
+      comfyCodeDir: layout.comfyCodeDir,
+      mainPyExists: layout.mainPyExists,
+      pythonExecPath: layout.pythonExecPath,
+      pythonExists: layout.pythonExists,
+      primaryAssetRoot: effectiveAssetRoot,
+      inPlaceAssetMode: !isSim && layout.inPlaceAssetMode,
+      extraModelPathsFile: layout.extraModelPaths?.configPath ?? null,
+      mergedExtraRoots: layout.extraModelPaths?.allRoots ?? [],
+      detectedTorchBackend: layout.detectedTorchBackend,
+      detectedTorchVersion: layout.detectedTorchVersion,
+      modelCounts: {
+        checkpoints: catalog.checkpoints.length,
+        unet: catalog.unetModels.length,
+        clip: catalog.clipModels.length,
+        vae: catalog.vaeModels.length,
+        loras: catalog.loras.length,
+        upscaleModels: catalog.upscaleModels.length,
+      },
+      installedModelFiles: {
+        checkpoints: catalog.checkpoints,
+        unetModels: catalog.unetModels,
+        clipModels: catalog.clipModels,
+        vaeModels: catalog.vaeModels,
+        loras: catalog.loras,
+        upscaleModels: catalog.upscaleModels,
+      },
+      krea2Ready,
+      illustriousReady,
+      discoveredDistrosCount: distros.length,
+      warningsZh,
+      tipsZh,
+    };
+  };
+
+  const applyEnvironmentOverrides = async (
+    patch: RuntimeEnvOverrides,
+  ): Promise<EnvironmentDiagnosticReport> => {
+    if (runtimeOverridesCallback) {
+      await runtimeOverridesCallback(patch);
+    }
+    return await inspectEnvironment();
+  };
+
+  // Expose internal registration hook so `apply()` can bind persistent `env-overrides.json`
+  (
+    bootstrapProvisioner as unknown as {
+      __bindRuntimeOverrides?: (cb: (patch: RuntimeEnvOverrides) => Promise<void>) => void;
+    }
+  ).__bindRuntimeOverrides = (cb) => {
+    runtimeOverridesCallback = cb;
+  };
+
   return {
     settings,
     comfyClient,
@@ -582,7 +937,12 @@ export function createHostRuntime(
     loraHub,
     trainerHub,
     presetLibrary,
+    bootstrapProvisioner,
+    inspectEnvironment,
+    scanLocalDistros,
+    applyEnvironmentOverrides,
     async dispose(): Promise<void> {
+      await bootstrapProvisioner.cancelActiveBootstrap().catch(() => null);
       trainerHub.dispose();
       watchdog.dispose();
       await queueScheduler.dispose();
@@ -594,6 +954,10 @@ export function createHostRuntime(
       if (ownedTrainerSimulator) {
         await ownedTrainerSimulator.stop();
         ownedTrainerSimulator = null;
+      }
+      if (ownedBootstrapSimulator) {
+        await ownedBootstrapSimulator.stop();
+        ownedBootstrapSimulator = null;
       }
     },
   };
@@ -807,8 +1171,52 @@ export function apply(
   config?: HostPluginRawConfig,
   runtimeDeps?: HostRuntimeDeps,
 ): void {
-  const settings = createHostSettingsReader(config);
+  const stateStorageDir = runtimeDeps?.runtimeTempDir
+    ? path.join(runtimeDeps.runtimeTempDir, 'plugin-state')
+    : path.join(os.homedir(), '.dsh', 'storages', 'comfy-scratch-state');
+  const overridesFilePath = path.join(stateStorageDir, 'env-overrides.json');
+
+  let envOverrides: RuntimeEnvOverrides = {};
+  if (existsSync(overridesFilePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(overridesFilePath, 'utf8')) as Partial<RuntimeEnvOverrides>;
+      if (parsed && typeof parsed === 'object') {
+        envOverrides = {
+          ...(parsed.simulatorMode === 'disabled' || parsed.simulatorMode === 'rx9070xt_twin'
+            ? { simulatorMode: parsed.simulatorMode }
+            : {}),
+          ...(typeof parsed.comfyInstallDir === 'string'
+            ? { comfyInstallDir: parsed.comfyInstallDir }
+            : {}),
+          ...(typeof parsed.comfySharedDir === 'string'
+            ? { comfySharedDir: parsed.comfySharedDir }
+            : {}),
+          ...(typeof parsed.pythonExecPath === 'string'
+            ? { pythonExecPath: parsed.pythonExecPath }
+            : {}),
+          ...(parsed.hardwareProfile === 'auto' ||
+          parsed.hardwareProfile === 'cuda_nvidia' ||
+          parsed.hardwareProfile === 'rocm_rx9070xt'
+            ? { hardwareProfile: parsed.hardwareProfile }
+            : {}),
+          ...(typeof parsed.comfyBaseUrl === 'string' ? { comfyBaseUrl: parsed.comfyBaseUrl } : {}),
+        };
+      }
+    } catch {
+      envOverrides = {};
+    }
+  }
+
+  let detectedGpuSnapshot: DetectedGpuHardwareInfo | null = null;
   let detectedCudaGpuLabel: string | null = null;
+  let cachedHasLocalDistro = false;
+
+  const settings = createHostSettingsReader(config, {
+    getOverrides: () => envOverrides,
+    getDetectedGpu: () => detectedGpuSnapshot,
+    ...(runtimeDeps?.dshHome ? { dshHome: runtimeDeps.dshHome } : {}),
+  });
+
   let activeWorkspace: ScratchWorkspaceAst = hydrateWorkspaceForInstalledKreaWeights(
     buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
       gateMode: settings.defaultGateMode,
@@ -850,7 +1258,7 @@ export function apply(
     }
   };
 
-  let buildSnapshotPayloadRef: (() => Record<string, unknown>) | null = null;
+  let buildSnapshotPayloadRef = null as (() => Record<string, unknown>) | null;
 
   const runtime = createHostRuntime(
     settings,
@@ -867,6 +1275,65 @@ export function apply(
       },
     },
   );
+
+  const persistAndApplyEnvOverrides = async (patch: RuntimeEnvOverrides): Promise<void> => {
+    const prevSim = settings.simulatorMode;
+    const prevInstall = settings.comfyInstallDir;
+    const prevBaseUrl = settings.comfyBaseUrl;
+
+    envOverrides = {
+      ...envOverrides,
+      ...(patch.simulatorMode !== undefined ? { simulatorMode: patch.simulatorMode } : {}),
+      ...(patch.comfyInstallDir !== undefined ? { comfyInstallDir: patch.comfyInstallDir } : {}),
+      ...(patch.comfySharedDir !== undefined ? { comfySharedDir: patch.comfySharedDir } : {}),
+      ...(patch.pythonExecPath !== undefined ? { pythonExecPath: patch.pythonExecPath } : {}),
+      ...(patch.hardwareProfile !== undefined ? { hardwareProfile: patch.hardwareProfile } : {}),
+      ...(patch.comfyBaseUrl !== undefined ? { comfyBaseUrl: patch.comfyBaseUrl } : {}),
+    };
+
+    try {
+      await mkdir(stateStorageDir, { recursive: true });
+      await writeFile(overridesFilePath, JSON.stringify(envOverrides, null, 2), 'utf8');
+    } catch {
+      // ignore persistence errors in read-only sandboxes
+    }
+
+    const backendChanged =
+      prevSim !== settings.simulatorMode ||
+      prevInstall !== settings.comfyInstallDir ||
+      prevBaseUrl !== settings.comfyBaseUrl;
+
+    if (
+      backendChanged &&
+      runtime.queueScheduler.getQueueDepth() === 0 &&
+      runtime.queueScheduler.getIdleQueueDepth() === 0
+    ) {
+      await runtime.processManager.stop().catch(() => {});
+      if (settings.simulatorMode === 'disabled') {
+        await runtime.processManager.probeExternalAttach(700).catch(() => false);
+      }
+    }
+
+    const effShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
+    activeWorkspace = hydrateWorkspaceForInstalledKreaWeights(
+      activeWorkspace,
+      effShared,
+      settings.simulatorMode,
+    );
+
+    const report = await runtime.inspectEnvironment().catch(() => null);
+    if (report) {
+      cachedHasLocalDistro = report.discoveredDistrosCount > 0;
+      broadcastSse('env_updated', report);
+    }
+    broadcastSse('snapshot', buildSnapshotPayload());
+  };
+
+  (
+    runtime.bootstrapProvisioner as unknown as {
+      __bindRuntimeOverrides?: (cb: (patch: RuntimeEnvOverrides) => Promise<void>) => void;
+    }
+  ).__bindRuntimeOverrides?.(persistAndApplyEnvOverrides);
 
   const compileWorkspaceOnHost = async (
     workspace: ScratchWorkspaceAst,
@@ -902,7 +1369,13 @@ export function apply(
 
   const resolveActiveGpuLabel = (): string => {
     if (settings.simulatorMode === 'rx9070xt_twin') {
+      if (detectedGpuSnapshot && detectedGpuSnapshot.vendor !== 'unknown') {
+        return `${formatShortGpuBadgeLabel(detectedGpuSnapshot)} · 仿真待命`;
+      }
       return 'RX 9070 XT 16G';
+    }
+    if (detectedGpuSnapshot && detectedGpuSnapshot.vendor !== 'unknown') {
+      return formatShortGpuBadgeLabel(detectedGpuSnapshot);
     }
     if (settings.hardwareProfile === 'cuda_nvidia') {
       return detectedCudaGpuLabel ?? 'NVIDIA CUDA';
@@ -910,7 +1383,27 @@ export function apply(
     return 'RX 9070 XT 16G';
   };
 
-  if (
+  // Non-blocking startup hardware & local distro / external `:8188` attach discovery (0 downloads, 0 spawns)
+  if (!runtimeDeps?.simulator && (process.platform === 'win32' || runtimeDeps?.gpuDetector)) {
+    void (async () => {
+      try {
+        const report = await runtime.inspectEnvironment();
+        detectedGpuSnapshot = report.detectedGpu;
+        cachedHasLocalDistro = report.discoveredDistrosCount > 0;
+        if (
+          report.detectedGpu.vendor === 'nvidia' &&
+          !detectedCudaGpuLabel
+        ) {
+          detectedCudaGpuLabel = formatShortGpuBadgeLabel(report.detectedGpu);
+        }
+        if (buildSnapshotPayloadRef && sseClients.size > 0) {
+          broadcastSse('snapshot', buildSnapshotPayloadRef());
+        }
+      } catch {
+        // ignore background probe errors
+      }
+    })();
+  } else if (
     process.platform === 'win32' &&
     settings.simulatorMode === 'disabled' &&
     settings.hardwareProfile === 'cuda_nvidia'
@@ -932,20 +1425,39 @@ export function apply(
     );
   }
 
-  const buildHealthSnapshot = (): HealthSnapshotPayload => ({
-    ok: true,
-    plugin: name,
-    version: PLUGIN_VERSION,
-    simulatorMode: settings.simulatorMode,
-    hardwareProfile: settings.hardwareProfile,
-    gpuLabel: resolveActiveGpuLabel(),
-    backendState: runtime.processManager.state,
-    defaultGateMode: settings.defaultGateMode,
-    defaultTier: settings.defaultTier,
-    activeWorkspaceId: activeWorkspace.workspaceId,
-    queueDepth: runtime.queueScheduler.getQueueDepth(),
-    idleQueueDepth: runtime.queueScheduler.getIdleQueueDepth(),
-  });
+  const buildHealthSnapshot = (): HealthSnapshotPayload => {
+    const isSim = settings.simulatorMode === 'rx9070xt_twin';
+    const layout = isSim
+      ? null
+      : resolveDistroLayout({
+          comfyInstallDir: settings.comfyInstallDir,
+          comfySharedDir: settings.comfySharedDir,
+          pythonExecPath: settings.pythonExecPath,
+          ...(runtimeDeps?.dshHome ? { dshHome: runtimeDeps.dshHome } : {}),
+        });
+    const distroKind = isSim ? 'simulator_twin' : (layout?.distroKind ?? 'unconfigured');
+
+    return {
+      ok: true,
+      plugin: name,
+      version: PLUGIN_VERSION,
+      simulatorMode: settings.simulatorMode,
+      configuredHardwareProfile: settings.configuredHardwareProfile,
+      hardwareProfile: settings.hardwareProfile,
+      ownershipMode: runtime.processManager.ownershipMode,
+      distroKind,
+      distroLabelZh: getDistroKindLabelZh(distroKind),
+      hasExistingLocalDistro: cachedHasLocalDistro,
+      canBootstrapLocalGpu: Boolean(detectedGpuSnapshot?.canBootstrapLocal),
+      gpuLabel: resolveActiveGpuLabel(),
+      backendState: runtime.processManager.state,
+      defaultGateMode: settings.defaultGateMode,
+      defaultTier: settings.defaultTier,
+      activeWorkspaceId: activeWorkspace.workspaceId,
+      queueDepth: runtime.queueScheduler.getQueueDepth(),
+      idleQueueDepth: runtime.queueScheduler.getIdleQueueDepth(),
+    };
+  };
 
   // Pre-warm custom presets asynchronously on startup so SSE snapshot has them ready immediately
   void runtime.presetLibrary
@@ -967,6 +1479,7 @@ export function apply(
     loraProbe: runtime.loraHub.getLastProbe(),
     loraSearch: runtime.loraHub.getLastSearch(),
     trainingSession: runtime.trainerHub.getActiveSession(),
+    bootstrapJob: runtime.bootstrapProvisioner.getActiveJob(),
   });
   buildSnapshotPayloadRef = buildSnapshotPayload;
 
@@ -978,12 +1491,16 @@ export function apply(
     loraHub: runtime.loraHub,
     trainerHub: runtime.trainerHub,
     presetLibrary: runtime.presetLibrary,
+    bootstrapProvisioner: runtime.bootstrapProvisioner,
+    inspectEnvironment: () => runtime.inspectEnvironment(),
+    scanLocalDistros: (customRootDir) => runtime.scanLocalDistros(customRootDir),
     resolveSharedDir: () => runtime.queueScheduler.resolveEffectiveSharedDirSync(),
     getWorkspace: () => activeWorkspace,
     setWorkspace: (nextWorkspace, meta) => {
+      const effShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
       activeWorkspace = hydrateWorkspaceForInstalledKreaWeights(
         nextWorkspace,
-        settings.comfySharedDir,
+        effShared,
         settings.simulatorMode,
       );
       const compiled = compileWorkspaceAst(activeWorkspace);
@@ -1274,26 +1791,187 @@ export function apply(
             const backendWarm =
               runtime.processManager.state === 'ready_idle' ||
               runtime.processManager.state === 'executing';
-            const effectiveShared = settings.comfySharedDir.trim();
-            const resolvedShared =
-              settings.simulatorMode === 'rx9070xt_twin' &&
-              effectiveShared.replace(/\//g, '\\').toLowerCase() ===
-                'e:\\comfy-desktop\\comfyui-shared'
-                ? (() => {
-                    try {
-                      accessSync(effectiveShared);
-                      return effectiveShared;
-                    } catch {
-                      return runtimeDeps?.runtimeTempDir
-                        ? path.join(runtimeDeps.runtimeTempDir, 'ComfyUI-Shared-Twin')
-                        : path.join(os.tmpdir(), 'dsh-comfy-scratch-shared-twin');
-                    }
-                  })()
-                : effectiveShared;
+            const isSim = settings.simulatorMode === 'rx9070xt_twin';
+            const layout = isSim
+              ? null
+              : resolveDistroLayout({
+                  comfyInstallDir: settings.comfyInstallDir,
+                  comfySharedDir: settings.comfySharedDir,
+                  pythonExecPath: settings.pythonExecPath,
+                  ...(runtimeDeps?.dshHome ? { dshHome: runtimeDeps.dshHome } : {}),
+                });
+            const resolvedShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
             const catalog = await runtime.comfyClient.discoverModels(resolvedShared, {
               queryObjectInfo: backendWarm,
+              ...(layout
+                ? {
+                    comfyCodeDir: layout.comfyCodeDir,
+                    extraModelPaths: layout.extraModelPaths,
+                  }
+                : {}),
             });
             sendJson(res, 200, { ok: true, catalog });
+            return;
+          }
+
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/env/inspect`) {
+            const report = await runtime.inspectEnvironment();
+            detectedGpuSnapshot = report.detectedGpu;
+            cachedHasLocalDistro = report.discoveredDistrosCount > 0;
+            const [discoveredDistros, { packs }] = await Promise.all([
+              runtime.scanLocalDistros(),
+              runtime.bootstrapProvisioner.getHydratedCatalog({
+                targetAssetRoot: report.primaryAssetRoot,
+              }),
+            ]);
+            sendJson(res, 200, {
+              ok: true,
+              report,
+              discoveredDistros,
+              curatedPacks: packs,
+              bootstrapJob: runtime.bootstrapProvisioner.getActiveJob(),
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/env/scan`) {
+            const body = await readJsonBody(req);
+            const customRootDir =
+              typeof body.customRootDir === 'string' && body.customRootDir.trim()
+                ? body.customRootDir.trim()
+                : undefined;
+            const candidates = await runtime.scanLocalDistros(customRootDir);
+            cachedHasLocalDistro = candidates.length > 0;
+            sendJson(res, 200, { ok: true, candidates });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/env/apply`) {
+            const body = await readJsonBody(req);
+            const patch: RuntimeEnvOverrides = {
+              ...(body.simulatorMode === 'disabled' || body.simulatorMode === 'rx9070xt_twin'
+                ? { simulatorMode: body.simulatorMode }
+                : {}),
+              ...(typeof body.comfyInstallDir === 'string'
+                ? { comfyInstallDir: body.comfyInstallDir.trim() }
+                : {}),
+              ...(typeof body.comfySharedDir === 'string'
+                ? { comfySharedDir: body.comfySharedDir.trim() }
+                : {}),
+              ...(typeof body.pythonExecPath === 'string'
+                ? { pythonExecPath: body.pythonExecPath.trim() }
+                : {}),
+              ...(body.hardwareProfile === 'auto' ||
+              body.hardwareProfile === 'cuda_nvidia' ||
+              body.hardwareProfile === 'rocm_rx9070xt'
+                ? { hardwareProfile: body.hardwareProfile }
+                : {}),
+              ...(typeof body.comfyBaseUrl === 'string' && body.comfyBaseUrl.trim()
+                ? { comfyBaseUrl: body.comfyBaseUrl.trim() }
+                : {}),
+            };
+            const report = await runtime.applyEnvironmentOverrides(patch);
+            const { packs } = await runtime.bootstrapProvisioner.getHydratedCatalog({
+              targetAssetRoot: report.primaryAssetRoot,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              report,
+              health: buildHealthSnapshot(),
+              curatedPacks: packs,
+              workspace: activeWorkspace,
+            });
+            return;
+          }
+
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/env/bootstrap/catalog`) {
+            const selectedRaw = urlObj.searchParams.get('selected') ?? '';
+            const selectedIds = selectedRaw
+              .split(',')
+              .map((s) => s.trim())
+              .filter(isBootstrapModelPackId);
+            const targetAssetRoot = urlObj.searchParams.get('targetAssetRoot')?.trim() ?? '';
+            const catalogData = await runtime.bootstrapProvisioner.getHydratedCatalog({
+              ...(selectedIds.length > 0 ? { selectedPackIds: selectedIds } : {}),
+              ...(targetAssetRoot ? { targetAssetRoot } : {}),
+            });
+            sendJson(res, 200, {
+              ok: true,
+              gpu: catalogData.gpu,
+              packs: catalogData.packs,
+              job: runtime.bootstrapProvisioner.getActiveJob(),
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/env/bootstrap/prepare`) {
+            const body = await readJsonBody(req);
+            const mode =
+              body.mode === 'models_only' ? 'models_only' : 'full_engine_and_models';
+            const targetRootDir =
+              typeof body.targetRootDir === 'string' ? body.targetRootDir.trim() : undefined;
+            const hardwareProfile =
+              body.hardwareProfile === 'cuda_nvidia' || body.hardwareProfile === 'rocm_rx9070xt'
+                ? body.hardwareProfile
+                : undefined;
+            const selectedPacks: BootstrapModelPackId[] = Array.isArray(body.selectedPacks)
+              ? body.selectedPacks.filter(isBootstrapModelPackId)
+              : [];
+            const job = await runtime.bootstrapProvisioner.preparePlan({
+              mode,
+              ...(targetRootDir ? { targetRootDir } : {}),
+              ...(hardwareProfile ? { hardwareProfile } : {}),
+              selectedPacks,
+              origin: 'ui',
+            });
+            sendJson(res, 200, { ok: true, job });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/env/bootstrap/start`) {
+            const body = await readJsonBody(req);
+            const planId = typeof body.planId === 'string' ? body.planId.trim() : '';
+            const confirmationToken =
+              typeof body.confirmationToken === 'string' ? body.confirmationToken.trim() : '';
+            const userConfirmed = body.userConfirmed === true;
+            const job = await runtime.bootstrapProvisioner.startApprovedBootstrap({
+              planId,
+              confirmationToken,
+              userConfirmed,
+            });
+            sendJson(res, 200, { ok: true, job });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/env/bootstrap/cancel`) {
+            const job = await runtime.bootstrapProvisioner.cancelActiveBootstrap();
+            sendJson(res, 200, { ok: true, job });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/env/bootstrap/use-pack`) {
+            const body = await readJsonBody(req);
+            if (!isBootstrapModelPackId(body.packId)) {
+              sendJson(res, 400, { ok: false, error: 'Invalid base model packId' });
+              return;
+            }
+            activeWorkspace = runtime.bootstrapProvisioner.applyInstalledPackToWorkspace(
+              activeWorkspace,
+              body.packId,
+            );
+            const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
+            activeWorkspace = hostCompiled.workspace;
+            broadcastSse('workspace_updated', {
+              workspace: activeWorkspace,
+              compiled: hostCompiled.compiled,
+              source: 'http_api',
+              actionSummaryZh: `已切换画布底座为「${body.packId}」`,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              workspace: activeWorkspace,
+              compiled: hostCompiled.compiled,
+            });
             return;
           }
 
@@ -2012,6 +2690,14 @@ export function apply(
           }
           if (err instanceof TrainerHubError) {
             sendJson(res, err.status, {
+              ok: false,
+              code: err.code,
+              error: err.message,
+            });
+            return;
+          }
+          if (err instanceof BootstrapError) {
+            sendJson(res, err.httpStatus, {
               ok: false,
               code: err.code,
               error: err.message,

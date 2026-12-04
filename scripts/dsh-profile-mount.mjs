@@ -318,10 +318,38 @@ async function defaultPackPluginTarball(pluginRoot, destinationDir) {
   return path.join(destinationDir, filename);
 }
 
+function detectQuickDistroDir(rawDir) {
+  const root = path.resolve(rawDir);
+  const codeDir = existsSync(path.join(root, 'main.py'))
+    ? root
+    : existsSync(path.join(root, 'ComfyUI', 'main.py'))
+      ? path.join(root, 'ComfyUI')
+      : existsSync(path.join(root, 'ComfyUI-Installs', 'ComfyUI', 'ComfyUI', 'main.py'))
+        ? path.join(root, 'ComfyUI-Installs', 'ComfyUI', 'ComfyUI')
+        : root;
+  const pkgRoot = path.dirname(codeDir);
+  const pyCandidates = [
+    path.join(pkgRoot, 'python', 'python.exe'),
+    path.join(pkgRoot, 'python_embeded', 'python.exe'),
+    path.join(pkgRoot, '.venv', 'Scripts', 'python.exe'),
+    path.join(codeDir, 'venv', 'Scripts', 'python.exe'),
+    path.join(codeDir, '.venv', 'Scripts', 'python.exe'),
+  ];
+  const pythonExecPath = pyCandidates.find((p) => existsSync(p));
+  const siblingShared = path.join(pkgRoot, 'ComfyUI-Shared');
+  const comfySharedDir = existsSync(siblingShared) ? siblingShared : codeDir;
+  return { comfyInstallDir: codeDir, comfySharedDir, pythonExecPath };
+}
+
 function resolveEffectiveBackendConfig(options, dshHome) {
-  const requestedMode = options.mode ?? 'auto';
-  const explicitSharedDir = options.comfySharedDir ? path.resolve(options.comfySharedDir) : null;
-  const explicitInstallDir = options.comfyInstallDir ? path.resolve(options.comfyInstallDir) : null;
+  const requestedMode = options.mode ?? (options.distroDir ? 'real' : 'auto');
+  const distroResolved = options.distroDir ? detectQuickDistroDir(options.distroDir) : null;
+  const explicitSharedDir = options.comfySharedDir
+    ? path.resolve(options.comfySharedDir)
+    : distroResolved?.comfySharedDir ?? null;
+  const explicitInstallDir = options.comfyInstallDir
+    ? path.resolve(options.comfyInstallDir)
+    : distroResolved?.comfyInstallDir ?? null;
   const defaultRealExists = existsSync(DEFAULT_WIN_SHARED_DIR);
   const laptopRealExists =
     existsSync(DEFAULT_LAPTOP_SHARED_DIR) &&
@@ -332,7 +360,9 @@ function resolveEffectiveBackendConfig(options, dshHome) {
       ? 'cuda_nvidia'
       : options.hardwareProfile === 'rocm' || options.hardwareProfile === 'rocm_rx9070xt'
         ? 'rocm_rx9070xt'
-        : undefined;
+        : options.hardwareProfile === 'auto'
+          ? 'auto'
+          : undefined;
 
   if (requestedMode === 'real' || (requestedMode === 'auto' && defaultRealExists)) {
     const useLaptopFallback =
@@ -342,16 +372,18 @@ function resolveEffectiveBackendConfig(options, dshHome) {
     const installDir =
       explicitInstallDir ??
       (useLaptopFallback ? DEFAULT_LAPTOP_INSTALL_DIR : DEFAULT_WIN_INSTALL_DIR);
-    const hw = resolvedHwProfile ?? (useLaptopFallback ? 'cuda_nvidia' : undefined);
+    const hw = resolvedHwProfile ?? (useLaptopFallback ? 'cuda_nvidia' : distroResolved ? 'auto' : undefined);
+    const pyExec = options.pythonExecPath ?? distroResolved?.pythonExecPath;
     return {
       simulatorMode: 'disabled',
       comfySharedDir: sharedDir,
       comfyInstallDir: installDir,
       ...(options.comfyBaseUrl ? { comfyBaseUrl: options.comfyBaseUrl } : {}),
       ...(hw ? { hardwareProfile: hw } : {}),
-      ...(options.pythonExecPath ? { pythonExecPath: options.pythonExecPath } : {}),
-      reason:
-        requestedMode === 'real'
+      ...(pyExec ? { pythonExecPath: pyExec } : {}),
+      reason: distroResolved
+        ? `detected distro at ${path.resolve(options.distroDir)}`
+        : requestedMode === 'real'
           ? 'explicit --mode real'
           : `detected existing ${DEFAULT_WIN_SHARED_DIR}`,
     };
@@ -577,7 +609,8 @@ export async function mountPluginToDshProfile(options = {}) {
     }
 
     const pkgPath = path.join(toolchain.profileDir, 'package.json');
-    const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
+    const prevPkgRaw = await readFile(pkgPath, 'utf8');
+    const pkg = JSON.parse(prevPkgRaw);
     pkg.dependencies = {
       ...(pkg.dependencies ?? {}),
       [PLUGIN_NAME]: fileSpec,
@@ -595,12 +628,17 @@ export async function mountPluginToDshProfile(options = {}) {
         bundles: currentBundles,
       },
     };
-    await writeTextAtomic(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
+    const nextPkgRaw = `${JSON.stringify(pkg, null, 2)}\n`;
+    if (nextPkgRaw !== prevPkgRaw) {
+      await writeTextAtomic(pkgPath, nextPkgRaw);
+    }
 
     const patchPath = path.join(toolchain.profileDir, 'cordis.patch.yml');
     const existingYaml = (await pathExists(patchPath)) ? await readFile(patchPath, 'utf8') : '';
     const updatedYaml = upsertManagedCordisPatch(existingYaml, plannedBackend);
-    await writeTextAtomic(patchPath, updatedYaml);
+    if (updatedYaml !== existingYaml) {
+      await writeTextAtomic(patchPath, updatedYaml);
+    }
 
     const statusAfter = await inspectDshProfile(options);
     if (!statusAfter.mounted) {
@@ -767,11 +805,79 @@ function parseCliArgs(argv) {
     } else if (arg === '--python-exec' && rest[i + 1]) {
       opts.pythonExecPath = rest[i + 1];
       i += 1;
+    } else if (arg === '--distro-dir' && rest[i + 1]) {
+      opts.distroDir = rest[i + 1];
+      i += 1;
     } else {
       throw new Error(`Unknown CLI argument: ${arg}`);
     }
   }
   return { command, opts };
+}
+
+/**
+ * Ultra-fast (<80ms) in-place artifact sync when `dsh-plugin-comfy-scratch` is already mounted.
+ * Copies only the single-file runtime bundles + manifest into `node_modules/dsh-plugin-comfy-scratch`
+ * without touching `package.json` or `cordis.patch.yml` mtime (preventing slow profile graph rebuilds).
+ */
+export async function fastSyncPluginToDshProfile(options = {}) {
+  const statusBefore = await inspectDshProfile(options);
+  const { pluginRoot, toolchain } = statusBefore;
+
+  if (!statusBefore.pluginBuildReady) {
+    throw new Error(
+      `插件构建产物缺失（${path.join(pluginRoot, 'dist')}），请先执行 npm run build。`,
+    );
+  }
+  if (!statusBefore.mounted) {
+    return mountPluginToDshProfile(options);
+  }
+  if (toolchain.profile === 'desktop' && statusBefore.desktopRunning && !options.allowLiveProcess) {
+    throw new Error(
+      '检测到 DSH NEXT.exe 正在运行。请先完全退出 DSH NEXT 后再执行 npm run dsh:fast-sync。',
+    );
+  }
+  if (options.dryRun) {
+    return {
+      dryRun: true,
+      fastSync: true,
+      profileDir: toolchain.profileDir,
+    };
+  }
+
+  const targetModuleDir = path.join(toolchain.profileDir, 'node_modules', PLUGIN_NAME);
+  await rm(targetModuleDir, { recursive: true, force: true });
+  const syncRelFiles = [
+    'dist/host/index.js',
+    'dist/host/index.d.ts',
+    'dist/client.js',
+    'dist/client/index.d.ts',
+    'locale/zh.json',
+    'locale/en.json',
+    'cordis.patch.yml',
+    'README.md',
+    'package.json',
+  ];
+  let syncedFiles = 0;
+  for (const rel of syncRelFiles) {
+    const src = path.join(pluginRoot, rel);
+    if (await pathExists(src)) {
+      const dst = path.join(targetModuleDir, rel);
+      await mkdir(path.dirname(dst), { recursive: true });
+      await copyFile(src, dst);
+      syncedFiles += 1;
+    }
+  }
+
+  const statusAfter = await inspectDshProfile(options);
+  return {
+    dryRun: false,
+    fastSync: true,
+    syncedFiles,
+    profileDir: toolchain.profileDir,
+    targetModuleDir,
+    statusAfter,
+  };
 }
 
 async function runCliMain() {
@@ -786,12 +892,17 @@ async function runCliMain() {
     console.log(JSON.stringify(res, null, 2));
     return;
   }
+  if (command === 'fast-sync') {
+    const res = await fastSyncPluginToDshProfile(opts);
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
   if (command === 'unmount') {
     const res = await unmountPluginFromDshProfile(opts);
     console.log(JSON.stringify(res, null, 2));
     return;
   }
-  throw new Error(`Usage: node scripts/dsh-profile-mount.mjs <status|mount|unmount> [options]`);
+  throw new Error(`Usage: node scripts/dsh-profile-mount.mjs <status|mount|fast-sync|unmount> [options]`);
 }
 
 const isDirectEntry =

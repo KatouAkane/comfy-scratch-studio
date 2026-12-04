@@ -47,6 +47,11 @@ npm run dsh:status
   ```powershell
   npm run dsh:mount -- --mode twin
   ```
+- **切换接入已有秋叶绘世整合包 / 便携版 / 黑鹤包 / 机制罗 A卡包（原位互通，零搬家）**：
+  ```powershell
+  npm run dsh:mount -- --distro-dir "D:\ComfyUI-aki-v3"
+  ```
+  *(装完插件进入工作台后，也可直接点击顶栏 **「🩺 环境/底座」** 一键扫描本机整合包、和平附着已运行的绘世启动器 `:8188`，或在零 Python/Git 裸机上一键自动部署本地 CUDA/ROCm 环境并勾选下载五大分类 10+ 款精选 `.safetensors` 底座模型。)*
 - **切换接入真实 ComfyUI（台式机 AMD RX 9070 XT ROCm 后端）**：
   ```powershell
   npm run dsh:mount -- --mode real --gpu rocm --shared-dir "E:\Comfy-Desktop\ComfyUI-Shared" --install-dir "E:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI"
@@ -55,7 +60,7 @@ npm run dsh:status
   ```powershell
   npm run dsh:mount -- --mode real --gpu cuda --shared-dir "D:\ai\DSH\comfyUI\ComfyUI-Shared" --install-dir "D:\ai\DSH\comfyUI\ComfyUI" --python-exec "C:\Users\lenovo\.dsh\comfy-cuda-venv\Scripts\python.exe"
   ```
-  *(挂载后也可直接在 DSH NEXT 界面「设置 → 插件 → dsh-plugin-comfy-scratch」中免重启热切换 `simulatorMode`、`hardwareProfile` 与目录配置。)*
+  *(挂载后也可直接在工作台「🩺 环境/底座」抽屉或 DSH NEXT「设置 → 插件 → dsh-plugin-comfy-scratch」中免重启热切换。)*
 
 ### 3. 一键无损卸载 / 逐字节回滚基线
 - **常规干净卸载**（移除插件依赖、清理 `dsh.profile.bundles` 与 `cordis.patch.yml` 受管段，默认保留已下载的 LoRA 与出图资产）：
@@ -82,6 +87,8 @@ npm run dsh:status
 | `comfy_queue_control` | 「查看当前出图队列和显存回收状态 / 开启离开电脑闲时队列」 | 查询/取消排队作业、手动触发 `POST /free` 显存释放或切换闲时队列策略 |
 | `comfy_lora_search` | 「帮我在国内源搜索适配 Krea 2 的电影感胶片光影 LoRA」 | 返回候选卡片（封面+底座+触发词+体积），**绝不静默下载**，需在抽屉人工点击确认后校验 `.safetensors` 落盘并挂入画布 |
 | `comfy_train_prepare` | 「准备一个触发词为 `neo_cyber_cat` 的 Krea 2 云端 LoRA 炼丹草稿，步数 1200」 | 创建草稿会话并展示云端 `ai-toolkit` 预估费用与本机 8.7GB 页文件风险预检，必须经网格筛选与人工点击审批后才可启动 |
+| `comfy_preset_manage` | 「把当前画布保存为我的胶片雨夜模板」 | 持久化保存、列表查询、加载或删除用户自定义积木模板 |
+| `comfy_env_setup` | 「帮我体检本机显卡和秋叶整合包，并准备一套东方国风+写实底座下载方案」 | 全景诊断硬件/盘符/外部附着状态，生成去重计费待确认单推送至抽屉（剥离确认票据，严禁静默下载安装） |
 
 ---
 

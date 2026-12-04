@@ -1,6 +1,7 @@
 import { access, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { ComfyPromptGraph, ComfySystemStatsPayload } from '../shared/index.js';
+import type { ParsedExtraModelPaths } from './distro-detector.js';
 
 export interface ComfyOutputImageRef {
   readonly filename: string;
@@ -342,6 +343,85 @@ export async function scanSharedModelsDir(sharedDir: string): Promise<SharedMode
     checkpoints,
     loras,
     upscaleModels,
+  };
+}
+
+export interface MergedModelScanOptions {
+  readonly comfyCodeDir?: string;
+  readonly extraModelPaths?: ParsedExtraModelPaths | null;
+}
+
+/**
+ * Merges `.safetensors` models across:
+ * 1) `primaryAssetRoot/models/*` (shared or in-place `<ComfyUI>/models/*`),
+ * 2) `<comfyCodeDir>/models/*` (when distinct from `primaryAssetRoot`), and
+ * 3) All external shared directories parsed from `extra_model_paths.yaml` (e.g. WebUI/Forge/StabilityMatrix).
+ */
+export async function scanMergedModelsCatalog(
+  primaryAssetRoot: string,
+  options?: MergedModelScanOptions,
+): Promise<SharedModelsCatalog> {
+  const baseCatalog = await scanSharedModelsDir(primaryAssetRoot);
+  const codeDir = options?.comfyCodeDir ? path.resolve(options.comfyCodeDir) : '';
+  const extra = options?.extraModelPaths ?? null;
+
+  const hasDistinctCodeDir =
+    Boolean(codeDir) && codeDir.toLowerCase() !== baseCatalog.sharedRoot.toLowerCase();
+  if (!hasDistinctCodeDir && !extra) {
+    return baseCatalog;
+  }
+
+  const codeCatalog = hasDistinctCodeDir ? await scanSharedModelsDir(codeDir) : null;
+  const scanMany = async (dirs: readonly string[] | undefined): Promise<string[]> => {
+    if (!dirs || dirs.length === 0) return [];
+    const lists = await Promise.all(dirs.map((d) => collectSafetensorsInDir(d)));
+    return dedupeSorted(lists);
+  };
+
+  const [extraCkpts, extraUnets, extraClips, extraVaes, extraLoras, extraUpscales] = extra
+    ? await Promise.all([
+        scanMany(extra.checkpointsDirs),
+        scanMany(extra.unetDirs),
+        scanMany(extra.clipDirs),
+        scanMany(extra.vaeDirs),
+        scanMany(extra.lorasDirs),
+        scanMany(extra.upscaleModelsDirs),
+      ])
+    : [[], [], [], [], [], []];
+
+  return {
+    sharedRoot: baseCatalog.sharedRoot,
+    directoryExists: baseCatalog.directoryExists || Boolean(codeCatalog?.directoryExists) || Boolean(extra && extra.allRoots.length > 0),
+    unetModels: dedupeSorted([
+      baseCatalog.unetModels,
+      codeCatalog?.unetModels ?? [],
+      extraUnets,
+    ]),
+    clipModels: dedupeSorted([
+      baseCatalog.clipModels,
+      codeCatalog?.clipModels ?? [],
+      extraClips,
+    ]),
+    vaeModels: dedupeSorted([
+      baseCatalog.vaeModels,
+      codeCatalog?.vaeModels ?? [],
+      extraVaes,
+    ]),
+    checkpoints: dedupeSorted([
+      baseCatalog.checkpoints,
+      codeCatalog?.checkpoints ?? [],
+      extraCkpts,
+    ]),
+    loras: dedupeSorted([
+      baseCatalog.loras,
+      codeCatalog?.loras ?? [],
+      extraLoras,
+    ]),
+    upscaleModels: dedupeSorted([
+      baseCatalog.upscaleModels,
+      codeCatalog?.upscaleModels ?? [],
+      extraUpscales,
+    ]),
   };
 }
 
@@ -950,9 +1030,18 @@ export class ComfyClient {
 
   async discoverModels(
     sharedDir: string,
-    options?: { readonly queryObjectInfo?: boolean },
+    options?: {
+      readonly queryObjectInfo?: boolean;
+      readonly comfyCodeDir?: string;
+      readonly extraModelPaths?: ParsedExtraModelPaths | null;
+    },
   ): Promise<SharedModelsCatalog> {
-    const diskCatalog = await scanSharedModelsDir(sharedDir);
+    const diskCatalog = await scanMergedModelsCatalog(sharedDir, {
+      ...(options?.comfyCodeDir ? { comfyCodeDir: options.comfyCodeDir } : {}),
+      ...(options?.extraModelPaths !== undefined
+        ? { extraModelPaths: options.extraModelPaths }
+        : {}),
+    });
     if (!options?.queryObjectInfo) {
       return diskCatalog;
     }

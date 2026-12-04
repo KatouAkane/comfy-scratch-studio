@@ -4,16 +4,26 @@ import {
   QUICK_STYLE_PRESETS,
   SCRATCH_SVG_GEOMETRY,
   buildPresetWorkspaceAst,
+  getRecommendedInitialPacksForGpu,
+  hydrateCuratedModelPacks,
   inferWorkspaceChainArch,
   type BlockKind,
   type BlockModuleCategory,
   type BlockParamValue,
+  type BootstrapJobMode,
+  type BootstrapJobSnapshot,
+  type BootstrapModelCategory,
+  type BootstrapModelPackId,
   type CompileOutput,
   type CustomStylePresetRecord,
   type DeadlockRecoveryOffer,
+  type DiscoveredDistroCandidate,
+  type EnvironmentDiagnosticReport,
   type ExecutionGateMode,
+  type HardwareProfileSetting,
   type HardwareTierId,
   type HealthSnapshotPayload,
+  type HydratedModelPackCard,
   type LoraCandidateCard,
   type LoraDownloadProgressPayload,
   type LoraDownloadResultPayload,
@@ -133,6 +143,42 @@ export interface TrainingDrawerState {
   readonly unreadAgentDraftCount: number;
 }
 
+export type EnvDrawerTab = 'bootstrap' | 'existing' | 'inspect';
+
+export type EnvModelCategoryFilter =
+  | BootstrapModelCategory
+  | 'recommended_for_gpu'
+  | 'all';
+
+export interface InstalledModelsMap {
+  readonly checkpoints: readonly string[];
+  readonly unetModels: readonly string[];
+  readonly clipModels: readonly string[];
+  readonly vaeModels: readonly string[];
+  readonly loras: readonly string[];
+  readonly upscaleModels: readonly string[];
+}
+
+export interface EnvDrawerState {
+  readonly open: boolean;
+  readonly activeTab: EnvDrawerTab;
+  readonly isLoading: boolean;
+  readonly isApplying: boolean;
+  readonly bannerDismissed: boolean;
+  readonly report: EnvironmentDiagnosticReport | null;
+  readonly discoveredDistros: readonly DiscoveredDistroCandidate[];
+  readonly curatedPacks: readonly HydratedModelPackCard[];
+  readonly categoryFilter: EnvModelCategoryFilter;
+  readonly selectedPackIds: readonly BootstrapModelPackId[];
+  readonly targetRootDirInput: string;
+  readonly customScanDirInput: string;
+  readonly bootstrapMode: BootstrapJobMode;
+  readonly job: BootstrapJobSnapshot | null;
+  readonly unreadAgentPlanCount: number;
+  readonly lastErrorZh: string | null;
+  readonly localModels: InstalledModelsMap;
+}
+
 export interface StudioStoreSnapshot {
   readonly workspace: ScratchWorkspaceAst;
   readonly compiled: CompileOutput;
@@ -165,6 +211,7 @@ export interface StudioStoreSnapshot {
   readonly awaitingApprovalNotice: AwaitingApprovalNotice | null;
   readonly lora: LoraDrawerState;
   readonly training: TrainingDrawerState;
+  readonly env: EnvDrawerState;
 }
 
 export interface StudioTransport {
@@ -216,7 +263,7 @@ export interface StudioTransport {
   readonly fetchPopoutInfo?: () => Promise<StagePopoutInfoPayload | null>;
   readonly fetchLocalModels?: () => Promise<{
     ok: boolean;
-    catalog?: { readonly loras?: readonly string[] };
+    catalog?: Partial<InstalledModelsMap>;
   }>;
   readonly probeLoraConnectivity?: (domesticOnly?: boolean) => Promise<{
     ok: boolean;
@@ -332,6 +379,65 @@ export interface StudioTransport {
     | (TrainingVerifyCanvasResultPayload & { readonly session?: TrainingSessionSnapshot })
     | { readonly ok: false; readonly error?: string }
   >;
+  readonly inspectEnvironment?: () => Promise<{
+    readonly ok: boolean;
+    readonly report?: EnvironmentDiagnosticReport;
+    readonly discoveredDistros?: readonly DiscoveredDistroCandidate[];
+    readonly curatedPacks?: readonly HydratedModelPackCard[];
+    readonly bootstrapJob?: BootstrapJobSnapshot | null;
+    readonly error?: string;
+  }>;
+  readonly scanExistingDistros?: (customRootDir?: string) => Promise<{
+    readonly ok: boolean;
+    readonly candidates?: readonly DiscoveredDistroCandidate[];
+    readonly error?: string;
+  }>;
+  readonly applyEnvironmentConfig?: (patch: {
+    readonly simulatorMode?: 'disabled' | 'rx9070xt_twin';
+    readonly comfyInstallDir?: string;
+    readonly comfySharedDir?: string;
+    readonly pythonExecPath?: string;
+    readonly hardwareProfile?: HardwareProfileSetting;
+    readonly comfyBaseUrl?: string;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly report?: EnvironmentDiagnosticReport;
+    readonly health?: HealthSnapshotPayload;
+    readonly curatedPacks?: readonly HydratedModelPackCard[];
+    readonly workspace?: ScratchWorkspaceAst;
+    readonly error?: string;
+  }>;
+  readonly prepareBootstrapPlan?: (params: {
+    readonly mode: BootstrapJobMode;
+    readonly targetRootDir?: string;
+    readonly selectedPacks: readonly BootstrapModelPackId[];
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly job?: BootstrapJobSnapshot;
+    readonly code?: string;
+    readonly error?: string;
+  }>;
+  readonly startApprovedBootstrap?: (params: {
+    readonly planId: string;
+    readonly confirmationToken: string;
+    readonly userConfirmed: true;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly job?: BootstrapJobSnapshot;
+    readonly code?: string;
+    readonly error?: string;
+  }>;
+  readonly cancelBootstrap?: () => Promise<{
+    readonly ok: boolean;
+    readonly job?: BootstrapJobSnapshot | null;
+    readonly error?: string;
+  }>;
+  readonly useInstalledBasePack?: (packId: BootstrapModelPackId) => Promise<{
+    readonly ok: boolean;
+    readonly workspace?: ScratchWorkspaceAst;
+    readonly compiled?: CompileOutput;
+    readonly error?: string;
+  }>;
   readonly openEventStream?: (
     onEvent: (envelope: SseEventEnvelope) => void,
     onStatus: (status: SseConnectionState) => void,
@@ -427,6 +533,35 @@ const DEFAULT_TRAINING_STATE: TrainingDrawerState = {
   isBuildingCanvas: false,
   lastErrorZh: null,
   unreadAgentDraftCount: 0,
+};
+
+const EMPTY_INSTALLED_MODELS: InstalledModelsMap = {
+  checkpoints: [],
+  unetModels: [],
+  clipModels: [],
+  vaeModels: [],
+  loras: [],
+  upscaleModels: [],
+};
+
+const DEFAULT_ENV_STATE: EnvDrawerState = {
+  open: false,
+  activeTab: 'bootstrap',
+  isLoading: false,
+  isApplying: false,
+  bannerDismissed: false,
+  report: null,
+  discoveredDistros: [],
+  curatedPacks: [],
+  categoryFilter: 'recommended_for_gpu',
+  selectedPackIds: ['illustrious_xl_v20', 'essential_upscale_vae_kit'],
+  targetRootDirInput: '',
+  customScanDirInput: '',
+  bootstrapMode: 'full_engine_and_models',
+  job: null,
+  unreadAgentPlanCount: 0,
+  lastErrorZh: null,
+  localModels: EMPTY_INSTALLED_MODELS,
 };
 
 /**
@@ -554,7 +689,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (!resp.ok) return { ok: false };
       return (await resp.json()) as {
         ok: boolean;
-        catalog?: { readonly loras?: readonly string[] };
+        catalog?: Partial<InstalledModelsMap>;
       };
     },
     async probeLoraConnectivity(domesticOnly = false) {
@@ -703,6 +838,102 @@ export function createRelativeHostTransport(): StudioTransport {
         | (TrainingVerifyCanvasResultPayload & { readonly session?: TrainingSessionSnapshot })
         | { readonly ok: false; readonly error?: string };
     },
+    async inspectEnvironment() {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持环境体检' };
+      const resp = await fetch('comfy-scratch/api/env/inspect', { cache: 'no-store' });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly report?: EnvironmentDiagnosticReport;
+        readonly discoveredDistros?: readonly DiscoveredDistroCandidate[];
+        readonly curatedPacks?: readonly HydratedModelPackCard[];
+        readonly bootstrapJob?: BootstrapJobSnapshot | null;
+        readonly error?: string;
+      };
+    },
+    async scanExistingDistros(customRootDir) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持扫描整合包' };
+      const resp = await fetch('comfy-scratch/api/env/scan', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(customRootDir ? { customRootDir } : {}),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly candidates?: readonly DiscoveredDistroCandidate[];
+        readonly error?: string;
+      };
+    },
+    async applyEnvironmentConfig(patch) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持切换环境配置' };
+      const resp = await fetch('comfy-scratch/api/env/apply', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly report?: EnvironmentDiagnosticReport;
+        readonly health?: HealthSnapshotPayload;
+        readonly curatedPacks?: readonly HydratedModelPackCard[];
+        readonly workspace?: ScratchWorkspaceAst;
+        readonly error?: string;
+      };
+    },
+    async prepareBootstrapPlan(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持生成部署确认单' };
+      const resp = await fetch('comfy-scratch/api/env/bootstrap/prepare', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly job?: BootstrapJobSnapshot;
+        readonly code?: string;
+        readonly error?: string;
+      };
+    },
+    async startApprovedBootstrap(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持启动部署' };
+      const resp = await fetch('comfy-scratch/api/env/bootstrap/start', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly job?: BootstrapJobSnapshot;
+        readonly code?: string;
+        readonly error?: string;
+      };
+    },
+    async cancelBootstrap() {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持取消部署' };
+      const resp = await fetch('comfy-scratch/api/env/bootstrap/cancel', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly job?: BootstrapJobSnapshot | null;
+        readonly error?: string;
+      };
+    },
+    async useInstalledBasePack(packId) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持切换底座' };
+      const resp = await fetch('comfy-scratch/api/env/bootstrap/use-pack', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ packId }),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly workspace?: ScratchWorkspaceAst;
+        readonly compiled?: CompileOutput;
+        readonly error?: string;
+      };
+    },
     openEventStream(onEvent, onStatus) {
       if (typeof EventSource !== 'function') {
         onStatus('offline');
@@ -710,19 +941,20 @@ export function createRelativeHostTransport(): StudioTransport {
       }
       onStatus('connecting');
       const es = new EventSource('comfy-scratch/api/events');
-      const eventTypeMap: Record<SseEventEnvelope['type'], true> = {
-        snapshot: true,
-        workspace_updated: true,
-        presets_updated: true,
-        job_progress: true,
-        preview_frame: true,
-        watchdog_deadlock: true,
-        vram_purged: true,
-        lora_candidates: true,
-        lora_download_progress: true,
-        training_status: true,
-      };
-      const eventTypes = Object.keys(eventTypeMap) as SseEventEnvelope['type'][];
+      const eventTypes: readonly SseEventEnvelope['type'][] = [
+        'snapshot',
+        'workspace_updated',
+        'presets_updated',
+        'job_progress',
+        'preview_frame',
+        'watchdog_deadlock',
+        'vram_purged',
+        'lora_candidates',
+        'lora_download_progress',
+        'training_status',
+        'bootstrap_progress',
+        'env_updated',
+      ];
       const handleMessage = (raw: Event) => {
         const msg = raw as MessageEvent<string>;
         if (typeof msg.data !== 'string') return;
@@ -787,6 +1019,7 @@ export class StudioStore {
   private awaitingApprovalNotice: AwaitingApprovalNotice | null = null;
   private lora: LoraDrawerState = DEFAULT_LORA_STATE;
   private training: TrainingDrawerState = DEFAULT_TRAINING_STATE;
+  private env: EnvDrawerState = DEFAULT_ENV_STATE;
 
   private noticeSeq = 0;
   private rejectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -863,6 +1096,7 @@ export class StudioStore {
       awaitingApprovalNotice: this.awaitingApprovalNotice,
       lora: this.lora,
       training: this.training,
+      env: this.env,
     };
   }
 
@@ -2035,6 +2269,460 @@ export class StudioStore {
     this.emit();
   }
 
+  // ==================== T011: Distro Compatibility & Auto-Adaptive Bootstrap ====================
+
+  openEnvDrawer(options?: {
+    readonly tab?: EnvDrawerTab;
+    readonly categoryFilter?: EnvModelCategoryFilter;
+    readonly bootstrapMode?: BootstrapJobMode;
+  }): void {
+    const inferredMode: BootstrapJobMode =
+      options?.bootstrapMode ??
+      (this.health.simulatorMode === 'disabled' ? 'models_only' : 'full_engine_and_models');
+    const inferredTab: EnvDrawerTab =
+      options?.tab ??
+      (this.env.job &&
+      (this.env.job.status === 'running' || this.env.job.status === 'awaiting_confirmation')
+        ? 'bootstrap'
+        : this.health.hasExistingLocalDistro && this.health.simulatorMode === 'rx9070xt_twin'
+          ? 'existing'
+          : 'bootstrap');
+
+    this.env = {
+      ...this.env,
+      open: true,
+      activeTab: inferredTab,
+      bootstrapMode: inferredMode,
+      ...(options?.categoryFilter ? { categoryFilter: options.categoryFilter } : {}),
+      unreadAgentPlanCount: 0,
+      lastErrorZh: null,
+    };
+    this.emit();
+    void this.refreshEnvironmentInspection();
+  }
+
+  closeEnvDrawer(): void {
+    if (!this.env.open) return;
+    this.env = {
+      ...this.env,
+      open: false,
+    };
+    this.emit();
+  }
+
+  dismissEnvBanner(): void {
+    if (this.env.bannerDismissed) return;
+    this.env = {
+      ...this.env,
+      bannerDismissed: true,
+    };
+    this.emit();
+  }
+
+  setEnvTab(tab: EnvDrawerTab): void {
+    if (this.env.activeTab === tab) return;
+    this.env = {
+      ...this.env,
+      activeTab: tab,
+      lastErrorZh: null,
+    };
+    this.emit();
+  }
+
+  setEnvCategoryFilter(categoryFilter: EnvModelCategoryFilter): void {
+    this.env = {
+      ...this.env,
+      categoryFilter,
+    };
+    this.emit();
+  }
+
+  setEnvBootstrapMode(bootstrapMode: BootstrapJobMode): void {
+    this.env = {
+      ...this.env,
+      bootstrapMode,
+      lastErrorZh: null,
+    };
+    this.emit();
+  }
+
+  setEnvTargetRootDir(targetRootDirInput: string): void {
+    this.env = {
+      ...this.env,
+      targetRootDirInput,
+    };
+    this.emit();
+  }
+
+  setEnvCustomScanDir(customScanDirInput: string): void {
+    this.env = {
+      ...this.env,
+      customScanDirInput,
+    };
+    this.emit();
+  }
+
+  private recomputeHydratedCuratedPacks(selectedIds: readonly BootstrapModelPackId[]): readonly HydratedModelPackCard[] {
+    if (!this.env.report) return this.env.curatedPacks;
+    return hydrateCuratedModelPacks({
+      gpu: this.env.report.detectedGpu,
+      installedFiles: this.env.report.installedModelFiles,
+      selectedPackIds: selectedIds,
+    });
+  }
+
+  toggleSelectedModelPack(packId: BootstrapModelPackId): void {
+    const exists = this.env.selectedPackIds.includes(packId);
+    const nextSelected = exists
+      ? this.env.selectedPackIds.filter((id) => id !== packId)
+      : [...this.env.selectedPackIds, packId];
+    this.env = {
+      ...this.env,
+      selectedPackIds: nextSelected,
+      curatedPacks: this.recomputeHydratedCuratedPacks(nextSelected),
+      lastErrorZh: null,
+    };
+    this.emit();
+  }
+
+  selectQuickPackBundle(
+    bundle: 'gpu_recommended' | 'anime_starter' | 'photoreal_oriental' | 'engine_only',
+  ): void {
+    let nextSelected: BootstrapModelPackId[];
+    if (bundle === 'engine_only') {
+      nextSelected = [];
+    } else if (bundle === 'anime_starter') {
+      nextSelected = ['illustrious_xl_v20', 'noobai_xl_v11', 'essential_upscale_vae_kit'];
+    } else if (bundle === 'photoreal_oriental') {
+      nextSelected = ['juggernaut_xl_v11', 'helloworld_xl_70', 'essential_upscale_vae_kit'];
+    } else if (this.env.report) {
+      nextSelected = [...getRecommendedInitialPacksForGpu(this.env.report.detectedGpu)];
+    } else {
+      nextSelected = ['illustrious_xl_v20', 'juggernaut_xl_v11', 'essential_upscale_vae_kit'];
+    }
+
+    this.env = {
+      ...this.env,
+      selectedPackIds: nextSelected,
+      curatedPacks: this.recomputeHydratedCuratedPacks(nextSelected),
+      lastErrorZh: null,
+    };
+    this.emit();
+  }
+
+  async refreshEnvironmentInspection(): Promise<EnvironmentDiagnosticReport | null> {
+    if (!this.transport.inspectEnvironment) return null;
+    this.env = { ...this.env, isLoading: true, lastErrorZh: null };
+    this.emit();
+
+    try {
+      const res = await this.transport.inspectEnvironment();
+      if (!res.ok || !res.report) {
+        this.env = {
+          ...this.env,
+          isLoading: false,
+          lastErrorZh: res.error ?? '读取环境体检报告失败',
+        };
+        this.emit();
+        return null;
+      }
+
+      const recVol =
+        res.report.diskVolumes.find((v) => v.recommended) ?? res.report.diskVolumes[0];
+      const nextTargetInput =
+        this.env.targetRootDirInput.trim() || recVol?.defaultInstallRoot || '';
+
+      const autoSelected =
+        this.env.report === null && res.report.detectedGpu.canBootstrapLocal
+          ? [...getRecommendedInitialPacksForGpu(res.report.detectedGpu)]
+          : this.env.selectedPackIds;
+
+      const hydratedPacks = hydrateCuratedModelPacks({
+        gpu: res.report.detectedGpu,
+        installedFiles: res.report.installedModelFiles,
+        selectedPackIds: autoSelected,
+      });
+
+      this.env = {
+        ...this.env,
+        isLoading: false,
+        report: res.report,
+        discoveredDistros: res.discoveredDistros ?? this.env.discoveredDistros,
+        curatedPacks: hydratedPacks,
+        selectedPackIds: autoSelected,
+        targetRootDirInput: nextTargetInput,
+        bootstrapMode:
+          res.report.simulatorMode === 'disabled' ? 'models_only' : this.env.bootstrapMode,
+        job: res.bootstrapJob !== undefined ? res.bootstrapJob : this.env.job,
+        localModels: res.report.installedModelFiles,
+      };
+      this.lora = {
+        ...this.lora,
+        allLocalLoras: res.report.installedModelFiles.loras,
+      };
+      this.emit();
+      return res.report;
+    } catch (err) {
+      this.env = {
+        ...this.env,
+        isLoading: false,
+        lastErrorZh: err instanceof Error ? err.message : '环境体检请求失败',
+      };
+      this.emit();
+      return null;
+    }
+  }
+
+  async scanForLocalDistros(customDir?: string): Promise<void> {
+    if (!this.transport.scanExistingDistros) return;
+    const dir = (customDir ?? this.env.customScanDirInput).trim() || undefined;
+    this.env = { ...this.env, isLoading: true, lastErrorZh: null };
+    this.emit();
+
+    try {
+      const res = await this.transport.scanExistingDistros(dir);
+      if (!res.ok) {
+        this.env = {
+          ...this.env,
+          isLoading: false,
+          lastErrorZh: res.error ?? '扫描整合包失败',
+        };
+        this.emit();
+        return;
+      }
+      this.env = {
+        ...this.env,
+        isLoading: false,
+        discoveredDistros: res.candidates ?? [],
+      };
+      this.emit();
+    } catch (err) {
+      this.env = {
+        ...this.env,
+        isLoading: false,
+        lastErrorZh: err instanceof Error ? err.message : '扫描整合包异常',
+      };
+      this.emit();
+    }
+  }
+
+  async bindDiscoveredDistro(candidate: DiscoveredDistroCandidate): Promise<boolean> {
+    if (!this.transport.applyEnvironmentConfig) return false;
+    this.env = { ...this.env, isApplying: true, lastErrorZh: null };
+    this.emit();
+
+    try {
+      const res = await this.transport.applyEnvironmentConfig({
+        simulatorMode: 'disabled',
+        comfyInstallDir: candidate.comfyCodeDir,
+        comfySharedDir: candidate.primaryAssetRoot,
+        pythonExecPath: candidate.pythonExecPath,
+        hardwareProfile: 'auto',
+      });
+      if (!res.ok) {
+        this.env = {
+          ...this.env,
+          isApplying: false,
+          lastErrorZh: res.error ?? '绑定整合包失败',
+        };
+        this.emit();
+        return false;
+      }
+      if (res.health) {
+        this.health = res.health;
+      }
+      if (res.workspace) {
+        this.workspace = res.workspace;
+        this.compiled = compileWorkspaceAst(res.workspace);
+      }
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        bootstrapMode: 'models_only',
+        ...(res.report
+          ? {
+              report: res.report,
+              localModels: res.report.installedModelFiles,
+              curatedPacks: hydrateCuratedModelPacks({
+                gpu: res.report.detectedGpu,
+                installedFiles: res.report.installedModelFiles,
+                selectedPackIds: this.env.selectedPackIds,
+              }),
+            }
+          : {}),
+      };
+      this.flashStatus(`已无损接入「${candidate.labelZh}」（原位模型互通已激活）`);
+      this.emit();
+      return true;
+    } catch (err) {
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        lastErrorZh: err instanceof Error ? err.message : '绑定整合包请求异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async switchBackToSimulator(): Promise<boolean> {
+    if (!this.transport.applyEnvironmentConfig) return false;
+    this.env = { ...this.env, isApplying: true, lastErrorZh: null };
+    this.emit();
+
+    try {
+      const res = await this.transport.applyEnvironmentConfig({
+        simulatorMode: 'rx9070xt_twin',
+      });
+      if (!res.ok) {
+        this.env = {
+          ...this.env,
+          isApplying: false,
+          lastErrorZh: res.error ?? '切换仿真器失败',
+        };
+        this.emit();
+        return false;
+      }
+      if (res.health) {
+        this.health = res.health;
+      }
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        bootstrapMode: 'full_engine_and_models',
+        ...(res.report ? { report: res.report } : {}),
+      };
+      this.flashStatus('已切回内置高保真仿真器模式（零显存占用）');
+      this.emit();
+      return true;
+    } catch (err) {
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        lastErrorZh: err instanceof Error ? err.message : '切换仿真器异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async prepareBootstrapTicket(overrideMode?: BootstrapJobMode): Promise<boolean> {
+    if (!this.transport.prepareBootstrapPlan) return false;
+    const mode = overrideMode ?? this.env.bootstrapMode;
+    this.env = { ...this.env, isApplying: true, lastErrorZh: null };
+    this.emit();
+
+    try {
+      const targetRootDir =
+        mode === 'full_engine_and_models'
+          ? this.env.targetRootDirInput.trim() || undefined
+          : undefined;
+      const res = await this.transport.prepareBootstrapPlan({
+        mode,
+        ...(targetRootDir ? { targetRootDir } : {}),
+        selectedPacks: this.env.selectedPackIds,
+      });
+      if (!res.ok || !res.job) {
+        this.env = {
+          ...this.env,
+          isApplying: false,
+          lastErrorZh: res.error ?? '生成确认单失败',
+        };
+        this.emit();
+        return false;
+      }
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        job: res.job,
+      };
+      this.emit();
+      return true;
+    } catch (err) {
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        lastErrorZh: err instanceof Error ? err.message : '生成确认单请求失败',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async confirmAndStartBootstrap(): Promise<boolean> {
+    if (!this.transport.startApprovedBootstrap) return false;
+    const ticket = this.env.job?.ticket;
+    if (!ticket || !ticket.confirmationToken) {
+      // If ticket came from Agent Tool (stripped token), refresh via UI prepare first so user gets a UI-bound token!
+      const prepared = await this.prepareBootstrapTicket(this.env.job?.mode);
+      if (!prepared || !this.env.job?.ticket?.confirmationToken) {
+        return false;
+      }
+    }
+    const activeTicket = this.env.job!.ticket!;
+    this.env = { ...this.env, isApplying: true, lastErrorZh: null };
+    this.emit();
+
+    try {
+      const res = await this.transport.startApprovedBootstrap({
+        planId: activeTicket.planId,
+        confirmationToken: activeTicket.confirmationToken!,
+        userConfirmed: true,
+      });
+      if (!res.ok || !res.job) {
+        this.env = {
+          ...this.env,
+          isApplying: false,
+          lastErrorZh: res.error ?? '启动部署被拦截',
+        };
+        this.emit();
+        return false;
+      }
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        job: res.job,
+      };
+      this.emit();
+      return true;
+    } catch (err) {
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        lastErrorZh: err instanceof Error ? err.message : '启动部署请求异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async cancelActiveBootstrapJob(): Promise<void> {
+    if (!this.transport.cancelBootstrap) return;
+    const res = await this.transport.cancelBootstrap().catch(() => ({ ok: false, job: null }));
+    if (res.ok && res.job) {
+      this.env = { ...this.env, job: res.job };
+      this.emit();
+    }
+  }
+
+  async applyBasePackToCanvas(packId: BootstrapModelPackId): Promise<boolean> {
+    if (!this.transport.useInstalledBasePack) return false;
+    const res = await this.transport.useInstalledBasePack(packId);
+    if (!res.ok || !res.workspace) {
+      this.env = {
+        ...this.env,
+        lastErrorZh: res.error ?? '切换画布底座失败',
+      };
+      this.emit();
+      return false;
+    }
+    this.workspace = res.workspace;
+    this.compiled = res.compiled ?? compileWorkspaceAst(res.workspace);
+    this.flashStatus(`已切换当前画布底座并应用推荐采样参数`);
+    this.emit();
+    return true;
+  }
+
   private async hydrateOrInitTrainingSession(): Promise<TrainingSessionSnapshot | null> {
     this.training = { ...this.training, isLoading: true, lastErrorZh: null };
     this.emit();
@@ -2471,6 +3159,12 @@ export class StudioStore {
           session: payload.trainingSession as TrainingSessionSnapshot,
         };
       }
+      if (payload.bootstrapJob && typeof payload.bootstrapJob === 'object') {
+        this.env = {
+          ...this.env,
+          job: payload.bootstrapJob as BootstrapJobSnapshot,
+        };
+      }
       if (Array.isArray(payload.customPresets)) {
         this.customPresets = payload.customPresets as CustomStylePresetRecord[];
       }
@@ -2758,6 +3452,51 @@ export class StudioStore {
         this.flashStatus('DeepSeek 已起草炼丹审批单（需人工筛选图集并审批，不受自动直出豁免）');
       }
       this.emit();
+      return;
+    }
+
+    if (envelope.type === 'bootstrap_progress') {
+      const incomingJob = payload as unknown as BootstrapJobSnapshot;
+      if (!incomingJob || typeof incomingJob.jobId !== 'string') return;
+      const isAgentPlan =
+        incomingJob.origin === 'agent_tool' && incomingJob.status === 'awaiting_confirmation';
+
+      this.env = {
+        ...this.env,
+        job: incomingJob,
+        unreadAgentPlanCount:
+          isAgentPlan && !this.env.open ? 1 : this.env.unreadAgentPlanCount,
+        lastErrorZh: incomingJob.errorZh ?? null,
+      };
+      if (incomingJob.status === 'completed') {
+        this.flashStatus('本地自适应部署/精选底座下载已完成！环境与模型库已就绪');
+        void this.refreshEnvironmentInspection();
+      } else if (isAgentPlan && !this.env.open) {
+        this.flashStatus('DeepSeek 已准备好本地部署/底座下载方案，请在「🩺 环境与底座」抽屉人工确认后启动');
+      }
+      this.emit();
+      return;
+    }
+
+    if (envelope.type === 'env_updated') {
+      const rep = payload as unknown as EnvironmentDiagnosticReport;
+      if (rep && typeof rep.checkedAt === 'string') {
+        this.env = {
+          ...this.env,
+          report: rep,
+          localModels: rep.installedModelFiles,
+          curatedPacks: hydrateCuratedModelPacks({
+            gpu: rep.detectedGpu,
+            installedFiles: rep.installedModelFiles,
+            selectedPackIds: this.env.selectedPackIds,
+          }),
+        };
+        this.lora = {
+          ...this.lora,
+          allLocalLoras: rep.installedModelFiles.loras,
+        };
+        this.emit();
+      }
     }
   }
 
@@ -2772,6 +3511,31 @@ export class StudioStore {
             this.emit();
           },
         );
+      }
+      if (this.transport.fetchLocalModels) {
+        void this.transport
+          .fetchLocalModels()
+          .then((res) => {
+            if (res.ok && res.catalog) {
+              const cat = res.catalog;
+              this.env = {
+                ...this.env,
+                localModels: {
+                  checkpoints: cat.checkpoints ?? this.env.localModels.checkpoints,
+                  unetModels: cat.unetModels ?? this.env.localModels.unetModels,
+                  clipModels: cat.clipModels ?? this.env.localModels.clipModels,
+                  vaeModels: cat.vaeModels ?? this.env.localModels.vaeModels,
+                  loras: cat.loras ?? this.env.localModels.loras,
+                  upscaleModels: cat.upscaleModels ?? this.env.localModels.upscaleModels,
+                },
+              };
+              if (cat.loras && cat.loras.length > 0) {
+                this.lora = { ...this.lora, allLocalLoras: cat.loras };
+              }
+              this.emit();
+            }
+          })
+          .catch(() => {});
       }
       if (this.transport.fetchPresets) {
         void this.transport

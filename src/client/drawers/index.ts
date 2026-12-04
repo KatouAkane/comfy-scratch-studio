@@ -3,3 +3,7 @@ export {
   TrainingStudioDrawer,
   type TrainingStudioDrawerProps,
 } from './TrainingStudioDrawer.js';
+export {
+  EnvironmentSetupDrawer,
+  type EnvironmentSetupDrawerProps,
+} from './EnvironmentSetupDrawer.js';

@@ -2777,7 +2777,7 @@ export interface CommittedWeightRecord {
   readonly absolutePath: string;
   readonly sha256: string;
   readonly ownerId: string;
-  readonly source: 'trainer_hub' | 'lora_hub';
+  readonly source: 'trainer_hub' | 'lora_hub' | 'bootstrap_provisioner';
   readonly committedAt: string;
 }
 
@@ -2794,7 +2794,7 @@ export function recordCommittedWeightFile(params: {
   readonly absolutePath: string;
   readonly sha256: string;
   readonly ownerId: string;
-  readonly source: 'trainer_hub' | 'lora_hub';
+  readonly source: 'trainer_hub' | 'lora_hub' | 'bootstrap_provisioner';
   readonly committedAt?: string;
 }): CommittedWeightRecord {
   const normalizedPath = normalizeWeightPathKey(params.absolutePath);

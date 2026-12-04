@@ -26,3 +26,11 @@ export type {
   SimulatedTrainingFaultKind,
   TrainerCloudSimulatorOptions,
 } from './trainer-cloud-simulator.js';
+export {
+  BootstrapSimulator,
+  buildUncompressedZipBuffer,
+} from './bootstrap-simulator.js';
+export type {
+  BootstrapSimulatorOptions,
+  ZipEntryInput,
+} from './bootstrap-simulator.js';

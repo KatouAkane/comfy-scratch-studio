@@ -30,6 +30,7 @@ export const COMFY_TOOLVIEW_KEYS: readonly ComfyAgentToolName[] = [
   'comfy_queue_control',
   'comfy_lora_search',
   'comfy_train_prepare',
+  'comfy_env_setup',
 ];
 
 const CLIENT_DICT_ZH: Record<string, string> = {
@@ -173,6 +174,10 @@ export function apply(ctx: Context): void {
       onOpenTrainingDrawer={() => {
         openWorkbenchPanel();
         getSharedStudioStore().openTrainingDrawer();
+      }}
+      onOpenEnvDrawer={() => {
+        openWorkbenchPanel();
+        getSharedStudioStore().openEnvDrawer();
       }}
     />
   );
