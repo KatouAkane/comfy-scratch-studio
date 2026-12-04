@@ -1061,3 +1061,204 @@ export function getArchBadgeText(arch: ModelArch): string {
 export function getArchFullLabel(arch: ModelArch): string {
   return ARCH_LABEL_ZH_MAP[arch];
 }
+
+const FRIENDLY_MODEL_NAME_MAP: Readonly<Record<string, string>> = {
+  'krea2_turbo_fp8_scaled.safetensors': 'Krea 2 Turbo (FP8)',
+  'krea2_turbo_nvfp4.safetensors': 'Krea 2 Turbo (NVFP4)',
+  'krea2_turbo_nvfp4_mixed.safetensors': 'Krea 2 Turbo (NVFP4)',
+  'qwen_image_fp8_e4m3fn.safetensors': 'Qwen-Image (FP8)',
+  'Illustrious-XL-v2.0.safetensors': 'Illustrious XL v2.0',
+  'illustrious_xl_v11.safetensors': 'Illustrious XL v1.1',
+  'NoobAI-XL-v1.1.safetensors': 'NoobAI-XL Eps v1.1',
+  'Animagine-XL-4.0-Opt.safetensors': 'Animagine XL 4.0',
+  'Juggernaut-XL-v11.safetensors': 'Juggernaut XL v11',
+  'RealVisXL_V5.0_fp16.safetensors': 'RealVisXL V5.0',
+  'LEOSAM_HelloWorldXL_v7.0.safetensors': 'HelloWorld XL 7.0',
+  'DreamShaperXL_Lightning.safetensors': 'DreamShaper XL Lightning',
+  'controlnet-union-sdxl-promax.safetensors': 'Union ProMax (SDXL)',
+  'flux-krea-union-controlnet-fp8.safetensors': 'Union Pro FP8',
+  '4x-UltraSharp.safetensors': '4x-UltraSharp',
+  '4x-AnimeSharp.safetensors': '4x-AnimeSharp',
+  'sdxl_vae_fp16fix.safetensors': 'SDXL VAE FP16Fix',
+};
+
+/**
+ * Converts a raw `.safetensors` filename into a clean, human-readable creator badge.
+ */
+export function formatFriendlyModelLabel(rawFilename: string): string {
+  const trimmed = rawFilename.trim();
+  if (!trimmed) return '未选择';
+  const base = trimmed.split(/[/\\]/).pop() ?? trimmed;
+  const known = FRIENDLY_MODEL_NAME_MAP[base];
+  if (known) return known;
+  return base
+    .replace(/\.(safetensors|gguf)$/i, '')
+    .replace(/[_-]+/g, ' ')
+    .trim();
+}
+
+const SMART_COMPACT_PLUMBING_KINDS: ReadonlySet<BlockKind> = new Set<BlockKind>([
+  'hat_workflow_entry',
+  'model_krea2_loader',
+  'model_illustrious_loader',
+  'prompt_negative',
+  'latent_canvas_size',
+  'sampler_single_pass',
+  'vae_unified_codec',
+  'image_pixel_upscale',
+  'image_output_stage',
+]);
+
+/**
+ * Checks whether low-frequency plumbing blocks in the active chain are currently folded into
+ * single-row summary bars (`精简视图`).
+ */
+export function isWorkspaceSmartCompact(ast: ScratchWorkspaceAst): boolean {
+  const chainIds = getActiveChainIds(ast);
+  const plumbing = chainIds
+    .map((id) => ast.blocks[id])
+    .filter((b): b is ScratchBlockNode => Boolean(b && SMART_COMPACT_PLUMBING_KINDS.has(b.kind)));
+  if (plumbing.length === 0) return false;
+  return plumbing.every((b) => b.collapsed === true);
+}
+
+/**
+ * Folds or unfolds low-frequency plumbing blocks while keeping active creative blocks
+ * (Positive Prompt, populated LoRA, ControlNet, Img2Img, Inpaint, Face Detailer, or blocks
+ * with blocking guardrail errors) expanded for focused editing.
+ */
+export function setSmartCompactWorkspace(
+  ast: ScratchWorkspaceAst,
+  compact: boolean,
+  errorBlockIds: ReadonlySet<string> = new Set(),
+): ScratchWorkspaceAst {
+  let changed = false;
+  const nextBlocks: Record<string, ScratchBlockNode> = { ...ast.blocks };
+
+  for (const id of getActiveChainIds(ast)) {
+    const node = ast.blocks[id];
+    if (!node) continue;
+    if (errorBlockIds.has(id)) {
+      if (node.collapsed) {
+        nextBlocks[id] = { ...node, collapsed: false };
+        changed = true;
+      }
+      continue;
+    }
+
+    const isEmptyLora =
+      node.kind === 'lora_stack_item' && !String(node.params.loraName ?? '').trim();
+    const shouldFold =
+      compact && (SMART_COMPACT_PLUMBING_KINDS.has(node.kind) || isEmptyLora);
+    const nextCollapsed = compact ? shouldFold : false;
+
+    if (Boolean(node.collapsed) !== nextCollapsed) {
+      nextBlocks[id] = { ...node, collapsed: nextCollapsed };
+      changed = true;
+    }
+  }
+
+  if (!changed) return ast;
+  return {
+    ...ast,
+    blocks: nextBlocks,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Produces a concise (`<= 28` chars) human-readable parameter summary pill shown inside
+ * `.cs-block-header` whenever a Scratch block is collapsed.
+ */
+export function formatCollapsedBlockSummary(
+  block: ScratchBlockNode,
+  effectiveArch: ModelArch,
+  currentTier: HardwareTierId,
+): string {
+  switch (block.kind) {
+    case 'hat_workflow_entry': {
+      const tierShort =
+        currentTier === 'safe_720p'
+          ? '保底 720p'
+          : currentTier === 'high_1080p'
+            ? '高档 1080p'
+            : '中档 864p';
+      const seed = Number(block.params.seed ?? 849201442);
+      return `${tierShort} · #${String(seed).slice(-6)}`;
+    }
+    case 'macro_quick_preset':
+      return String(block.params.presetId ?? '快捷预设');
+    case 'model_krea2_loader':
+      return formatFriendlyModelLabel(String(block.params.unetName ?? ''));
+    case 'model_illustrious_loader':
+      return formatFriendlyModelLabel(String(block.params.ckptName ?? ''));
+    case 'lora_stack_item': {
+      const raw = String(block.params.loraName ?? '').trim();
+      if (!raw) return '待选风格 LoRA';
+      const w = Number(block.params.strengthModel ?? 0.75).toFixed(2);
+      return `${formatFriendlyModelLabel(raw)} · ${w}`;
+    }
+    case 'prompt_positive': {
+      const text = String(block.params.text ?? '').trim();
+      if (!text) return '点击填写画面描述';
+      return text.length > 22 ? `${text.slice(0, 22)}…` : text;
+    }
+    case 'prompt_negative':
+      return effectiveArch === 'krea2' ? 'CFG 1.0 自动跳过' : '标准防崩负向签';
+    case 'latent_canvas_size': {
+      const w = Number(block.params.width ?? 1536);
+      const h = Number(block.params.height ?? 864);
+      return `${w} × ${h}`;
+    }
+    case 'sampler_single_pass': {
+      const steps = Number(block.params.steps ?? (effectiveArch === 'illustrious' ? 24 : 12));
+      const cfg = Number(block.params.cfg ?? (effectiveArch === 'illustrious' ? 5.5 : 1.0));
+      const sampler = String(block.params.samplerName ?? 'euler');
+      return `${steps}步 · ${sampler} · CFG ${cfg}`;
+    }
+    case 'sampler_second_pass_expert':
+      return `二遍 ${Number(block.params.steps ?? 8)}步 · 重绘 ${Number(block.params.denoise ?? 0.42).toFixed(2)}`;
+    case 'vae_unified_codec':
+      return `Tiled ${RX9070XT_LOCKED_VAE_TILE_SIZE}/${RX9070XT_LOCKED_VAE_OVERLAP}`;
+    case 'image_load_inpaint_mask': {
+      const img = String(block.params.imagePath ?? '').trim();
+      return img ? `局部重绘 · ${img.slice(0, 14)}` : '待选底图与遮罩';
+    }
+    case 'image_load_img2img': {
+      const denoise = Number(block.params.denoise ?? 0.62).toFixed(2);
+      const img = String(block.params.imagePath ?? '').trim();
+      return img ? `重绘 ${denoise} · 已选图` : `重绘幅度 ${denoise}`;
+    }
+    case 'controlnet_guidance': {
+      const prep = String(block.params.preprocessor ?? 'canny_native');
+      const prepShort =
+        prep === 'canny_native'
+          ? 'Canny 线稿'
+          : prep === 'openpose_dw'
+            ? 'DW 姿态'
+            : prep === 'depth_anything_v2'
+              ? 'Depth 景深'
+              : prep === 'lineart_anime'
+                ? '动漫线稿'
+                : '原图直传';
+      return `${prepShort} · ${Number(block.params.strength ?? 0.85).toFixed(2)}`;
+    }
+    case 'detailer_face_refine': {
+      const mode = String(block.params.engineMode ?? 'zero_sampler_enhance');
+      return mode === 'zero_sampler_enhance'
+        ? '快速高清锐化'
+        : mode === 'native_crop_512'
+          ? '1080p 局部重绘'
+          : '多人脸重绘';
+    }
+    case 'image_pixel_upscale': {
+      const rawMode = String(block.params.mode ?? 'scale_by');
+      if (rawMode === 'upscale_model' || rawMode === 'esrgan_model') {
+        return formatFriendlyModelLabel(String(block.params.upscaleModelName ?? '4x-UltraSharp'));
+      }
+      return `${Number(block.params.scaleBy ?? 1.5)}x 像素放大`;
+    }
+    case 'image_output_stage':
+      return block.params.autoPurgeAfterSave !== false ? '保存后自动释显存' : '输出至舞台';
+  }
+}

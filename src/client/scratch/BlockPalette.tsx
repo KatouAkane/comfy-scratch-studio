@@ -37,7 +37,7 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
     category: 'model',
     arch: 'krea2',
     titleZh: BLOCK_CATALOG.model_krea2_loader.titleZh,
-    subtitleZh: 'UNet FP8 + Qwen3VL + ⬡ Qwen VAE',
+    subtitleZh: '自然语言电影感主底座 · 自动配齐编码器',
   },
   {
     tileId: 'model_illustrious',
@@ -45,7 +45,7 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
     category: 'model',
     arch: 'illustrious',
     titleZh: BLOCK_CATALOG.model_illustrious_loader.titleZh,
-    subtitleZh: 'SDXL 动漫主底座 + ⬡ 统一 VAE',
+    subtitleZh: '二次元与写实 SDXL 主底座',
   },
   {
     tileId: 'lora_krea2',
@@ -99,7 +99,7 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
     category: 'conditioning',
     arch: 'universal',
     titleZh: BLOCK_CATALOG.controlnet_guidance.titleZh,
-    subtitleZh: '免插件 Canny 线稿 + 可选骨骼姿态/景深锁定',
+    subtitleZh: '内置 Canny 线稿 / 姿态与景深锁定',
   },
   {
     tileId: 'latent_size',
@@ -148,7 +148,7 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
     category: 'image_io',
     arch: 'universal',
     titleZh: BLOCK_CATALOG.image_load_img2img.titleZh,
-    subtitleZh: '垫图改画风/线稿上色 · 带 ⬡ VAE 编码槽',
+    subtitleZh: '垫图改画风 / 线稿上色',
   },
   {
     tileId: 'face_detailer',
@@ -156,7 +156,7 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
     category: 'image_io',
     arch: 'universal',
     titleZh: BLOCK_CATALOG.detailer_face_refine.titleZh,
-    subtitleZh: '零采样超分锐化 (0死锁) / 高档原生 512 重绘',
+    subtitleZh: '人像面部与主体焦点细节增强',
   },
   {
     tileId: 'pixel_upscale',
@@ -164,7 +164,7 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
     category: 'image_io',
     arch: 'universal',
     titleZh: BLOCK_CATALOG.image_pixel_upscale.titleZh,
-    subtitleZh: '零第二 KSampler 纯像素高清放大',
+    subtitleZh: '稳速无损高清放大',
   },
   {
     tileId: 'output_stage',
@@ -172,7 +172,7 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
     category: 'image_io',
     arch: 'universal',
     titleZh: BLOCK_CATALOG.image_output_stage.titleZh,
-    subtitleZh: '落盘 ComfyUI-Shared/output',
+    subtitleZh: '输出至预览舞台并落盘保存',
   },
 ];
 

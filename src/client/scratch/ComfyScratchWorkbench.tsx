@@ -35,6 +35,7 @@ import {
   createPaletteDragSession,
   type DragSessionState,
 } from './ScratchCanvas.js';
+import { UiIcon } from './UiIcons.js';
 
 export interface ComfyScratchWorkbenchProps {
   readonly mode: 'right-dock' | 'main-wide';
@@ -60,26 +61,26 @@ function formatBackendStateZh(
   health?: HealthSnapshotPayload,
 ): string {
   if (health?.ownershipMode === 'external_attached') {
-    return '🔗 已附着外部实例 (:8188)';
+    return '已附着 :8188';
   }
   switch (state) {
     case 'cold_stopped':
       if (health?.simulatorMode === 'rx9070xt_twin') {
-        return '零显存沙盒 (0MB)';
+        return '零显存沙盒';
       }
       return health?.distroKind === 'akibanzu_launcher'
-        ? '未启动 (0MB · 秋叶包)'
-        : 'ComfyUI 未启动 (0MB)';
+        ? '待机 · 秋叶包'
+        : '待机 (0MB)';
     case 'starting':
-      return '按需冷启中…';
+      return '冷启中…';
     case 'ready_idle':
-      return '后端就绪 · 空闲';
+      return '就绪空闲';
     case 'executing':
-      return '正在生成中';
+      return '生成中…';
     case 'deadlocked':
-      return '检测到静默卡死';
+      return '静默卡死';
     case 'restarting':
-      return '8s 重启恢复中…';
+      return '重启恢复中…';
     case 'error':
       return '后端异常';
   }
@@ -103,8 +104,29 @@ export function ComfyScratchWorkbench({
   const [draftPresetSummary, setDraftPresetSummary] = useState('');
   const [savePresetBusy, setSavePresetBusy] = useState(false);
   const [savePresetError, setSavePresetError] = useState<string | null>(null);
+  const [computeMenuOpen, setComputeMenuOpen] = useState(false);
+  const computeMenuRef = useRef<HTMLDivElement | null>(null);
   const resizeStateRef = useRef<{ startY: number; startHeight: number } | null>(null);
   const broadcastRef = useRef<StageBroadcastBridge | null>(null);
+
+  useEffect(() => {
+    if (!computeMenuOpen) return undefined;
+    const onPointerDown = (e: PointerEvent) => {
+      const wrap = computeMenuRef.current;
+      if (wrap && !wrap.contains(e.target as Node)) {
+        setComputeMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setComputeMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [computeMenuOpen]);
 
   // Connect reference-counted Host SSE stream while mounted
   useEffect(() => {
@@ -284,7 +306,7 @@ export function ComfyScratchWorkbench({
       data-cs-arch={activeChainArch}
       data-cs-tier={activeTier}
     >
-      {/* 1. Global 44px Control Bar (DESIGN_TOKENS.md §4.1) */}
+      {/* 1. Streamlined Global Control Bar (6 high-frequency controls + Compute Popover) */}
       <header className="cs-header-bar">
         <div className="cs-header-left">
           {/* Execution Gate Segmented Control */}
@@ -292,7 +314,7 @@ export function ComfyScratchWorkbench({
             className="cs-segmented"
             role="radiogroup"
             aria-label="运行门禁模式"
-            title="下载线上 LoRA 与启动炼丹始终强制人工确认，不受自动模式豁免"
+            title="下载线上 LoRA、扩展节点与启动炼丹始终需人工确认，不受自动模式豁免"
           >
             <button
               type="button"
@@ -302,7 +324,8 @@ export function ComfyScratchWorkbench({
               className={`cs-seg-btn ${workspace.gateMode === 'review_first' ? 'cs-seg-btn--active' : ''}`}
               onClick={() => store.setGateMode('review_first')}
             >
-              🔍 先审积木再跑
+              <UiIcon name="eye-check" size={13} />
+              <span>先审积木再跑</span>
             </button>
             <button
               type="button"
@@ -312,12 +335,14 @@ export function ComfyScratchWorkbench({
               className={`cs-seg-btn ${workspace.gateMode === 'auto_run' ? 'cs-seg-btn--active' : ''}`}
               onClick={() => store.setGateMode('auto_run')}
             >
-              ⚡ 自动直出 <span className="cs-lock-mini" title="下载 LoRA 与炼丹始终强制人工确认">🔒</span>
+              <UiIcon name="bolt" size={13} />
+              <span>自动直出</span>
+              <UiIcon name="lock" size={11} className="cs-lock-mini" />
             </button>
           </div>
 
-          {/* RX 9070 XT 16G 3-Tier Safety Preset Switcher */}
-          <div className="cs-tier-switcher" role="group" aria-label="RX 9070 XT 硬件安全三档">
+          {/* 3-Tier Resolution & Stability Switcher */}
+          <div className="cs-tier-switcher" role="group" aria-label="画幅与显存安全三档">
             {HARDWARE_TIER_ORDER.map((tierId) => {
               const info = HARDWARE_TIER_PRESETS[tierId];
               const selected = activeTier === tierId;
@@ -332,10 +357,10 @@ export function ComfyScratchWorkbench({
                   onClick={() => store.setHardwareTier(tierId)}
                 >
                   {tierId === 'safe_720p'
-                    ? '🛡 保底 720p'
+                    ? '保底 720p'
                     : tierId === 'balanced_864p'
-                      ? '⚖ 中档 864p'
-                      : '🎬 高档 1080p'}
+                      ? '中档 864p'
+                      : '高档 1080p'}
                 </button>
               );
             })}
@@ -343,85 +368,126 @@ export function ComfyScratchWorkbench({
         </div>
 
         <div className="cs-header-right">
-          {/* PC-Liberation Status Pill + Quick Purge / Idle Queue */}
+          {/* Unified Engine Status + Creative Extensions + Compute Popover */}
           <div className="cs-liberation-group">
             <button
               type="button"
-              className="cs-pill cs-pill--status cs-pill--clickable"
-              data-action="open-env-status-pill"
+              className={`cs-pill cs-pill--action cs-pill--env-unified ${snapshot.env.open ? 'cs-pill--lora-open' : ''}`}
+              data-action="open-env-drawer"
               title={
                 health.ownershipMode === 'external_attached'
-                  ? '已和平连接绘世启动器/外部 ComfyUI（空闲仅调 /free，绝不误关启动器）· 点击打开环境体检'
-                  : '按需冷启：拼积木零显存占用 · 点击打开环境兼容与精选底座库'
+                  ? '已和平连接外部 ComfyUI（空闲仅释放缓存，不关闭外部启动器）· 点击管理环境与底座'
+                  : '点击管理本地整合包、精选底座模型、扩展节点与显卡沙盒'
               }
               onClick={() => store.openEnvDrawer()}
             >
-              <span
-                className={`cs-dot cs-dot--${health.backendState}`}
-                aria-hidden="true"
-              />
-              <span>{formatBackendStateZh(health.backendState, health)}</span>
-            </button>
-            <button
-              type="button"
-              className={`cs-pill cs-pill--action cs-pill--env ${snapshot.env.open ? 'cs-pill--lora-open' : ''}`}
-              data-action="open-env-drawer"
-              title="一键接入秋叶整合包 / 零环境自动适配部署 / 五大分类精选底座库"
-              onClick={() => store.openEnvDrawer()}
-            >
-              🩺 环境/底座
+              <span className={`cs-dot cs-dot--${health.backendState}`} aria-hidden="true" />
+              <span className="cs-env-pill-state">
+                {formatBackendStateZh(health.backendState, health)}
+              </span>
+              <span className="cs-env-pill-sep" aria-hidden="true">·</span>
+              <span className="cs-env-pill-sub">环境/底座</span>
               {snapshot.env.unreadAgentPlanCount > 0 && (
                 <span className="cs-lora-unread-badge">{snapshot.env.unreadAgentPlanCount}</span>
               )}
             </button>
-            <span className="cs-vae-badge" title="RX 9070 XT 红线 1：全局锁死 VAEDecodeTiled 512/64">
-              ⬡ VAE 512/64 🔒
-            </span>
+
             <button
               type="button"
               className={`cs-pill cs-pill--action cs-pill--lora ${snapshot.lora.open ? 'cs-pill--lora-open' : ''}`}
               data-action="open-lora-drawer"
-              title="多源搜 LoRA（1500ms 代理探测 + 国内源切换 + 封面人工确认 .safetensors）"
+              title="多源搜索风格 LoRA（支持国内源一键切换与封面确认下载）"
               onClick={() => store.openLoraDrawer()}
             >
-              ◈ 搜 LoRA
+              <span>◈ 搜 LoRA</span>
               {snapshot.lora.unreadAgentPushCount > 0 && (
                 <span className="cs-lora-unread-badge">{snapshot.lora.unreadAgentPushCount}</span>
               )}
             </button>
+
             <button
               type="button"
               className={`cs-pill cs-pill--action cs-pill--train ${snapshot.training.open ? 'cs-pill--train-open' : ''}`}
               data-action="open-training-drawer"
-              title="云端 ai-toolkit 优先炼丹（图集筛选 + 费用/8.7GB 页文件预检 + 强制人工审批）"
+              title="云端 ai-toolkit 优先训练专属风格/角色 LoRA"
               onClick={() => store.openTrainingDrawer()}
             >
-              🧪 炼丹
+              <UiIcon name="flask" size={13} />
+              <span>炼丹</span>
               {snapshot.training.unreadAgentDraftCount > 0 && (
                 <span className="cs-train-unread-badge">
                   {snapshot.training.unreadAgentDraftCount}
                 </span>
               )}
             </button>
-            <button
-              type="button"
-              className="cs-pill cs-pill--action"
-              title="发送 POST /free 卸载模型并释放显存/页文件"
-              onClick={() => void store.purgeVramNow()}
-            >
-              🧹 释放显存
-            </button>
-            <button
-              type="button"
-              className={`cs-pill cs-pill--action ${idleState.awayModeEnabled ? 'cs-pill--idle-on' : ''}`}
-              title="离开电脑 · 闲时队列开关（适合错峰跑高档 1080p）"
-              onClick={() => void store.toggleAwayIdleQueue()}
-            >
-              🌙 闲时队列 ({health.idleQueueDepth})
-            </button>
+
+            {/* Consolidated Compute, VRAM & Idle Queue Popover */}
+            <div className="cs-compute-menu-wrap" ref={computeMenuRef}>
+              <button
+                type="button"
+                data-action="toggle-compute-menu"
+                aria-expanded={computeMenuOpen}
+                className={`cs-pill cs-pill--action ${
+                  idleState.awayModeEnabled || computeMenuOpen ? 'cs-pill--idle-on' : ''
+                }`}
+                title="显存释放、闲时自动队列与硬件护栏状态"
+                onClick={() => setComputeMenuOpen((v) => !v)}
+              >
+                <UiIcon name="sliders" size={13} />
+                <span>算力</span>
+                {health.idleQueueDepth > 0 && (
+                  <span className="cs-compute-count">{health.idleQueueDepth}</span>
+                )}
+                <UiIcon name="chevron-down" size={11} />
+              </button>
+
+              {computeMenuOpen && (
+                <div className="cs-compute-popover" role="menu" aria-label="算力与闲时队列菜单">
+                  <div className="cs-compute-pop-head">
+                    <span className="cs-compute-pop-gpu">
+                      {health.gpuLabel ?? '自动硬件护航'}
+                    </span>
+                    <span className="cs-vae-badge-inline">⬡ VAE 512/64 🔒</span>
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="cs-compute-pop-item"
+                    onClick={() => {
+                      setComputeMenuOpen(false);
+                      void store.purgeVramNow();
+                    }}
+                  >
+                    <UiIcon name="broom" size={14} />
+                    <div className="cs-compute-pop-text">
+                      <strong>立即释放显存缓存</strong>
+                      <span>卸载已驻留模型，清空显存与虚拟内存占用</span>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`cs-compute-pop-item ${
+                      idleState.awayModeEnabled ? 'cs-compute-pop-item--active' : ''
+                    }`}
+                    onClick={() => void store.toggleAwayIdleQueue()}
+                  >
+                    <UiIcon name="moon" size={14} />
+                    <div className="cs-compute-pop-text">
+                      <strong>
+                        闲时自动队列：{idleState.awayModeEnabled ? '已开启' : '未开启'}
+                      </strong>
+                      <span>
+                        待跑 {health.idleQueueDepth} 项 · 电脑空闲时自动低优先级错峰跑图
+                      </span>
+                    </div>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
 
-          {/* Primary Generate / Guardrail Fix Action */}
+          {/* Primary Split Generate / Guardrail Fix Action */}
           <div className="cs-run-group">
             {!compiled.ok ? (
               <button
@@ -430,32 +496,42 @@ export function ComfyScratchWorkbench({
                 className="cs-run-btn cs-run-btn--blocked"
                 onClick={() => store.fixGuardrails()}
               >
-                ⛔ 存在 {blockErrorCount} 项硬件红线阻断 · 点击一键修复
+                存在 {blockErrorCount} 项参数冲突 · 一键修复
               </button>
             ) : (
-              <>
+              <div className="cs-run-split">
                 <button
                   type="button"
                   data-action="run-generate"
                   disabled={snapshot.isSubmitting}
-                  className={`cs-run-btn ${warnCount > 0 ? 'cs-run-btn--warn' : 'cs-run-btn--ready'}`}
+                  className={`cs-run-btn cs-run-btn--split-main ${
+                    warnCount > 0 ? 'cs-run-btn--warn' : 'cs-run-btn--ready'
+                  }`}
                   onClick={() => void store.submitGenerate('normal')}
                 >
-                  {snapshot.isSubmitting
-                    ? '提交中…'
-                    : warnCount > 0
-                      ? `⚠ 生成 (含 ${warnCount} 告警)`
-                      : '▶ 生成'}
+                  <UiIcon name="play" size={11} />
+                  <span>
+                    {snapshot.isSubmitting
+                      ? '提交中…'
+                      : warnCount > 0
+                        ? `生成 (${warnCount} 提示)`
+                        : '生成'}
+                  </span>
                 </button>
                 <button
                   type="button"
-                  className="cs-icon-head-btn"
-                  title="加入离开电脑 · 闲时队列"
+                  data-action="enqueue-idle"
+                  disabled={snapshot.isSubmitting}
+                  className={`cs-run-btn cs-run-btn--split-idle ${
+                    warnCount > 0 ? 'cs-run-btn--warn' : 'cs-run-btn--ready'
+                  }`}
+                  title="加入闲时队列（离开电脑时自动错峰出图）"
+                  aria-label="加入闲时队列"
                   onClick={() => void store.submitGenerate('idle')}
                 >
-                  🌙
+                  <UiIcon name="clock" size={13} />
                 </button>
-              </>
+              </div>
             )}
           </div>
 
@@ -464,18 +540,18 @@ export function ComfyScratchWorkbench({
             {mode === 'right-dock' && (
               <button
                 type="button"
-                className="cs-icon-head-btn"
-                title={paletteOpenInCompact ? '收起积木箱' : '展开七色积木箱'}
+                className={`cs-icon-head-btn ${paletteOpenInCompact ? 'cs-icon-head-btn--active' : ''}`}
+                title={paletteOpenInCompact ? '收起积木箱' : '打开七色积木箱'}
                 onClick={() => setPaletteOpenInCompact((v) => !v)}
               >
-                🧱
+                <UiIcon name="grid" size={14} />
               </button>
             )}
             <button
               type="button"
               className={`cs-icon-head-btn ${snapshot.pipStageOpen ? 'cs-icon-head-btn--active' : ''}`}
               data-header-action="float"
-              title="浮窗 (Float)"
+              title="画中画浮窗 (Float)"
               onClick={handleFloatStage}
             >
               ⧉
@@ -484,7 +560,7 @@ export function ComfyScratchWorkbench({
               type="button"
               className="cs-icon-head-btn"
               data-header-action="popout"
-              title="独立窗口 (Pop-out)"
+              title="独立预览窗口 (Pop-out)"
               onClick={handlePopoutStage}
             >
               ↗
@@ -504,19 +580,18 @@ export function ComfyScratchWorkbench({
         </div>
       </header>
 
-      {/* T011: Smart Non-Intrusive First-Time Local Onboarding Guidance Banner (0 Silent Downloads!) */}
+      {/* T011: Smart Non-Intrusive First-Time Local Onboarding Guidance Banner */}
       {health.simulatorMode === 'rx9070xt_twin' &&
         !snapshot.env.bannerDismissed &&
         (health.hasExistingLocalDistro || health.canBootstrapLocalGpu) && (
           <div className="cs-env-guidance-banner" data-testid="env-guidance-banner">
             <div className="cs-env-guidance-text">
+              <UiIcon name={health.hasExistingLocalDistro ? 'folder' : 'cpu'} size={14} />
               {health.hasExistingLocalDistro ? (
-                <span>
-                  ✨ 检测到本机已安装 ComfyUI 环境（如秋叶绘世包 / 真机目录），支持 0 流量无损原位接入
-                </span>
+                <span>检测到本机已安装 ComfyUI 整合包，支持 0 流量原位接入共享模型</span>
               ) : (
                 <span>
-                  🚀 检测到本机显卡 <strong>{health.gpuLabel ?? '可用独显'}</strong>，免预装 Python/Git 即可一键自动适配部署本地真机与 10+ 款精选底座
+                  检测到本机显卡 <strong>{health.gpuLabel ?? '可用独显'}</strong>，可一键部署本地生图引擎与精选底座
                 </span>
               )}
             </div>
@@ -531,7 +606,7 @@ export function ComfyScratchWorkbench({
                   })
                 }
               >
-                {health.hasExistingLocalDistro ? '📂 立即一键接入' : '⚡ 查看部署与底座方案'}
+                {health.hasExistingLocalDistro ? '立即接入' : '查看部署方案'}
               </button>
               <button
                 type="button"
@@ -572,7 +647,9 @@ export function ComfyScratchWorkbench({
                   {isKrea ? 'KREA 2 · 自然语言' : 'ILLUSTRIOUS · TAGS'}
                 </span>
               </div>
-              <div className="cs-preset-card-desc">{preset.summaryZh}</div>
+              <div className="cs-preset-card-desc" title={preset.summaryZh}>
+                {preset.summaryZh}
+              </div>
             </button>
           );
         })}
@@ -606,7 +683,9 @@ export function ComfyScratchWorkbench({
                     </span>
                   </span>
                 </div>
-                <div className="cs-preset-card-desc">{preset.summaryZh}</div>
+                <div className="cs-preset-card-desc" title={preset.summaryZh}>
+                {preset.summaryZh}
+              </div>
               </button>
               <button
                 type="button"
@@ -638,7 +717,7 @@ export function ComfyScratchWorkbench({
               <span className="cs-preset-custom-pill">持久保存</span>
             </div>
             <div className="cs-preset-card-desc">
-              固定当前底座、提示词与 LoRA 组合，也可在对话中直接让 DSH 存模板
+              保存当前底座、提示词与控图组合为快捷卡片
             </div>
           </button>
         ) : (

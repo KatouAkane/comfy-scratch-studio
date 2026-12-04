@@ -7,10 +7,13 @@ import {
   StudioStore,
   buildScratchBlockPath,
   buildTopSpecularPath,
+  formatCollapsedBlockSummary,
+  formatFriendlyModelLabel,
   getActiveChainIds,
   getBlockInteriorInsets,
   getBlockShapeVariant,
   isWeightedTag,
+  isWorkspaceSmartCompact,
   toggleTagWeight,
 } from '../src/client/index.js';
 import { MODULE_THEME_PALETTE, buildPresetWorkspaceAst } from '../src/shared/index.js';
@@ -218,13 +221,35 @@ describe('T004: React modern Scratch SVG canvas, store, magnetic snap & dual pre
       React.createElement(ComfyScratchWorkbench, { mode: 'main-wide', store: kreaStore }),
     );
     expect(wideHtml).toContain('cs-block-svg-frame');
-    expect(wideHtml).toContain('⬡ VAE 512/64 🔒');
+    expect(wideHtml).toContain('data-action="toggle-compute-menu"');
+    expect(wideHtml).toContain('data-action="toggle-smart-compact"');
     expect(wideHtml).toContain('打破次元壁·电影实拍光影');
     expect(wideHtml).toContain('细腻笔触·二次元壁纸');
     expect(wideHtml).toContain('先审积木再跑');
     expect(wideHtml).toContain('自动直出');
     expect(wideHtml).toContain('Krea 2 Turbo 三件套底座');
+    expect(wideHtml).toContain('Krea 2 Turbo (FP8)');
     expect(wideHtml).toContain('cs-typed-socket--vae');
+
+    // Smart Compact View folds plumbing blocks while keeping Positive Prompt open & showing summary pills
+    expect(isWorkspaceSmartCompact(kreaStore.getSnapshot().workspace)).toBe(false);
+    kreaStore.toggleSmartCompactView();
+    expect(isWorkspaceSmartCompact(kreaStore.getSnapshot().workspace)).toBe(true);
+    expect(kreaStore.getSnapshot().workspace.blocks.prompt_pos_1?.collapsed).toBeFalsy();
+    expect(kreaStore.getSnapshot().workspace.blocks.model_1?.collapsed).toBe(true);
+    expect(formatFriendlyModelLabel('Illustrious-XL-v2.0.safetensors')).toBe('Illustrious XL v2.0');
+    expect(
+      formatCollapsedBlockSummary(
+        kreaStore.getSnapshot().workspace.blocks.vae_1!,
+        'krea2',
+        'balanced_864p',
+      ),
+    ).toBe('Tiled 512/64');
+    const compactHtml = renderToStaticMarkup(
+      React.createElement(ComfyScratchWorkbench, { mode: 'main-wide', store: kreaStore }),
+    );
+    expect(compactHtml).toContain('cs-block-summary-pill');
+    expect(compactHtml).toContain('展开全部');
 
     const animeStore = new StudioStore({
       initialWorkspace: buildPresetWorkspaceAst('delicate_brush_anime_wallpaper'),

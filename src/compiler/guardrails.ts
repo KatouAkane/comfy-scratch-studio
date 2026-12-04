@@ -639,7 +639,7 @@ export function validateAstGuardrails(
         severity: 'BLOCK',
         blockId: cnBlock.id,
         messageZh: '「ControlNet 精准控图」尚未选择或上传控制参考图（线稿/骨骼/构图原图）。',
-        remediationZh: '请在积木卡片内点击「上传控图参考图」后再运行。',
+        remediationZh: '请在积木卡片内点击「上传控图」后再运行。',
       });
     }
 
@@ -1103,7 +1103,7 @@ export function validateAstGuardrails(
             measuredImg?.reasonZh ??
             `参考输入图像「${rawImgPath}」尚未完成安全隔离快照固化或文件不存在，严禁回退原可变路径提交。`,
           remediationZh:
-            '请通过积木卡片「上传本地参考图」导入合法 PNG/JPG/WebP 位图，或确认文件位于当前 input 目录。',
+            '请通过积木卡片「上传参考图」导入合法 PNG/JPG/WebP 位图，或确认文件位于当前 input 目录。',
         });
       }
     }

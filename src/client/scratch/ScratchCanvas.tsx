@@ -11,6 +11,7 @@ import {
 import {
   createBlockFromCatalog,
   getActiveChainIds,
+  isWorkspaceSmartCompact,
   validatePortBind,
   validateStackInsert,
   type StudioStore,
@@ -19,6 +20,7 @@ import {
 import type { PaletteTileSpec } from './BlockPalette.js';
 import { ScratchBlockCard, type SocketHoverFeedback } from './ScratchBlockCard.js';
 import { SlotGlyphIcon, categoryToGlyphType } from './SlotGlyphIcon.js';
+import { UiIcon } from './UiIcons.js';
 
 export type ActiveDragPayload =
   | {
@@ -104,6 +106,7 @@ export function ScratchCanvas({
   const { workspace, compiled, rejectedFeedback, zoom } = snapshot;
   const chainIds = useMemo(() => getActiveChainIds(workspace), [workspace]);
   const chainArch = useMemo(() => inferWorkspaceChainArch(workspace), [workspace]);
+  const isSmartCompact = useMemo(() => isWorkspaceSmartCompact(workspace), [workspace]);
 
   const diagnosticsByBlock = useMemo(() => {
     const map = new Map<string, CompileDiagnostic[]>();
@@ -317,6 +320,21 @@ export function ScratchCanvas({
         </div>
 
         <div className="cs-canvas-controls">
+          <button
+            type="button"
+            data-action="toggle-smart-compact"
+            aria-pressed={isSmartCompact}
+            className={`cs-toolbar-btn ${isSmartCompact ? 'cs-toolbar-btn--active' : ''}`}
+            title={
+              isSmartCompact
+                ? '展开主链全部积木详情面板'
+                : '精简视图：折叠底座/画幅/VAE等低频积木，聚焦提示词与控图'
+            }
+            onClick={() => store.toggleSmartCompactView()}
+          >
+            <UiIcon name={isSmartCompact ? 'expand' : 'compress'} size={12} />
+            <span>{isSmartCompact ? '展开全部' : '精简视图'}</span>
+          </button>
           <button
             type="button"
             className="cs-toolbar-btn"

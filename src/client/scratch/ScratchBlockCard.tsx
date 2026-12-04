@@ -16,9 +16,15 @@ import {
   type ScratchBlockNode,
   type ScratchWorkspaceAst,
 } from '../../shared/index.js';
-import { getArchBadgeText, type RejectedSnapFeedback } from '../store/index.js';
+import {
+  formatCollapsedBlockSummary,
+  formatFriendlyModelLabel,
+  getArchBadgeText,
+  type RejectedSnapFeedback,
+} from '../store/index.js';
 import { DanbooruTagEditor } from './DanbooruTagEditor.js';
 import { SlotGlyphIcon, categoryToGlyphType } from './SlotGlyphIcon.js';
+import { UiIcon } from './UiIcons.js';
 import {
   buildScratchBlockPath,
   buildTopSpecularPath,
@@ -301,12 +307,25 @@ export function ScratchBlockCard({
           </div>
 
           <div className="cs-block-header-right">
-            {block.kind === 'vae_unified_codec' && (
+            {block.collapsed && (
+              <button
+                type="button"
+                className="cs-block-summary-pill"
+                title="点击展开编辑此积木参数"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleCollapsed(block.id);
+                }}
+              >
+                {formatCollapsedBlockSummary(block, effectiveArch, currentTier)}
+              </button>
+            )}
+            {block.kind === 'vae_unified_codec' && !block.collapsed && (
               <span className="cs-block-badge cs-block-badge--vae-lock" title="RX 9070 XT 红线 1：严禁下调至 256/48">
                 ⬡ 🔒 {RX9070XT_LOCKED_VAE_TILE_SIZE}/{RX9070XT_LOCKED_VAE_OVERLAP}
               </span>
             )}
-            {block.kind === 'sampler_single_pass' && effectiveArch === 'krea2' && (
+            {block.kind === 'sampler_single_pass' && effectiveArch === 'krea2' && !block.collapsed && (
               <span className="cs-block-badge cs-block-badge--cfg-lock" title="Krea 2 Turbo 红线 3：默认锁死 cfg = 1.0">
                 CFG {String(block.params.cfg ?? 1.0)} {block.params.cfgExpertUnlocked ? '⚠' : '🔒'}
               </span>
@@ -315,10 +334,10 @@ export function ScratchBlockCard({
               <span className="cs-block-badge cs-block-badge--safe-tag">零第二 KSampler</span>
             )}
             {hasWarn && (
-              <span className="cs-block-badge cs-block-badge--warn">⚠ 25~32 s/it 慢速风险</span>
+              <span className="cs-block-badge cs-block-badge--warn">⚠ 慢速风险</span>
             )}
             {hasBlockError && (
-              <span className="cs-block-badge cs-block-badge--error">⛔ 红线阻断</span>
+              <span className="cs-block-badge cs-block-badge--error">参数冲突</span>
             )}
 
             <span className={`cs-arch-pill cs-arch-pill--${block.arch}`}>
@@ -603,14 +622,21 @@ function renderBlockControls({
           <div className="cs-tier-inline-group">
             {tierOrder.map((tierId) => {
               const info = HARDWARE_TIER_PRESETS[tierId];
+              const shortLabel =
+                tierId === 'safe_720p'
+                  ? '保底 720p'
+                  : tierId === 'balanced_864p'
+                    ? '中档 864p'
+                    : '高档 1080p';
               return (
                 <button
                   key={tierId}
                   type="button"
+                  title={info.estimatedHintZh}
                   className={`cs-well-btn ${currentTier === tierId ? 'cs-well-btn--active' : ''}`}
                   onClick={() => onSwitchTier(tierId)}
                 >
-                  {info.badgeZh}
+                  {shortLabel}
                 </button>
               );
             })}
@@ -635,7 +661,8 @@ function renderBlockControls({
                 onUpdateParam(block.id, 'seed', nextSeed);
               }}
             >
-              🎲 换新 Seed
+              <UiIcon name="dice" size={13} />
+              <span>换新 Seed</span>
             </button>
           </div>
         </div>
@@ -643,6 +670,9 @@ function renderBlockControls({
     }
 
     case 'model_krea2_loader': {
+      const unetVal = String(block.params.unetName ?? '');
+      const clipVal = String(block.params.clipName ?? '');
+      const vaeVal = String(block.params.vaeName ?? '');
       const unetSuggestions = [
         ...new Set([
           ...(localModels?.unetModels ?? []),
@@ -655,14 +685,19 @@ function renderBlockControls({
         <div className="cs-ctrl-stack">
           <div className="cs-ctrl-row">
             <label className="cs-ctrl-label cs-ctrl-label--grow">
-              <span>多模态 UNet 底座 (.safetensors)</span>
+              <span className="cs-friendly-model-row">
+                <span>多模态主底座</span>
+                <span className="cs-friendly-model-chip">
+                  {formatFriendlyModelLabel(unetVal)}
+                </span>
+              </span>
               <input
                 id={`cs-${block.id}-unetName`}
                 name={`cs-${block.id}-unetName`}
                 type="text"
                 list={`cs-unet-list-${block.id}`}
                 className="cs-well-input cs-mono"
-                value={String(block.params.unetName ?? '')}
+                value={unetVal}
                 onChange={(e) => onUpdateParam(block.id, 'unetName', e.target.value)}
               />
               <datalist id={`cs-unet-list-${block.id}`}>
@@ -681,23 +716,25 @@ function renderBlockControls({
                   onOpenEnvModelsDrawer();
                 }}
               >
-                📥 精选底座
+                <UiIcon name="download" size={13} />
+                <span>精选底座</span>
               </button>
             )}
           </div>
-          <div className="cs-kv-line">
-            <span className="cs-kv-key">Qwen3VL CLIP</span>
-            <code className="cs-kv-code">{String(block.params.clipName ?? '')}</code>
-          </div>
-          <div className="cs-kv-line">
-            <span className="cs-kv-key">⬡ Qwen VAE</span>
-            <code className="cs-kv-code cs-kv-code--vae">{String(block.params.vaeName ?? '')}</code>
+          <div
+            className="cs-paired-subline"
+            title={`CLIP: ${clipVal} | VAE: ${vaeVal}`}
+          >
+            <span>配套组件：Qwen3-VL 编码器</span>
+            <span>·</span>
+            <span>⬡ Qwen 统一 VAE</span>
           </div>
         </div>
       );
     }
 
     case 'model_illustrious_loader': {
+      const ckptVal = String(block.params.ckptName ?? '');
       const ckptSuggestions = [
         ...new Set([
           ...(localModels?.checkpoints ?? []),
@@ -721,14 +758,19 @@ function renderBlockControls({
         <div className="cs-ctrl-stack">
           <div className="cs-ctrl-row">
             <label className="cs-ctrl-label cs-ctrl-label--grow">
-              <span>SDXL 底座 Checkpoint (.safetensors)</span>
+              <span className="cs-friendly-model-row">
+                <span>SDXL 主底座</span>
+                <span className="cs-friendly-model-chip">
+                  {formatFriendlyModelLabel(ckptVal)}
+                </span>
+              </span>
               <input
                 id={`cs-${block.id}-ckptName`}
                 name={`cs-${block.id}-ckptName`}
                 type="text"
                 list={`cs-ckpt-list-${block.id}`}
                 className="cs-well-input cs-mono"
-                value={String(block.params.ckptName ?? '')}
+                value={ckptVal}
                 onChange={(e) => onUpdateParam(block.id, 'ckptName', e.target.value)}
               />
               <datalist id={`cs-ckpt-list-${block.id}`}>
@@ -741,25 +783,26 @@ function renderBlockControls({
               <button
                 type="button"
                 className="cs-lora-block-search-btn"
-                title="打开精选底座库（二次元三强、好莱坞写实、东方国风、闪电原画等）"
+                title="打开精选底座库（二次元、写实人像、东方国风、闪电原画等）"
                 onClick={(e) => {
                   e.stopPropagation();
                   onOpenEnvModelsDrawer();
                 }}
               >
-                📥 精选底座
+                <UiIcon name="download" size={13} />
+                <span>精选底座</span>
               </button>
             )}
           </div>
           <label className="cs-ctrl-label cs-ctrl-label--full">
-            <span>⬡ 外挂 VAE (留空沿用底座内置)</span>
+            <span>⬡ 外挂 VAE（可选，留空默认使用底座内置）</span>
             <input
               id={`cs-${block.id}-externalVaeName`}
               name={`cs-${block.id}-externalVaeName`}
               type="text"
               list={`cs-vae-list-${block.id}`}
               className="cs-well-input cs-mono"
-              placeholder="sdxl_vae_fp16fix.safetensors (可选)"
+              placeholder="默认内置 VAE（可填 sdxl_vae_fp16fix.safetensors）"
               value={String(block.params.externalVaeName ?? '')}
               onChange={(e) => onUpdateParam(block.id, 'externalVaeName', e.target.value)}
             />
@@ -1141,12 +1184,15 @@ function renderBlockControls({
               />
             </label>
           </div>
-          <div className="cs-inline-note">
+          <div
+            className="cs-inline-note"
+            title={fingerprint ? `遮罩校验指纹：${fingerprint}` : undefined}
+          >
             {maskKnown
               ? ratio >= 0.25
-                ? `⚠ Host 实测大遮罩 ${pct}%（${fingerprint.slice(0, 14)}…）：Krea 2 Turbo 下若 CFG > 1.0 将触发红线 3 静态阻断`
-                : `✓ Host 实测安全小遮罩 ${pct}%（${fingerprint.slice(0, 14)}…）`
-              : '⚠ 遮罩面积未知（待 Host 实测 ComfyUI-Shared/input 下 PNG）：Krea 2 Turbo 下若 CFG > 1.0 将按未知面积静态阻断'}
+                ? `⚠ 大范围遮罩 (${pct}%) · Krea 2 下请保持 CFG = 1.0`
+                : `✓ 小范围遮罩 (${pct}%) · 可安全局部重绘`
+              : '提交生成时将自动校验遮罩面积与安全参数'}
           </div>
         </div>
       );
@@ -1166,7 +1212,7 @@ function renderBlockControls({
         <div className="cs-ctrl-stack">
           <div className="cs-ctrl-row cs-ctrl-row--wrap">
             <label className="cs-ctrl-label cs-ctrl-label--grow">
-              <span>参考底图文件名 (input)</span>
+              <span>参考底图</span>
               <input
                 id={`cs-${block.id}-img2img-path`}
                 name={`cs-${block.id}-img2img-path`}
@@ -1181,7 +1227,8 @@ function renderBlockControls({
               />
             </label>
             <label className="cs-well-btn cs-upload-trigger">
-              <span>📤 上传本地参考图</span>
+              <UiIcon name="upload" size={13} />
+              <span>上传参考图</span>
               <input
                 type="file"
                 accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
@@ -1212,15 +1259,15 @@ function renderBlockControls({
               )}
               <span className="cs-ref-preview-meta cs-mono">
                 {imageFrozenPath
-                  ? `✓ 已绑定只读固化底图：${imagePath}`
-                  : `⏳ 待校验底图：${imagePath}（点击右侧「📤 上传」固化快照）`}
+                  ? `✓ 底图已就绪：${imagePath}`
+                  : `待导入：${imagePath}（请点右侧「上传参考图」）`}
               </span>
             </div>
           )}
 
           <div className="cs-ctrl-row cs-ctrl-row--wrap">
             <label className="cs-ctrl-label cs-ctrl-label--grow">
-              <span>重绘幅度 Denoise ({denoise.toFixed(2)})</span>
+              <span>重绘幅度 ({denoise.toFixed(2)})</span>
               <input
                 id={`cs-${block.id}-img2img-denoise`}
                 type="range"
@@ -1234,8 +1281,8 @@ function renderBlockControls({
             <div className="cs-tier-inline-group">
               {[
                 { val: 0.32, label: '0.32 微调' },
-                { val: 0.62, label: '0.62 改画风/上色' },
-                { val: 0.82, label: '0.82 大幅重塑' },
+                { val: 0.62, label: '0.62 改画风' },
+                { val: 0.82, label: '0.82 重塑' },
               ].map((preset) => (
                 <button
                   key={preset.val}
@@ -1255,7 +1302,7 @@ function renderBlockControls({
               checked={scaleToTierCanvas}
               onChange={(e) => onUpdateParam(block.id, 'scaleToTierCanvas', e.target.checked)}
             />
-            <span>自动居中缩放对齐当前硬件档位安全画幅（防超分爆显存）</span>
+            <span>自动对齐当前档位安全画幅（防超分溢出显存）</span>
           </label>
         </div>
       );
@@ -1297,7 +1344,7 @@ function renderBlockControls({
         <div className="cs-ctrl-stack">
           <div className="cs-ctrl-row cs-ctrl-row--wrap">
             <label className="cs-ctrl-label cs-ctrl-label--grow">
-              <span>控图参考图 (线稿 / 姿态 / 构图原图)</span>
+              <span>控图参考图（线稿 / 姿态 / 构图）</span>
               <input
                 id={`cs-${block.id}-cn-img`}
                 type="text"
@@ -1311,7 +1358,8 @@ function renderBlockControls({
               />
             </label>
             <label className="cs-well-btn cs-upload-trigger">
-              <span>📤 上传控图参考图</span>
+              <UiIcon name="upload" size={13} />
+              <span>上传控图</span>
               <input
                 type="file"
                 accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
@@ -1342,31 +1390,31 @@ function renderBlockControls({
               )}
               <span className="cs-ref-preview-meta cs-mono">
                 {imageFrozenPath
-                  ? `🎯 已固化控制源：${imagePath}`
-                  : `🎯 待校验控制源：${imagePath}（点击右侧「📤 上传」固化）`}
+                  ? `✓ 控制源已就绪：${imagePath}`
+                  : `待导入：${imagePath}（请点右侧「上传控图」）`}
               </span>
             </div>
           )}
 
           <div className="cs-ctrl-row cs-ctrl-row--wrap">
             <label className="cs-ctrl-label cs-ctrl-label--grow">
-              <span>预处理提取模式</span>
+              <span>特征提取方式</span>
               <select
                 id={`cs-${block.id}-cn-prep`}
                 className="cs-well-select"
                 value={preprocessor}
                 onChange={(e) => onUpdateParam(block.id, 'preprocessor', e.target.value)}
               >
-                <option value="canny_native">✨ 官方内置 Canny 边缘线稿 (0 扩展免安装)</option>
-                <option value="none">📐 原图直传 (已有现成骨骼图 / 黑白线稿)</option>
+                <option value="canny_native">Canny 边缘线稿（内置免装插件）</option>
+                <option value="none">原图直传（已有现成骨骼图/线稿）</option>
                 <option value="openpose_dw">
-                  🕺 DW 全身+手部骨骼姿态 {auxEnabled ? '(已就绪)' : '(需装 controlnet_aux)'}
+                  DW 全身+手部姿态 {auxEnabled ? '(已就绪)' : '(需装扩展)'}
                 </option>
                 <option value="depth_anything_v2">
-                  🏔 Depth V2 空间景深 {auxEnabled ? '(已就绪)' : '(需装 controlnet_aux)'}
+                  Depth V2 空间景深 {auxEnabled ? '(已就绪)' : '(需装扩展)'}
                 </option>
                 <option value="lineart_anime">
-                  🖋 二次元动漫精细线稿 {auxEnabled ? '(已就绪)' : '(需装 controlnet_aux)'}
+                  动漫精细线稿 {auxEnabled ? '(已就绪)' : '(需装扩展)'}
                 </option>
               </select>
             </label>
@@ -1376,14 +1424,20 @@ function renderBlockControls({
                 className="cs-well-btn cs-well-btn--active"
                 onClick={() => onOpenCustomNodesDrawer()}
               >
-                🧩 一键安装 controlnet_aux
+                <UiIcon name="puzzle" size={13} />
+                <span>安装 controlnet_aux</span>
               </button>
             )}
           </div>
 
           <div className="cs-ctrl-row cs-ctrl-row--wrap">
             <label className="cs-ctrl-label cs-ctrl-label--grow">
-              <span>ControlNet 权重 (.safetensors)</span>
+              <span className="cs-friendly-model-row">
+                <span>控图权重模型</span>
+                <span className="cs-friendly-model-chip">
+                  {formatFriendlyModelLabel(controlNetName)}
+                </span>
+              </span>
               <input
                 id={`cs-${block.id}-cn-model`}
                 type="text"
@@ -1404,7 +1458,8 @@ function renderBlockControls({
                 className="cs-well-btn"
                 onClick={() => onOpenEnvModelsDrawer('controlnet_models')}
               >
-                📦 下载一合一权重
+                <UiIcon name="download" size={13} />
+                <span>下载权重</span>
               </button>
             )}
           </div>
@@ -1422,7 +1477,7 @@ function renderBlockControls({
               />
             </label>
             <label className="cs-ctrl-label cs-ctrl-label--compact">
-              <span>退场步比例 ({Math.round(endPercent * 100)}%)</span>
+              <span>介入步长 ({Math.round(endPercent * 100)}%)</span>
               <input
                 type="range"
                 min={0.25}
@@ -1446,38 +1501,32 @@ function renderBlockControls({
         <div className="cs-ctrl-stack">
           <div className="cs-ctrl-row cs-ctrl-row--wrap">
             <label className="cs-ctrl-label cs-ctrl-label--grow">
-              <span>精修引擎（红线 1 &amp; 2 自适应护航）</span>
+              <span>精修方式</span>
               <select
                 id={`cs-${block.id}-detailer-mode`}
                 className="cs-well-select"
                 value={engineMode}
                 onChange={(e) => onUpdateParam(block.id, 'engineMode', e.target.value)}
               >
-                <option value="zero_sampler_enhance">
-                  🛡 零采样 4x 超分锐化羽化融合（保底/中档推荐 · 0 死锁）
-                </option>
-                <option value="native_crop_512">
-                  🎨 原生 512 裁剪局部重绘 + Tiled 512/64（仅高档 1080p · 免插件）
-                </option>
-                <option value="impact_pack_yolo">
-                  🔍 Impact-Pack 多人脸检测重绘（仅高档 + 需安装扩展包）
-                </option>
+                <option value="zero_sampler_enhance">快速高清锐化（推荐 · 稳速不卡顿）</option>
+                <option value="native_crop_512">局部重绘精修（仅 1080p 高档）</option>
+                <option value="impact_pack_yolo">多人脸检测重绘（高档 · 需扩展）</option>
               </select>
             </label>
           </div>
 
           <div className="cs-ctrl-row cs-ctrl-row--wrap">
             <label className="cs-ctrl-label cs-ctrl-label--grow">
-              <span>焦点区域定位</span>
+              <span>焦点区域</span>
               <select
                 id={`cs-${block.id}-detailer-focus`}
                 className="cs-well-select"
                 value={focusPreset}
                 onChange={(e) => onUpdateParam(block.id, 'focusPreset', e.target.value)}
               >
-                <option value="portrait_upper_center">👤 人像面部/上半身黄金居中区</option>
-                <option value="center_square">🎯 全景正中央主体区</option>
-                <option value="custom_box">📐 自定义比例焦点框</option>
+                <option value="portrait_upper_center">人像面部 / 上半身居中</option>
+                <option value="center_square">画面正中央主体</option>
+                <option value="custom_box">自定义比例区域</option>
               </select>
             </label>
             <label className="cs-ctrl-label cs-ctrl-label--compact">
@@ -1509,10 +1558,10 @@ function renderBlockControls({
 
           <div className="cs-inline-note">
             {engineMode === 'zero_sampler_enhance'
-              ? '✓ 零额外 KSampler：焦点区 4x 超分后 Lanczos 对齐 + 羽化遮罩无痕融合，保底档与中档 100% 绿灯直通'
+              ? '✓ 焦点区域 4x 超分后自然羽化融合，保底档与中档均可流畅直出'
               : currentTier === 'high_1080p'
-                ? '⚠ 高档二遍局部采样：解码端已强制锁死 VAEDecodeTiled 512/64 防死锁，建议空闲时运行'
-                : '⛔ 当前非高档 1080p：请切换上方精修引擎为「🛡 零采样 4x 超分锐化」或切至高档'}
+                ? '已启用分块安全解码，局部重绘耗时较长，建议空闲时运行'
+                : '当前档位不支持二遍重绘，请切换为「快速高清锐化」或切至高档 1080p'}
           </div>
         </div>
       );

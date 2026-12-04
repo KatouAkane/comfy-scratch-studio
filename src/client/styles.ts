@@ -6562,4 +6562,321 @@ body[data-ds-dark-theme] .cs-twin-profile-item--active {
   flex-direction: column;
   gap: 8px;
 }
+
+/* ---------------- UI/UX Decluttering & Typography Polish ---------------- */
+.cs-ui-icon {
+  flex-shrink: 0;
+  display: inline-block;
+  vertical-align: -2px;
+}
+
+.cs-pill--env-unified {
+  gap: 6px;
+}
+
+.cs-env-pill-state {
+  font-weight: 600;
+}
+
+.cs-env-pill-sep {
+  color: var(--cs-text-tertiary);
+}
+
+.cs-env-pill-sub {
+  color: var(--cs-text-secondary);
+}
+
+.cs-compute-menu-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.cs-compute-count {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--cs-mod-lora-fill);
+  color: #ffffff;
+}
+
+.cs-compute-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 288px;
+  padding: 8px;
+  border-radius: 12px;
+  border: 1px solid var(--cs-border-strong);
+  background: var(--cs-surface-elevated);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  z-index: 60;
+}
+
+.cs-compute-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px 6px;
+  border-bottom: 1px solid var(--cs-border-subtle);
+}
+
+.cs-compute-pop-gpu {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--cs-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cs-vae-badge-inline {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  corner-shape: round;
+  color: #ecfdf5;
+  background: var(--cs-mod-vae-fill);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cs-compute-pop-item {
+  width: 100%;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--cs-text-primary);
+  padding: 7px 8px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.cs-compute-pop-item:hover {
+  background: var(--cs-surface-hover);
+}
+
+.cs-compute-pop-item--active {
+  background: rgba(124, 58, 237, 0.12);
+  border-color: rgba(124, 58, 237, 0.35);
+}
+
+.cs-compute-pop-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cs-compute-pop-text strong {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cs-text-primary);
+}
+
+.cs-compute-pop-text span {
+  font-size: 11px;
+  color: var(--cs-text-secondary);
+  line-height: 1.35;
+}
+
+/* Split Generate + Enqueue Idle CTA */
+.cs-run-split {
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+.cs-run-btn--split-main {
+  border-radius: 8px 0 0 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 12px;
+}
+
+.cs-run-btn--split-idle {
+  border-radius: 0 8px 8px 0;
+  border-left: 1px solid rgba(255, 255, 255, 0.28);
+  padding: 5px 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Compact single-line preset strip in narrow right-dock mode */
+.cs-preset-card-desc {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cs-studio-root--right-dock .cs-preset-strip {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  gap: 6px;
+  padding: 6px 10px;
+  scrollbar-width: thin;
+}
+
+.cs-studio-root--right-dock .cs-preset-card,
+.cs-studio-root--right-dock .cs-preset-card-wrap {
+  flex: 0 0 206px;
+  min-width: 206px;
+}
+
+.cs-studio-root--right-dock .cs-preset-card {
+  padding: 6px 10px;
+  gap: 2px;
+}
+
+.cs-studio-root--right-dock .cs-preset-card-title {
+  font-size: 12px;
+}
+
+.cs-studio-root--right-dock .cs-preset-card-desc {
+  font-size: 10.5px;
+}
+
+.cs-toolbar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cs-toolbar-btn--active {
+  background: rgba(59, 91, 219, 0.14);
+  border-color: var(--cs-accent-primary);
+  color: var(--cs-accent-primary);
+  font-weight: 600;
+}
+
+body[data-ds-dark-theme] .cs-toolbar-btn--active {
+  background: rgba(116, 143, 252, 0.18);
+  color: #93c5fd;
+}
+
+/* Collapsed Block Summary Pill & Friendly Model Chip */
+.cs-block-summary-pill {
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(0, 0, 0, 0.24);
+  color: rgba(255, 255, 255, 0.95);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 8px;
+  border-radius: 999px;
+  corner-shape: round;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.cs-block-summary-pill:hover {
+  background: rgba(0, 0, 0, 0.36);
+}
+
+.cs-friendly-model-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.cs-friendly-model-chip {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+  white-space: nowrap;
+}
+
+.cs-paired-subline {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.82);
+  padding: 2px 4px 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Collapsible Drawer Shield Strip (Progressive Disclosure) */
+.cs-shield-strip {
+  border-radius: 8px;
+  border: 1px solid rgba(5, 150, 105, 0.28);
+  background: rgba(5, 150, 105, 0.08);
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+body[data-ds-dark-theme] .cs-shield-strip {
+  background: rgba(16, 185, 129, 0.11);
+  border-color: rgba(52, 211, 153, 0.28);
+}
+
+.cs-shield-strip-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--cs-text-primary);
+}
+
+.cs-shield-strip-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  min-width: 0;
+}
+
+.cs-shield-strip-toggle {
+  border: none;
+  background: transparent;
+  color: var(--cs-accent-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  padding: 2px 4px;
+}
+
+body[data-ds-dark-theme] .cs-shield-strip-toggle {
+  color: #93c5fd;
+}
+
+.cs-shield-strip-detail {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--cs-text-secondary);
+  padding-top: 4px;
+  border-top: 1px dashed var(--cs-border-subtle);
+}
 `;

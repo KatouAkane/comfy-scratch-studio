@@ -60,8 +60,10 @@ import {
   bindPortConnection,
   detachBlockToDraft,
   insertBlockAfter,
+  isWorkspaceSmartCompact,
   moveBlockAfter,
   removeBlockFromWorkspace,
+  setSmartCompactWorkspace,
   setWorkspaceGateMode,
   setWorkspaceHardwareTier,
   toggleBlockCollapsed,
@@ -1734,6 +1736,22 @@ export class StudioStore {
   toggleBlockCollapsed(blockId: string): void {
     const nextAst = toggleBlockCollapsed(this.workspace, blockId);
     this.commitWorkspace(nextAst, '折叠/展开积木', { markDirty: false });
+  }
+
+  toggleSmartCompactView(): void {
+    const currentlyCompact = isWorkspaceSmartCompact(this.workspace);
+    const errorIds = new Set(
+      this.compiled.diagnostics
+        .filter((d) => d.severity === 'BLOCK' && d.blockId)
+        .map((d) => d.blockId!),
+    );
+    const nextAst = setSmartCompactWorkspace(this.workspace, !currentlyCompact, errorIds);
+    if (nextAst === this.workspace) return;
+    this.commitWorkspace(
+      nextAst,
+      !currentlyCompact ? '切换至精简创作视图' : '展开全部积木详情',
+      { markDirty: false },
+    );
   }
 
   toggleBlockDisabled(blockId: string): void {

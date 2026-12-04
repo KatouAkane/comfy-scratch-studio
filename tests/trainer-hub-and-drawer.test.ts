@@ -889,7 +889,7 @@ describe('T007 — Cloud ai-toolkit Training Hub, Hardware Risk Precheck & Drawe
       React.createElement(ComfyScratchWorkbench, { mode: 'right-dock', store }),
     );
     expect(wbHtml).toContain('data-action="open-training-drawer"');
-    expect(wbHtml).toContain('🧪 炼丹');
+    expect(wbHtml).toContain('炼丹');
 
     // Open drawer -> defaults to Approval tab since gridConfirmed=true
     store.openTrainingDrawer();

@@ -13,6 +13,7 @@ import type {
   StudioStore,
   StudioStoreSnapshot,
 } from '../store/index.js';
+import { UiIcon } from '../scratch/UiIcons.js';
 
 export interface EnvironmentSetupDrawerProps {
   readonly store: StudioStore;
@@ -33,13 +34,13 @@ function formatBytesHuman(bytes: number): string {
 function formatOwnershipBadge(mode: string | undefined): { label: string; cls: string } {
   switch (mode) {
     case 'external_attached':
-      return { label: '🔗 已和平附着外部实例 (:8188)', cls: 'cs-env-badge--attached' };
+      return { label: '已和平附着外部实例 (:8188)', cls: 'cs-env-badge--attached' };
     case 'managed_child':
-      return { label: '🟢 本地真机受管运行中', cls: 'cs-env-badge--ready' };
+      return { label: '本地真机受管运行中', cls: 'cs-env-badge--ready' };
     case 'cold_unstarted':
-      return { label: '⚪ 本地真机已就绪 (0MB 冷停)', cls: 'cs-env-badge--cold' };
+      return { label: '本地真机就绪 (0MB 冷停)', cls: 'cs-env-badge--cold' };
     default:
-      return { label: `🧪 ${SANDBOX_DISPLAY_NAME_ZH}`, cls: 'cs-env-badge--sim' };
+      return { label: SANDBOX_DISPLAY_NAME_ZH, cls: 'cs-env-badge--sim' };
   }
 }
 
@@ -50,6 +51,8 @@ export function EnvironmentSetupDrawer({
   const { env, health } = snapshot;
   const [logsExpanded, setLogsExpanded] = useState(false);
   const [nodeLogsExpanded, setNodeLogsExpanded] = useState(false);
+  const [distroHelpOpen, setDistroHelpOpen] = useState(false);
+  const [nodesHelpOpen, setNodesHelpOpen] = useState(false);
   const [customGpuFormOpen, setCustomGpuFormOpen] = useState(false);
   const [customGpuVendor, setCustomGpuVendor] = useState<Exclude<DetectedGpuVendor, 'unknown'>>('nvidia');
   const [customGpuModelName, setCustomGpuModelName] = useState('');
@@ -130,16 +133,17 @@ export function EnvironmentSetupDrawer({
               <span className="cs-env-title-emblem" aria-hidden="true">
                 ✦
               </span>
-              <span>环境兼容、一键部署与精选底座库</span>
+              <span>环境、底座模型与扩展管理</span>
             </h2>
             <div className="cs-env-subchips">
               <span className={`cs-env-badge ${ownership.cls}`}>{ownership.label}</span>
               <span className="cs-env-chip">
-                🖥 {env.report?.gpuLabel ?? health.gpuLabel ?? '探测显卡中…'}
+                <UiIcon name="cpu" size={12} />
+                <span>{env.report?.gpuLabel ?? health.gpuLabel ?? '探测显卡中…'}</span>
               </span>
               {env.report?.inPlaceAssetMode && (
                 <span className="cs-env-chip cs-env-chip--ok">
-                  🔄 原位互通 ({env.report.distroLabelZh})
+                  原位互通 ({env.report.distroLabelZh})
                 </span>
               )}
             </div>
@@ -164,7 +168,8 @@ export function EnvironmentSetupDrawer({
             className={`cs-drawer-tab ${env.activeTab === 'bootstrap' ? 'cs-drawer-tab--active' : ''}`}
             onClick={() => store.setEnvTab('bootstrap')}
           >
-            ⚡ 部署/底座 ({CURATED_BASE_MODEL_PACKS.length})
+            <UiIcon name="bolt" size={12} />
+            <span>底座/部署 ({CURATED_BASE_MODEL_PACKS.length})</span>
           </button>
           <button
             type="button"
@@ -174,8 +179,11 @@ export function EnvironmentSetupDrawer({
             className={`cs-drawer-tab ${env.activeTab === 'existing' ? 'cs-drawer-tab--active' : ''}`}
             onClick={() => store.setEnvTab('existing')}
           >
-            📂 已有整合包
-            {env.discoveredDistros.length > 0 ? ` (${env.discoveredDistros.length})` : ''}
+            <UiIcon name="folder" size={12} />
+            <span>
+              已有整合包
+              {env.discoveredDistros.length > 0 ? ` (${env.discoveredDistros.length})` : ''}
+            </span>
           </button>
           <button
             type="button"
@@ -185,7 +193,10 @@ export function EnvironmentSetupDrawer({
             className={`cs-drawer-tab ${env.activeTab === 'nodes' ? 'cs-drawer-tab--active' : ''}`}
             onClick={() => store.setEnvTab('nodes')}
           >
-            🧩 扩展节点 ({enabledNodesCount}/{env.customNodes.length || 4})
+            <UiIcon name="puzzle" size={12} />
+            <span>
+              扩展节点 ({enabledNodesCount}/{env.customNodes.length || 4})
+            </span>
           </button>
           <button
             type="button"
@@ -195,7 +206,8 @@ export function EnvironmentSetupDrawer({
             className={`cs-drawer-tab ${env.activeTab === 'inspect' ? 'cs-drawer-tab--active' : ''}`}
             onClick={() => store.setEnvTab('inspect')}
           >
-            🩺 体检与沙盒
+            <UiIcon name="activity" size={12} />
+            <span>体检与沙盒</span>
           </button>
         </nav>
 
@@ -557,12 +569,26 @@ export function EnvironmentSetupDrawer({
           {/* ==================== TAB 2: ATTACH EXISTING QIUYE / PORTABLE / DESKTOP ==================== */}
           {env.activeTab === 'existing' && (
             <div className="cs-env-section">
-              <div className="cs-env-info-banner">
-                <strong>🤝 开箱兼容承诺：</strong>
-                自动识别 <strong>秋叶绘世整合包</strong>、<strong>官方便携版 / 黑鹤包 / 机制罗 A卡包</strong>、
-                <strong>官方 ComfyUI Desktop</strong> 与 <strong>Stability Matrix</strong>。原位复用原有{' '}
-                <code>models</code> 与 <code>extra_model_paths.yaml</code>（零模型搬家）；若检测到你已用绘世启动器开着{' '}
-                <code>:8188</code>，自动和平附着且绝不误杀外部进程。
+              <div className="cs-shield-strip">
+                <div className="cs-shield-strip-bar">
+                  <span className="cs-shield-strip-title">
+                    <UiIcon name="shield" size={14} />
+                    <span>兼容秋叶绘世包 / 便携版 / Desktop · 零模型搬家原位互通</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="cs-shield-strip-toggle"
+                    onClick={() => setDistroHelpOpen((v) => !v)}
+                  >
+                    {distroHelpOpen ? '收起说明 ▴' : '兼容说明 ▾'}
+                  </button>
+                </div>
+                {distroHelpOpen && (
+                  <div className="cs-shield-strip-detail">
+                    自动原位复用原有 <code>models</code> 与 <code>extra_model_paths.yaml</code>；若检测到绘世启动器已运行在{' '}
+                    <code>:8188</code>，将和平附着并在空闲时仅释放缓存，绝不关闭你的外部启动器。
+                  </div>
+                )}
               </div>
 
               <div className="cs-env-scan-bar">
@@ -643,9 +669,25 @@ export function EnvironmentSetupDrawer({
           {/* ==================== TAB 3: WHITELISTED CUSTOM NODES MANAGER ==================== */}
           {env.activeTab === 'nodes' && (
             <div className="cs-env-section">
-              <div className="cs-env-info-banner">
-                <strong>🛡 防炸环境双层护航：</strong>
-                本插件「图生图」、「官方 Canny 线稿控图」与「安全修脸精修」均<strong>免装任何第三方插件即可开箱运行</strong>！下方精选 4 款锁定稳定 Release 版本的社区开源扩展包（免预装 Git），安装依赖时<strong>自动锁定当前 GPU 版 PyTorch 版本并剥离裸 torch 项</strong>，100% 杜绝把 CUDA / ROCm 环境覆盖成 CPU。
+              <div className="cs-shield-strip">
+                <div className="cs-shield-strip-bar">
+                  <span className="cs-shield-strip-title">
+                    <UiIcon name="shield" size={14} />
+                    <span>已开启 PyTorch GPU 版本防覆盖锁 · 核心控图免插件即用</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="cs-shield-strip-toggle"
+                    onClick={() => setNodesHelpOpen((v) => !v)}
+                  >
+                    {nodesHelpOpen ? '收起说明 ▴' : '保护机制 ▾'}
+                  </button>
+                </div>
+                {nodesHelpOpen && (
+                  <div className="cs-shield-strip-detail">
+                    「图生图」、「内置 Canny 线稿控图」与「快速高清精修」均免装第三方插件直接运行。下方精选 4 款固定 Release 开源扩展包，安装时自动锁定当前 CUDA / ROCm 版 PyTorch 并剔除裸 <code>torch</code> 依赖，杜绝环境被覆盖为 CPU 版。
+                  </div>
+                )}
               </div>
 
               <div className="cs-env-distro-list">

@@ -25,8 +25,9 @@
 - [x] **T010** 持久化自定义模板库 + `comfy_preset_manage` Agent 模板管理工具闭环（新增 `src/host/preset-library.ts` 原子持久化 `<ComfyUI-Shared>/templates/custom-presets.json`，接入 `/api/presets/*`、`comfy_preset_manage` `list/save/apply/delete`、`comfy_workspace_patch` 自定义模板展开、`EventSource` `presets_updated` 穷尽订阅及顶栏卡片/行内保存表单；代码轨 `npm run check` + 亮/暗色浏览器视觉轨验收全绿）
 - [x] **T011** 存量整合包（秋叶绘世包/便携版/Desktop/Stability Matrix）零配置原位互通、绘世启动器 `:8188` 和平附着、基于 DSH 内置 Python 3.12 (`cp312`) 的零环境一键自适应部署引擎与五大分类 10+1 款精选底座库（含共享组件去重计费、HTTP `206 Range` 断点续传、防 Zip-Slip、`EnvironmentSetupDrawer`、智能顶部引导条与第 8 个 Agent Tool `comfy_env_setup`）
 - [x] **T012** 黄金混合精准控图（图生图 `Img2Img` + 官方免插件 `Canny` / `Aux` 骨骼景深 `ControlNet` + 三模自适应防死锁修脸 `Detailer`）、四大锁定版本白名单扩展节点管家（含 PyTorch 版本约束锁防覆盖与 `.disabled` 一键隔离）及可扩展多显卡「零显存体验沙盒」画像系统（`twin-profiles.ts` + 自定义仿真显卡持久化）
+- [x] **T012-UI** 全界面视觉减负与文案精修（线性矢量图标体系 `UiIcons.tsx`、顶栏 14→6 精简合并 + 算力气泡菜单 + 分裂生成入队按钮、积木去工程化文案与模型友好简称胶囊、一键「精简视图」主链高度压缩 `58.6%`、窄栏 `460px` 横排预设条及抽屉单行可展开安全护盾条；代码轨 + 浏览器亮/暗色视觉轨全绿）
 
 ## 当前指针
 
-- **最新完成**：`T012 黄金混合精准控图 + 三模安全修脸 + 白名单扩展节点管家 + 可扩展零显存仿真显卡画像`（`npm run check` 16 套件 91 测试全绿）
+- **最新完成**：`T012-UI 全界面视觉减负、去工程化文案精修与一键精简创作视图`（`npm run check` 16 套件 91 测试全绿）
 - **下一里程碑**：`T013`（`.gguf` 二进制魔数安全校验与低显存量化加载 + 外部野生 `.png`/`.json` 工作流体检与红线自动清洗）
