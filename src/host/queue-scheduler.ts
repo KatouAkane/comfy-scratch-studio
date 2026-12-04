@@ -17,6 +17,7 @@ import type {
   ExecutionGateMode,
   HardwareTierId,
   MeasuredInpaintMaskInfo,
+  MeasuredInputImageInfo,
   QueueJobRecord,
   ScratchBlockNode,
   ScratchWorkspaceAst,
@@ -37,6 +38,8 @@ import {
 import {
   measureWorkspaceInpaintMasks,
   measureWorkspaceInpaintMasksSync,
+  measureWorkspaceInputImages,
+  measureWorkspaceInputImagesSync,
 } from './mask-inspector.js';
 import {
   getCommittedWeightRecord,
@@ -117,6 +120,8 @@ export interface SubmitWorkspaceParams {
   readonly userApproved?: boolean;
   /** Optional pre-measured inpaint mask metrics from Host filesystem inspection (R1-07). */
   readonly measuredMasks?: Readonly<Record<string, MeasuredInpaintMaskInfo>>;
+  /** Optional pre-measured input reference image snapshots for Img2Img & ControlNet (R1-07). */
+  readonly measuredInputImages?: Readonly<Record<string, MeasuredInputImageInfo>>;
   /** When true, unmeasured AST mask claims cannot satisfy maskAreaKnown. */
   readonly requireHostMaskMeasurement?: boolean;
 }
@@ -1085,22 +1090,42 @@ export class QueueScheduler {
   ): Promise<{
     readonly workspace: ScratchWorkspaceAst;
     readonly measuredMasks?: Readonly<Record<string, MeasuredInpaintMaskInfo>>;
+    readonly measuredInputImages?: Readonly<Record<string, MeasuredInputImageInfo>>;
     readonly requireHostMaskMeasurement: boolean;
   }> {
     const hasInpaint = Object.values(workspace.blocks).some(
       (b) => b.kind === 'image_load_inpaint_mask' && !b.disabled,
     );
-    if (!hasInpaint) {
+    const hasRefInputs = Object.values(workspace.blocks).some(
+      (b) =>
+        (b.kind === 'image_load_img2img' || b.kind === 'controlnet_guidance') && !b.disabled,
+    );
+    if (!hasInpaint && !hasRefInputs) {
       return { workspace, requireHostMaskMeasurement: false };
     }
     const inputDir = this.getActiveInputDirFn
       ? this.getActiveInputDirFn()
       : this.processManager.activeInputDir;
     const frozenDir = this.resolveFrozenStagingDir();
-    const measured = await measureWorkspaceInpaintMasks(workspace, inputDir, frozenDir);
+
+    let nextWorkspace = workspace;
+    let measuredMasks: Readonly<Record<string, MeasuredInpaintMaskInfo>> | undefined;
+    let measuredInputImages: Readonly<Record<string, MeasuredInputImageInfo>> | undefined;
+
+    if (hasInpaint) {
+      const m = await measureWorkspaceInpaintMasks(nextWorkspace, inputDir, frozenDir);
+      measuredMasks = m.measuredMasks;
+      nextWorkspace = m.hydratedWorkspace;
+    }
+    if (hasRefInputs) {
+      const r = await measureWorkspaceInputImages(nextWorkspace, inputDir, frozenDir);
+      measuredInputImages = r.measuredInputImages;
+      nextWorkspace = r.hydratedWorkspace;
+    }
     return {
-      workspace: measured.hydratedWorkspace,
-      measuredMasks: measured.measuredMasks,
+      workspace: nextWorkspace,
+      ...(measuredMasks ? { measuredMasks } : {}),
+      ...(measuredInputImages ? { measuredInputImages } : {}),
       requireHostMaskMeasurement: true,
     };
   }
@@ -1108,21 +1133,31 @@ export class QueueScheduler {
   private resolveMaskMetricsForWorkspace(
     workspace: ScratchWorkspaceAst,
     explicitMeasured?: Readonly<Record<string, MeasuredInpaintMaskInfo>>,
+    explicitInputImages?: Readonly<Record<string, MeasuredInputImageInfo>>,
   ): {
     readonly workspace: ScratchWorkspaceAst;
     readonly measuredMasks?: Readonly<Record<string, MeasuredInpaintMaskInfo>>;
+    readonly measuredInputImages?: Readonly<Record<string, MeasuredInputImageInfo>>;
     readonly requireHostMaskMeasurement: boolean;
   } {
     const hasInpaint = Object.values(workspace.blocks).some(
       (b) => b.kind === 'image_load_inpaint_mask' && !b.disabled,
     );
-    if (!hasInpaint) {
+    const hasRefInputs = Object.values(workspace.blocks).some(
+      (b) =>
+        (b.kind === 'image_load_img2img' || b.kind === 'controlnet_guidance') && !b.disabled,
+    );
+    if (!hasInpaint && !hasRefInputs) {
       return { workspace, requireHostMaskMeasurement: false };
     }
-    if (explicitMeasured) {
+    if (
+      (!hasInpaint || explicitMeasured !== undefined) &&
+      (!hasRefInputs || explicitInputImages !== undefined)
+    ) {
       return {
         workspace,
-        measuredMasks: explicitMeasured,
+        ...(explicitMeasured ? { measuredMasks: explicitMeasured } : {}),
+        ...(explicitInputImages ? { measuredInputImages: explicitInputImages } : {}),
         requireHostMaskMeasurement: true,
       };
     }
@@ -1130,20 +1165,40 @@ export class QueueScheduler {
       ? this.getActiveInputDirFn()
       : this.processManager.activeInputDir;
     const frozenDir = this.resolveFrozenStagingDir();
-    const measured = measureWorkspaceInpaintMasksSync(workspace, inputDir, frozenDir);
+    let nextWorkspace = workspace;
+    let measuredMasks = explicitMeasured;
+    let measuredInputImages = explicitInputImages;
+    if (hasInpaint && !measuredMasks) {
+      const m = measureWorkspaceInpaintMasksSync(nextWorkspace, inputDir, frozenDir);
+      measuredMasks = m.measuredMasks;
+      nextWorkspace = m.hydratedWorkspace;
+    }
+    if (hasRefInputs && !measuredInputImages) {
+      const r = measureWorkspaceInputImagesSync(nextWorkspace, inputDir, frozenDir);
+      measuredInputImages = r.measuredInputImages;
+      nextWorkspace = r.hydratedWorkspace;
+    }
     return {
-      workspace: measured.hydratedWorkspace,
-      measuredMasks: measured.measuredMasks,
+      workspace: nextWorkspace,
+      ...(measuredMasks ? { measuredMasks } : {}),
+      ...(measuredInputImages ? { measuredInputImages } : {}),
       requireHostMaskMeasurement: true,
     };
   }
 
   submitWorkspace(params: SubmitWorkspaceParams): SubmitWorkspaceResult {
     const targetQueue: QueueLane = params.targetQueue ?? 'normal';
-    const maskCheck = this.resolveMaskMetricsForWorkspace(params.workspace, params.measuredMasks);
+    const maskCheck = this.resolveMaskMetricsForWorkspace(
+      params.workspace,
+      params.measuredMasks,
+      params.measuredInputImages,
+    );
     const compiled = compileWorkspaceAst(maskCheck.workspace, {
       ...(params.seedOverride !== undefined ? { seedOverride: params.seedOverride } : {}),
       ...(maskCheck.measuredMasks ? { measuredMasks: maskCheck.measuredMasks } : {}),
+      ...(maskCheck.measuredInputImages
+        ? { measuredInputImages: maskCheck.measuredInputImages }
+        : {}),
       ...(params.requireHostMaskMeasurement ?? maskCheck.requireHostMaskMeasurement
         ? { requireHostMaskMeasurement: true }
         : {}),
@@ -2134,13 +2189,14 @@ export class QueueScheduler {
       const hasPinnedLoras = Object.keys(effectivePinnedMap).length > 0;
 
       const preSubmitMask = await this.resolveMaskMetricsForWorkspaceAsync(entry.workspaceSnapshot);
-      if (preSubmitMask.measuredMasks) {
-        let boundMeasuredMasks: Readonly<Record<string, MeasuredInpaintMaskInfo>> =
-          preSubmitMask.measuredMasks;
+      if (preSubmitMask.measuredMasks || preSubmitMask.measuredInputImages) {
+        let boundMeasuredMasks = preSubmitMask.measuredMasks;
+        let boundMeasuredInputImages = preSubmitMask.measuredInputImages;
 
         const initialCompiled = compileWorkspaceAst(preSubmitMask.workspace, {
           seedOverride: entry.record.seed,
-          measuredMasks: boundMeasuredMasks,
+          ...(boundMeasuredMasks ? { measuredMasks: boundMeasuredMasks } : {}),
+          ...(boundMeasuredInputImages ? { measuredInputImages: boundMeasuredInputImages } : {}),
           requireHostMaskMeasurement: true,
           ...(hasPinnedLoras ? { pinnedLoraPaths: pinnedLoras.pinnedLoraPaths } : {}),
         });
@@ -2161,63 +2217,96 @@ export class QueueScheduler {
             return;
           }
 
-          const remapped: Record<string, MeasuredInpaintMaskInfo> = {};
-          for (const [blockId, info] of Object.entries(preSubmitMask.measuredMasks)) {
-            let boundMaskRel = info.frozenRelPath;
-            let boundImageRel = info.frozenImageRelPath;
+          if (preSubmitMask.measuredMasks) {
+            const remapped: Record<string, MeasuredInpaintMaskInfo> = {};
+            for (const [blockId, info] of Object.entries(preSubmitMask.measuredMasks)) {
+              let boundMaskRel = info.frozenRelPath;
+              let boundImageRel = info.frozenImageRelPath;
 
-            if (info.frozenRelPath) {
-              if (!info.frozenMaskAbsPath) {
-                runControl.finish(
-                  'failed',
-                  `局部重绘遮罩（${blockId}）缺少本地固化快照句柄，已阻断外部上传。`,
-                );
-                return;
+              if (info.frozenRelPath) {
+                if (!info.frozenMaskAbsPath) {
+                  runControl.finish(
+                    'failed',
+                    `局部重绘遮罩（${blockId}）缺少本地固化快照句柄，已阻断外部上传。`,
+                  );
+                  return;
+                }
+                const maskBytes = await readFile(info.frozenMaskAbsPath);
+                const maskDir = path.posix.dirname(info.frozenRelPath);
+                const rawMaskReceipt = await this.comfyClient.uploadInputImage({
+                  filename: path.posix.basename(info.frozenRelPath),
+                  subfolder: maskDir === '.' ? '' : maskDir,
+                  bytes: maskBytes,
+                  mimeType: 'image/png',
+                  overwrite: false,
+                });
+                const validMaskReceipt = validateUploadedInputImageReceipt(rawMaskReceipt);
+                boundMaskRel = validMaskReceipt.relativeInputPath;
               }
-              const maskBytes = await readFile(info.frozenMaskAbsPath);
-              const maskDir = path.posix.dirname(info.frozenRelPath);
-              const rawMaskReceipt = await this.comfyClient.uploadInputImage({
-                filename: path.posix.basename(info.frozenRelPath),
-                subfolder: maskDir === '.' ? '' : maskDir,
-                bytes: maskBytes,
-                mimeType: 'image/png',
-                overwrite: false,
-              });
-              const validMaskReceipt = validateUploadedInputImageReceipt(rawMaskReceipt);
-              boundMaskRel = validMaskReceipt.relativeInputPath;
-            }
 
-            if (info.frozenImageRelPath) {
-              if (!info.frozenImageAbsPath) {
-                runControl.finish(
-                  'failed',
-                  `局部重绘参考底图（${blockId}）缺少本地固化快照句柄，已阻断外部上传。`,
-                );
-                return;
+              if (info.frozenImageRelPath) {
+                if (!info.frozenImageAbsPath) {
+                  runControl.finish(
+                    'failed',
+                    `局部重绘参考底图（${blockId}）缺少本地固化快照句柄，已阻断外部上传。`,
+                  );
+                  return;
+                }
+                const imgBytes = await readFile(info.frozenImageAbsPath);
+                const imgDir = path.posix.dirname(info.frozenImageRelPath);
+                const rawImgReceipt = await this.comfyClient.uploadInputImage({
+                  filename: path.posix.basename(info.frozenImageRelPath),
+                  subfolder: imgDir === '.' ? '' : imgDir,
+                  bytes: imgBytes,
+                  overwrite: false,
+                });
+                const validImgReceipt = validateUploadedInputImageReceipt(rawImgReceipt);
+                boundImageRel = validImgReceipt.relativeInputPath;
               }
-              const imgBytes = await readFile(info.frozenImageAbsPath);
-              const imgDir = path.posix.dirname(info.frozenImageRelPath);
-              const rawImgReceipt = await this.comfyClient.uploadInputImage({
-                filename: path.posix.basename(info.frozenImageRelPath),
-                subfolder: imgDir === '.' ? '' : imgDir,
-                bytes: imgBytes,
-                overwrite: false,
-              });
-              const validImgReceipt = validateUploadedInputImageReceipt(rawImgReceipt);
-              boundImageRel = validImgReceipt.relativeInputPath;
-            }
 
-            remapped[blockId] = {
-              ...info,
-              ...(boundMaskRel ? { frozenRelPath: boundMaskRel } : {}),
-              ...(boundImageRel ? { frozenImageRelPath: boundImageRel } : {}),
-            };
+              remapped[blockId] = {
+                ...info,
+                ...(boundMaskRel ? { frozenRelPath: boundMaskRel } : {}),
+                ...(boundImageRel ? { frozenImageRelPath: boundImageRel } : {}),
+              };
+            }
+            boundMeasuredMasks = remapped;
           }
-          boundMeasuredMasks = remapped;
+
+          if (preSubmitMask.measuredInputImages) {
+            const remappedRefs: Record<string, MeasuredInputImageInfo> = {};
+            for (const [blockId, refInfo] of Object.entries(preSubmitMask.measuredInputImages)) {
+              if (!refInfo.valid || !refInfo.frozenRelPath || !refInfo.frozenAbsPath) {
+                runControl.finish(
+                  'failed',
+                  `参考输入图像（${blockId}）缺少有效本地固化快照句柄，已阻断外部上传。`,
+                );
+                return;
+              }
+              const refBytes = await readFile(refInfo.frozenAbsPath);
+              const refDir = path.posix.dirname(refInfo.frozenRelPath);
+              const rawRefReceipt = await this.comfyClient.uploadInputImage({
+                filename: path.posix.basename(refInfo.frozenRelPath),
+                subfolder: refDir === '.' ? '' : refDir,
+                bytes: refBytes,
+                ...(refInfo.mime ? { mimeType: refInfo.mime } : {}),
+                overwrite: false,
+              });
+              const validRefReceipt = validateUploadedInputImageReceipt(rawRefReceipt);
+              remappedRefs[blockId] = {
+                ...refInfo,
+                frozenRelPath: validRefReceipt.relativeInputPath,
+              };
+            }
+            boundMeasuredInputImages = remappedRefs;
+          }
 
           const boundCompiled = compileWorkspaceAst(preSubmitMask.workspace, {
             seedOverride: entry.record.seed,
-            measuredMasks: boundMeasuredMasks,
+            ...(boundMeasuredMasks ? { measuredMasks: boundMeasuredMasks } : {}),
+            ...(boundMeasuredInputImages
+              ? { measuredInputImages: boundMeasuredInputImages }
+              : {}),
             requireHostMaskMeasurement: true,
             ...(hasPinnedLoras ? { pinnedLoraPaths: effectivePinnedMap } : {}),
           });

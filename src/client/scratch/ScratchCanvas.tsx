@@ -428,12 +428,22 @@ export function ScratchCanvas({
                     onRemove={(id) => store.removeBlock(id)}
                     localLoras={[...new Set([...snapshot.lora.allLocalLoras, ...snapshot.lora.localMatches])]}
                     localModels={snapshot.env.localModels}
+                    installedCustomNodes={snapshot.env.customNodes}
                     onOpenLoraDrawer={(arch) =>
                       store.openLoraDrawer({
                         archFilter: arch === 'krea2' || arch === 'illustrious' ? arch : 'auto',
                       })
                     }
-                    onOpenEnvModelsDrawer={() => store.openEnvDrawer({ tab: 'bootstrap' })}
+                    onOpenEnvModelsDrawer={(category) =>
+                      store.openEnvDrawer({
+                        tab: 'bootstrap',
+                        ...(category ? { categoryFilter: category } : {}),
+                      })
+                    }
+                    onOpenCustomNodesDrawer={() => store.openEnvDrawer({ tab: 'nodes' })}
+                    onUploadReferenceImage={(id, file) =>
+                      store.uploadReferenceImageForBlock(id, file)
+                    }
                   />
 
                   {/* Magnetic Stack Drop Zone below each block */}
@@ -511,12 +521,22 @@ export function ScratchCanvas({
                       onQuickSnapDetached={handleQuickSnapDetached}
                       localLoras={[...new Set([...snapshot.lora.allLocalLoras, ...snapshot.lora.localMatches])]}
                       localModels={snapshot.env.localModels}
+                      installedCustomNodes={snapshot.env.customNodes}
                       onOpenLoraDrawer={(arch) =>
                         store.openLoraDrawer({
                           archFilter: arch === 'krea2' || arch === 'illustrious' ? arch : 'auto',
                         })
                       }
-                      onOpenEnvModelsDrawer={() => store.openEnvDrawer({ tab: 'bootstrap' })}
+                      onOpenEnvModelsDrawer={(category) =>
+                        store.openEnvDrawer({
+                          tab: 'bootstrap',
+                          ...(category ? { categoryFilter: category } : {}),
+                        })
+                      }
+                      onOpenCustomNodesDrawer={() => store.openEnvDrawer({ tab: 'nodes' })}
+                      onUploadReferenceImage={(id, file) =>
+                        store.uploadReferenceImageForBlock(id, file)
+                      }
                     />
                   );
                 })}

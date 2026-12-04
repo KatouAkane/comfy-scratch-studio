@@ -88,6 +88,9 @@ export function generateBlockId(ast: ScratchWorkspaceAst, kind: BlockKind): stri
     sampler_second_pass_expert: 'sampler2',
     vae_unified_codec: 'vae',
     image_load_inpaint_mask: 'inpaint',
+    image_load_img2img: 'img2img',
+    controlnet_guidance: 'controlnet',
+    detailer_face_refine: 'detailer',
     image_pixel_upscale: 'upscale',
     image_output_stage: 'output',
   };
@@ -273,7 +276,13 @@ function autoWireInsertedBlockInputs(
         (p) => p.direction === 'output' && p.slotType === port.slotType,
       );
       if (!outPort) continue;
-      if (port.portId === 'positive_in' && candidate.kind !== 'prompt_positive') continue;
+      if (
+        port.portId === 'positive_in' &&
+        candidate.kind !== 'prompt_positive' &&
+        candidate.kind !== 'controlnet_guidance'
+      ) {
+        continue;
+      }
       if (port.portId === 'negative_in' && candidate.kind !== 'prompt_negative') continue;
       if (port.portId === 'lora_in' && candidate.kind !== 'lora_stack_item') continue;
       candidateId = candidate.id;
@@ -283,20 +292,67 @@ function autoWireInsertedBlockInputs(
     }
   }
 
+  const chainArch = inferWorkspaceChainArch({ ...ast, blocks });
+  const nextParams =
+    inserted.kind === 'controlnet_guidance' &&
+    chainArch === 'krea2' &&
+    inserted.params.controlNetName === BLOCK_CATALOG.controlnet_guidance.defaultParams.controlNetName
+      ? {
+          ...inserted.params,
+          controlNetName: 'flux-krea-union-controlnet-fp8.safetensors',
+        }
+      : inserted.params;
+
   blocks[inserted.id] = {
     ...inserted,
+    params: nextParams,
     inputs: nextInputs,
   };
 
-  // Rewire immediate downstream consumer when inserting pixel upscale or 2nd-pass sampler
-  if (inserted.kind === 'image_pixel_upscale' && inserted.nextId) {
+  // Rewire immediate downstream consumer when inserting pixel upscale, face detailer, img2img, controlnet, or 2nd-pass sampler
+  if (
+    (inserted.kind === 'image_pixel_upscale' || inserted.kind === 'detailer_face_refine') &&
+    inserted.nextId
+  ) {
     const nextNode = blocks[inserted.nextId];
-    if (nextNode && (nextNode.kind === 'image_output_stage' || nextNode.kind === 'image_pixel_upscale')) {
+    if (
+      nextNode &&
+      (nextNode.kind === 'image_output_stage' ||
+        nextNode.kind === 'image_pixel_upscale' ||
+        nextNode.kind === 'detailer_face_refine')
+    ) {
       blocks[nextNode.id] = {
         ...nextNode,
         inputs: {
           ...nextNode.inputs,
           image_in: inserted.id,
+        },
+      };
+    }
+  } else if (inserted.kind === 'controlnet_guidance') {
+    for (const id of chainIds.slice(chainIds.indexOf(inserted.id) + 1)) {
+      const node = blocks[id];
+      if (node && (node.kind === 'sampler_single_pass' || node.kind === 'sampler_second_pass_expert')) {
+        blocks[node.id] = {
+          ...node,
+          inputs: {
+            ...node.inputs,
+            positive_in: inserted.id,
+          },
+        };
+      }
+    }
+  } else if (inserted.kind === 'image_load_img2img') {
+    const samplerAfter = chainIds
+      .slice(chainIds.indexOf(inserted.id) + 1)
+      .map((id) => blocks[id])
+      .find((node) => node?.kind === 'sampler_single_pass');
+    if (samplerAfter) {
+      blocks[samplerAfter.id] = {
+        ...samplerAfter,
+        inputs: {
+          ...samplerAfter.inputs,
+          latent_in: inserted.id,
         },
       };
     }
@@ -871,14 +927,39 @@ export function autoFixGuardrailDiagnostics(
       }
       nextAst = { ...nextAst, blocks: nextBlocks };
     } else if (diag.code === 'E_RX9070_IMPLICIT_SECOND_SAMPLER') {
-      const targetId =
-        diag.blockId && nextAst.blocks[diag.blockId]?.kind === 'sampler_second_pass_expert'
+      const detailerTargetId =
+        diag.blockId && nextAst.blocks[diag.blockId]?.kind === 'detailer_face_refine'
           ? diag.blockId
           : getActiveChainIds(nextAst).find(
-              (id) => nextAst.blocks[id]?.kind === 'sampler_second_pass_expert',
+              (id) =>
+                nextAst.blocks[id]?.kind === 'detailer_face_refine' &&
+                nextAst.blocks[id]?.params.engineMode !== 'zero_sampler_enhance',
             );
-      if (targetId) {
-        nextAst = detachBlockToDraft(nextAst, targetId);
+      if (detailerTargetId) {
+        const detNode = nextAst.blocks[detailerTargetId]!;
+        nextAst = {
+          ...nextAst,
+          blocks: {
+            ...nextAst.blocks,
+            [detailerTargetId]: {
+              ...detNode,
+              params: {
+                ...detNode.params,
+                engineMode: 'zero_sampler_enhance',
+              },
+            },
+          },
+        };
+      } else {
+        const targetId =
+          diag.blockId && nextAst.blocks[diag.blockId]?.kind === 'sampler_second_pass_expert'
+            ? diag.blockId
+            : getActiveChainIds(nextAst).find(
+                (id) => nextAst.blocks[id]?.kind === 'sampler_second_pass_expert',
+              );
+        if (targetId) {
+          nextAst = detachBlockToDraft(nextAst, targetId);
+        }
       }
     } else if (
       diag.code === 'E_KREA2_CFG_LOCKED' ||
@@ -926,12 +1007,34 @@ export function autoFixGuardrailDiagnostics(
             cleanedInputs[portId] = sourceId;
           }
         }
+        const extraParamFixes: Record<string, BlockParamValue> = {};
+        if (block.kind === 'controlnet_guidance') {
+          const prep = String(block.params.preprocessor ?? '');
+          if (prep !== 'none' && prep !== 'canny_native') {
+            extraParamFixes.preprocessor = 'canny_native';
+          }
+          const cnName = String(block.params.controlNetName ?? '').trim();
+          if (!cnName.toLowerCase().endsWith('.safetensors')) {
+            extraParamFixes.controlNetName =
+              chainArch === 'krea2'
+                ? 'flux-krea-union-controlnet-fp8.safetensors'
+                : 'controlnet-union-sdxl-promax.safetensors';
+          }
+        } else if (block.kind === 'detailer_face_refine') {
+          if (block.params.engineMode === 'impact_pack_yolo') {
+            extraParamFixes.engineMode = 'zero_sampler_enhance';
+          }
+        }
         nextAst = {
           ...nextAst,
           blocks: {
             ...nextAst.blocks,
             [diag.blockId]: {
               ...block,
+              params: {
+                ...block.params,
+                ...extraParamFixes,
+              },
               inputs: cleanedInputs,
             },
           },

@@ -14,10 +14,18 @@ import {
 } from '../compiler/index.js';
 import type { LiveConfigValue } from '../dsh-ambient.js';
 import {
+  buildCustomTwinGpuProfile,
+  buildTwinEnvSnapshotManifest,
+  findTwinGpuProfileById,
   isBootstrapModelPackId,
+  mergeTwinGpuProfiles,
+  resolveTwinProfileDetectedGpu,
+  SANDBOX_DISPLAY_NAME_ZH,
   type BootstrapJobSnapshot,
   type BootstrapModelPackId,
   type CustomStylePresetRecord,
+  type CustomTwinGpuProfileInput,
+  type CustomNodeJobSnapshot,
   type DetectedGpuHardwareInfo,
   type DiscoveredDistroCandidate,
   type DiskVolumeSpaceInfo,
@@ -34,9 +42,13 @@ import {
   type SseEventEnvelope,
   type SseEventType,
   type StagePopoutInfoPayload,
+  type TwinGpuProfileId,
+  type TwinGpuProfileSpec,
 } from '../shared/index.js';
 import {
   BootstrapSimulator,
+  CustomNodeSimulator,
+  DEFAULT_RX9070XT_ENV_SNAPSHOT,
   LoraHubSimulator,
   TrainerCloudSimulator,
   type Rx9070XtSimulator,
@@ -46,6 +58,10 @@ import {
   BootstrapProvisioner,
   type BootstrapSubprocessRunner,
 } from './bootstrap-provisioner.js';
+import {
+  CustomNodeError,
+  CustomNodeManager,
+} from './custom-node-manager.js';
 import { ComfyClient, scanMergedModelsCatalog } from './comfy-client.js';
 import {
   detectLocalGpuHardware,
@@ -63,9 +79,14 @@ import {
   mountLoraIntoWorkspace,
   type LoraSourceEndpoints,
 } from './lora-hub.js';
-import { measureWorkspaceInpaintMasks } from './mask-inspector.js';
+import {
+  measureInputImageFileInInputDir,
+  measureWorkspaceInpaintMasks,
+  measureWorkspaceInputImages,
+} from './mask-inspector.js';
 import {
   isAllowedWriteSecFetchSite,
+  isPathInsideRoot,
   PathBoundaryViolationError,
   readFileWithinRealRoot,
   SAFE_IMAGE_RESPONSE_HEADERS,
@@ -98,6 +119,7 @@ import { SilentDeadlockWatchdog } from './watchdog.js';
 export * from './comfy-client.js';
 export * from './distro-detector.js';
 export * from './bootstrap-provisioner.js';
+export * from './custom-node-manager.js';
 export * from './lora-hub.js';
 export * from './mask-inspector.js';
 export * from './network-security.js';
@@ -247,6 +269,9 @@ export interface HostRuntimeDeps {
   readonly bootstrapProvisioner?: BootstrapProvisioner;
   readonly bootstrapSimulator?: BootstrapSimulator;
   readonly bootstrapSubprocessRunner?: BootstrapSubprocessRunner;
+  readonly customNodeManager?: CustomNodeManager;
+  readonly customNodeSimulator?: CustomNodeSimulator;
+  readonly customNodeSubprocessRunner?: BootstrapSubprocessRunner;
   readonly gpuDetector?: () => Promise<DetectedGpuHardwareInfo>;
   readonly diskScanner?: () => Promise<readonly DiskVolumeSpaceInfo[]>;
   readonly distroScanner?: (customRootDir?: string) => Promise<readonly DiscoveredDistroCandidate[]>;
@@ -263,6 +288,22 @@ export interface HostRuntimeInstance {
   readonly trainerHub: TrainerHub;
   readonly presetLibrary: PresetLibrary;
   readonly bootstrapProvisioner: BootstrapProvisioner;
+  readonly customNodeManager: CustomNodeManager;
+  getTwinProfiles(): {
+    readonly activeProfileId: TwinGpuProfileId;
+    readonly profiles: readonly TwinGpuProfileSpec[];
+  };
+  selectTwinProfile(profileId: TwinGpuProfileId): Promise<EnvironmentDiagnosticReport>;
+  saveCustomTwinProfile(input: CustomTwinGpuProfileInput): Promise<{
+    readonly created: TwinGpuProfileSpec;
+    readonly profiles: readonly TwinGpuProfileSpec[];
+    readonly report: EnvironmentDiagnosticReport;
+  }>;
+  deleteCustomTwinProfile(profileId: TwinGpuProfileId): Promise<{
+    readonly profiles: readonly TwinGpuProfileSpec[];
+    readonly activeProfileId: TwinGpuProfileId;
+    readonly report: EnvironmentDiagnosticReport;
+  }>;
   inspectEnvironment(): Promise<EnvironmentDiagnosticReport>;
   scanLocalDistros(customRootDir?: string): Promise<readonly DiscoveredDistroCandidate[]>;
   applyEnvironmentOverrides(patch: RuntimeEnvOverrides): Promise<EnvironmentDiagnosticReport>;
@@ -715,11 +756,127 @@ export function createHostRuntime(
           return await bootstrapSimulatorStartPromise;
         };
 
+  let activeTwinProfileId: TwinGpuProfileId = 'mirror_host_gpu';
+  let customTwinProfiles: TwinGpuProfileSpec[] = [];
+  let twinProfilesPersistCallback:
+    | ((state: {
+        readonly activeProfileId: TwinGpuProfileId;
+        readonly customProfiles: readonly TwinGpuProfileSpec[];
+      }) => Promise<void>)
+    | null = null;
+
+  let ownedCustomNodeSimulator: CustomNodeSimulator | null = null;
+  let customNodeSimulatorStartPromise: Promise<CustomNodeSimulator> | null = null;
+  const resolveCustomNodeSimulator =
+    deps.customNodeSimulator || deps.customNodeSubprocessRunner
+      ? undefined
+      : async (): Promise<CustomNodeSimulator | null> => {
+          if (settings.simulatorMode !== 'rx9070xt_twin') {
+            return null;
+          }
+          if (!customNodeSimulatorStartPromise) {
+            ownedCustomNodeSimulator = new CustomNodeSimulator();
+            customNodeSimulatorStartPromise = ownedCustomNodeSimulator
+              .start()
+              .then(() => ownedCustomNodeSimulator!);
+          }
+          return await customNodeSimulatorStartPromise;
+        };
+
+  const syncTwinSimulatorSnapshot = async (): Promise<void> => {
+    if (settings.simulatorMode !== 'rx9070xt_twin') return;
+    const sim = processManager.activeSimulator;
+    if (!sim) return;
+    const hostGpu = await detectGpuCached().catch(() => undefined);
+    const activeProfile = findTwinGpuProfileById(activeTwinProfileId, customTwinProfiles);
+    const enabledNodes = await customNodeManager.getEnabledNodeIds().catch(() => []);
+    if (
+      deps.simulator &&
+      activeTwinProfileId === 'mirror_host_gpu' &&
+      enabledNodes.length === 0
+    ) {
+      return;
+    }
+    const nextManifest = buildTwinEnvSnapshotManifest({
+      profile: activeProfile,
+      baseSnapshot: deps.simulator ? sim.getEnvSnapshot() : DEFAULT_RX9070XT_ENV_SNAPSHOT,
+      ...(hostGpu ? { hostDetectedGpu: hostGpu } : {}),
+      enabledCustomNodeIds: enabledNodes,
+    });
+    await sim.loadEnvSnapshot(nextManifest);
+    sim.injectHipTileCrash(activeProfile.hipTileCrashStrict);
+  };
+
+  const customNodeManager =
+    deps.customNodeManager ??
+    new CustomNodeManager({
+      getTargetEnvironment: () => {
+        const isSim = settings.simulatorMode === 'rx9070xt_twin';
+        if (isSim) {
+          const twinRoot = resolveEffectiveSharedDir();
+          return {
+            simulatorMode: 'rx9070xt_twin',
+            comfyCodeDir: twinRoot,
+            customNodesDir: path.join(twinRoot, 'custom_nodes'),
+            pythonExecPath: '',
+            pythonExists: true,
+            detectedTorchVersion: findTwinGpuProfileById(
+              activeTwinProfileId,
+              customTwinProfiles,
+            ).pytorchVersion,
+            proxyUrl: settings.proxyUrl,
+          };
+        }
+        const layout = resolveCurrentDistroLayout();
+        const codeDir = layout.comfyCodeDir || settings.comfyInstallDir;
+        return {
+          simulatorMode: 'disabled',
+          comfyCodeDir: codeDir,
+          customNodesDir: path.join(codeDir, 'custom_nodes'),
+          pythonExecPath: layout.pythonExecPath,
+          pythonExists: layout.pythonExists,
+          detectedTorchVersion: layout.detectedTorchVersion,
+          proxyUrl: settings.proxyUrl,
+        };
+      },
+      queryRuntimeObjectInfo: async () => {
+        const warm =
+          processManager.state === 'ready_idle' || processManager.state === 'executing';
+        if (!warm) return null;
+        return await comfyClient.getObjectInfo().catch(() => null);
+      },
+      onInstalledNodesChanged: async () => {
+        await syncTwinSimulatorSnapshot();
+        callbacks?.onStateSnapshotChange?.();
+      },
+      onProgress: (snap: CustomNodeJobSnapshot) => {
+        callbacks?.onSseBroadcast?.('custom_nodes_progress', snap);
+      },
+      ...(deps.customNodeSimulator ? { simulator: deps.customNodeSimulator } : {}),
+      ...(resolveCustomNodeSimulator ? { resolveSimulator: resolveCustomNodeSimulator } : {}),
+      ...(deps.customNodeSubprocessRunner
+        ? { subprocessRunner: deps.customNodeSubprocessRunner }
+        : {}),
+      ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
+      ...(deps.allowedOutboundOrigins ? { allowedOutboundOrigins: deps.allowedOutboundOrigins } : {}),
+      ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+      ...(deps.now ? { now: deps.now } : {}),
+    });
+
+  const resolveEffectiveGpuForCatalog = async (): Promise<DetectedGpuHardwareInfo> => {
+    const hostGpu = await detectGpuCached();
+    if (settings.simulatorMode !== 'rx9070xt_twin') {
+      return hostGpu;
+    }
+    const profile = findTwinGpuProfileById(activeTwinProfileId, customTwinProfiles);
+    return resolveTwinProfileDetectedGpu(profile, hostGpu);
+  };
+
   const bootstrapProvisioner =
     deps.bootstrapProvisioner ??
     new BootstrapProvisioner({
       getProxyUrl: () => settings.proxyUrl,
-      detectGpu: detectGpuCached,
+      detectGpu: resolveEffectiveGpuForCatalog,
       getDefaultTargetRoot: async () => {
         const vols = await scanDisksFn();
         const rec = vols.find((v) => v.recommended) ?? vols[0];
@@ -748,6 +905,7 @@ export function createHostRuntime(
           clipModels: cat.clipModels,
           vaeModels: cat.vaeModels,
           upscaleModels: cat.upscaleModels,
+          controlnetModels: cat.controlnetModels,
         };
       },
       onActivateProvisionedEnv: async (provisioned) => {
@@ -783,14 +941,20 @@ export function createHostRuntime(
       await processManager.probeExternalAttach(700).catch(() => false);
     }
 
-    const [gpu, diskVolumes, distros] = await Promise.all([
+    const [hostGpu, diskVolumes, distros, installedCustomNodes] = await Promise.all([
       detectGpuCached(),
       scanDisksFn(),
       scanLocalDistros().catch(() => [] as readonly DiscoveredDistroCandidate[]),
+      customNodeManager.listNodes().catch(() => []),
     ]);
 
     const layout = resolveCurrentDistroLayout();
     const isSim = settings.simulatorMode === 'rx9070xt_twin';
+    const activeTwinProfile = findTwinGpuProfileById(activeTwinProfileId, customTwinProfiles);
+    const gpu = isSim ? resolveTwinProfileDetectedGpu(activeTwinProfile, hostGpu) : hostGpu;
+    if (isSim) {
+      await syncTwinSimulatorSnapshot().catch(() => {});
+    }
     const effectiveAssetRoot = resolveEffectiveSharedDir();
     const backendWarm =
       processManager.state === 'ready_idle' || processManager.state === 'executing';
@@ -806,12 +970,12 @@ export function createHostRuntime(
     });
 
     const bundledPy = resolveDshBundledPython312(deps.dshHome);
-    const effectiveHw = settings.hardwareProfile;
+    const effectiveHw = isSim ? gpu.recommendedProfile : settings.hardwareProfile;
     const ownershipMode = processManager.ownershipMode;
     const distroKind = isSim ? 'simulator_twin' : layout.distroKind;
     const distroLabelZh = getDistroKindLabelZh(distroKind);
     const gpuLabel = isSim
-      ? 'RX 9070 XT 16G (仿真器孪生)'
+      ? `${formatShortGpuBadgeLabel(gpu)} · ${SANDBOX_DISPLAY_NAME_ZH}`
       : gpu.vendor !== 'unknown'
         ? formatShortGpuBadgeLabel(gpu)
         : effectiveHw === 'cuda_nvidia'
@@ -893,6 +1057,7 @@ export function createHostRuntime(
         vae: catalog.vaeModels.length,
         loras: catalog.loras.length,
         upscaleModels: catalog.upscaleModels.length,
+        controlnet: catalog.controlnetModels.length,
       },
       installedModelFiles: {
         checkpoints: catalog.checkpoints,
@@ -901,10 +1066,14 @@ export function createHostRuntime(
         vaeModels: catalog.vaeModels,
         loras: catalog.loras,
         upscaleModels: catalog.upscaleModels,
+        controlnetModels: catalog.controlnetModels,
       },
       krea2Ready,
       illustriousReady,
       discoveredDistrosCount: distros.length,
+      activeTwinProfileId: activeTwinProfile.profileId,
+      activeTwinProfileLabelZh: activeTwinProfile.labelZh,
+      installedCustomNodes,
       warningsZh,
       tipsZh,
     };
@@ -919,7 +1088,84 @@ export function createHostRuntime(
     return await inspectEnvironment();
   };
 
-  // Expose internal registration hook so `apply()` can bind persistent `env-overrides.json`
+  const getTwinProfilesLive = () => {
+    const current = findTwinGpuProfileById(activeTwinProfileId, customTwinProfiles);
+    return {
+      activeProfileId: current.profileId,
+      profiles: mergeTwinGpuProfiles(customTwinProfiles),
+    };
+  };
+
+  const selectTwinProfile = async (
+    profileId: TwinGpuProfileId,
+  ): Promise<EnvironmentDiagnosticReport> => {
+    const matched = mergeTwinGpuProfiles(customTwinProfiles).find(
+      (p) => p.profileId === profileId,
+    );
+    if (!matched) {
+      throw Object.assign(new Error(`未知的仿真显卡画像 ID：${profileId}`), { status: 400 });
+    }
+    activeTwinProfileId = matched.profileId;
+    await syncTwinSimulatorSnapshot();
+    await twinProfilesPersistCallback?.({
+      activeProfileId: activeTwinProfileId,
+      customProfiles: customTwinProfiles,
+    });
+    const report = await inspectEnvironment();
+    callbacks?.onSseBroadcast?.('env_updated', { report });
+    callbacks?.onStateSnapshotChange?.();
+    return report;
+  };
+
+  const saveCustomTwinProfile = async (input: CustomTwinGpuProfileInput) => {
+    const created = buildCustomTwinGpuProfile(input);
+    customTwinProfiles = [
+      ...customTwinProfiles.filter((p) => p.profileId !== created.profileId),
+      created,
+    ];
+    activeTwinProfileId = created.profileId;
+    await syncTwinSimulatorSnapshot();
+    await twinProfilesPersistCallback?.({
+      activeProfileId: activeTwinProfileId,
+      customProfiles: customTwinProfiles,
+    });
+    const report = await inspectEnvironment();
+    callbacks?.onSseBroadcast?.('env_updated', { report });
+    callbacks?.onStateSnapshotChange?.();
+    return {
+      created,
+      profiles: mergeTwinGpuProfiles(customTwinProfiles),
+      report,
+    };
+  };
+
+  const deleteCustomTwinProfile = async (profileId: TwinGpuProfileId) => {
+    const target = customTwinProfiles.find((p) => p.profileId === profileId);
+    if (!target) {
+      throw Object.assign(new Error('仅可删除用户自定义的仿真显卡画像（内置预设不可删除）。'), {
+        status: 400,
+      });
+    }
+    customTwinProfiles = customTwinProfiles.filter((p) => p.profileId !== profileId);
+    if (activeTwinProfileId === profileId) {
+      activeTwinProfileId = 'mirror_host_gpu';
+    }
+    await syncTwinSimulatorSnapshot();
+    await twinProfilesPersistCallback?.({
+      activeProfileId: activeTwinProfileId,
+      customProfiles: customTwinProfiles,
+    });
+    const report = await inspectEnvironment();
+    callbacks?.onSseBroadcast?.('env_updated', { report });
+    callbacks?.onStateSnapshotChange?.();
+    return {
+      profiles: mergeTwinGpuProfiles(customTwinProfiles),
+      activeProfileId: activeTwinProfileId,
+      report,
+    };
+  };
+
+  // Expose internal registration hook so `apply()` can bind persistent `env-overrides.json` & `twin-profiles-state.json`
   (
     bootstrapProvisioner as unknown as {
       __bindRuntimeOverrides?: (cb: (patch: RuntimeEnvOverrides) => Promise<void>) => void;
@@ -928,7 +1174,16 @@ export function createHostRuntime(
     runtimeOverridesCallback = cb;
   };
 
-  return {
+  const instance: HostRuntimeInstance & {
+    __hydrateTwinState?: (state: {
+      readonly activeProfileId?: TwinGpuProfileId;
+      readonly customProfiles?: readonly TwinGpuProfileSpec[];
+      readonly onPersist?: (next: {
+        readonly activeProfileId: TwinGpuProfileId;
+        readonly customProfiles: readonly TwinGpuProfileSpec[];
+      }) => Promise<void>;
+    }) => void;
+  } = {
     settings,
     comfyClient,
     processManager,
@@ -938,11 +1193,31 @@ export function createHostRuntime(
     trainerHub,
     presetLibrary,
     bootstrapProvisioner,
+    customNodeManager,
+    getTwinProfiles: getTwinProfilesLive,
+    selectTwinProfile,
+    saveCustomTwinProfile,
+    deleteCustomTwinProfile,
     inspectEnvironment,
     scanLocalDistros,
     applyEnvironmentOverrides,
+    __hydrateTwinState(state) {
+      if (Array.isArray(state.customProfiles)) {
+        customTwinProfiles = [...state.customProfiles];
+      }
+      if (state.activeProfileId) {
+        activeTwinProfileId = findTwinGpuProfileById(
+          state.activeProfileId,
+          customTwinProfiles,
+        ).profileId;
+      }
+      if (state.onPersist) {
+        twinProfilesPersistCallback = state.onPersist;
+      }
+    },
     async dispose(): Promise<void> {
       await bootstrapProvisioner.cancelActiveBootstrap().catch(() => null);
+      await customNodeManager.waitForIdle().catch(() => null);
       trainerHub.dispose();
       watchdog.dispose();
       await queueScheduler.dispose();
@@ -959,8 +1234,13 @@ export function createHostRuntime(
         await ownedBootstrapSimulator.stop();
         ownedBootstrapSimulator = null;
       }
+      if (ownedCustomNodeSimulator) {
+        await ownedCustomNodeSimulator.stop();
+        ownedCustomNodeSimulator = null;
+      }
     },
   };
+  return instance;
 }
 
 const WRITE_METHODS = new Set(['POST', 'PUT', 'DELETE']);
@@ -1335,6 +1615,56 @@ export function apply(
     }
   ).__bindRuntimeOverrides?.(persistAndApplyEnvOverrides);
 
+  // Persist & restore extensible Twin GPU Profiles (`twin-profiles-state.json`)
+  const twinStateFilePath = path.join(stateStorageDir, 'twin-profiles-state.json');
+  try {
+    if (existsSync(twinStateFilePath)) {
+      const parsedTwin = JSON.parse(readFileSync(twinStateFilePath, 'utf8')) as {
+        activeProfileId?: TwinGpuProfileId;
+        customProfiles?: TwinGpuProfileSpec[];
+      };
+      (
+        runtime as HostRuntimeInstance & {
+          __hydrateTwinState?: (s: {
+            activeProfileId?: TwinGpuProfileId;
+            customProfiles?: readonly TwinGpuProfileSpec[];
+            onPersist?: (next: {
+              activeProfileId: TwinGpuProfileId;
+              customProfiles: readonly TwinGpuProfileSpec[];
+            }) => Promise<void>;
+          }) => void;
+        }
+      ).__hydrateTwinState?.({
+        ...(parsedTwin.activeProfileId ? { activeProfileId: parsedTwin.activeProfileId } : {}),
+        ...(Array.isArray(parsedTwin.customProfiles)
+          ? { customProfiles: parsedTwin.customProfiles }
+          : {}),
+        onPersist: async (nextState) => {
+          await mkdir(path.dirname(twinStateFilePath), { recursive: true });
+          await writeFile(twinStateFilePath, JSON.stringify(nextState, null, 2), 'utf8');
+        },
+      });
+    } else {
+      (
+        runtime as HostRuntimeInstance & {
+          __hydrateTwinState?: (s: {
+            onPersist?: (next: {
+              activeProfileId: TwinGpuProfileId;
+              customProfiles: readonly TwinGpuProfileSpec[];
+            }) => Promise<void>;
+          }) => void;
+        }
+      ).__hydrateTwinState?.({
+        onPersist: async (nextState) => {
+          await mkdir(path.dirname(twinStateFilePath), { recursive: true });
+          await writeFile(twinStateFilePath, JSON.stringify(nextState, null, 2), 'utf8');
+        },
+      });
+    }
+  } catch {
+    // ignore corrupt state file
+  }
+
   const compileWorkspaceOnHost = async (
     workspace: ScratchWorkspaceAst,
     options?: { readonly seedOverride?: number },
@@ -1342,37 +1672,67 @@ export function apply(
     const hasInpaint = Object.values(workspace.blocks).some(
       (b) => b.kind === 'image_load_inpaint_mask' && !b.disabled,
     );
-    if (!hasInpaint) {
+    const hasRefInputs = Object.values(workspace.blocks).some(
+      (b) =>
+        (b.kind === 'image_load_img2img' || b.kind === 'controlnet_guidance') && !b.disabled,
+    );
+    const installedCustomNodeIds = await runtime.customNodeManager
+      .getEnabledNodeIds()
+      .catch(() => undefined);
+
+    if (!hasInpaint && !hasRefInputs) {
       return {
         workspace,
-        compiled: compileWorkspaceAst(workspace, options),
+        compiled: compileWorkspaceAst(workspace, {
+          ...options,
+          ...(installedCustomNodeIds ? { installedCustomNodeIds } : {}),
+        }),
       };
     }
     const inputDir = runtime.processManager.activeInputDir;
     const frozenStagingDir = runtime.processManager.activeFrozenInputDir;
-    const { measuredMasks, hydratedWorkspace } = await measureWorkspaceInpaintMasks(
-      workspace,
-      inputDir,
-      frozenStagingDir,
-    );
-    const compiled = compileWorkspaceAst(hydratedWorkspace, {
+    let nextWorkspace = workspace;
+    let measuredMasks: Readonly<Record<string, import('../shared/index.js').MeasuredInpaintMaskInfo>> | undefined;
+    let measuredInputImages: Readonly<Record<string, import('../shared/index.js').MeasuredInputImageInfo>> | undefined;
+
+    if (hasInpaint) {
+      const m = await measureWorkspaceInpaintMasks(nextWorkspace, inputDir, frozenStagingDir);
+      measuredMasks = m.measuredMasks;
+      nextWorkspace = m.hydratedWorkspace;
+    }
+    if (hasRefInputs) {
+      const r = await measureWorkspaceInputImages(nextWorkspace, inputDir, frozenStagingDir);
+      measuredInputImages = r.measuredInputImages;
+      nextWorkspace = r.hydratedWorkspace;
+    }
+
+    const compiled = compileWorkspaceAst(nextWorkspace, {
       ...options,
-      measuredMasks,
+      ...(measuredMasks ? { measuredMasks } : {}),
+      ...(measuredInputImages ? { measuredInputImages } : {}),
+      ...(installedCustomNodeIds ? { installedCustomNodeIds } : {}),
       requireHostMaskMeasurement: true,
     });
     return {
-      workspace: hydratedWorkspace,
-      measuredMasks,
+      workspace: nextWorkspace,
+      ...(measuredMasks ? { measuredMasks } : {}),
+      ...(measuredInputImages ? { measuredInputImages } : {}),
       compiled,
     };
   };
 
   const resolveActiveGpuLabel = (): string => {
     if (settings.simulatorMode === 'rx9070xt_twin') {
-      if (detectedGpuSnapshot && detectedGpuSnapshot.vendor !== 'unknown') {
-        return `${formatShortGpuBadgeLabel(detectedGpuSnapshot)} · 仿真待命`;
-      }
-      return 'RX 9070 XT 16G';
+      const twinState = runtime.getTwinProfiles();
+      const activeProfile = findTwinGpuProfileById(
+        twinState.activeProfileId,
+        twinState.profiles.filter((p) => !p.builtin),
+      );
+      const effGpu = resolveTwinProfileDetectedGpu(
+        activeProfile,
+        detectedGpuSnapshot ?? undefined,
+      );
+      return `${formatShortGpuBadgeLabel(effGpu)} · 零显存沙盒`;
     }
     if (detectedGpuSnapshot && detectedGpuSnapshot.vendor !== 'unknown') {
       return formatShortGpuBadgeLabel(detectedGpuSnapshot);
@@ -1480,6 +1840,8 @@ export function apply(
     loraSearch: runtime.loraHub.getLastSearch(),
     trainingSession: runtime.trainerHub.getActiveSession(),
     bootstrapJob: runtime.bootstrapProvisioner.getActiveJob(),
+    customNodeJob: runtime.customNodeManager.getActiveJob(),
+    twinProfiles: runtime.getTwinProfiles(),
   });
   buildSnapshotPayloadRef = buildSnapshotPayload;
 
@@ -1492,6 +1854,7 @@ export function apply(
     trainerHub: runtime.trainerHub,
     presetLibrary: runtime.presetLibrary,
     bootstrapProvisioner: runtime.bootstrapProvisioner,
+    customNodeManager: runtime.customNodeManager,
     inspectEnvironment: () => runtime.inspectEnvironment(),
     scanLocalDistros: (customRootDir) => runtime.scanLocalDistros(customRootDir),
     resolveSharedDir: () => runtime.queueScheduler.resolveEffectiveSharedDirSync(),
@@ -1830,6 +2193,9 @@ export function apply(
               discoveredDistros,
               curatedPacks: packs,
               bootstrapJob: runtime.bootstrapProvisioner.getActiveJob(),
+              customNodes: report.installedCustomNodes ?? [],
+              customNodeJob: runtime.customNodeManager.getActiveJob(),
+              twinProfiles: runtime.getTwinProfiles(),
             });
             return;
           }
@@ -1971,6 +2337,142 @@ export function apply(
               ok: true,
               workspace: activeWorkspace,
               compiled: hostCompiled.compiled,
+            });
+            return;
+          }
+
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/env/nodes/list`) {
+            const nodes = await runtime.customNodeManager.listNodes();
+            sendJson(res, 200, {
+              ok: true,
+              nodes,
+              job: runtime.customNodeManager.getActiveJob(),
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/env/nodes/prepare`) {
+            const body = await readJsonBody(req);
+            const selectedNodes = Array.isArray(body.selectedNodes) ? body.selectedNodes : [];
+            const job = await runtime.customNodeManager.prepareInstall({
+              selectedNodes,
+              origin: 'ui',
+            });
+            sendJson(res, 200, { ok: true, job });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/env/nodes/install`) {
+            const body = await readJsonBody(req);
+            const ticketId = typeof body.ticketId === 'string' ? body.ticketId.trim() : '';
+            const confirmationToken =
+              typeof body.confirmationToken === 'string' ? body.confirmationToken.trim() : '';
+            const userConfirmed = body.userConfirmed === true;
+            const job = await runtime.customNodeManager.startApprovedInstall({
+              ticketId,
+              confirmationToken,
+              userConfirmed,
+            });
+            const nodes = await runtime.customNodeManager.listNodes();
+            const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
+            activeWorkspace = hostCompiled.workspace;
+            broadcastSse('workspace_updated', {
+              workspace: activeWorkspace,
+              compiled: hostCompiled.compiled,
+            });
+            sendJson(res, 200, { ok: true, job, nodes, compiled: hostCompiled.compiled });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/env/nodes/toggle`) {
+            const body = await readJsonBody(req);
+            const nodes = await runtime.customNodeManager.toggleNode({
+              nodeId: body.nodeId,
+              enabled: body.enabled === true,
+            });
+            const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
+            activeWorkspace = hostCompiled.workspace;
+            broadcastSse('workspace_updated', {
+              workspace: activeWorkspace,
+              compiled: hostCompiled.compiled,
+            });
+            sendJson(res, 200, { ok: true, nodes, compiled: hostCompiled.compiled });
+            return;
+          }
+
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/env/twin-profiles/list`) {
+            sendJson(res, 200, {
+              ok: true,
+              ...runtime.getTwinProfiles(),
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/env/twin-profiles/select`) {
+            const body = await readJsonBody(req);
+            const profileId =
+              typeof body.profileId === 'string' ? body.profileId.trim() : '';
+            const report = await runtime.selectTwinProfile(profileId);
+            detectedGpuSnapshot = report.detectedGpu;
+            const { packs } = await runtime.bootstrapProvisioner.getHydratedCatalog({
+              targetAssetRoot: report.primaryAssetRoot,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              ...runtime.getTwinProfiles(),
+              report,
+              curatedPacks: packs,
+              health: buildHealthSnapshot(),
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/env/twin-profiles/save`) {
+            const body = await readJsonBody(req);
+            const saved = await runtime.saveCustomTwinProfile({
+              ...(typeof body.profileId === 'string' ? { profileId: body.profileId } : {}),
+              labelZh: typeof body.labelZh === 'string' ? body.labelZh : '',
+              ...(typeof body.summaryZh === 'string' ? { summaryZh: body.summaryZh } : {}),
+              vendor:
+                body.vendor === 'amd' || body.vendor === 'intel_or_igpu'
+                  ? body.vendor
+                  : 'nvidia',
+              modelName: typeof body.modelName === 'string' ? body.modelName : '',
+              vramGb: Number(body.vramGb ?? 8),
+              ...(body.ramGb !== undefined ? { ramGb: Number(body.ramGb) } : {}),
+              ...(body.isBlackwellSm120 === true ? { isBlackwellSm120: true } : {}),
+              ...(body.isRdna3Or4 === true ? { isRdna3Or4: true } : {}),
+            });
+            detectedGpuSnapshot = saved.report.detectedGpu;
+            const { packs } = await runtime.bootstrapProvisioner.getHydratedCatalog({
+              targetAssetRoot: saved.report.primaryAssetRoot,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              created: saved.created,
+              profiles: saved.profiles,
+              activeProfileId: saved.created.profileId,
+              report: saved.report,
+              curatedPacks: packs,
+              health: buildHealthSnapshot(),
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/env/twin-profiles/delete`) {
+            const body = await readJsonBody(req);
+            const profileId =
+              typeof body.profileId === 'string' ? body.profileId.trim() : '';
+            const deleted = await runtime.deleteCustomTwinProfile(profileId);
+            detectedGpuSnapshot = deleted.report.detectedGpu;
+            const { packs } = await runtime.bootstrapProvisioner.getHydratedCatalog({
+              targetAssetRoot: deleted.report.primaryAssetRoot,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              ...deleted,
+              curatedPacks: packs,
+              health: buildHealthSnapshot(),
             });
             return;
           }
@@ -2425,6 +2927,12 @@ export function apply(
                     requireHostMaskMeasurement: true,
                   }
                 : {}),
+              ...(hostPrepared.measuredInputImages
+                ? {
+                    measuredInputImages: hostPrepared.measuredInputImages,
+                    requireHostMaskMeasurement: true,
+                  }
+                : {}),
             });
 
             if (!result.accepted) {
@@ -2629,6 +3137,104 @@ export function apply(
             return;
           }
 
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/media/upload-input`) {
+            const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+            let rawBytes: Buffer;
+            let requestedName = urlObj.searchParams.get('filename') ?? 'reference.png';
+
+            if (contentType.includes('application/json')) {
+              const body = await readJsonBody(req, 28 * 1024 * 1024);
+              if (typeof body.filename === 'string' && body.filename.trim()) {
+                requestedName = body.filename.trim();
+              }
+              const rawB64 =
+                typeof body.dataBase64 === 'string'
+                  ? body.dataBase64.trim()
+                  : typeof body.dataUrl === 'string'
+                    ? body.dataUrl.replace(/^data:[^;]+;base64,/i, '').trim()
+                    : '';
+              if (!rawB64) {
+                sendJson(res, 400, { ok: false, error: 'dataBase64 or dataUrl is required' });
+                return;
+              }
+              rawBytes = Buffer.from(rawB64, 'base64');
+            } else {
+              const chunks: Buffer[] = [];
+              let total = 0;
+              for await (const chunk of req) {
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                total += buf.length;
+                if (total > 20 * 1024 * 1024) {
+                  sendJson(res, 413, { ok: false, error: 'Input image exceeds 20MB limit' });
+                  return;
+                }
+                chunks.push(buf);
+              }
+              rawBytes = Buffer.concat(chunks);
+            }
+
+            if (rawBytes.length === 0 || rawBytes.length > 20 * 1024 * 1024) {
+              sendJson(res, 413, { ok: false, error: 'Input image size must be between 1B and 20MB' });
+              return;
+            }
+
+            const sniffed = sniffSafeRasterImage(rawBytes);
+            if (!sniffed) {
+              sendJson(res, 415, {
+                ok: false,
+                error:
+                  '安全拦截：仅允许上传合法完整的 PNG / JPEG / WebP / GIF / AVIF 位图文件（严禁 SVG、HTML 或脚本伪装文件）。',
+              });
+              return;
+            }
+
+            const extMap: Record<string, string> = {
+              'image/png': '.png',
+              'image/jpeg': '.jpg',
+              'image/webp': '.webp',
+              'image/gif': '.gif',
+              'image/avif': '.avif',
+            };
+            const canonicalExt = extMap[sniffed.mime] ?? '.png';
+            const stemRaw = path
+              .basename(requestedName, path.extname(requestedName))
+              .replace(/[^a-zA-Z0-9_-]+/g, '_')
+              .replace(/^_+|_+$/g, '')
+              .slice(0, 36);
+            const safeStem = stemRaw.length > 0 ? stemRaw : 'ref';
+            const { createHash } = await import('node:crypto');
+            const sha8 = createHash('sha256').update(rawBytes).digest('hex').slice(0, 10);
+            const safeFilename = `${safeStem}_${sha8}${canonicalExt}`;
+
+            const inputDir = path.resolve(runtime.processManager.activeInputDir);
+            await mkdir(inputDir, { recursive: true });
+            const destPath = path.join(inputDir, safeFilename);
+            if (!isPathInsideRoot(inputDir, destPath)) {
+              sendJson(res, 403, { ok: false, error: 'Input path boundary violation' });
+              return;
+            }
+            await writeFile(destPath, rawBytes);
+
+            const measured = await measureInputImageFileInInputDir(
+              inputDir,
+              safeFilename,
+              runtime.processManager.activeFrozenInputDir,
+            );
+
+            sendJson(res, 200, {
+              ok: true,
+              filename: safeFilename,
+              relativePath: safeFilename,
+              mime: sniffed.mime,
+              width: sniffed.width,
+              height: sniffed.height,
+              sizeBytes: rawBytes.length,
+              viewUrl: `comfy-scratch/api/media/view?type=input&filename=${encodeURIComponent(safeFilename)}`,
+              frozenRelPath: measured.frozenRelPath ?? null,
+            });
+            return;
+          }
+
           if (method === 'GET' && pathname === `${API_PREFIX}/api/events`) {
             res.statusCode = 200;
             res.setHeader('content-type', 'text/event-stream; charset=utf-8');
@@ -2697,6 +3303,14 @@ export function apply(
             return;
           }
           if (err instanceof BootstrapError) {
+            sendJson(res, err.httpStatus, {
+              ok: false,
+              code: err.code,
+              error: err.message,
+            });
+            return;
+          }
+          if (err instanceof CustomNodeError) {
             sendJson(res, err.httpStatus, {
               ok: false,
               code: err.code,

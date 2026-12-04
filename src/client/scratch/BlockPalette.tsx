@@ -94,6 +94,14 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
     subtitleZh: 'SDXL 负向防崩 · Krea 2 自动零化',
   },
   {
+    tileId: 'controlnet_guidance',
+    kind: 'controlnet_guidance',
+    category: 'conditioning',
+    arch: 'universal',
+    titleZh: BLOCK_CATALOG.controlnet_guidance.titleZh,
+    subtitleZh: '免插件 Canny 线稿 + 可选骨骼姿态/景深锁定',
+  },
+  {
     tileId: 'latent_size',
     kind: 'latent_canvas_size',
     category: 'sampler',
@@ -133,6 +141,22 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
     arch: 'universal',
     titleZh: BLOCK_CATALOG.image_load_inpaint_mask.titleZh,
     subtitleZh: '带 ⬡ VAE 槽 · 大遮罩防 cfg>1 死锁',
+  },
+  {
+    tileId: 'img2img_ref',
+    kind: 'image_load_img2img',
+    category: 'image_io',
+    arch: 'universal',
+    titleZh: BLOCK_CATALOG.image_load_img2img.titleZh,
+    subtitleZh: '垫图改画风/线稿上色 · 带 ⬡ VAE 编码槽',
+  },
+  {
+    tileId: 'face_detailer',
+    kind: 'detailer_face_refine',
+    category: 'image_io',
+    arch: 'universal',
+    titleZh: BLOCK_CATALOG.detailer_face_refine.titleZh,
+    subtitleZh: '零采样超分锐化 (0死锁) / 高档原生 512 重绘',
   },
   {
     tileId: 'pixel_upscale',

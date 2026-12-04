@@ -34,3 +34,5 @@ export type {
   BootstrapSimulatorOptions,
   ZipEntryInput,
 } from './bootstrap-simulator.js';
+export { CustomNodeSimulator } from './custom-node-simulator.js';
+export type { CustomNodeSimulatorOptions } from './custom-node-simulator.js';

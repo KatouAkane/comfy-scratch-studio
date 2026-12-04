@@ -6429,18 +6429,137 @@ body[data-ds-dark-theme] .cs-env-log-pre {
     grid-template-columns: minmax(0, 1fr);
   }
   .cs-drawer-tabs {
-    padding: 6px 8px;
-    gap: 3px;
+    padding: 6px 6px;
+    gap: 2px;
     overflow-x: hidden;
   }
   .cs-drawer-tab {
     flex: 1 1 0;
     min-width: 0;
     text-align: center;
-    padding: 5px 4px;
+    padding: 5px 3px;
     font-size: 11px;
     overflow: hidden;
     text-overflow: ellipsis;
   }
+}
+
+/* ==================== T012: Reference Preview Strip & Twin GPU Sandbox ==================== */
+.cs-upload-trigger {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  user-select: none;
+}
+
+.cs-ref-preview-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+body[data-ds-dark-theme] .cs-ref-preview-strip {
+  background: rgba(0, 0, 0, 0.28);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.cs-ref-preview-thumb {
+  width: 38px;
+  height: 38px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.32);
+  flex-shrink: 0;
+}
+
+.cs-ref-preview-meta {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.92);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cs-twin-profile-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.cs-twin-profile-item {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  border: 1px solid var(--cs-border-subtle);
+  border-radius: 8px;
+  background: var(--cs-surface-elevated);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.cs-twin-profile-item--active {
+  border-color: var(--cs-accent-primary);
+  background: rgba(59, 91, 219, 0.09);
+}
+
+body[data-ds-dark-theme] .cs-twin-profile-item--active {
+  background: rgba(116, 143, 252, 0.14);
+}
+
+.cs-twin-profile-btn {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--cs-text-primary);
+  padding: 8px 10px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cs-twin-profile-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.cs-twin-profile-sub {
+  font-size: 11px;
+  color: var(--cs-text-secondary);
+  line-height: 1.4;
+}
+
+.cs-twin-profile-del {
+  border: none;
+  border-left: 1px solid var(--cs-border-subtle);
+  background: transparent;
+  color: var(--cs-text-secondary);
+  padding: 0 10px;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.cs-twin-profile-del:hover {
+  color: var(--cs-state-error);
+}
+
+.cs-twin-custom-form {
+  margin-top: 10px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--cs-border-strong);
+  background: var(--cs-surface-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 `;

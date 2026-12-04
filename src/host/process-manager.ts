@@ -121,6 +121,7 @@ export function formatExtraModelPathsYaml(comfySharedDir: string): string {
     '    models/clip',
     '  vae: models/vae',
     '  loras: models/loras',
+    '  controlnet: models/controlnet',
     '  upscale_models: models/upscale_models',
     '',
   ].join('\n');
@@ -442,11 +443,31 @@ export class ProcessManager {
   }
 
   get activeInputDir(): string {
+    if (this.settings.simulatorMode === 'rx9070xt_twin') {
+      const configured = this.settings.comfySharedDir.trim();
+      const isDefaultUnmounted =
+        configured.replace(/\//g, '\\').toLowerCase() === 'e:\\comfy-desktop\\comfyui-shared';
+      if (isDefaultUnmounted) {
+        try {
+          if (existsSync(configured)) {
+            return path.join(configured, 'input');
+          }
+        } catch {
+          // ignore
+        }
+        return path.join(this.runtimeTempDir, 'ComfyUI-Shared-Twin', 'input');
+      }
+      return path.join(configured, 'input');
+    }
     const layout = resolveDistroLayout({
       comfyInstallDir: this.settings.comfyInstallDir,
       comfySharedDir: this.settings.comfySharedDir,
     });
     return path.join(layout.primaryAssetRoot || this.settings.comfySharedDir, 'input');
+  }
+
+  get activeSimulator(): Rx9070XtSimulator | null {
+    return this.injectedSimulator ?? this.ownedSimulator;
   }
 
   /** R1-07: Host-private write-isolated directory where immutable `_frozen_masks/` snapshots reside. */

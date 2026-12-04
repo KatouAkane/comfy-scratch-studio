@@ -19,7 +19,7 @@ import {
 } from '../src/shared/index.js';
 
 describe('src/shared frozen contracts & unified slot rules', () => {
-  it('defines all 14 frozen BlockKinds and all 7 module categories with emerald VAE_UNIFIED', () => {
+  it('defines all 17 frozen BlockKinds and all 7 module categories with emerald VAE_UNIFIED', () => {
     const expectedKinds: BlockKind[] = [
       'hat_workflow_entry',
       'macro_quick_preset',
@@ -28,11 +28,14 @@ describe('src/shared frozen contracts & unified slot rules', () => {
       'lora_stack_item',
       'prompt_positive',
       'prompt_negative',
+      'controlnet_guidance',
       'latent_canvas_size',
       'sampler_single_pass',
       'sampler_second_pass_expert',
       'vae_unified_codec',
       'image_load_inpaint_mask',
+      'image_load_img2img',
+      'detailer_face_refine',
       'image_pixel_upscale',
       'image_output_stage',
     ];

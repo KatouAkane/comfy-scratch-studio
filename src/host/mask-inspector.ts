@@ -16,6 +16,7 @@ import path from 'node:path';
 import { inflateSync } from 'node:zlib';
 import type {
   MeasuredInpaintMaskInfo,
+  MeasuredInputImageInfo,
   ScratchBlockNode,
   ScratchWorkspaceAst,
 } from '../shared/index.js';
@@ -839,5 +840,268 @@ export function measureWorkspaceInpaintMasksSync(
   return {
     measuredMasks,
     hydratedWorkspace: hydrateWorkspaceWithMeasuredMasks(workspace, measuredMasks),
+  };
+}
+
+function canonicalExtForMime(mime: string, fallbackName: string): string {
+  if (mime === 'image/png') return '.png';
+  if (mime === 'image/jpeg') return '.jpg';
+  if (mime === 'image/webp') return '.webp';
+  if (mime === 'image/gif') return '.gif';
+  if (mime === 'image/avif') return '.avif';
+  return sanitizeSnapshotExt(fallbackName, '.png');
+}
+
+export async function measureInputImageFileInInputDir(
+  inputDir: string,
+  relPath: string,
+  frozenStagingDir?: string,
+): Promise<MeasuredInputImageInfo> {
+  const cleaned = relPath.trim();
+  if (!cleaned) {
+    return {
+      sourcePath: '',
+      fingerprint: '',
+      valid: false,
+      reasonZh: '未指定参考输入图像路径，已静态阻断。',
+    };
+  }
+  const isolatedStagingRoot = resolveIsolatedFrozenStagingRoot(inputDir, frozenStagingDir);
+  const candidatePath = path.resolve(inputDir, cleaned);
+
+  try {
+    const read = await readFileWithinRealRoot(inputDir, candidatePath);
+    if (!read) {
+      return {
+        sourcePath: cleaned,
+        fingerprint: '',
+        valid: false,
+        reasonZh: `input 目录下未找到参考图像文件「${cleaned}」，无法固化只读快照。`,
+      };
+    }
+    const sniffed = sniffSafeRasterImage(read.bytes);
+    if (!sniffed) {
+      return {
+        sourcePath: cleaned,
+        fingerprint: '',
+        valid: false,
+        reasonZh: `文件「${cleaned}」不是合法完整的位图文件（仅允许 PNG/JPG/WebP/GIF/AVIF，严禁 SVG 或脚本伪装）。`,
+      };
+    }
+    const sha256Hex = createHash('sha256').update(read.bytes).digest('hex');
+    const frozen = await persistImmutableInputSnapshot(
+      isolatedStagingRoot,
+      read.bytes,
+      sha256Hex,
+      canonicalExtForMime(sniffed.mime, cleaned),
+    );
+    return {
+      sourcePath: cleaned,
+      fingerprint: `sha256:${sha256Hex}`,
+      valid: true,
+      width: sniffed.width,
+      height: sniffed.height,
+      mime: sniffed.mime,
+      frozenRelPath: frozen.relPath,
+      frozenAbsPath: frozen.absPath,
+    };
+  } catch (err) {
+    if (err instanceof PathBoundaryViolationError) {
+      return {
+        sourcePath: cleaned,
+        fingerprint: '',
+        valid: false,
+        reasonZh: `参考图像路径「${cleaned}」超出 input 安全边界，已静态阻断。`,
+      };
+    }
+    return {
+      sourcePath: cleaned,
+      fingerprint: '',
+      valid: false,
+      reasonZh: `无法读取或固化参考图像「${cleaned}」：${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+export function measureInputImageFileInInputDirSync(
+  inputDir: string,
+  relPath: string,
+  frozenStagingDir?: string,
+): MeasuredInputImageInfo {
+  const cleaned = relPath.trim();
+  if (!cleaned) {
+    return {
+      sourcePath: '',
+      fingerprint: '',
+      valid: false,
+      reasonZh: '未指定参考输入图像路径，已静态阻断。',
+    };
+  }
+  if (cleaned.includes('\0') || inputDir.includes('\0')) {
+    return {
+      sourcePath: cleaned,
+      fingerprint: '',
+      valid: false,
+      reasonZh: '参考图像路径包含非法空字节，已静态阻断。',
+    };
+  }
+  const isolatedStagingRoot = resolveIsolatedFrozenStagingRoot(inputDir, frozenStagingDir);
+  const resolvedRoot = path.resolve(inputDir);
+  const candidatePath = path.resolve(resolvedRoot, cleaned);
+  if (!isPathInsideRoot(resolvedRoot, candidatePath)) {
+    return {
+      sourcePath: cleaned,
+      fingerprint: '',
+      valid: false,
+      reasonZh: `参考图像路径「${cleaned}」超出 input 安全边界，已静态阻断。`,
+    };
+  }
+  try {
+    const realRoot = realpathSync(resolvedRoot);
+    const realTarget = realpathSync(candidatePath);
+    if (!isPathInsideRoot(realRoot, realTarget) || !statSync(realTarget).isFile()) {
+      return {
+        sourcePath: cleaned,
+        fingerprint: '',
+        valid: false,
+        reasonZh: `参考图像「${cleaned}」不是受控 input 目录内的普通文件，已静态阻断。`,
+      };
+    }
+    const bytes = readFileSync(realTarget);
+    const sniffed = sniffSafeRasterImage(bytes);
+    if (!sniffed) {
+      return {
+        sourcePath: cleaned,
+        fingerprint: '',
+        valid: false,
+        reasonZh: `文件「${cleaned}」不是合法完整的位图文件（严禁 SVG 或脚本伪装）。`,
+      };
+    }
+    const sha256Hex = createHash('sha256').update(bytes).digest('hex');
+    const frozen = persistImmutableInputSnapshotSync(
+      isolatedStagingRoot,
+      bytes,
+      sha256Hex,
+      canonicalExtForMime(sniffed.mime, cleaned),
+    );
+    return {
+      sourcePath: cleaned,
+      fingerprint: `sha256:${sha256Hex}`,
+      valid: true,
+      width: sniffed.width,
+      height: sniffed.height,
+      mime: sniffed.mime,
+      frozenRelPath: frozen.relPath,
+      frozenAbsPath: frozen.absPath,
+    };
+  } catch (err) {
+    return {
+      sourcePath: cleaned,
+      fingerprint: '',
+      valid: false,
+      reasonZh: `input 目录下未找到或无法固化参考图像「${cleaned}」（${err instanceof Error ? err.message : String(err)}）。`,
+    };
+  }
+}
+
+function hydrateWorkspaceWithMeasuredInputImages(
+  workspace: ScratchWorkspaceAst,
+  measuredInputImages: Readonly<Record<string, MeasuredInputImageInfo>>,
+): ScratchWorkspaceAst {
+  const keys = Object.keys(measuredInputImages);
+  if (keys.length === 0) return workspace;
+
+  let changed = false;
+  const nextBlocks: Record<string, ScratchBlockNode> = { ...workspace.blocks };
+
+  for (const blockId of keys) {
+    const block = workspace.blocks[blockId];
+    const info = measuredInputImages[blockId];
+    if (!block || !info) continue;
+
+    const nextFrozen = info.valid ? (info.frozenRelPath ?? '') : '';
+    const nextFp = info.valid ? info.fingerprint : '';
+    const nextSource = info.sourcePath;
+
+    if (
+      block.params.imageFrozenPath !== nextFrozen ||
+      block.params.imageFingerprint !== nextFp ||
+      block.params.imageMeasuredSource !== nextSource
+    ) {
+      changed = true;
+      nextBlocks[blockId] = {
+        ...block,
+        params: {
+          ...block.params,
+          imageFrozenPath: nextFrozen,
+          imageFingerprint: nextFp,
+          imageMeasuredSource: nextSource,
+        },
+      };
+    }
+  }
+
+  return changed ? { ...workspace, blocks: nextBlocks } : workspace;
+}
+
+export async function measureWorkspaceInputImages(
+  workspace: ScratchWorkspaceAst,
+  inputDir: string,
+  frozenStagingDir?: string,
+): Promise<{
+  readonly measuredInputImages: Readonly<Record<string, MeasuredInputImageInfo>>;
+  readonly hydratedWorkspace: ScratchWorkspaceAst;
+}> {
+  const measuredInputImages: Record<string, MeasuredInputImageInfo> = {};
+  for (const block of Object.values(workspace.blocks)) {
+    if (
+      (block.kind !== 'image_load_img2img' && block.kind !== 'controlnet_guidance') ||
+      block.disabled
+    ) {
+      continue;
+    }
+    const imagePath =
+      typeof block.params.imagePath === 'string' ? block.params.imagePath.trim() : '';
+    if (!imagePath) continue;
+    measuredInputImages[block.id] = await measureInputImageFileInInputDir(
+      inputDir,
+      imagePath,
+      frozenStagingDir,
+    );
+  }
+  return {
+    measuredInputImages,
+    hydratedWorkspace: hydrateWorkspaceWithMeasuredInputImages(workspace, measuredInputImages),
+  };
+}
+
+export function measureWorkspaceInputImagesSync(
+  workspace: ScratchWorkspaceAst,
+  inputDir: string,
+  frozenStagingDir?: string,
+): {
+  readonly measuredInputImages: Readonly<Record<string, MeasuredInputImageInfo>>;
+  readonly hydratedWorkspace: ScratchWorkspaceAst;
+} {
+  const measuredInputImages: Record<string, MeasuredInputImageInfo> = {};
+  for (const block of Object.values(workspace.blocks)) {
+    if (
+      (block.kind !== 'image_load_img2img' && block.kind !== 'controlnet_guidance') ||
+      block.disabled
+    ) {
+      continue;
+    }
+    const imagePath =
+      typeof block.params.imagePath === 'string' ? block.params.imagePath.trim() : '';
+    if (!imagePath) continue;
+    measuredInputImages[block.id] = measureInputImageFileInInputDirSync(
+      inputDir,
+      imagePath,
+      frozenStagingDir,
+    );
+  }
+  return {
+    measuredInputImages,
+    hydratedWorkspace: hydrateWorkspaceWithMeasuredInputImages(workspace, measuredInputImages),
   };
 }

@@ -73,6 +73,7 @@ export interface HostToolsController {
   readonly trainerHub?: TrainerHub;
   readonly presetLibrary?: PresetLibrary;
   readonly bootstrapProvisioner?: import('./bootstrap-provisioner.js').BootstrapProvisioner;
+  readonly customNodeManager?: import('./custom-node-manager.js').CustomNodeManager;
   readonly inspectEnvironment?: () => Promise<import('../shared/index.js').EnvironmentDiagnosticReport>;
   readonly scanLocalDistros?: (customRootDir?: string) => Promise<
     readonly import('../shared/index.js').DiscoveredDistroCandidate[]
@@ -430,6 +431,44 @@ function autoFixDiagnosticsOnAst(ast: ScratchWorkspaceAst, compiled: CompileOutp
           ...target.params,
           cfg: 1.0,
           expertCfgOverride: false,
+        },
+      };
+      changedIds.add(diag.blockId);
+    } else if (
+      diag.code === 'E_RX9070_IMPLICIT_SECOND_SAMPLER' &&
+      diag.blockId &&
+      blocks[diag.blockId]?.kind === 'detailer_face_refine'
+    ) {
+      const detTarget = blocks[diag.blockId]!;
+      blocks[diag.blockId] = {
+        ...detTarget,
+        params: {
+          ...detTarget.params,
+          engineMode: 'zero_sampler_enhance',
+        },
+      };
+      changedIds.add(diag.blockId);
+    } else if (
+      diag.code === 'E_SLOT_TYPE_MISMATCH' &&
+      diag.blockId &&
+      blocks[diag.blockId]?.kind === 'controlnet_guidance'
+    ) {
+      const cnTarget = blocks[diag.blockId]!;
+      const prep = String(cnTarget.params.preprocessor ?? '');
+      const cnName = String(cnTarget.params.controlNetName ?? '').trim();
+      blocks[diag.blockId] = {
+        ...cnTarget,
+        params: {
+          ...cnTarget.params,
+          ...(prep !== 'none' && prep !== 'canny_native' ? { preprocessor: 'canny_native' } : {}),
+          ...(!cnName.toLowerCase().endsWith('.safetensors')
+            ? {
+                controlNetName:
+                  arch === 'krea2'
+                    ? 'flux-krea-union-controlnet-fp8.safetensors'
+                    : 'controlnet-union-sdxl-promax.safetensors',
+              }
+            : {}),
         },
       };
       changedIds.add(diag.blockId);
@@ -848,6 +887,60 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           required: ['loraName'],
           additionalProperties: false,
         },
+        img2img: {
+          type: 'object',
+          properties: {
+            imagePath: {
+              type: 'string',
+              description: 'Relative filename inside ComfyUI input directory for Img2Img.',
+            },
+            denoise: {
+              type: 'number',
+              description: 'Denoise strength (0.10 to 1.00; e.g. 0.62 for style transfer).',
+            },
+            scaleToTierCanvas: { type: 'boolean' },
+          },
+          required: ['imagePath'],
+          additionalProperties: false,
+        },
+        controlnet: {
+          type: 'object',
+          properties: {
+            imagePath: {
+              type: 'string',
+              description: 'Relative filename inside ComfyUI input directory for ControlNet.',
+            },
+            controlNetName: {
+              type: 'string',
+              description: 'ControlNet .safetensors filename (e.g. controlnet-union-sdxl-promax.safetensors).',
+            },
+            preprocessor: {
+              type: 'string',
+              enum: ['none', 'canny_native', 'openpose_dw', 'depth_anything_v2', 'lineart_anime'],
+            },
+            strength: { type: 'number' },
+            startPercent: { type: 'number' },
+            endPercent: { type: 'number' },
+          },
+          required: ['imagePath'],
+          additionalProperties: false,
+        },
+        faceDetailer: {
+          type: 'object',
+          properties: {
+            engineMode: {
+              type: 'string',
+              enum: ['zero_sampler_enhance', 'native_crop_512', 'impact_pack_yolo'],
+            },
+            focusPreset: {
+              type: 'string',
+              enum: ['portrait_upper_center', 'center_square', 'custom_box'],
+            },
+            denoise: { type: 'number' },
+            featherPx: { type: 'integer' },
+          },
+          additionalProperties: false,
+        },
         removeBlockIds: {
           type: 'array',
           items: { type: 'string' },
@@ -1212,6 +1305,221 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         }
         blocksCopy[samplerNode.id] = { ...samplerNode, params: nextParams };
         changedIds.add(samplerNode.id);
+      }
+
+      // 4b. Optional Img2Img, ControlNet, and Face Detailer blocks
+      if (args.img2img && typeof args.img2img === 'object') {
+        const spec = asRecord(args.img2img);
+        const imagePath = typeof spec.imagePath === 'string' ? spec.imagePath.trim() : '';
+        if (imagePath) {
+          const existingImg = Object.values(blocksCopy).find(
+            (b) => b.kind === 'image_load_img2img' && !b.disabled,
+          );
+          const denoise =
+            typeof spec.denoise === 'number' && Number.isFinite(spec.denoise)
+              ? Math.max(0.05, Math.min(1, spec.denoise))
+              : 0.62;
+          const scaleToTierCanvas = spec.scaleToTierCanvas !== false;
+          if (existingImg) {
+            blocksCopy[existingImg.id] = {
+              ...existingImg,
+              params: {
+                ...existingImg.params,
+                imagePath,
+                denoise,
+                scaleToTierCanvas,
+              },
+            };
+            changedIds.add(existingImg.id);
+          } else {
+            const vaeAnchor =
+              activeChain.find((b) => b.kind === 'latent_canvas_size') ??
+              activeChain.find((b) => b.kind === 'prompt_negative') ??
+              activeChain.find((b) => b.kind === 'prompt_positive') ??
+              blocksCopy[working.rootHatId]!;
+            const modelLoader = activeChain.find(
+              (b) => b.kind === 'model_krea2_loader' || b.kind === 'model_illustrious_loader',
+            );
+            const imgId = generateUniqueBlockId({ ...working, blocks: blocksCopy }, 'img2img');
+            blocksCopy[imgId] = {
+              id: imgId,
+              kind: 'image_load_img2img',
+              category: 'image_io',
+              arch: 'universal',
+              params: {
+                ...BLOCK_CATALOG.image_load_img2img.defaultParams,
+                imagePath,
+                denoise,
+                scaleToTierCanvas,
+              },
+              inputs: {
+                ...(modelLoader ? { vae_in: modelLoader.id } : {}),
+              },
+              ...(vaeAnchor.nextId ? { nextId: vaeAnchor.nextId } : {}),
+            };
+            blocksCopy[vaeAnchor.id] = { ...vaeAnchor, nextId: imgId };
+            const samp = Object.values(blocksCopy).find((b) => b.kind === 'sampler_single_pass');
+            if (samp) {
+              blocksCopy[samp.id] = {
+                ...samp,
+                inputs: { ...samp.inputs, latent_in: imgId },
+              };
+            }
+            changedIds.add(imgId);
+          }
+          actions.push(`挂载图生图底图「${imagePath}」(denoise=${denoise})`);
+        }
+      }
+
+      if (args.controlnet && typeof args.controlnet === 'object') {
+        const spec = asRecord(args.controlnet);
+        const imagePath = typeof spec.imagePath === 'string' ? spec.imagePath.trim() : '';
+        if (imagePath) {
+          const existingCn = Object.values(blocksCopy).find(
+            (b) => b.kind === 'controlnet_guidance' && !b.disabled,
+          );
+          const defaultCnModel =
+            chainArch === 'krea2'
+              ? 'flux-krea-union-controlnet-fp8.safetensors'
+              : 'controlnet-union-sdxl-promax.safetensors';
+          const cnModel =
+            typeof spec.controlNetName === 'string' && spec.controlNetName.trim()
+              ? spec.controlNetName.trim()
+              : defaultCnModel;
+          const preprocessor =
+            typeof spec.preprocessor === 'string' ? spec.preprocessor : 'canny_native';
+          const strength =
+            typeof spec.strength === 'number' && Number.isFinite(spec.strength)
+              ? spec.strength
+              : 0.85;
+          const startPercent =
+            typeof spec.startPercent === 'number' && Number.isFinite(spec.startPercent)
+              ? spec.startPercent
+              : 0.0;
+          const endPercent =
+            typeof spec.endPercent === 'number' && Number.isFinite(spec.endPercent)
+              ? spec.endPercent
+              : 0.85;
+
+          if (existingCn) {
+            blocksCopy[existingCn.id] = {
+              ...existingCn,
+              params: {
+                ...existingCn.params,
+                imagePath,
+                controlNetName: cnModel,
+                preprocessor,
+                strength,
+                startPercent,
+                endPercent,
+              },
+            };
+            changedIds.add(existingCn.id);
+          } else {
+            const posNode =
+              Object.values(blocksCopy).find((b) => b.kind === 'prompt_positive' && !b.disabled) ??
+              blocksCopy[working.rootHatId]!;
+            const cnId = generateUniqueBlockId({ ...working, blocks: blocksCopy }, 'controlnet');
+            blocksCopy[cnId] = {
+              id: cnId,
+              kind: 'controlnet_guidance',
+              category: 'conditioning',
+              arch: 'universal',
+              params: {
+                ...BLOCK_CATALOG.controlnet_guidance.defaultParams,
+                imagePath,
+                controlNetName: cnModel,
+                preprocessor,
+                strength,
+                startPercent,
+                endPercent,
+              },
+              inputs: {
+                positive_in: posNode.id,
+              },
+              ...(posNode.nextId ? { nextId: posNode.nextId } : {}),
+            };
+            blocksCopy[posNode.id] = { ...posNode, nextId: cnId };
+            const samp = Object.values(blocksCopy).find((b) => b.kind === 'sampler_single_pass');
+            if (samp) {
+              blocksCopy[samp.id] = {
+                ...samp,
+                inputs: { ...samp.inputs, positive_in: cnId },
+              };
+            }
+            changedIds.add(cnId);
+          }
+          actions.push(`挂载 ControlNet 控图（${preprocessor}, 强度 ${strength}）`);
+        }
+      }
+
+      if (args.faceDetailer && typeof args.faceDetailer === 'object') {
+        const spec = asRecord(args.faceDetailer);
+        const engineMode =
+          typeof spec.engineMode === 'string' ? spec.engineMode : 'zero_sampler_enhance';
+        const focusPreset =
+          typeof spec.focusPreset === 'string' ? spec.focusPreset : 'portrait_upper_center';
+        const denoise =
+          typeof spec.denoise === 'number' && Number.isFinite(spec.denoise) ? spec.denoise : 0.35;
+        const featherPx =
+          typeof spec.featherPx === 'number' && Number.isFinite(spec.featherPx)
+            ? Math.trunc(spec.featherPx)
+            : 24;
+        const existingDet = Object.values(blocksCopy).find(
+          (b) => b.kind === 'detailer_face_refine' && !b.disabled,
+        );
+        if (existingDet) {
+          blocksCopy[existingDet.id] = {
+            ...existingDet,
+            params: {
+              ...existingDet.params,
+              engineMode,
+              focusPreset,
+              denoise,
+              featherPx,
+            },
+          };
+          changedIds.add(existingDet.id);
+        } else {
+          const vaeNode = Object.values(blocksCopy).find(
+            (b) => b.kind === 'vae_unified_codec' && !b.disabled,
+          );
+          if (vaeNode) {
+            const detId = generateUniqueBlockId({ ...working, blocks: blocksCopy }, 'detailer');
+            const prevNextId = vaeNode.nextId;
+            blocksCopy[detId] = {
+              id: detId,
+              kind: 'detailer_face_refine',
+              category: 'image_io',
+              arch: 'universal',
+              params: {
+                ...BLOCK_CATALOG.detailer_face_refine.defaultParams,
+                engineMode,
+                focusPreset,
+                denoise,
+                featherPx,
+                upscaleModelName:
+                  chainArch === 'illustrious'
+                    ? '4x-AnimeSharp.safetensors'
+                    : '4x-UltraSharp.safetensors',
+              },
+              inputs: {
+                image_in: vaeNode.id,
+              },
+              ...(prevNextId ? { nextId: prevNextId } : {}),
+            };
+            blocksCopy[vaeNode.id] = { ...vaeNode, nextId: detId };
+            if (prevNextId && blocksCopy[prevNextId]) {
+              const downstream = blocksCopy[prevNextId]!;
+              blocksCopy[prevNextId] = {
+                ...downstream,
+                inputs: { ...downstream.inputs, image_in: detId },
+              };
+            }
+            changedIds.add(detId);
+          }
+        }
+        actions.push(`启用面部与焦点精修（${engineMode}）`);
       }
 
       working = { ...working, blocks: blocksCopy, updatedAt: new Date().toISOString() };
@@ -2580,9 +2888,15 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
       properties: {
         action: {
           type: 'string',
-          enum: ['inspect', 'scan_existing', 'prepare_bootstrap'],
+          enum: [
+            'inspect',
+            'scan_existing',
+            'prepare_bootstrap',
+            'list_custom_nodes',
+            'prepare_custom_nodes',
+          ],
           description:
-            'inspect=读取全景硬件/盘符/模型与外部附着体检；scan_existing=扫描本机可用整合包；prepare_bootstrap=生成待人工确认的部署或底座下载方案。',
+            'inspect=读取全景硬件/盘符/模型与扩展节点体检；scan_existing=扫描本机可用整合包；prepare_bootstrap=生成待确认的部署/底座下载单；list_custom_nodes=查看四大白名单扩展节点安装状态；prepare_custom_nodes=生成受控扩展节点安装确认单。',
         },
         customScanDir: {
           type: 'string',
@@ -2607,7 +2921,13 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           type: 'array',
           items: { type: 'string' },
           description:
-            '可选：精选底座包 ID 列表（如 illustrious_xl_v20, noobai_xl_v11, animagine_xl_40, juggernaut_xl_v11, realvis_xl_v50, helloworld_xl_70, dreamshaper_xl_lightning, krea2_turbo_nvfp4, krea2_turbo_fp8, qwen_image_fp8, essential_upscale_vae_kit）。',
+            '可选：精选底座包 ID 列表（如 illustrious_xl_v20, noobai_xl_v11, animagine_xl_40, juggernaut_xl_v11, realvis_xl_v50, helloworld_xl_70, dreamshaper_xl_lightning, krea2_turbo_nvfp4, krea2_turbo_fp8, qwen_image_fp8, controlnet_union_sdxl_promax, controlnet_union_krea_flux_fp8, essential_upscale_vae_kit）。',
+        },
+        selectedCustomNodes: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            '可选：prepare_custom_nodes 时勾选的白名单扩展节点包 ID 列表（comfyui_controlnet_aux, comfyui_gguf, comfyui_kjnodes, comfyui_impact_pack）。',
         },
       },
       required: ['action'],
@@ -2615,7 +2935,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
     isConcurrencySafe(rawArgs: unknown): boolean {
       const a = asRecord(rawArgs);
       const act = typeof a.action === 'string' ? a.action.trim() : 'inspect';
-      return act === 'inspect' || act === 'scan_existing';
+      return act === 'inspect' || act === 'scan_existing' || act === 'list_custom_nodes';
     },
     output: {
       schema: {
@@ -2638,6 +2958,13 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
             items: { type: 'object' },
           },
           pendingBootstrapJob: {
+            oneOf: [{ type: 'object' }, { type: 'null' }],
+          },
+          customNodes: {
+            type: 'array',
+            items: { type: 'object' },
+          },
+          pendingCustomNodeJob: {
             oneOf: [{ type: 'object' }, { type: 'null' }],
           },
         },
@@ -2695,6 +3022,64 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           ? await controller.inspectEnvironment()
           : null;
         throwIfAborted(exec.signal);
+
+        if (action === 'list_custom_nodes') {
+          const customNodes = controller.customNodeManager
+            ? await controller.customNodeManager.listNodes()
+            : [];
+          return {
+            ok: true,
+            action,
+            summaryZh: `已读取 ${customNodes.length} 个受控白名单社区扩展节点状态。`,
+            started: false,
+            autoRunExemptBlocked: false,
+            report,
+            discoveredDistros: [],
+            recommendedPacks: [],
+            pendingBootstrapJob: null,
+            customNodes,
+            pendingCustomNodeJob: null,
+          };
+        }
+
+        if (action === 'prepare_custom_nodes') {
+          if (!controller.customNodeManager) {
+            return {
+              ok: false,
+              action,
+              summaryZh: '当前宿主实例未启用扩展节点管家。',
+              started: false,
+              autoRunExemptBlocked: true,
+              report,
+              discoveredDistros: [],
+              recommendedPacks: [],
+              pendingBootstrapJob: null,
+              customNodes: [],
+              pendingCustomNodeJob: null,
+            };
+          }
+          const rawNodes = Array.isArray(args.selectedCustomNodes)
+            ? args.selectedCustomNodes
+            : ['comfyui_controlnet_aux'];
+          const preparedNodes = await controller.customNodeManager.prepareInstall({
+            selectedNodes: rawNodes,
+            origin: 'agent_tool',
+          });
+          const safeNodeJob = controller.customNodeManager.sanitizeJobForAgent(preparedNodes);
+          return {
+            ok: true,
+            action,
+            summaryZh: `已生成 ${preparedNodes.selectedNodes.length} 个白名单扩展节点安装确认单（含 PyTorch 防覆盖版本锁），已推送至「🩺 环境与底座 -> 🧩 扩展节点」页签，请人工确认后启动安装。`,
+            started: false,
+            autoRunExemptBlocked: true,
+            report,
+            discoveredDistros: [],
+            recommendedPacks: [],
+            pendingBootstrapJob: null,
+            customNodes: await controller.customNodeManager.listNodes(),
+            pendingCustomNodeJob: safeNodeJob,
+          };
+        }
 
         if (action === 'scan_existing') {
           const customScanDir =

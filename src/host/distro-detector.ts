@@ -30,6 +30,7 @@ export interface ParsedExtraModelPaths {
   readonly vaeDirs: readonly string[];
   readonly lorasDirs: readonly string[];
   readonly upscaleModelsDirs: readonly string[];
+  readonly controlnetDirs?: readonly string[];
 }
 
 export interface ResolvedDistroLayout {
@@ -108,7 +109,7 @@ export function getDistroKindLabelZh(kind: ComfyDistroKind): string {
     case 'custom_venv':
       return '自定义 Python 虚拟环境';
     case 'simulator_twin':
-      return '内置高保真仿真器';
+      return '内置零显存体验沙盒';
     case 'unconfigured':
       return '未配置本地 ComfyUI';
   }
@@ -187,6 +188,7 @@ export function parseExtraModelPathsYaml(
   const vae = new Set<string>();
   const loras = new Set<string>();
   const upscales = new Set<string>();
+  const controlnets = new Set<string>();
   const allRoots = new Set<string>();
 
   for (const [, kv] of sections) {
@@ -228,6 +230,7 @@ export function parseExtraModelPathsYaml(
     resolveEntries(['vae'], vae);
     resolveEntries(['loras'], loras);
     resolveEntries(['upscale_models'], upscales);
+    resolveEntries(['controlnet'], controlnets);
   }
 
   return {
@@ -239,6 +242,7 @@ export function parseExtraModelPathsYaml(
     vaeDirs: [...vae],
     lorasDirs: [...loras],
     upscaleModelsDirs: [...upscales],
+    controlnetDirs: [...controlnets],
   };
 }
 
@@ -311,6 +315,7 @@ function buildStabilityMatrixSyntheticExtraPaths(
   const vaeDirs = existingSub(['VAE', 'vae']);
   const lorasDirs = existingSub(['Lora', 'LyCORIS', 'loras']);
   const upscaleModelsDirs = existingSub(['ESRGAN', 'RealESRGAN', 'upscale_models']);
+  const controlnetDirs = existingSub(['ControlNet', 'controlnet']);
 
   const hasAny =
     checkpointsDirs.length +
@@ -318,7 +323,8 @@ function buildStabilityMatrixSyntheticExtraPaths(
       clipDirs.length +
       vaeDirs.length +
       lorasDirs.length +
-      upscaleModelsDirs.length >
+      upscaleModelsDirs.length +
+      controlnetDirs.length >
     0;
   if (!hasAny) return null;
 
@@ -331,6 +337,7 @@ function buildStabilityMatrixSyntheticExtraPaths(
     vaeDirs,
     lorasDirs,
     upscaleModelsDirs,
+    controlnetDirs,
   };
 }
 
@@ -742,6 +749,8 @@ export function formatShortGpuBadgeLabel(gpu: DetectedGpuHardwareInfo): string {
     .replace(/^NVIDIA\s+GeForce\s+/i, '')
     .replace(/^NVIDIA\s+/i, '')
     .replace(/^AMD\s+Radeon\s+/i, 'Radeon ')
+    .replace(/\s*\(\s*\d+(?:\.\d+)?\s*G(?:B|iB)?(?:\s+[A-Za-z0-9_+.-]+)?\s*\)$/i, '')
+    .replace(/\s+\d+(?:\.\d+)?\s*G(?:B|iB)?$/i, '')
     .replace(/\s+Laptop\s+GPU$/i, '')
     .replace(/\s+GPU$/i, '')
     .trim();
@@ -913,7 +922,7 @@ function countQuickSafetensors(modelsParentDir: string): number {
   const modelsDir = path.join(modelsParentDir, 'models');
   if (!safeDirExists(modelsDir)) return 0;
   let count = 0;
-  const subdirs = ['checkpoints', 'unet', 'diffusion_models', 'loras'];
+  const subdirs = ['checkpoints', 'unet', 'diffusion_models', 'loras', 'controlnet'];
   for (const sub of subdirs) {
     const dir = path.join(modelsDir, sub);
     if (!safeDirExists(dir)) continue;

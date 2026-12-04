@@ -65,7 +65,7 @@ function formatBackendStateZh(
   switch (state) {
     case 'cold_stopped':
       if (health?.simulatorMode === 'rx9070xt_twin') {
-        return '仿真器待命 (0MB)';
+        return '零显存沙盒 (0MB)';
       }
       return health?.distroKind === 'akibanzu_launcher'
         ? '未启动 (0MB · 秋叶包)'

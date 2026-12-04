@@ -8,6 +8,7 @@ import {
   type ComfyPromptGraph,
   type HardwareTierId,
   type MeasuredInpaintMaskInfo,
+  type MeasuredInputImageInfo,
   type ModelArch,
   type ScratchBlockNode,
   type ScratchWorkspaceAst,
@@ -38,10 +39,14 @@ export interface CompileWorkspaceOptions {
   readonly seedOverride?: number;
   /** Host-measured PNG mask ratios & SHA-256 fingerprints keyed by inpaint block.id (R1-07). */
   readonly measuredMasks?: Readonly<Record<string, MeasuredInpaintMaskInfo>>;
-  /** When true, unmeasured AST mask claims are treated as unknown area (R1-07). */
+  /** Host-verified immutable input image snapshots for Img2Img & ControlNet blocks (R1-07). */
+  readonly measuredInputImages?: Readonly<Record<string, MeasuredInputImageInfo>>;
+  /** When true, unmeasured AST mask/image claims are treated as unfrozen (R1-07). */
   readonly requireHostMaskMeasurement?: boolean;
   /** R1-17 P1: Content-addressed immutable LoRA relative paths keyed by `lora_stack_item` block.id. */
   readonly pinnedLoraPaths?: Readonly<Record<string, string>>;
+  /** Enabled custom node pack IDs available on the active backend. */
+  readonly installedCustomNodeIds?: readonly string[];
 }
 
 type NodeLinkRef = readonly [string, number];
@@ -329,9 +334,17 @@ export function compileWorkspaceAst(
 
   // 3. Conditioning (Krea 2 natural narrative + ConditioningZeroOut vs Illustrious Danbooru tags)
   const primarySampler = topology.singleSamplers[0]!;
+  const upstreamPositiveCandidate = primarySampler.inputs.positive_in
+    ? expandedAst.blocks[primarySampler.inputs.positive_in]
+    : undefined;
   const boundPositiveBlock =
-    (primarySampler.inputs.positive_in ? expandedAst.blocks[primarySampler.inputs.positive_in] : undefined) ??
-    topology.positivePrompts[0]!;
+    upstreamPositiveCandidate?.kind === 'prompt_positive'
+      ? upstreamPositiveCandidate
+      : upstreamPositiveCandidate?.kind === 'controlnet_guidance' &&
+          upstreamPositiveCandidate.inputs.positive_in &&
+          expandedAst.blocks[upstreamPositiveCandidate.inputs.positive_in]?.kind === 'prompt_positive'
+        ? expandedAst.blocks[upstreamPositiveCandidate.inputs.positive_in]!
+        : topology.positivePrompts[0]!;
   const boundNegativeBlock =
     (primarySampler.inputs.negative_in ? expandedAst.blocks[primarySampler.inputs.negative_in] : undefined) ??
     topology.negativePrompts[0];
@@ -341,7 +354,7 @@ export function compileWorkspaceAst(
     text: positiveText,
     clip: [...clipRef],
   });
-  const positiveCondRef: NodeLinkRef = [posNodeId, 0];
+  let positiveCondRef: NodeLinkRef = [posNodeId, 0];
 
   const primaryCfg =
     concreteArch === 'krea2'
@@ -377,9 +390,120 @@ export function compileWorkspaceAst(
     negativeCondRef = [negNodeId, 0];
   }
 
-  // 4. Latent Source (EmptyLatentImage or Inpaint LoadImage + VAEEncodeForInpaint)
+  // 3.5 Optional ControlNet Structure Guidance Chain
+  const strictFrozenInputs = options?.requireHostMaskMeasurement === true;
+  for (const cnBlock of topology.controlNetBlocks) {
+    const rawCnImg =
+      typeof cnBlock.params.imagePath === 'string' && cnBlock.params.imagePath.trim().length > 0
+        ? cnBlock.params.imagePath.trim()
+        : 'controlnet_reference.png';
+    const measuredCnImg = options?.measuredInputImages?.[cnBlock.id];
+    const hydratedCnFrozen =
+      typeof cnBlock.params.imageFrozenPath === 'string' &&
+      cnBlock.params.imageFrozenPath.trim().length > 0 &&
+      cnBlock.params.imageMeasuredSource === rawCnImg
+        ? cnBlock.params.imageFrozenPath.trim()
+        : '';
+    const compiledCnImagePath =
+      measuredCnImg?.frozenRelPath || hydratedCnFrozen || (strictFrozenInputs ? '' : rawCnImg);
+
+    const cnLoadId = emitNode('LoadImage', {
+      image: compiledCnImagePath,
+    });
+    let cnImageRef: NodeLinkRef = [cnLoadId, 0];
+
+    const preprocessor = String(cnBlock.params.preprocessor ?? 'canny_native');
+    const auxRes = Math.max(
+      256,
+      Math.min(2048, Math.round(Number(cnBlock.params.auxResolution ?? 1024) / 64) * 64),
+    );
+    if (preprocessor === 'canny_native') {
+      const lowThresh = Math.max(
+        0.01,
+        Math.min(0.98, Number(cnBlock.params.cannyLowThreshold ?? 0.35)),
+      );
+      const highThresh = Math.max(
+        lowThresh + 0.01,
+        Math.min(0.99, Number(cnBlock.params.cannyHighThreshold ?? 0.75)),
+      );
+      const cannyId = emitNode('Canny', {
+        image: [...cnImageRef],
+        low_threshold: lowThresh,
+        high_threshold: highThresh,
+      });
+      cnImageRef = [cannyId, 0];
+    } else if (preprocessor === 'openpose_dw') {
+      const dwId = emitNode('DWPreprocessor', {
+        image: [...cnImageRef],
+        detect_hand: 'enable',
+        detect_body: 'enable',
+        detect_face: 'enable',
+        resolution: auxRes,
+      });
+      cnImageRef = [dwId, 0];
+    } else if (preprocessor === 'depth_anything_v2') {
+      const depthId = emitNode('DepthAnythingV2Preprocessor', {
+        image: [...cnImageRef],
+        ckpt_name: 'depth_anything_v2_vitl.safetensors',
+        resolution: auxRes,
+      });
+      cnImageRef = [depthId, 0];
+    } else if (preprocessor === 'lineart_anime') {
+      const lineId = emitNode('AnimeLineArtPreprocessor', {
+        image: [...cnImageRef],
+        resolution: auxRes,
+      });
+      cnImageRef = [lineId, 0];
+    }
+
+    const cnModelName =
+      typeof cnBlock.params.controlNetName === 'string' &&
+      cnBlock.params.controlNetName.trim().length > 0
+        ? cnBlock.params.controlNetName.trim()
+        : concreteArch === 'krea2'
+          ? 'flux-krea-union-controlnet-fp8.safetensors'
+          : 'controlnet-union-sdxl-promax.safetensors';
+    const cnLoaderId = emitNode('ControlNetLoader', {
+      control_net_name: cnModelName,
+    });
+    const cnStrength = Math.max(0, Math.min(2.0, Number(cnBlock.params.strength ?? 0.85)));
+    const cnStart = Math.max(0, Math.min(1.0, Number(cnBlock.params.startPercent ?? 0.0)));
+    const cnEnd = Math.max(cnStart, Math.min(1.0, Number(cnBlock.params.endPercent ?? 0.85)));
+
+    const cnApplyId = emitNode('ControlNetApplyAdvanced', {
+      positive: [...positiveCondRef],
+      negative: [...negativeCondRef],
+      control_net: [cnLoaderId, 0],
+      image: [...cnImageRef],
+      strength: cnStrength,
+      start_percent: cnStart,
+      end_percent: cnEnd,
+      vae: [...vaeRef],
+    });
+    positiveCondRef = [cnApplyId, 0];
+    negativeCondRef = [cnApplyId, 1];
+  }
+
+  // Resolve target canvas resolution (shared across EmptyLatentImage, Img2Img scaling & Face Detailer focus box)
+  const canvasLatentBlock = topology.latentBlocks[0];
+  const followTierCanvas = canvasLatentBlock ? canvasLatentBlock.params.followHardwareTier !== false : true;
+  const canvasWidth = followTierCanvas
+    ? tierDefaults.width
+    : alignDimensionTo8(
+        Number(canvasLatentBlock?.params.width ?? tierDefaults.width),
+        tierDefaults.width,
+      );
+  const canvasHeight = followTierCanvas
+    ? tierDefaults.height
+    : alignDimensionTo8(
+        Number(canvasLatentBlock?.params.height ?? tierDefaults.height),
+        tierDefaults.height,
+      );
+
+  // 4. Latent Source (Inpaint LoadImage + VAEEncodeForInpaint | Img2Img LoadImage + ImageScale + VAEEncode | EmptyLatentImage)
   let initialLatentRef: NodeLinkRef;
   const activeInpaintBlock = topology.inpaintBlocks[0];
+  const activeImg2ImgBlock = topology.img2imgBlocks[0];
   if (activeInpaintBlock) {
     const measuredInfo = options?.measuredMasks?.[activeInpaintBlock.id];
     const rawImagePath =
@@ -442,25 +566,62 @@ export function compileWorkspaceAst(
       grow_mask_by: 6,
     });
     initialLatentRef = [inpaintEncodeId, 0];
+  } else if (activeImg2ImgBlock) {
+    const rawRefPath =
+      typeof activeImg2ImgBlock.params.imagePath === 'string' &&
+      activeImg2ImgBlock.params.imagePath.trim().length > 0
+        ? activeImg2ImgBlock.params.imagePath.trim()
+        : 'img2img_reference.png';
+    const measuredRef = options?.measuredInputImages?.[activeImg2ImgBlock.id];
+    const hydratedRefFrozen =
+      typeof activeImg2ImgBlock.params.imageFrozenPath === 'string' &&
+      activeImg2ImgBlock.params.imageFrozenPath.trim().length > 0 &&
+      activeImg2ImgBlock.params.imageMeasuredSource === rawRefPath
+        ? activeImg2ImgBlock.params.imageFrozenPath.trim()
+        : '';
+    const compiledRefPath =
+      measuredRef?.frozenRelPath || hydratedRefFrozen || (strictFrozenInputs ? '' : rawRefPath);
+
+    const loadRefId = emitNode('LoadImage', {
+      image: compiledRefPath,
+    });
+    let refPixels: NodeLinkRef = [loadRefId, 0];
+
+    if (activeImg2ImgBlock.params.scaleToTierCanvas !== false) {
+      const upscaleMethod =
+        typeof activeImg2ImgBlock.params.upscaleMethod === 'string' &&
+        activeImg2ImgBlock.params.upscaleMethod.trim().length > 0
+          ? activeImg2ImgBlock.params.upscaleMethod.trim()
+          : 'lanczos';
+      const scaledId = emitNode('ImageScale', {
+        image: [...refPixels],
+        upscale_method: upscaleMethod,
+        width: canvasWidth,
+        height: canvasHeight,
+        crop: 'center',
+      });
+      refPixels = [scaledId, 0];
+    }
+
+    const encodeId = emitNode('VAEEncode', {
+      pixels: [...refPixels],
+      vae: [...vaeRef],
+    });
+    initialLatentRef = [encodeId, 0];
   } else {
     const latentBlock =
-      (primarySampler.inputs.latent_in ? expandedAst.blocks[primarySampler.inputs.latent_in] : undefined) ??
-      topology.latentBlocks[0]!;
-    const followTier = latentBlock.params.followHardwareTier !== false;
-    const width = followTier
-      ? tierDefaults.width
-      : alignDimensionTo8(Number(latentBlock.params.width ?? tierDefaults.width), tierDefaults.width);
-    const height = followTier
-      ? tierDefaults.height
-      : alignDimensionTo8(Number(latentBlock.params.height ?? tierDefaults.height), tierDefaults.height);
+      (primarySampler.inputs.latent_in &&
+      expandedAst.blocks[primarySampler.inputs.latent_in]?.kind === 'latent_canvas_size'
+        ? expandedAst.blocks[primarySampler.inputs.latent_in]
+        : undefined) ?? topology.latentBlocks[0]!;
     const batchSize = Math.max(
       1,
       Math.min(4, Math.trunc(Number(latentBlock.params.batchSize ?? 1) || 1)),
     );
 
     const latentNodeId = emitNode('EmptyLatentImage', {
-      width,
-      height,
+      width: canvasWidth,
+      height: canvasHeight,
       batch_size: batchSize,
     });
     initialLatentRef = [latentNodeId, 0];
@@ -481,10 +642,17 @@ export function compileWorkspaceAst(
     primarySampler.params.scheduler.trim().length > 0
       ? primarySampler.params.scheduler.trim()
       : tierDefaults.scheduler;
-  const primaryDenoise =
+  const rawSamplerDenoise =
     typeof primarySampler.params.denoise === 'number' && Number.isFinite(primarySampler.params.denoise)
       ? Math.max(0, Math.min(1, primarySampler.params.denoise))
       : 1.0;
+  const primaryDenoise =
+    activeImg2ImgBlock &&
+    Math.abs(rawSamplerDenoise - 1.0) < 1e-6 &&
+    typeof activeImg2ImgBlock.params.denoise === 'number' &&
+    Number.isFinite(activeImg2ImgBlock.params.denoise)
+      ? Math.max(0.05, Math.min(1, activeImg2ImgBlock.params.denoise))
+      : rawSamplerDenoise;
 
   const sampler1NodeId = emitNode('KSampler', {
     model: [...modelRef],
@@ -564,6 +732,180 @@ export function compileWorkspaceAst(
   });
   let currentImageRef: NodeLinkRef = [vaeDecodeNodeId, 0];
 
+  // 6.5 Optional Safe Face & Focus Detailer (3-Mode Adaptive: Zero-Sampler Enhance / Native 512 Crop Redraw / Impact-Pack)
+  for (const detBlock of topology.faceDetailerBlocks) {
+    const engineMode = String(detBlock.params.engineMode ?? 'zero_sampler_enhance');
+    const focusPreset = String(detBlock.params.focusPreset ?? 'portrait_upper_center');
+    const featherPx = Math.max(
+      4,
+      Math.min(96, Math.trunc(Number(detBlock.params.featherPx ?? 24) || 24)),
+    );
+
+    if (engineMode === 'impact_pack_yolo') {
+      const detectorName =
+        typeof detBlock.params.detectorModelName === 'string' &&
+        detBlock.params.detectorModelName.trim().length > 0
+          ? detBlock.params.detectorModelName.trim()
+          : 'bbox/face_yolov8m.pt';
+      const detSteps = Math.max(1, Math.min(40, Math.trunc(Number(detBlock.params.steps ?? 8))));
+      const detDenoise = Math.max(
+        0.1,
+        Math.min(0.85, Number(detBlock.params.denoise ?? 0.35)),
+      );
+      const providerId = emitNode('UltralyticsDetectorProvider', {
+        model_name: detectorName,
+      });
+      const faceDetId = emitNode('FaceDetailer', {
+        image: [...currentImageRef],
+        model: [...modelRef],
+        clip: [...clipRef],
+        vae: [...vaeRef],
+        positive: [...positiveCondRef],
+        negative: [...negativeCondRef],
+        bbox_detector: [providerId, 0],
+        guide_size: 512,
+        guide_size_for: true,
+        max_size: 1024,
+        seed,
+        steps: detSteps,
+        cfg: primaryCfg,
+        sampler_name: primarySamplerName,
+        scheduler: primaryScheduler,
+        denoise: detDenoise,
+        feather: featherPx,
+        noise_mask: true,
+        force_inpaint: true,
+        bbox_threshold: 0.5,
+        bbox_dilation: 10,
+        bbox_crop_factor: 3.0,
+      });
+      currentImageRef = [faceDetId, 0];
+      continue;
+    }
+
+    // Compute aligned 8x focus crop region on [canvasWidth, canvasHeight]
+    let cropSize: number;
+    let cropX: number;
+    let cropY: number;
+    if (engineMode === 'native_crop_512') {
+      cropSize = Math.min(512, canvasWidth, canvasHeight);
+      cropSize = Math.max(64, Math.floor(cropSize / 8) * 8);
+    } else {
+      const ratio = Math.max(0.25, Math.min(0.85, Number(detBlock.params.cropSizeRatio ?? 0.5)));
+      cropSize = Math.max(
+        128,
+        Math.min(
+          Math.min(canvasWidth, canvasHeight),
+          Math.round((Math.min(canvasWidth, canvasHeight) * ratio) / 8) * 8,
+        ),
+      );
+    }
+
+    if (focusPreset === 'center_square') {
+      cropX = Math.max(0, Math.floor((canvasWidth - cropSize) / 2 / 8) * 8);
+      cropY = Math.max(0, Math.floor((canvasHeight - cropSize) / 2 / 8) * 8);
+    } else if (focusPreset === 'custom_box') {
+      const rx = Math.max(0, Math.min(0.9, Number(detBlock.params.cropXRatio ?? 0.25)));
+      const ry = Math.max(0, Math.min(0.9, Number(detBlock.params.cropYRatio ?? 0.08)));
+      cropX = Math.max(0, Math.min(canvasWidth - cropSize, Math.floor((canvasWidth * rx) / 8) * 8));
+      cropY = Math.max(0, Math.min(canvasHeight - cropSize, Math.floor((canvasHeight * ry) / 8) * 8));
+    } else {
+      // portrait_upper_center (upper-third centered for character face & bust)
+      cropX = Math.max(0, Math.floor((canvasWidth - cropSize) / 2 / 8) * 8);
+      cropY = Math.max(0, Math.min(canvasHeight - cropSize, Math.floor((canvasHeight * 0.08) / 8) * 8));
+    }
+
+    const cropId = emitNode('ImageCrop', {
+      image: [...currentImageRef],
+      width: cropSize,
+      height: cropSize,
+      x: cropX,
+      y: cropY,
+    });
+
+    let refinedPatchRef: NodeLinkRef;
+    if (engineMode === 'native_crop_512') {
+      const detSteps = Math.max(1, Math.min(40, Math.trunc(Number(detBlock.params.steps ?? 8))));
+      const detDenoise = Math.max(
+        0.1,
+        Math.min(0.75, Number(detBlock.params.denoise ?? 0.35)),
+      );
+      const cropEncodeId = emitNode('VAEEncode', {
+        pixels: [cropId, 0],
+        vae: [...vaeRef],
+      });
+      const detSamplerId = emitNode('KSampler', {
+        model: [...modelRef],
+        seed: normalizeDeterministicSeed(seed + 17, seed),
+        steps: detSteps,
+        cfg: primaryCfg,
+        sampler_name: primarySamplerName,
+        scheduler: primaryScheduler,
+        positive: [...positiveCondRef],
+        negative: [...negativeCondRef],
+        latent_image: [cropEncodeId, 0],
+        denoise: detDenoise,
+      });
+      // Redline 1 strictly upheld even on local face crop decode: VAEDecodeTiled 512/64!
+      const detDecodeId = emitNode('VAEDecodeTiled', {
+        samples: [detSamplerId, 0],
+        vae: [...vaeRef],
+        tile_size: RX9070XT_LOCKED_VAE_TILE_SIZE,
+        overlap: RX9070XT_LOCKED_VAE_OVERLAP,
+        temporal_size: RX9070XT_LOCKED_VAE_TEMPORAL_SIZE,
+        temporal_overlap: RX9070XT_LOCKED_VAE_TEMPORAL_OVERLAP,
+      });
+      refinedPatchRef = [detDecodeId, 0];
+    } else {
+      // zero_sampler_enhance (0 extra KSampler: 4x super-res + Lanczos downscale + feathered composite)
+      const upModelName =
+        typeof detBlock.params.upscaleModelName === 'string' &&
+        detBlock.params.upscaleModelName.trim().length > 0
+          ? detBlock.params.upscaleModelName.trim()
+          : concreteArch === 'illustrious'
+            ? '4x-AnimeSharp.safetensors'
+            : '4x-UltraSharp.safetensors';
+      const upLoaderId = emitNode('UpscaleModelLoader', {
+        model_name: upModelName,
+      });
+      const upApplyId = emitNode('ImageUpscaleWithModel', {
+        upscale_model: [upLoaderId, 0],
+        image: [cropId, 0],
+      });
+      const downscaleId = emitNode('ImageScale', {
+        image: [upApplyId, 0],
+        upscale_method: 'lanczos',
+        width: cropSize,
+        height: cropSize,
+        crop: 'disabled',
+      });
+      refinedPatchRef = [downscaleId, 0];
+    }
+
+    const solidMaskId = emitNode('SolidMask', {
+      value: 1.0,
+      width: cropSize,
+      height: cropSize,
+    });
+    const safeFeather = Math.min(featherPx, Math.floor(cropSize / 4));
+    const featherMaskId = emitNode('FeatherMask', {
+      mask: [solidMaskId, 0],
+      left: safeFeather,
+      top: safeFeather,
+      right: safeFeather,
+      bottom: safeFeather,
+    });
+    const compositeId = emitNode('ImageCompositeMasked', {
+      destination: [...currentImageRef],
+      source: [...refinedPatchRef],
+      x: cropX,
+      y: cropY,
+      resize_source: false,
+      mask: [featherMaskId, 0],
+    });
+    currentImageRef = [compositeId, 0];
+  }
+
   // 7. Optional Pure-Pixel Upscale (ImageScaleBy or UpscaleModelLoader + ImageUpscaleWithModel, ZERO KSampler)
   const outputBlock = topology.outputBlocks[0]!;
   const orderedUpscales = orderUpscaleBlocks(topology.upscaleBlocks, outputBlock);
@@ -619,11 +961,16 @@ export function compileWorkspaceAst(
   const firstInpaintMetrics = firstInpaint
     ? resolveEffectiveInpaintMaskMetrics(firstInpaint, options)
     : null;
+  const detailerSecondPassCount = topology.faceDetailerBlocks.filter(
+    (b) =>
+      b.params.engineMode === 'native_crop_512' || b.params.engineMode === 'impact_pack_yolo',
+  ).length;
   const postDiagnostics = validateComfyPromptGuardrails(promptGraph, {
     arch: concreteArch,
     tier: topology.tier,
     allowExpertSecondSampler:
-      topology.tier === 'high_1080p' && topology.expertSecondSamplers.length === 1,
+      topology.tier === 'high_1080p' &&
+      topology.expertSecondSamplers.length + detailerSecondPassCount === 1,
     cfgExpertUnlocked:
       primarySampler.params.cfgExpertUnlocked === true ||
       secondExpertSampler?.params.cfgExpertUnlocked === true,

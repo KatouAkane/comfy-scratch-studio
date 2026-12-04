@@ -63,9 +63,16 @@ export interface ScratchBlockCardProps {
     readonly clipModels: readonly string[];
     readonly vaeModels: readonly string[];
     readonly upscaleModels: readonly string[];
+    readonly controlnetModels?: readonly string[];
   };
+  readonly installedCustomNodes?: readonly import('../../shared/index.js').InstalledCustomNodeStatus[];
   readonly onOpenLoraDrawer?: (arch: ModelArch) => void;
-  readonly onOpenEnvModelsDrawer?: () => void;
+  readonly onOpenEnvModelsDrawer?: (category?: import('../../shared/index.js').BootstrapModelCategory) => void;
+  readonly onOpenCustomNodesDrawer?: () => void;
+  readonly onUploadReferenceImage?: (
+    blockId: string,
+    file: { readonly name: string; readonly dataBase64: string },
+  ) => Promise<boolean> | void;
 }
 
 const SAMPLE_LORA_SUGGESTIONS: Readonly<Record<ModelArch, readonly string[]>> = {
@@ -137,8 +144,11 @@ export function ScratchBlockCard({
   onQuickSnapDetached,
   localLoras = [],
   localModels,
+  installedCustomNodes,
   onOpenLoraDrawer,
   onOpenEnvModelsDrawer,
+  onOpenCustomNodesDrawer,
+  onUploadReferenceImage,
 }: ScratchBlockCardProps): React.ReactElement {
   const spec = BLOCK_CATALOG[block.kind];
   const variant = getBlockShapeVariant(block.kind);
@@ -469,8 +479,11 @@ export function ScratchBlockCard({
               onSwitchTier,
               localLoras,
               ...(localModels ? { localModels } : {}),
+              ...(installedCustomNodes ? { installedCustomNodes } : {}),
               ...(onOpenLoraDrawer ? { onOpenLoraDrawer } : {}),
               ...(onOpenEnvModelsDrawer ? { onOpenEnvModelsDrawer } : {}),
+              ...(onOpenCustomNodesDrawer ? { onOpenCustomNodesDrawer } : {}),
+              ...(onUploadReferenceImage ? { onUploadReferenceImage } : {}),
             })}
 
             {/* Typed Output Port Pills */}
@@ -538,9 +551,29 @@ interface RenderControlsArgs {
     readonly clipModels: readonly string[];
     readonly vaeModels: readonly string[];
     readonly upscaleModels: readonly string[];
+    readonly controlnetModels?: readonly string[];
   };
+  readonly installedCustomNodes?: readonly import('../../shared/index.js').InstalledCustomNodeStatus[];
   readonly onOpenLoraDrawer?: (arch: ModelArch) => void;
-  readonly onOpenEnvModelsDrawer?: () => void;
+  readonly onOpenEnvModelsDrawer?: (category?: import('../../shared/index.js').BootstrapModelCategory) => void;
+  readonly onOpenCustomNodesDrawer?: () => void;
+  readonly onUploadReferenceImage?: (
+    blockId: string,
+    file: { readonly name: string; readonly dataBase64: string },
+  ) => Promise<boolean> | void;
+}
+
+function readLocalFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const stripped = result.replace(/^data:[^;]+;base64,/i, '').trim();
+      resolve(stripped);
+    };
+    reader.onerror = () => reject(new Error('读取本地图片失败'));
+    reader.readAsDataURL(file);
+  });
 }
 
 function renderBlockControls({
@@ -555,8 +588,11 @@ function renderBlockControls({
   onSwitchTier,
   localLoras,
   localModels,
+  installedCustomNodes,
   onOpenLoraDrawer,
   onOpenEnvModelsDrawer,
+  onOpenCustomNodesDrawer,
+  onUploadReferenceImage,
 }: RenderControlsArgs): React.ReactElement | null {
   switch (block.kind) {
     case 'hat_workflow_entry': {
@@ -1111,6 +1147,372 @@ function renderBlockControls({
                 ? `⚠ Host 实测大遮罩 ${pct}%（${fingerprint.slice(0, 14)}…）：Krea 2 Turbo 下若 CFG > 1.0 将触发红线 3 静态阻断`
                 : `✓ Host 实测安全小遮罩 ${pct}%（${fingerprint.slice(0, 14)}…）`
               : '⚠ 遮罩面积未知（待 Host 实测 ComfyUI-Shared/input 下 PNG）：Krea 2 Turbo 下若 CFG > 1.0 将按未知面积静态阻断'}
+          </div>
+        </div>
+      );
+    }
+
+    case 'image_load_img2img': {
+      const imagePath = String(block.params.imagePath ?? '');
+      const imageFrozenPath = String(block.params.imageFrozenPath ?? '').trim();
+      const denoise = Number(block.params.denoise ?? 0.62);
+      const scaleToTierCanvas = block.params.scaleToTierCanvas !== false;
+      const hasSafeImageExt = /\.(png|jpe?g|webp|gif|avif)$/i.test(imagePath.trim());
+      const previewUrl =
+        imageFrozenPath && hasSafeImageExt
+          ? `comfy-scratch/api/media/view?type=input&filename=${encodeURIComponent(imagePath.trim())}`
+          : null;
+      return (
+        <div className="cs-ctrl-stack">
+          <div className="cs-ctrl-row cs-ctrl-row--wrap">
+            <label className="cs-ctrl-label cs-ctrl-label--grow">
+              <span>参考底图文件名 (input)</span>
+              <input
+                id={`cs-${block.id}-img2img-path`}
+                name={`cs-${block.id}-img2img-path`}
+                type="text"
+                className="cs-well-input cs-mono"
+                placeholder="上传或填入参考图，如 sketch_ref.png"
+                value={imagePath}
+                onChange={(e) => {
+                  onUpdateParam(block.id, 'imagePath', e.target.value);
+                  onUpdateParam(block.id, 'imageFrozenPath', '');
+                }}
+              />
+            </label>
+            <label className="cs-well-btn cs-upload-trigger">
+              <span>📤 上传本地参考图</span>
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+                hidden
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.currentTarget.value = '';
+                  if (!f || !onUploadReferenceImage) return;
+                  void readLocalFileAsBase64(f).then((dataBase64) => {
+                    void onUploadReferenceImage(block.id, { name: f.name, dataBase64 });
+                  });
+                }}
+              />
+            </label>
+          </div>
+
+          {imagePath.trim() && (
+            <div className="cs-ref-preview-strip">
+              {previewUrl && (
+                <img
+                  src={previewUrl}
+                  alt="Img2Img 参考底图缩略图"
+                  className="cs-ref-preview-thumb"
+                  onError={(e) => {
+                    (e.currentTarget as HTMLImageElement).style.display = 'none';
+                  }}
+                />
+              )}
+              <span className="cs-ref-preview-meta cs-mono">
+                {imageFrozenPath
+                  ? `✓ 已绑定只读固化底图：${imagePath}`
+                  : `⏳ 待校验底图：${imagePath}（点击右侧「📤 上传」固化快照）`}
+              </span>
+            </div>
+          )}
+
+          <div className="cs-ctrl-row cs-ctrl-row--wrap">
+            <label className="cs-ctrl-label cs-ctrl-label--grow">
+              <span>重绘幅度 Denoise ({denoise.toFixed(2)})</span>
+              <input
+                id={`cs-${block.id}-img2img-denoise`}
+                type="range"
+                min={0.1}
+                max={1.0}
+                step={0.02}
+                value={denoise}
+                onChange={(e) => onUpdateParam(block.id, 'denoise', Number(e.target.value))}
+              />
+            </label>
+            <div className="cs-tier-inline-group">
+              {[
+                { val: 0.32, label: '0.32 微调' },
+                { val: 0.62, label: '0.62 改画风/上色' },
+                { val: 0.82, label: '0.82 大幅重塑' },
+              ].map((preset) => (
+                <button
+                  key={preset.val}
+                  type="button"
+                  className={`cs-well-btn ${Math.abs(denoise - preset.val) < 0.03 ? 'cs-well-btn--active' : ''}`}
+                  onClick={() => onUpdateParam(block.id, 'denoise', preset.val)}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <label className="cs-well-check">
+            <input
+              type="checkbox"
+              checked={scaleToTierCanvas}
+              onChange={(e) => onUpdateParam(block.id, 'scaleToTierCanvas', e.target.checked)}
+            />
+            <span>自动居中缩放对齐当前硬件档位安全画幅（防超分爆显存）</span>
+          </label>
+        </div>
+      );
+    }
+
+    case 'controlnet_guidance': {
+      const imagePath = String(block.params.imagePath ?? '');
+      const imageFrozenPath = String(block.params.imageFrozenPath ?? '').trim();
+      const preprocessor = String(block.params.preprocessor ?? 'canny_native');
+      const controlNetName = String(
+        block.params.controlNetName ??
+          (chainArch === 'krea2'
+            ? 'flux-krea-union-controlnet-fp8.safetensors'
+            : 'controlnet-union-sdxl-promax.safetensors'),
+      );
+      const strength = Number(block.params.strength ?? 0.85);
+      const endPercent = Number(block.params.endPercent ?? 0.85);
+      const cnSuggestions = [
+        ...new Set([
+          ...(localModels?.controlnetModels ?? []),
+          'controlnet-union-sdxl-promax.safetensors',
+          'flux-krea-union-controlnet-fp8.safetensors',
+        ]),
+      ];
+      const auxEnabled = installedCustomNodes?.some(
+        (n) => n.nodeId === 'comfyui_controlnet_aux' && n.state === 'installed_enabled',
+      );
+      const needsAux =
+        preprocessor === 'openpose_dw' ||
+        preprocessor === 'depth_anything_v2' ||
+        preprocessor === 'lineart_anime';
+      const hasSafeImageExt = /\.(png|jpe?g|webp|gif|avif)$/i.test(imagePath.trim());
+      const previewUrl =
+        imageFrozenPath && hasSafeImageExt
+          ? `comfy-scratch/api/media/view?type=input&filename=${encodeURIComponent(imagePath.trim())}`
+          : null;
+
+      return (
+        <div className="cs-ctrl-stack">
+          <div className="cs-ctrl-row cs-ctrl-row--wrap">
+            <label className="cs-ctrl-label cs-ctrl-label--grow">
+              <span>控图参考图 (线稿 / 姿态 / 构图原图)</span>
+              <input
+                id={`cs-${block.id}-cn-img`}
+                type="text"
+                className="cs-well-input cs-mono"
+                placeholder="pose_or_sketch.png"
+                value={imagePath}
+                onChange={(e) => {
+                  onUpdateParam(block.id, 'imagePath', e.target.value);
+                  onUpdateParam(block.id, 'imageFrozenPath', '');
+                }}
+              />
+            </label>
+            <label className="cs-well-btn cs-upload-trigger">
+              <span>📤 上传控图参考图</span>
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+                hidden
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.currentTarget.value = '';
+                  if (!f || !onUploadReferenceImage) return;
+                  void readLocalFileAsBase64(f).then((dataBase64) => {
+                    void onUploadReferenceImage(block.id, { name: f.name, dataBase64 });
+                  });
+                }}
+              />
+            </label>
+          </div>
+
+          {imagePath.trim() && (
+            <div className="cs-ref-preview-strip">
+              {previewUrl && (
+                <img
+                  src={previewUrl}
+                  alt="ControlNet 控图缩略图"
+                  className="cs-ref-preview-thumb"
+                  onError={(e) => {
+                    (e.currentTarget as HTMLImageElement).style.display = 'none';
+                  }}
+                />
+              )}
+              <span className="cs-ref-preview-meta cs-mono">
+                {imageFrozenPath
+                  ? `🎯 已固化控制源：${imagePath}`
+                  : `🎯 待校验控制源：${imagePath}（点击右侧「📤 上传」固化）`}
+              </span>
+            </div>
+          )}
+
+          <div className="cs-ctrl-row cs-ctrl-row--wrap">
+            <label className="cs-ctrl-label cs-ctrl-label--grow">
+              <span>预处理提取模式</span>
+              <select
+                id={`cs-${block.id}-cn-prep`}
+                className="cs-well-select"
+                value={preprocessor}
+                onChange={(e) => onUpdateParam(block.id, 'preprocessor', e.target.value)}
+              >
+                <option value="canny_native">✨ 官方内置 Canny 边缘线稿 (0 扩展免安装)</option>
+                <option value="none">📐 原图直传 (已有现成骨骼图 / 黑白线稿)</option>
+                <option value="openpose_dw">
+                  🕺 DW 全身+手部骨骼姿态 {auxEnabled ? '(已就绪)' : '(需装 controlnet_aux)'}
+                </option>
+                <option value="depth_anything_v2">
+                  🏔 Depth V2 空间景深 {auxEnabled ? '(已就绪)' : '(需装 controlnet_aux)'}
+                </option>
+                <option value="lineart_anime">
+                  🖋 二次元动漫精细线稿 {auxEnabled ? '(已就绪)' : '(需装 controlnet_aux)'}
+                </option>
+              </select>
+            </label>
+            {needsAux && !auxEnabled && onOpenCustomNodesDrawer && (
+              <button
+                type="button"
+                className="cs-well-btn cs-well-btn--active"
+                onClick={() => onOpenCustomNodesDrawer()}
+              >
+                🧩 一键安装 controlnet_aux
+              </button>
+            )}
+          </div>
+
+          <div className="cs-ctrl-row cs-ctrl-row--wrap">
+            <label className="cs-ctrl-label cs-ctrl-label--grow">
+              <span>ControlNet 权重 (.safetensors)</span>
+              <input
+                id={`cs-${block.id}-cn-model`}
+                type="text"
+                list={`cs-cn-models-${block.id}`}
+                className="cs-well-input cs-mono"
+                value={controlNetName}
+                onChange={(e) => onUpdateParam(block.id, 'controlNetName', e.target.value)}
+              />
+              <datalist id={`cs-cn-models-${block.id}`}>
+                {cnSuggestions.map((m) => (
+                  <option key={m} value={m} />
+                ))}
+              </datalist>
+            </label>
+            {onOpenEnvModelsDrawer && (
+              <button
+                type="button"
+                className="cs-well-btn"
+                onClick={() => onOpenEnvModelsDrawer('controlnet_models')}
+              >
+                📦 下载一合一权重
+              </button>
+            )}
+          </div>
+
+          <div className="cs-ctrl-row cs-ctrl-row--wrap">
+            <label className="cs-ctrl-label cs-ctrl-label--compact">
+              <span>控图强度 ({strength.toFixed(2)})</span>
+              <input
+                type="range"
+                min={0.1}
+                max={1.5}
+                step={0.05}
+                value={strength}
+                onChange={(e) => onUpdateParam(block.id, 'strength', Number(e.target.value))}
+              />
+            </label>
+            <label className="cs-ctrl-label cs-ctrl-label--compact">
+              <span>退场步比例 ({Math.round(endPercent * 100)}%)</span>
+              <input
+                type="range"
+                min={0.25}
+                max={1.0}
+                step={0.05}
+                value={endPercent}
+                onChange={(e) => onUpdateParam(block.id, 'endPercent', Number(e.target.value))}
+              />
+            </label>
+          </div>
+        </div>
+      );
+    }
+
+    case 'detailer_face_refine': {
+      const engineMode = String(block.params.engineMode ?? 'zero_sampler_enhance');
+      const focusPreset = String(block.params.focusPreset ?? 'portrait_upper_center');
+      const featherPx = Number(block.params.featherPx ?? 24);
+      const denoise = Number(block.params.denoise ?? 0.35);
+      return (
+        <div className="cs-ctrl-stack">
+          <div className="cs-ctrl-row cs-ctrl-row--wrap">
+            <label className="cs-ctrl-label cs-ctrl-label--grow">
+              <span>精修引擎（红线 1 &amp; 2 自适应护航）</span>
+              <select
+                id={`cs-${block.id}-detailer-mode`}
+                className="cs-well-select"
+                value={engineMode}
+                onChange={(e) => onUpdateParam(block.id, 'engineMode', e.target.value)}
+              >
+                <option value="zero_sampler_enhance">
+                  🛡 零采样 4x 超分锐化羽化融合（保底/中档推荐 · 0 死锁）
+                </option>
+                <option value="native_crop_512">
+                  🎨 原生 512 裁剪局部重绘 + Tiled 512/64（仅高档 1080p · 免插件）
+                </option>
+                <option value="impact_pack_yolo">
+                  🔍 Impact-Pack 多人脸检测重绘（仅高档 + 需安装扩展包）
+                </option>
+              </select>
+            </label>
+          </div>
+
+          <div className="cs-ctrl-row cs-ctrl-row--wrap">
+            <label className="cs-ctrl-label cs-ctrl-label--grow">
+              <span>焦点区域定位</span>
+              <select
+                id={`cs-${block.id}-detailer-focus`}
+                className="cs-well-select"
+                value={focusPreset}
+                onChange={(e) => onUpdateParam(block.id, 'focusPreset', e.target.value)}
+              >
+                <option value="portrait_upper_center">👤 人像面部/上半身黄金居中区</option>
+                <option value="center_square">🎯 全景正中央主体区</option>
+                <option value="custom_box">📐 自定义比例焦点框</option>
+              </select>
+            </label>
+            <label className="cs-ctrl-label cs-ctrl-label--compact">
+              <span>边缘羽化 ({featherPx}px)</span>
+              <input
+                type="number"
+                min={4}
+                max={96}
+                className="cs-well-input cs-mono"
+                value={featherPx}
+                onChange={(e) => onUpdateParam(block.id, 'featherPx', Number(e.target.value) || 24)}
+              />
+            </label>
+            {engineMode !== 'zero_sampler_enhance' && (
+              <label className="cs-ctrl-label cs-ctrl-label--compact">
+                <span>重绘幅度 ({denoise.toFixed(2)})</span>
+                <input
+                  type="number"
+                  min={0.15}
+                  max={0.65}
+                  step={0.05}
+                  className="cs-well-input cs-mono"
+                  value={denoise}
+                  onChange={(e) => onUpdateParam(block.id, 'denoise', Number(e.target.value) || 0.35)}
+                />
+              </label>
+            )}
+          </div>
+
+          <div className="cs-inline-note">
+            {engineMode === 'zero_sampler_enhance'
+              ? '✓ 零额外 KSampler：焦点区 4x 超分后 Lanczos 对齐 + 羽化遮罩无痕融合，保底档与中档 100% 绿灯直通'
+              : currentTier === 'high_1080p'
+                ? '⚠ 高档二遍局部采样：解码端已强制锁死 VAEDecodeTiled 512/64 防死锁，建议空闲时运行'
+                : '⛔ 当前非高档 1080p：请切换上方精修引擎为「🛡 零采样 4x 超分锐化」或切至高档'}
           </div>
         </div>
       );

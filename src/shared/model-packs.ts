@@ -1,6 +1,8 @@
 import type {
   BootstrapModelCategory,
   BootstrapModelPackId,
+  CuratedCustomNodeId,
+  CuratedCustomNodePackSpec,
   CuratedModelArtifactFile,
   CuratedModelPackSpec,
   DetectedGpuHardwareInfo,
@@ -42,6 +44,12 @@ export const BOOTSTRAP_MODEL_CATEGORIES: readonly ModelCategoryMeta[] = [
     labelZh: '🎬 新一代多模态自然语言',
     badgeZh: '共享 CLIP/VAE 去重',
     summaryZh: 'Krea 2 / Qwen-Image 自然语言叙事与中英文字海报底座，自动共享 Qwen3VL 与 VAE 免重复下载',
+  },
+  {
+    id: 'controlnet_models',
+    labelZh: '🎯 ControlNet 精准控图权重',
+    badgeZh: '一合一通吃',
+    summaryZh: '单文件 Union ProMax 通吃姿态骨骼、线稿边缘、空间景深与涂鸦控图，搭配控图积木开箱即用',
   },
   {
     id: 'essential_kit',
@@ -438,6 +446,48 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
     },
   },
   {
+    packId: 'controlnet_union_sdxl_promax',
+    category: 'controlnet_models',
+    titleZh: 'ControlNet Union ProMax (SDXL 一合一全能控图)',
+    subtitleZh: '单个 .safetensors 通吃 Illustrious / NoobAI / Juggernaut 的骨骼姿态、Canny 线稿、景深与涂鸦控图',
+    styleTagsZh: ['一合一控图', '骨骼/线稿/景深', 'SDXL全系列通用'],
+    arch: 'illustrious',
+    minVramGbRecommended: 6,
+    files: [
+      {
+        artifactKey: 'controlnet/controlnet-union-sdxl-promax.safetensors',
+        subfolder: 'controlnet',
+        filename: 'controlnet-union-sdxl-promax.safetensors',
+        sizeBytes: Math.round(2.51 * GB),
+        domesticUrl:
+          'https://hf-mirror.com/xinsir/controlnet-union-sdxl-1.0/resolve/main/diffusion_pytorch_model_promax.safetensors',
+        fallbackUrl:
+          'https://huggingface.co/xinsir/controlnet-union-sdxl-1.0/resolve/main/diffusion_pytorch_model_promax.safetensors',
+      },
+    ],
+  },
+  {
+    packId: 'controlnet_union_krea_flux_fp8',
+    category: 'controlnet_models',
+    titleZh: 'Union ControlNet Pro FP8 (多模态架构一合一控图)',
+    subtitleZh: 'FP8 轻量量化版多模态控图模型，适配 Krea 2 / Flux 系列构图边缘与空间深度精准引导',
+    styleTagsZh: ['FP8省显存', '多模态控图', '构图与景深锁定'],
+    arch: 'krea2',
+    minVramGbRecommended: 12,
+    files: [
+      {
+        artifactKey: 'controlnet/flux-krea-union-controlnet-fp8.safetensors',
+        subfolder: 'controlnet',
+        filename: 'flux-krea-union-controlnet-fp8.safetensors',
+        sizeBytes: Math.round(2.85 * GB),
+        domesticUrl:
+          'https://hf-mirror.com/Shakker-Labs/FLUX.1-dev-ControlNet-Union-Pro/resolve/main/diffusion_pytorch_model.safetensors',
+        fallbackUrl:
+          'https://huggingface.co/Shakker-Labs/FLUX.1-dev-ControlNet-Union-Pro/resolve/main/diffusion_pytorch_model.safetensors',
+      },
+    ],
+  },
+  {
     packId: 'essential_upscale_vae_kit',
     category: 'essential_kit',
     titleZh: '4x 超分双模型 + SDXL 防黑图 VAE 增强微包',
@@ -515,6 +565,29 @@ export function evaluatePackGpuFit(
       fitBadgeKind: 'recommended_best',
       fitBadgeZh: '✨ 必备增强 · 全显卡通用',
       defaultRecommended: true,
+    };
+  }
+
+  if (pack.packId === 'controlnet_union_sdxl_promax') {
+    return {
+      fitBadgeKind: 'recommended_best',
+      fitBadgeZh: '🎯 一合一通吃线稿/骨骼/景深 · 6G+ 可跑',
+      defaultRecommended: false,
+    };
+  }
+
+  if (pack.packId === 'controlnet_union_krea_flux_fp8') {
+    if (vramGb >= 11.5) {
+      return {
+        fitBadgeKind: 'smooth_fit',
+        fitBadgeZh: '🎯 12G+ 多模态一合一精准控图',
+        defaultRecommended: false,
+      };
+    }
+    return {
+      fitBadgeKind: 'swap_warning',
+      fitBadgeZh: '⚠ 建议 >=12G 显存开启多模态控图',
+      defaultRecommended: false,
     };
   }
 
@@ -599,6 +672,7 @@ function normalizeModelBasenameSet(installedFiles: {
   readonly clipModels: readonly string[];
   readonly vaeModels: readonly string[];
   readonly upscaleModels: readonly string[];
+  readonly controlnetModels?: readonly string[];
 }): ReadonlySet<string> {
   const keys = new Set<string>();
   const addItems = (prefix: string, items: readonly string[]) => {
@@ -614,6 +688,9 @@ function normalizeModelBasenameSet(installedFiles: {
   addItems('clip', installedFiles.clipModels);
   addItems('vae', installedFiles.vaeModels);
   addItems('upscale_models', installedFiles.upscaleModels);
+  if (installedFiles.controlnetModels) {
+    addItems('controlnet', installedFiles.controlnetModels);
+  }
   return keys;
 }
 
@@ -632,6 +709,7 @@ export function hydrateCuratedModelPacks(params: {
     readonly clipModels: readonly string[];
     readonly vaeModels: readonly string[];
     readonly upscaleModels: readonly string[];
+    readonly controlnetModels?: readonly string[];
   };
   readonly selectedPackIds?: readonly BootstrapModelPackId[];
 }): readonly HydratedModelPackCard[] {
@@ -695,6 +773,7 @@ export function computeDeduplicatedSelectionPlan(params: {
     readonly clipModels: readonly string[];
     readonly vaeModels: readonly string[];
     readonly upscaleModels: readonly string[];
+    readonly controlnetModels?: readonly string[];
   };
 }): {
   readonly orderedUniqueFiles: readonly CuratedModelArtifactFile[];
@@ -746,4 +825,92 @@ export function getRecommendedInitialPacksForGpu(
     return ['illustrious_xl_v20', 'krea2_turbo_fp8', 'essential_upscale_vae_kit'];
   }
   return ['illustrious_xl_v20', 'juggernaut_xl_v11', 'essential_upscale_vae_kit'];
+}
+
+export const CURATED_CUSTOM_NODE_PACKS: readonly CuratedCustomNodePackSpec[] = [
+  {
+    nodeId: 'comfyui_controlnet_aux',
+    dirName: 'comfyui_controlnet_aux',
+    titleZh: 'ControlNet 预处理器全家桶 (controlnet_aux)',
+    subtitleZh:
+      '解锁全身+手部骨骼姿态 (DW OpenPose)、空间景深 (Depth Anything V2) 与二次元动漫精细线稿提取',
+    licenseSpdx: 'Apache-2.0',
+    pinnedTag: '1.0.9',
+    repoUrl: 'https://github.com/Fannovel16/comfyui_controlnet_aux',
+    domesticZipUrl:
+      'https://ghfast.top/https://github.com/Fannovel16/comfyui_controlnet_aux/archive/refs/tags/1.0.9.zip',
+    fallbackZipUrl:
+      'https://github.com/Fannovel16/comfyui_controlnet_aux/archive/refs/tags/1.0.9.zip',
+    estimatedSizeBytes: 18 * MB,
+    verifyNodeClasses: [
+      'DWPreprocessor',
+      'DepthAnythingV2Preprocessor',
+      'AnimeLineArtPreprocessor',
+    ],
+    unlocksSummaryZh: '解锁 ControlNet 积木内的骨骼姿态、空间景深与动漫线稿预处理',
+  },
+  {
+    nodeId: 'comfyui_gguf',
+    dirName: 'ComfyUI-GGUF',
+    titleZh: 'GGUF 低显存量化模型加载器 (ComfyUI-GGUF)',
+    subtitleZh: '极轻量量化推理算子，支持 6G/8G 显卡流畅运行 Q4/Q5/Q8 大参数多模态底座',
+    licenseSpdx: 'Apache-2.0',
+    pinnedTag: 'v1.1.4',
+    repoUrl: 'https://github.com/city96/ComfyUI-GGUF',
+    domesticZipUrl:
+      'https://ghfast.top/https://github.com/city96/ComfyUI-GGUF/archive/refs/tags/v1.1.4.zip',
+    fallbackZipUrl: 'https://github.com/city96/ComfyUI-GGUF/archive/refs/tags/v1.1.4.zip',
+    estimatedSizeBytes: 2 * MB,
+    verifyNodeClasses: ['UnetLoaderGGUF', 'CLIPLoaderGGUF'],
+    unlocksSummaryZh: '解锁 GGUF 低显存量化加载生态',
+  },
+  {
+    nodeId: 'comfyui_kjnodes',
+    dirName: 'ComfyUI-KJNodes',
+    titleZh: 'KJNodes 色彩对齐与画幅工具箱',
+    subtitleZh:
+      '社区高频图像变换、色彩匹配、遮罩羽化与显存优化算子合集（外部独立下载，不随插件本体分发）',
+    licenseSpdx: 'GPL-3.0-only (External)',
+    pinnedTag: '1.2.6',
+    repoUrl: 'https://github.com/kijai/ComfyUI-KJNodes',
+    domesticZipUrl:
+      'https://ghfast.top/https://github.com/kijai/ComfyUI-KJNodes/archive/refs/tags/1.2.6.zip',
+    fallbackZipUrl: 'https://github.com/kijai/ComfyUI-KJNodes/archive/refs/tags/1.2.6.zip',
+    estimatedSizeBytes: 6 * MB,
+    verifyNodeClasses: ['ImageResizeKJv2', 'ColorMatch'],
+    unlocksSummaryZh: '增强社区工作流色彩匹配与画幅处理算子兼容性',
+  },
+  {
+    nodeId: 'comfyui_impact_pack',
+    dirName: 'ComfyUI-Impact-Pack',
+    titleZh: 'Impact-Pack 多人脸检测细节精修包',
+    subtitleZh:
+      '面向多人合照场景的自动检测框精修节点包（单人修脸推荐优先使用本插件免安装的原生精修模式）',
+    licenseSpdx: 'GPL-3.0-only (External)',
+    pinnedTag: '8.11.2',
+    repoUrl: 'https://github.com/ltdrdata/ComfyUI-Impact-Pack',
+    domesticZipUrl:
+      'https://ghfast.top/https://github.com/ltdrdata/ComfyUI-Impact-Pack/archive/refs/tags/8.11.2.zip',
+    fallbackZipUrl:
+      'https://github.com/ltdrdata/ComfyUI-Impact-Pack/archive/refs/tags/8.11.2.zip',
+    estimatedSizeBytes: 15 * MB,
+    heavyDepsWarningZh:
+      '包含 ultralytics / opencv 等较重 Python 依赖；已自动开启 PyTorch 版本防覆盖保护锁',
+    verifyNodeClasses: ['FaceDetailer', 'UltralyticsDetectorProvider'],
+    unlocksSummaryZh: '解锁面部精修积木的 Impact-Pack 多人脸检测模式',
+  },
+] as const;
+
+export const CURATED_CUSTOM_NODE_PACK_MAP: Readonly<
+  Record<CuratedCustomNodeId, CuratedCustomNodePackSpec>
+> = Object.fromEntries(CURATED_CUSTOM_NODE_PACKS.map((p) => [p.nodeId, p])) as Record<
+  CuratedCustomNodeId,
+  CuratedCustomNodePackSpec
+>;
+
+export function isCuratedCustomNodeId(value: unknown): value is CuratedCustomNodeId {
+  return (
+    typeof value === 'string' &&
+    Object.prototype.hasOwnProperty.call(CURATED_CUSTOM_NODE_PACK_MAP, value)
+  );
 }

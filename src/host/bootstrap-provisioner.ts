@@ -523,6 +523,7 @@ export interface BootstrapProvisionerOptions {
     readonly clipModels: readonly string[];
     readonly vaeModels: readonly string[];
     readonly upscaleModels: readonly string[];
+    readonly controlnetModels?: readonly string[];
   }>;
   readonly detectGpu: () => Promise<DetectedGpuHardwareInfo>;
   readonly getDefaultTargetRoot: () => Promise<string>;
@@ -973,6 +974,82 @@ export class BootstrapProvisioner {
     packId: BootstrapModelPackId,
   ): ScratchWorkspaceAst {
     const spec = CURATED_BASE_MODEL_PACK_MAP[packId];
+    if (
+      spec &&
+      (packId === 'controlnet_union_sdxl_promax' || packId === 'controlnet_union_krea_flux_fp8')
+    ) {
+      const cnFile = spec.files[0]!.filename;
+      const nextBlocks: Record<string, ScratchBlockNode> = { ...currentWorkspace.blocks };
+      const existingCn = Object.values(nextBlocks).find(
+        (b) => b.kind === 'controlnet_guidance' && !b.disabled,
+      );
+      if (existingCn) {
+        nextBlocks[existingCn.id] = {
+          ...existingCn,
+          params: {
+            ...existingCn.params,
+            controlNetName: cnFile,
+          },
+        };
+        return {
+          ...currentWorkspace,
+          blocks: nextBlocks,
+          updatedAt: new Date(this.now()).toISOString(),
+        };
+      }
+      // Mount a new ControlNet block directly after positive prompt
+      const posBlock = Object.values(nextBlocks).find(
+        (b) => b.kind === 'prompt_positive' && !b.disabled,
+      );
+      const samplerBlock = Object.values(nextBlocks).find(
+        (b) => b.kind === 'sampler_single_pass' && !b.disabled,
+      );
+      if (posBlock && samplerBlock) {
+        let idx = 1;
+        while (nextBlocks[`controlnet_${idx}`]) idx += 1;
+        const cnId = `controlnet_${idx}`;
+        nextBlocks[cnId] = {
+          id: cnId,
+          kind: 'controlnet_guidance',
+          category: 'conditioning',
+          arch: 'universal',
+          params: {
+            imagePath: '',
+            controlNetName: cnFile,
+            preprocessor: 'canny_native',
+            strength: 0.85,
+            startPercent: 0.0,
+            endPercent: 0.85,
+            cannyLowThreshold: 0.35,
+            cannyHighThreshold: 0.75,
+            auxResolution: 1024,
+            imageFrozenPath: '',
+            imageFingerprint: '',
+          },
+          inputs: {
+            positive_in: posBlock.id,
+          },
+          ...(posBlock.nextId ? { nextId: posBlock.nextId } : {}),
+        };
+        nextBlocks[posBlock.id] = {
+          ...posBlock,
+          nextId: cnId,
+        };
+        nextBlocks[samplerBlock.id] = {
+          ...samplerBlock,
+          inputs: {
+            ...samplerBlock.inputs,
+            positive_in: cnId,
+          },
+        };
+        return {
+          ...currentWorkspace,
+          blocks: nextBlocks,
+          updatedAt: new Date(this.now()).toISOString(),
+        };
+      }
+    }
+
     if (!spec || !spec.canvasBinding) {
       throw new BootstrapError(
         'E_BOOTSTRAP_INVALID_PACK',
@@ -1162,7 +1239,7 @@ export class BootstrapProvisioner {
       // Stage 1: Preflight
       this.updateStage('preflight', 'running', 5, { detailZh: '核验目录写入权限与磁盘余量' });
       await mkdir(ticket.primaryAssetRoot, { recursive: true });
-      for (const sub of ['checkpoints', 'unet', 'diffusion_models', 'clip', 'text_encoders', 'vae', 'loras', 'upscale_models']) {
+      for (const sub of ['checkpoints', 'unet', 'diffusion_models', 'clip', 'text_encoders', 'vae', 'loras', 'controlnet', 'upscale_models']) {
         await mkdir(path.join(ticket.primaryAssetRoot, 'models', sub), { recursive: true });
       }
       await mkdir(path.join(ticket.primaryAssetRoot, 'output'), { recursive: true });

@@ -1,5 +1,7 @@
 import { compileWorkspaceAst, resolveHardwareTierId } from '../../compiler/index.js';
 import {
+  BUILTIN_TWIN_GPU_PROFILES,
+  CURATED_CUSTOM_NODE_PACKS,
   HARDWARE_TIER_PRESETS,
   QUICK_STYLE_PRESETS,
   SCRATCH_SVG_GEOMETRY,
@@ -15,7 +17,10 @@ import {
   type BootstrapModelCategory,
   type BootstrapModelPackId,
   type CompileOutput,
+  type CuratedCustomNodeId,
+  type CustomNodeJobSnapshot,
   type CustomStylePresetRecord,
+  type CustomTwinGpuProfileInput,
   type DeadlockRecoveryOffer,
   type DiscoveredDistroCandidate,
   type EnvironmentDiagnosticReport,
@@ -24,6 +29,7 @@ import {
   type HardwareTierId,
   type HealthSnapshotPayload,
   type HydratedModelPackCard,
+  type InstalledCustomNodeStatus,
   type LoraCandidateCard,
   type LoraDownloadProgressPayload,
   type LoraDownloadResultPayload,
@@ -44,6 +50,8 @@ import {
   type TrainingSessionSnapshot,
   type TrainingTargetMode,
   type TrainingVerifyCanvasResultPayload,
+  type TwinGpuProfileId,
+  type TwinGpuProfileSpec,
 } from '../../shared/index.js';
 import {
   addDetachedDraftBlock,
@@ -143,7 +151,7 @@ export interface TrainingDrawerState {
   readonly unreadAgentDraftCount: number;
 }
 
-export type EnvDrawerTab = 'bootstrap' | 'existing' | 'inspect';
+export type EnvDrawerTab = 'bootstrap' | 'existing' | 'nodes' | 'inspect';
 
 export type EnvModelCategoryFilter =
   | BootstrapModelCategory
@@ -157,6 +165,7 @@ export interface InstalledModelsMap {
   readonly vaeModels: readonly string[];
   readonly loras: readonly string[];
   readonly upscaleModels: readonly string[];
+  readonly controlnetModels?: readonly string[];
 }
 
 export interface EnvDrawerState {
@@ -174,6 +183,11 @@ export interface EnvDrawerState {
   readonly customScanDirInput: string;
   readonly bootstrapMode: BootstrapJobMode;
   readonly job: BootstrapJobSnapshot | null;
+  readonly customNodes: readonly InstalledCustomNodeStatus[];
+  readonly selectedNodeIds: readonly CuratedCustomNodeId[];
+  readonly customNodeJob: CustomNodeJobSnapshot | null;
+  readonly twinActiveProfileId: TwinGpuProfileId;
+  readonly twinProfiles: readonly TwinGpuProfileSpec[];
   readonly unreadAgentPlanCount: number;
   readonly lastErrorZh: string | null;
   readonly localModels: InstalledModelsMap;
@@ -385,6 +399,12 @@ export interface StudioTransport {
     readonly discoveredDistros?: readonly DiscoveredDistroCandidate[];
     readonly curatedPacks?: readonly HydratedModelPackCard[];
     readonly bootstrapJob?: BootstrapJobSnapshot | null;
+    readonly customNodes?: readonly InstalledCustomNodeStatus[];
+    readonly customNodeJob?: CustomNodeJobSnapshot | null;
+    readonly twinProfiles?: {
+      readonly activeProfileId: TwinGpuProfileId;
+      readonly profiles: readonly TwinGpuProfileSpec[];
+    };
     readonly error?: string;
   }>;
   readonly scanExistingDistros?: (customRootDir?: string) => Promise<{
@@ -436,6 +456,70 @@ export interface StudioTransport {
     readonly ok: boolean;
     readonly workspace?: ScratchWorkspaceAst;
     readonly compiled?: CompileOutput;
+    readonly error?: string;
+  }>;
+  readonly uploadInputImage?: (params: {
+    readonly filename: string;
+    readonly dataBase64: string;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly filename?: string;
+    readonly relativePath?: string;
+    readonly viewUrl?: string;
+    readonly frozenRelPath?: string | null;
+    readonly error?: string;
+  }>;
+  readonly prepareCustomNodes?: (selectedNodes: readonly CuratedCustomNodeId[]) => Promise<{
+    readonly ok: boolean;
+    readonly job?: CustomNodeJobSnapshot;
+    readonly error?: string;
+  }>;
+  readonly startApprovedCustomNodes?: (params: {
+    readonly ticketId: string;
+    readonly confirmationToken: string;
+    readonly userConfirmed: true;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly job?: CustomNodeJobSnapshot;
+    readonly nodes?: readonly InstalledCustomNodeStatus[];
+    readonly compiled?: CompileOutput;
+    readonly error?: string;
+  }>;
+  readonly toggleCustomNode?: (params: {
+    readonly nodeId: CuratedCustomNodeId;
+    readonly enabled: boolean;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly nodes?: readonly InstalledCustomNodeStatus[];
+    readonly compiled?: CompileOutput;
+    readonly error?: string;
+  }>;
+  readonly selectTwinProfile?: (profileId: TwinGpuProfileId) => Promise<{
+    readonly ok: boolean;
+    readonly activeProfileId?: TwinGpuProfileId;
+    readonly profiles?: readonly TwinGpuProfileSpec[];
+    readonly report?: EnvironmentDiagnosticReport;
+    readonly curatedPacks?: readonly HydratedModelPackCard[];
+    readonly health?: HealthSnapshotPayload;
+    readonly error?: string;
+  }>;
+  readonly saveCustomTwinProfile?: (input: CustomTwinGpuProfileInput) => Promise<{
+    readonly ok: boolean;
+    readonly created?: TwinGpuProfileSpec;
+    readonly activeProfileId?: TwinGpuProfileId;
+    readonly profiles?: readonly TwinGpuProfileSpec[];
+    readonly report?: EnvironmentDiagnosticReport;
+    readonly curatedPacks?: readonly HydratedModelPackCard[];
+    readonly health?: HealthSnapshotPayload;
+    readonly error?: string;
+  }>;
+  readonly deleteCustomTwinProfile?: (profileId: TwinGpuProfileId) => Promise<{
+    readonly ok: boolean;
+    readonly activeProfileId?: TwinGpuProfileId;
+    readonly profiles?: readonly TwinGpuProfileSpec[];
+    readonly report?: EnvironmentDiagnosticReport;
+    readonly curatedPacks?: readonly HydratedModelPackCard[];
+    readonly health?: HealthSnapshotPayload;
     readonly error?: string;
   }>;
   readonly openEventStream?: (
@@ -542,7 +626,17 @@ const EMPTY_INSTALLED_MODELS: InstalledModelsMap = {
   vaeModels: [],
   loras: [],
   upscaleModels: [],
+  controlnetModels: [],
 };
+
+const DEFAULT_CUSTOM_NODE_LIST: readonly InstalledCustomNodeStatus[] = CURATED_CUSTOM_NODE_PACKS.map(
+  (spec) => ({
+    ...spec,
+    state: 'not_installed',
+    installedPath: null,
+    runtimeLoaded: null,
+  }),
+);
 
 const DEFAULT_ENV_STATE: EnvDrawerState = {
   open: false,
@@ -559,6 +653,11 @@ const DEFAULT_ENV_STATE: EnvDrawerState = {
   customScanDirInput: '',
   bootstrapMode: 'full_engine_and_models',
   job: null,
+  customNodes: DEFAULT_CUSTOM_NODE_LIST,
+  selectedNodeIds: ['comfyui_controlnet_aux'],
+  customNodeJob: null,
+  twinActiveProfileId: 'mirror_host_gpu',
+  twinProfiles: BUILTIN_TWIN_GPU_PROFILES,
   unreadAgentPlanCount: 0,
   lastErrorZh: null,
   localModels: EMPTY_INSTALLED_MODELS,
@@ -847,6 +946,12 @@ export function createRelativeHostTransport(): StudioTransport {
         readonly discoveredDistros?: readonly DiscoveredDistroCandidate[];
         readonly curatedPacks?: readonly HydratedModelPackCard[];
         readonly bootstrapJob?: BootstrapJobSnapshot | null;
+        readonly customNodes?: readonly InstalledCustomNodeStatus[];
+        readonly customNodeJob?: CustomNodeJobSnapshot | null;
+        readonly twinProfiles?: {
+          readonly activeProfileId: TwinGpuProfileId;
+          readonly profiles: readonly TwinGpuProfileSpec[];
+        };
         readonly error?: string;
       };
     },
@@ -934,6 +1039,116 @@ export function createRelativeHostTransport(): StudioTransport {
         readonly error?: string;
       };
     },
+    async uploadInputImage(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持上传参考图' };
+      const resp = await fetch('comfy-scratch/api/media/upload-input', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly filename?: string;
+        readonly relativePath?: string;
+        readonly viewUrl?: string;
+        readonly frozenRelPath?: string | null;
+        readonly error?: string;
+      };
+    },
+    async prepareCustomNodes(selectedNodes) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持生成扩展节点确认单' };
+      const resp = await fetch('comfy-scratch/api/env/nodes/prepare', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ selectedNodes }),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly job?: CustomNodeJobSnapshot;
+        readonly error?: string;
+      };
+    },
+    async startApprovedCustomNodes(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持安装扩展节点' };
+      const resp = await fetch('comfy-scratch/api/env/nodes/install', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly job?: CustomNodeJobSnapshot;
+        readonly nodes?: readonly InstalledCustomNodeStatus[];
+        readonly compiled?: CompileOutput;
+        readonly error?: string;
+      };
+    },
+    async toggleCustomNode(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持切换扩展节点状态' };
+      const resp = await fetch('comfy-scratch/api/env/nodes/toggle', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly nodes?: readonly InstalledCustomNodeStatus[];
+        readonly compiled?: CompileOutput;
+        readonly error?: string;
+      };
+    },
+    async selectTwinProfile(profileId) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持切换仿真显卡画像' };
+      const resp = await fetch('comfy-scratch/api/env/twin-profiles/select', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ profileId }),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly activeProfileId?: TwinGpuProfileId;
+        readonly profiles?: readonly TwinGpuProfileSpec[];
+        readonly report?: EnvironmentDiagnosticReport;
+        readonly curatedPacks?: readonly HydratedModelPackCard[];
+        readonly health?: HealthSnapshotPayload;
+        readonly error?: string;
+      };
+    },
+    async saveCustomTwinProfile(input) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持保存自定义仿真显卡' };
+      const resp = await fetch('comfy-scratch/api/env/twin-profiles/save', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly created?: TwinGpuProfileSpec;
+        readonly activeProfileId?: TwinGpuProfileId;
+        readonly profiles?: readonly TwinGpuProfileSpec[];
+        readonly report?: EnvironmentDiagnosticReport;
+        readonly curatedPacks?: readonly HydratedModelPackCard[];
+        readonly health?: HealthSnapshotPayload;
+        readonly error?: string;
+      };
+    },
+    async deleteCustomTwinProfile(profileId) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持删除自定义仿真显卡' };
+      const resp = await fetch('comfy-scratch/api/env/twin-profiles/delete', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ profileId }),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly activeProfileId?: TwinGpuProfileId;
+        readonly profiles?: readonly TwinGpuProfileSpec[];
+        readonly report?: EnvironmentDiagnosticReport;
+        readonly curatedPacks?: readonly HydratedModelPackCard[];
+        readonly health?: HealthSnapshotPayload;
+        readonly error?: string;
+      };
+    },
     openEventStream(onEvent, onStatus) {
       if (typeof EventSource !== 'function') {
         onStatus('offline');
@@ -953,6 +1168,7 @@ export function createRelativeHostTransport(): StudioTransport {
         'lora_download_progress',
         'training_status',
         'bootstrap_progress',
+        'custom_nodes_progress',
         'env_updated',
       ];
       const handleMessage = (raw: Event) => {
@@ -2454,6 +2670,16 @@ export class StudioStore {
         bootstrapMode:
           res.report.simulatorMode === 'disabled' ? 'models_only' : this.env.bootstrapMode,
         job: res.bootstrapJob !== undefined ? res.bootstrapJob : this.env.job,
+        customNodes:
+          res.customNodes ?? res.report.installedCustomNodes ?? this.env.customNodes,
+        customNodeJob:
+          res.customNodeJob !== undefined ? res.customNodeJob : this.env.customNodeJob,
+        ...(res.twinProfiles
+          ? {
+              twinActiveProfileId: res.twinProfiles.activeProfileId,
+              twinProfiles: res.twinProfiles.profiles,
+            }
+          : {}),
         localModels: res.report.installedModelFiles,
       };
       this.lora = {
@@ -2592,14 +2818,292 @@ export class StudioStore {
         bootstrapMode: 'full_engine_and_models',
         ...(res.report ? { report: res.report } : {}),
       };
-      this.flashStatus('已切回内置高保真仿真器模式（零显存占用）');
+      this.flashStatus('已切回内置零显存体验沙盒（0 显存占用）');
       this.emit();
       return true;
     } catch (err) {
       this.env = {
         ...this.env,
         isApplying: false,
-        lastErrorZh: err instanceof Error ? err.message : '切换仿真器异常',
+        lastErrorZh: err instanceof Error ? err.message : '切换零显存沙盒异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async uploadReferenceImageForBlock(
+    blockId: string,
+    file: { readonly name: string; readonly dataBase64: string },
+  ): Promise<boolean> {
+    if (!this.transport.uploadInputImage) return false;
+    try {
+      const res = await this.transport.uploadInputImage({
+        filename: file.name,
+        dataBase64: file.dataBase64,
+      });
+      if (!res.ok || !res.relativePath) {
+        this.flashStatus(res.error ?? '参考图安全校验未通过');
+        return false;
+      }
+      this.updateBlockParam(blockId, 'imagePath', res.relativePath);
+      if (res.frozenRelPath) {
+        this.updateBlockParam(blockId, 'imageFrozenPath', res.frozenRelPath);
+        this.updateBlockParam(blockId, 'imageMeasuredSource', res.relativePath);
+      }
+      this.flashStatus(`✓ 参考图已通过位图魔数校验并导入：${res.relativePath}`);
+      return true;
+    } catch (err) {
+      this.flashStatus(err instanceof Error ? err.message : '上传参考图异常');
+      return false;
+    }
+  }
+
+  toggleSelectedCustomNode(nodeId: CuratedCustomNodeId): void {
+    const exists = this.env.selectedNodeIds.includes(nodeId);
+    const nextSelected = exists
+      ? this.env.selectedNodeIds.filter((id) => id !== nodeId)
+      : [...this.env.selectedNodeIds, nodeId];
+    this.env = {
+      ...this.env,
+      selectedNodeIds: nextSelected,
+      lastErrorZh: null,
+    };
+    this.emit();
+  }
+
+  async prepareCustomNodeInstallTicket(): Promise<boolean> {
+    if (!this.transport.prepareCustomNodes) return false;
+    this.env = { ...this.env, isApplying: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const res = await this.transport.prepareCustomNodes(this.env.selectedNodeIds);
+      if (!res.ok || !res.job) {
+        this.env = {
+          ...this.env,
+          isApplying: false,
+          lastErrorZh: res.error ?? '生成扩展节点确认单失败',
+        };
+        this.emit();
+        return false;
+      }
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        customNodeJob: res.job,
+      };
+      this.emit();
+      return true;
+    } catch (err) {
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        lastErrorZh: err instanceof Error ? err.message : '生成扩展节点确认单异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async confirmAndStartCustomNodeInstall(): Promise<boolean> {
+    if (!this.transport.startApprovedCustomNodes) return false;
+    const ticket = this.env.customNodeJob?.ticket;
+    if (!ticket?.confirmationToken) {
+      this.env = {
+        ...this.env,
+        lastErrorZh: '当前确认单缺少单会话 confirmationToken，请点击重新生成确认单后再确认安装。',
+      };
+      this.emit();
+      return false;
+    }
+    this.env = { ...this.env, isApplying: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const res = await this.transport.startApprovedCustomNodes({
+        ticketId: ticket.ticketId,
+        confirmationToken: ticket.confirmationToken,
+        userConfirmed: true,
+      });
+      if (!res.ok) {
+        this.env = {
+          ...this.env,
+          isApplying: false,
+          lastErrorZh: res.error ?? '扩展节点安装失败',
+        };
+        this.emit();
+        return false;
+      }
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        ...(res.job ? { customNodeJob: res.job } : {}),
+        ...(res.nodes ? { customNodes: res.nodes } : {}),
+      };
+      if (res.compiled) {
+        this.compiled = res.compiled;
+      }
+      this.flashStatus('✓ 扩展节点安装完成（PyTorch GPU 环境已受锁保护）');
+      this.emit();
+      return true;
+    } catch (err) {
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        lastErrorZh: err instanceof Error ? err.message : '安装扩展节点异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async toggleInstalledCustomNode(
+    nodeId: CuratedCustomNodeId,
+    enabled: boolean,
+  ): Promise<boolean> {
+    if (!this.transport.toggleCustomNode) return false;
+    this.env = { ...this.env, isApplying: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const res = await this.transport.toggleCustomNode({ nodeId, enabled });
+      if (!res.ok) {
+        this.env = {
+          ...this.env,
+          isApplying: false,
+          lastErrorZh: res.error ?? '切换扩展节点启停状态失败',
+        };
+        this.emit();
+        return false;
+      }
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        ...(res.nodes ? { customNodes: res.nodes } : {}),
+      };
+      if (res.compiled) {
+        this.compiled = res.compiled;
+      }
+      this.flashStatus(enabled ? '已重新启用扩展节点包' : '已将扩展节点包隔离停用 (.disabled)');
+      this.emit();
+      return true;
+    } catch (err) {
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        lastErrorZh: err instanceof Error ? err.message : '切换扩展节点状态异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async selectTwinGpuProfile(profileId: TwinGpuProfileId): Promise<boolean> {
+    if (!this.transport.selectTwinProfile) return false;
+    this.env = { ...this.env, isApplying: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const res = await this.transport.selectTwinProfile(profileId);
+      if (!res.ok) {
+        this.env = {
+          ...this.env,
+          isApplying: false,
+          lastErrorZh: res.error ?? '切换仿真显卡画像失败',
+        };
+        this.emit();
+        return false;
+      }
+      if (res.health) this.health = res.health;
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        ...(res.activeProfileId ? { twinActiveProfileId: res.activeProfileId } : {}),
+        ...(res.profiles ? { twinProfiles: res.profiles } : {}),
+        ...(res.report ? { report: res.report } : {}),
+        ...(res.curatedPacks ? { curatedPacks: res.curatedPacks } : {}),
+      };
+      this.flashStatus(`已切换零显存沙盒仿真显卡：${res.report?.detectedGpu.modelName ?? profileId}`);
+      this.emit();
+      return true;
+    } catch (err) {
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        lastErrorZh: err instanceof Error ? err.message : '切换仿真显卡画像异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async saveCustomTwinGpuProfile(input: CustomTwinGpuProfileInput): Promise<boolean> {
+    if (!this.transport.saveCustomTwinProfile) return false;
+    this.env = { ...this.env, isApplying: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const res = await this.transport.saveCustomTwinProfile(input);
+      if (!res.ok) {
+        this.env = {
+          ...this.env,
+          isApplying: false,
+          lastErrorZh: res.error ?? '保存自定义仿真显卡失败',
+        };
+        this.emit();
+        return false;
+      }
+      if (res.health) this.health = res.health;
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        ...(res.activeProfileId ? { twinActiveProfileId: res.activeProfileId } : {}),
+        ...(res.profiles ? { twinProfiles: res.profiles } : {}),
+        ...(res.report ? { report: res.report } : {}),
+        ...(res.curatedPacks ? { curatedPacks: res.curatedPacks } : {}),
+      };
+      this.flashStatus(`✓ 已新增并激活自定义仿真显卡：${res.created?.modelName ?? input.modelName}`);
+      this.emit();
+      return true;
+    } catch (err) {
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        lastErrorZh: err instanceof Error ? err.message : '保存自定义仿真显卡异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async deleteCustomTwinGpuProfile(profileId: TwinGpuProfileId): Promise<boolean> {
+    if (!this.transport.deleteCustomTwinProfile) return false;
+    this.env = { ...this.env, isApplying: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const res = await this.transport.deleteCustomTwinProfile(profileId);
+      if (!res.ok) {
+        this.env = {
+          ...this.env,
+          isApplying: false,
+          lastErrorZh: res.error ?? '删除自定义仿真显卡失败',
+        };
+        this.emit();
+        return false;
+      }
+      if (res.health) this.health = res.health;
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        ...(res.activeProfileId ? { twinActiveProfileId: res.activeProfileId } : {}),
+        ...(res.profiles ? { twinProfiles: res.profiles } : {}),
+        ...(res.report ? { report: res.report } : {}),
+        ...(res.curatedPacks ? { curatedPacks: res.curatedPacks } : {}),
+      };
+      this.flashStatus('已移除自定义仿真显卡画像');
+      this.emit();
+      return true;
+    } catch (err) {
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        lastErrorZh: err instanceof Error ? err.message : '删除自定义仿真显卡异常',
       };
       this.emit();
       return false;
@@ -3165,6 +3669,23 @@ export class StudioStore {
           job: payload.bootstrapJob as BootstrapJobSnapshot,
         };
       }
+      if (payload.customNodeJob && typeof payload.customNodeJob === 'object') {
+        this.env = {
+          ...this.env,
+          customNodeJob: payload.customNodeJob as CustomNodeJobSnapshot,
+        };
+      }
+      if (payload.twinProfiles && typeof payload.twinProfiles === 'object') {
+        const tp = payload.twinProfiles as {
+          activeProfileId?: TwinGpuProfileId;
+          profiles?: readonly TwinGpuProfileSpec[];
+        };
+        this.env = {
+          ...this.env,
+          ...(tp.activeProfileId ? { twinActiveProfileId: tp.activeProfileId } : {}),
+          ...(Array.isArray(tp.profiles) ? { twinProfiles: tp.profiles } : {}),
+        };
+      }
       if (Array.isArray(payload.customPresets)) {
         this.customPresets = payload.customPresets as CustomStylePresetRecord[];
       }
@@ -3478,13 +3999,40 @@ export class StudioStore {
       return;
     }
 
+    if (envelope.type === 'custom_nodes_progress') {
+      const incomingNodeJob = payload as unknown as CustomNodeJobSnapshot;
+      if (!incomingNodeJob || typeof incomingNodeJob.jobId !== 'string') return;
+      const isAgentNodePlan =
+        incomingNodeJob.origin === 'agent_tool' &&
+        incomingNodeJob.status === 'awaiting_confirmation';
+
+      this.env = {
+        ...this.env,
+        customNodeJob: incomingNodeJob,
+        activeTab: isAgentNodePlan && this.env.open ? 'nodes' : this.env.activeTab,
+        unreadAgentPlanCount:
+          isAgentNodePlan && !this.env.open ? 1 : this.env.unreadAgentPlanCount,
+        lastErrorZh: incomingNodeJob.errorZh ?? null,
+      };
+      if (incomingNodeJob.status === 'completed') {
+        void this.refreshEnvironmentInspection();
+      } else if (isAgentNodePlan && !this.env.open) {
+        this.flashStatus('DeepSeek 已起草扩展节点安装确认单，请在「🩺 环境与底座 -> 🧩 扩展节点」人工确认');
+      }
+      this.emit();
+      return;
+    }
+
     if (envelope.type === 'env_updated') {
-      const rep = payload as unknown as EnvironmentDiagnosticReport;
+      const rawObj = payload as Record<string, unknown>;
+      const rep = (rawObj.report ?? payload) as EnvironmentDiagnosticReport;
       if (rep && typeof rep.checkedAt === 'string') {
         this.env = {
           ...this.env,
           report: rep,
           localModels: rep.installedModelFiles,
+          ...(rep.installedCustomNodes ? { customNodes: rep.installedCustomNodes } : {}),
+          ...(rep.activeTwinProfileId ? { twinActiveProfileId: rep.activeTwinProfileId } : {}),
           curatedPacks: hydrateCuratedModelPacks({
             gpu: rep.detectedGpu,
             installedFiles: rep.installedModelFiles,
@@ -3527,6 +4075,8 @@ export class StudioStore {
                   vaeModels: cat.vaeModels ?? this.env.localModels.vaeModels,
                   loras: cat.loras ?? this.env.localModels.loras,
                   upscaleModels: cat.upscaleModels ?? this.env.localModels.upscaleModels,
+                  controlnetModels:
+                    cat.controlnetModels ?? this.env.localModels.controlnetModels ?? [],
                 },
               };
               if (cat.loras && cat.loras.length > 0) {

@@ -2,8 +2,10 @@ import React, { useMemo, useState } from 'react';
 import {
   BOOTSTRAP_MODEL_CATEGORIES,
   CURATED_BASE_MODEL_PACKS,
+  SANDBOX_DISPLAY_NAME_ZH,
   computeDeduplicatedSelectionPlan,
   type BootstrapModelPackId,
+  type DetectedGpuVendor,
   type HydratedModelPackCard,
 } from '../../shared/index.js';
 import type {
@@ -37,7 +39,7 @@ function formatOwnershipBadge(mode: string | undefined): { label: string; cls: s
     case 'cold_unstarted':
       return { label: '⚪ 本地真机已就绪 (0MB 冷停)', cls: 'cs-env-badge--cold' };
     default:
-      return { label: '🧪 内置高保真仿真器', cls: 'cs-env-badge--sim' };
+      return { label: `🧪 ${SANDBOX_DISPLAY_NAME_ZH}`, cls: 'cs-env-badge--sim' };
   }
 }
 
@@ -47,6 +49,12 @@ export function EnvironmentSetupDrawer({
 }: EnvironmentSetupDrawerProps): React.ReactElement | null {
   const { env, health } = snapshot;
   const [logsExpanded, setLogsExpanded] = useState(false);
+  const [nodeLogsExpanded, setNodeLogsExpanded] = useState(false);
+  const [customGpuFormOpen, setCustomGpuFormOpen] = useState(false);
+  const [customGpuVendor, setCustomGpuVendor] = useState<Exclude<DetectedGpuVendor, 'unknown'>>('nvidia');
+  const [customGpuModelName, setCustomGpuModelName] = useState('');
+  const [customGpuVramGb, setCustomGpuVramGb] = useState(16);
+  const [customGpuRamGb, setCustomGpuRamGb] = useState(32);
 
   const displayPacks: readonly HydratedModelPackCard[] = useMemo(() => {
     const baseList: readonly HydratedModelPackCard[] =
@@ -90,6 +98,10 @@ export function EnvironmentSetupDrawer({
   const isJobRunning = activeJob?.status === 'running';
   const pendingTicket =
     activeJob?.status === 'awaiting_confirmation' ? activeJob.ticket : null;
+  const activeNodeJob = env.customNodeJob;
+  const pendingNodeTicket =
+    activeNodeJob?.status === 'awaiting_confirmation' ? activeNodeJob.ticket : null;
+  const enabledNodesCount = env.customNodes.filter((n) => n.state === 'installed_enabled').length;
 
   const categoryButtons: ReadonlyArray<{ id: EnvModelCategoryFilter; label: string }> = [
     { id: 'recommended_for_gpu', label: '🌟 显卡智能推荐' },
@@ -152,7 +164,7 @@ export function EnvironmentSetupDrawer({
             className={`cs-drawer-tab ${env.activeTab === 'bootstrap' ? 'cs-drawer-tab--active' : ''}`}
             onClick={() => store.setEnvTab('bootstrap')}
           >
-            ⚡ 自动部署与精选底座 ({CURATED_BASE_MODEL_PACKS.length})
+            ⚡ 部署/底座 ({CURATED_BASE_MODEL_PACKS.length})
           </button>
           <button
             type="button"
@@ -162,8 +174,18 @@ export function EnvironmentSetupDrawer({
             className={`cs-drawer-tab ${env.activeTab === 'existing' ? 'cs-drawer-tab--active' : ''}`}
             onClick={() => store.setEnvTab('existing')}
           >
-            📂 接入已有整合包
+            📂 已有整合包
             {env.discoveredDistros.length > 0 ? ` (${env.discoveredDistros.length})` : ''}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={env.activeTab === 'nodes'}
+            data-env-tab="nodes"
+            className={`cs-drawer-tab ${env.activeTab === 'nodes' ? 'cs-drawer-tab--active' : ''}`}
+            onClick={() => store.setEnvTab('nodes')}
+          >
+            🧩 扩展节点 ({enabledNodesCount}/{env.customNodes.length || 4})
           </button>
           <button
             type="button"
@@ -173,7 +195,7 @@ export function EnvironmentSetupDrawer({
             className={`cs-drawer-tab ${env.activeTab === 'inspect' ? 'cs-drawer-tab--active' : ''}`}
             onClick={() => store.setEnvTab('inspect')}
           >
-            🩺 全景体检详情
+            🩺 体检与沙盒
           </button>
         </nav>
 
@@ -618,7 +640,195 @@ export function EnvironmentSetupDrawer({
             </div>
           )}
 
-          {/* ==================== TAB 3: FULL ENVIRONMENT DOCTOR ==================== */}
+          {/* ==================== TAB 3: WHITELISTED CUSTOM NODES MANAGER ==================== */}
+          {env.activeTab === 'nodes' && (
+            <div className="cs-env-section">
+              <div className="cs-env-info-banner">
+                <strong>🛡 防炸环境双层护航：</strong>
+                本插件「图生图」、「官方 Canny 线稿控图」与「安全修脸精修」均<strong>免装任何第三方插件即可开箱运行</strong>！下方精选 4 款锁定稳定 Release 版本的社区开源扩展包（免预装 Git），安装依赖时<strong>自动锁定当前 GPU 版 PyTorch 版本并剥离裸 torch 项</strong>，100% 杜绝把 CUDA / ROCm 环境覆盖成 CPU。
+              </div>
+
+              <div className="cs-env-distro-list">
+                {env.customNodes.map((node) => {
+                  const checked = env.selectedNodeIds.includes(node.nodeId);
+                  const isEnabled = node.state === 'installed_enabled';
+                  const isDisabled = node.state === 'installed_disabled';
+                  return (
+                    <div
+                      key={node.nodeId}
+                      data-custom-node-card={node.nodeId}
+                      className={`cs-env-pack-card ${checked ? 'cs-env-pack-card--selected' : ''} ${
+                        isEnabled ? 'cs-env-pack-card--installed' : ''
+                      }`}
+                    >
+                      <div className="cs-env-pack-top">
+                        <label className="cs-env-pack-check">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={env.isApplying || activeNodeJob?.status === 'running'}
+                            onChange={() => store.toggleSelectedCustomNode(node.nodeId)}
+                          />
+                          <strong className="cs-env-pack-title">{node.titleZh}</strong>
+                        </label>
+                        <div className="cs-env-subchips">
+                          <span className="cs-env-chip cs-mono">{node.pinnedTag}</span>
+                          <span className="cs-env-chip">{node.licenseSpdx}</span>
+                          <span
+                            className={`cs-env-fit-badge ${
+                              isEnabled
+                                ? 'cs-env-fit--recommended_best'
+                                : isDisabled
+                                  ? 'cs-env-fit--swap_warning'
+                                  : 'cs-env-fit--smooth_fit'
+                            }`}
+                          >
+                            {isEnabled
+                              ? '✅ 已安装并启用'
+                              : isDisabled
+                                ? '⏸ 已隔离停用 (.disabled)'
+                                : `约 ${formatBytesHuman(node.estimatedSizeBytes)}`}
+                          </span>
+                        </div>
+                      </div>
+
+                      <p className="cs-env-pack-sub">{node.subtitleZh}</p>
+                      <div className="cs-env-pack-tags">
+                        <span className="cs-env-style-tag">✨ {node.unlocksSummaryZh}</span>
+                      </div>
+                      {node.heavyDepsWarningZh && (
+                        <div className="cs-env-tip-inline">💡 {node.heavyDepsWarningZh}</div>
+                      )}
+
+                      <div className="cs-env-pack-foot">
+                        <span className="cs-mono">目录：custom_nodes/{node.dirName}</span>
+                        {(isEnabled || isDisabled) && (
+                          <button
+                            type="button"
+                            data-toggle-node={node.nodeId}
+                            disabled={env.isApplying}
+                            className="cs-pill cs-pill--action"
+                            onClick={() =>
+                              void store.toggleInstalledCustomNode(node.nodeId, !isEnabled)
+                            }
+                          >
+                            {isEnabled ? '⏸ 一键隔离停用' : '▶ 重新启用'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Approval & Install Progress Box */}
+              <div className="cs-env-action-box">
+                <div className="cs-env-summary-line">
+                  <div>
+                    <strong>已勾选 {env.selectedNodeIds.length} 个白名单扩展包</strong>
+                    <span> · 强制开启 PyTorch 版本约束锁与 Zip-Slip 校验</span>
+                  </div>
+                  {!pendingNodeTicket && activeNodeJob?.status !== 'running' && (
+                    <button
+                      type="button"
+                      data-action="prepare-custom-nodes"
+                      disabled={env.isApplying || env.selectedNodeIds.length === 0}
+                      className="cs-run-btn cs-run-btn--ready"
+                      onClick={() => void store.prepareCustomNodeInstallTicket()}
+                    >
+                      {env.isApplying ? '预检中…' : '📝 生成扩展节点安装确认单'}
+                    </button>
+                  )}
+                </div>
+
+                {pendingNodeTicket && (
+                  <div className="cs-env-ticket-panel" data-testid="custom-node-ticket-panel">
+                    <div className="cs-env-ticket-title">
+                      🔒 扩展节点安装确认单（不受自动直出豁免，须人工点击确认）
+                    </div>
+                    <div className="cs-env-ticket-grid">
+                      <div>
+                        <span>目标目录：</span>
+                        <code className="cs-mono">{pendingNodeTicket.customNodesDir}</code>
+                      </div>
+                      <div>
+                        <span>PyTorch 防护：</span>
+                        <strong>{activeNodeJob?.torchPinSummaryZh ?? '已启用版本锁'}</strong>
+                      </div>
+                    </div>
+                    <div className="cs-env-ticket-btns">
+                      {pendingNodeTicket.confirmationToken ? (
+                        <button
+                          type="button"
+                          data-action="confirm-install-custom-nodes"
+                          disabled={env.isApplying}
+                          className="cs-run-btn cs-run-btn--ready"
+                          onClick={() => void store.confirmAndStartCustomNodeInstall()}
+                        >
+                          ✅ 确认并开始安装扩展节点
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={env.isApplying}
+                          className="cs-run-btn cs-run-btn--ready"
+                          onClick={() => void store.prepareCustomNodeInstallTicket()}
+                        >
+                          🔄 刷新本地确认令牌后安装
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {activeNodeJob &&
+                  (activeNodeJob.status === 'running' ||
+                    activeNodeJob.status === 'completed' ||
+                    activeNodeJob.status === 'failed') && (
+                    <div className="cs-env-progress-panel">
+                      <div className="cs-env-progress-head">
+                        <strong>
+                          {activeNodeJob.status === 'running'
+                            ? `⏳ ${activeNodeJob.stepDetailZh ?? '安装中…'}`
+                            : activeNodeJob.status === 'completed'
+                              ? `🎉 ${activeNodeJob.stepDetailZh ?? '安装完成'}`
+                              : `⛔ 安装失败：${activeNodeJob.errorZh ?? ''}`}
+                        </strong>
+                        <span className="cs-mono">{Math.round(activeNodeJob.overallPercent)}%</span>
+                      </div>
+                      <div className="cs-env-progress-bar">
+                        <div
+                          className="cs-env-progress-fill"
+                          style={{
+                            width: `${Math.min(100, Math.max(0, activeNodeJob.overallPercent))}%`,
+                          }}
+                        />
+                      </div>
+                      {activeNodeJob.logTail.length > 0 && (
+                        <div className="cs-env-logs-wrap">
+                          <button
+                            type="button"
+                            className="cs-env-log-toggle"
+                            onClick={() => setNodeLogsExpanded((v) => !v)}
+                          >
+                            {nodeLogsExpanded
+                              ? '收起安装日志'
+                              : `查看安装日志 (${activeNodeJob.logTail.length} 行)`}
+                          </button>
+                          {nodeLogsExpanded && (
+                            <pre className="cs-env-log-pre cs-mono">
+                              {activeNodeJob.logTail.join('\n')}
+                            </pre>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+              </div>
+            </div>
+          )}
+
+          {/* ==================== TAB 4: FULL ENVIRONMENT DOCTOR & TWIN GPU SANDBOX ==================== */}
           {env.activeTab === 'inspect' && (
             <div className="cs-env-section">
               <div className="cs-env-inspect-actions">
@@ -637,10 +847,149 @@ export function EnvironmentSetupDrawer({
                     className="cs-pill cs-pill--action"
                     onClick={() => void store.switchBackToSimulator()}
                   >
-                    🧪 切回内置 RX 9070 XT 高保真仿真器
+                    🧪 切回{SANDBOX_DISPLAY_NAME_ZH}
                   </button>
                 )}
               </div>
+
+              {/* Extensible Zero-VRAM Twin GPU Profile Registry & Custom GPU Creator */}
+              {health.simulatorMode === 'rx9070xt_twin' && (
+                <div className="cs-env-mode-card" data-testid="twin-gpu-sandbox-card">
+                  <div className="cs-env-disk-label">
+                    <strong>🧪 {SANDBOX_DISPLAY_NAME_ZH} · 多显卡仿真画像切换器</strong>
+                    <button
+                      type="button"
+                      data-action="toggle-custom-gpu-form"
+                      className="cs-pill cs-pill--action"
+                      onClick={() => setCustomGpuFormOpen((v) => !v)}
+                    >
+                      {customGpuFormOpen ? '收起新增表单' : '➕ 新增自定义仿真显卡'}
+                    </button>
+                  </div>
+                  <p className="cs-env-pack-sub">
+                    未安装 ComfyUI 时可 0 显存跑通全套积木、控图与红线压测；切换不同显卡画像可实时预览该显卡在「部署/底座」中的智能适配推荐策略，也可随时自由添加任意新显卡型号。
+                  </p>
+                  <div className="cs-twin-profile-grid">
+                    {env.twinProfiles.map((prof) => {
+                      const active = env.twinActiveProfileId === prof.profileId;
+                      return (
+                        <div
+                          key={prof.profileId}
+                          data-twin-profile={prof.profileId}
+                          className={`cs-twin-profile-item ${active ? 'cs-twin-profile-item--active' : ''}`}
+                        >
+                          <button
+                            type="button"
+                            className="cs-twin-profile-btn"
+                            disabled={env.isApplying}
+                            onClick={() => void store.selectTwinGpuProfile(prof.profileId)}
+                          >
+                            <div className="cs-twin-profile-top">
+                              <strong>{prof.labelZh}</strong>
+                              <span className="cs-env-chip">{prof.badgeZh}</span>
+                            </div>
+                            <span className="cs-twin-profile-sub">{prof.summaryZh}</span>
+                          </button>
+                          {!prof.builtin && (
+                            <button
+                              type="button"
+                              aria-label={`删除自定义仿真显卡 ${prof.labelZh}`}
+                              className="cs-twin-profile-del"
+                              disabled={env.isApplying}
+                              onClick={() => void store.deleteCustomTwinGpuProfile(prof.profileId)}
+                            >
+                              🗑
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {customGpuFormOpen && (
+                    <div className="cs-twin-custom-form" data-testid="custom-twin-gpu-form">
+                      <div className="cs-ctrl-row cs-ctrl-row--wrap">
+                        <label className="cs-ctrl-label cs-ctrl-label--grow">
+                          <span>显卡型号名称</span>
+                          <input
+                            type="text"
+                            className="cs-env-input"
+                            placeholder="如 NVIDIA GeForce RTX 5090 / Intel Arc B580 / RX 7900 XTX"
+                            value={customGpuModelName}
+                            onChange={(e) => setCustomGpuModelName(e.target.value)}
+                          />
+                        </label>
+                        <label className="cs-ctrl-label cs-ctrl-label--compact">
+                          <span>架构厂商</span>
+                          <select
+                            className="cs-well-select"
+                            value={customGpuVendor}
+                            onChange={(e) =>
+                              setCustomGpuVendor(
+                                e.target.value as Exclude<DetectedGpuVendor, 'unknown'>,
+                              )
+                            }
+                          >
+                            <option value="nvidia">NVIDIA CUDA</option>
+                            <option value="amd">AMD ROCm</option>
+                            <option value="intel_or_igpu">Intel / 核显</option>
+                          </select>
+                        </label>
+                        <label className="cs-ctrl-label cs-ctrl-label--compact">
+                          <span>显存 (GB)</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={192}
+                            step={1}
+                            className="cs-well-input cs-mono"
+                            value={customGpuVramGb}
+                            onChange={(e) => setCustomGpuVramGb(Number(e.target.value) || 8)}
+                          />
+                        </label>
+                        <label className="cs-ctrl-label cs-ctrl-label--compact">
+                          <span>系统内存 (GB)</span>
+                          <input
+                            type="number"
+                            min={8}
+                            max={512}
+                            step={8}
+                            className="cs-well-input cs-mono"
+                            value={customGpuRamGb}
+                            onChange={(e) => setCustomGpuRamGb(Number(e.target.value) || 32)}
+                          />
+                        </label>
+                      </div>
+                      <div className="cs-env-ticket-btns">
+                        <button
+                          type="button"
+                          data-action="save-custom-twin-gpu"
+                          disabled={env.isApplying || customGpuModelName.trim().length < 2}
+                          className="cs-run-btn cs-run-btn--ready"
+                          onClick={() => {
+                            void store
+                              .saveCustomTwinGpuProfile({
+                                labelZh: `🛠 自定义 · ${customGpuModelName.trim()} (${customGpuVramGb}GB)`,
+                                vendor: customGpuVendor,
+                                modelName: customGpuModelName.trim(),
+                                vramGb: customGpuVramGb,
+                                ramGb: customGpuRamGb,
+                              })
+                              .then((ok) => {
+                                if (ok) {
+                                  setCustomGpuModelName('');
+                                  setCustomGpuFormOpen(false);
+                                }
+                              });
+                          }}
+                        >
+                          💾 保存并切换至该仿真显卡
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {env.report ? (
                 <div className="cs-env-report-grid">
@@ -681,8 +1030,9 @@ export function EnvironmentSetupDrawer({
                     <strong>
                       Checkpoints {env.report.modelCounts.checkpoints} · UNet{' '}
                       {env.report.modelCounts.unet} · CLIP {env.report.modelCounts.clip} · VAE{' '}
-                      {env.report.modelCounts.vae} · LoRA {env.report.modelCounts.loras} · 超分{' '}
-                      {env.report.modelCounts.upscaleModels}
+                      {env.report.modelCounts.vae} · ControlNet{' '}
+                      {env.report.modelCounts.controlnet ?? 0} · LoRA {env.report.modelCounts.loras}{' '}
+                      · 超分 {env.report.modelCounts.upscaleModels}
                     </strong>
                   </div>
                   <div className="cs-env-kv">

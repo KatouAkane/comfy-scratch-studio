@@ -376,6 +376,10 @@ export class Rx9070XtSimulator {
     return this.envSnapshot;
   }
 
+  getEnvSnapshot(): EnvSnapshotManifest {
+    return this.envSnapshot;
+  }
+
   getTelemetrySnapshot(): SimulatorTelemetrySnapshot {
     return {
       running: this.server !== null,
@@ -399,25 +403,25 @@ export class Rx9070XtSimulator {
     const ramTotal = this.envSnapshot.ramTotalBytes;
     const pagefileTotal = this.envSnapshot.pagefileTotalBytes;
 
-    let vramFree = 16_450_000_000;
+    let vramFree = Math.max(0, Math.round(vramTotal * 0.96));
     let torchVramTotal = 0;
     let torchVramFree = 0;
-    let ramFree = 22_500_000_000;
-    let pagefileFree = 7_850_000_000;
+    let ramFree = Math.max(0, Math.round(ramTotal * 0.66));
+    let pagefileFree = Math.max(0, Math.round(pagefileTotal * 0.84));
 
     if (this.modelsLoaded === 'krea2') {
       // Krea 2 Turbo 3-piece = 17.67GB > 15.92GB RX 9070 XT VRAM -> active host RAM/pagefile swap-out
-      vramFree = 1_150_000_000;
-      torchVramTotal = 15_400_000_000;
-      torchVramFree = 520_000_000;
-      ramFree = 15_200_000_000;
-      pagefileFree = 4_950_000_000;
+      vramFree = Math.min(vramTotal, Math.round(vramTotal * 0.07));
+      torchVramTotal = Math.round(vramTotal * 0.9);
+      torchVramFree = Math.round(vramTotal * 0.03);
+      ramFree = Math.max(0, Math.round(ramTotal * 0.44));
+      pagefileFree = Math.max(0, Math.round(pagefileTotal * 0.53));
     } else if (this.modelsLoaded === 'illustrious') {
-      vramFree = 9_600_000_000;
-      torchVramTotal = 7_100_000_000;
-      torchVramFree = 840_000_000;
-      ramFree = 19_400_000_000;
-      pagefileFree = 6_900_000_000;
+      vramFree = Math.max(Math.round(vramTotal * 0.12), vramTotal - Math.min(vramTotal, 7_100_000_000));
+      torchVramTotal = Math.min(vramTotal, 7_100_000_000);
+      torchVramFree = Math.min(torchVramTotal, 840_000_000);
+      ramFree = Math.max(0, Math.round(ramTotal * 0.56));
+      pagefileFree = Math.max(0, Math.round(pagefileTotal * 0.74));
     }
 
     return {
@@ -449,7 +453,16 @@ export class Rx9070XtSimulator {
 
   private buildObjectInfo(): Record<string, unknown> {
     const snap = this.envSnapshot;
-    return {
+    const cnModels =
+      snap.controlnetModels && snap.controlnetModels.length > 0
+        ? snap.controlnetModels
+        : [
+            'controlnet-union-sdxl-promax.safetensors',
+            'flux-krea-union-controlnet-fp8.safetensors',
+          ];
+    const customNodeSet = new Set<string>(snap.customNodes ?? []);
+
+    const baseNodes: Record<string, unknown> = {
       UNETLoader: {
         name: 'UNETLoader',
         category: 'advanced/loaders',
@@ -594,6 +607,141 @@ export class Rx9070XtSimulator {
         input: { required: { upscale_model: ['UPSCALE_MODEL'], image: ['IMAGE'] } },
         output: ['IMAGE'],
       },
+      LoadImage: {
+        name: 'LoadImage',
+        category: 'image',
+        input: { required: { image: [['example.png']] } },
+        output: ['IMAGE', 'MASK'],
+      },
+      LoadImageMask: {
+        name: 'LoadImageMask',
+        category: 'mask',
+        input: { required: { image: [['example.png']], channel: [['alpha', 'red', 'green', 'blue']] } },
+        output: ['MASK'],
+      },
+      VAEEncode: {
+        name: 'VAEEncode',
+        category: 'latent',
+        input: { required: { pixels: ['IMAGE'], vae: ['VAE'] } },
+        output: ['LATENT'],
+      },
+      VAEEncodeForInpaint: {
+        name: 'VAEEncodeForInpaint',
+        category: 'latent/inpaint',
+        input: {
+          required: {
+            pixels: ['IMAGE'],
+            vae: ['VAE'],
+            mask: ['MASK'],
+            grow_mask_by: ['INT', { default: 6, min: 0, max: 64 }],
+          },
+        },
+        output: ['LATENT'],
+      },
+      ImageScale: {
+        name: 'ImageScale',
+        category: 'image/upscaling',
+        input: {
+          required: {
+            image: ['IMAGE'],
+            upscale_method: [['lanczos', 'bicubic', 'bilinear', 'area', 'nearest-exact']],
+            width: ['INT', { default: 1024, min: 64, max: 4096 }],
+            height: ['INT', { default: 1024, min: 64, max: 4096 }],
+            crop: [['disabled', 'center']],
+          },
+        },
+        output: ['IMAGE'],
+      },
+      ImageCrop: {
+        name: 'ImageCrop',
+        category: 'image/transform',
+        input: {
+          required: {
+            image: ['IMAGE'],
+            width: ['INT', { default: 512, min: 64, max: 4096 }],
+            height: ['INT', { default: 512, min: 64, max: 4096 }],
+            x: ['INT', { default: 0, min: 0, max: 4096 }],
+            y: ['INT', { default: 0, min: 0, max: 4096 }],
+          },
+        },
+        output: ['IMAGE'],
+      },
+      SolidMask: {
+        name: 'SolidMask',
+        category: 'mask',
+        input: {
+          required: {
+            value: ['FLOAT', { default: 1.0, min: 0.0, max: 1.0 }],
+            width: ['INT', { default: 512, min: 1, max: 4096 }],
+            height: ['INT', { default: 512, min: 1, max: 4096 }],
+          },
+        },
+        output: ['MASK'],
+      },
+      FeatherMask: {
+        name: 'FeatherMask',
+        category: 'mask',
+        input: {
+          required: {
+            mask: ['MASK'],
+            left: ['INT', { default: 24, min: 0, max: 512 }],
+            top: ['INT', { default: 24, min: 0, max: 512 }],
+            right: ['INT', { default: 24, min: 0, max: 512 }],
+            bottom: ['INT', { default: 24, min: 0, max: 512 }],
+          },
+        },
+        output: ['MASK'],
+      },
+      ImageCompositeMasked: {
+        name: 'ImageCompositeMasked',
+        category: 'mask/compositing',
+        input: {
+          required: {
+            destination: ['IMAGE'],
+            source: ['IMAGE'],
+            x: ['INT', { default: 0, min: 0, max: 4096 }],
+            y: ['INT', { default: 0, min: 0, max: 4096 }],
+            resize_source: ['BOOLEAN', { default: false }],
+          },
+          optional: { mask: ['MASK'] },
+        },
+        output: ['IMAGE'],
+      },
+      Canny: {
+        name: 'Canny',
+        category: 'image/preprocessors',
+        input: {
+          required: {
+            image: ['IMAGE'],
+            low_threshold: ['FLOAT', { default: 0.35, min: 0.01, max: 0.99 }],
+            high_threshold: ['FLOAT', { default: 0.75, min: 0.01, max: 0.99 }],
+          },
+        },
+        output: ['IMAGE'],
+      },
+      ControlNetLoader: {
+        name: 'ControlNetLoader',
+        category: 'loaders',
+        input: { required: { control_net_name: [cnModels] } },
+        output: ['CONTROL_NET'],
+      },
+      ControlNetApplyAdvanced: {
+        name: 'ControlNetApplyAdvanced',
+        category: 'conditioning/controlnet',
+        input: {
+          required: {
+            positive: ['CONDITIONING'],
+            negative: ['CONDITIONING'],
+            control_net: ['CONTROL_NET'],
+            image: ['IMAGE'],
+            strength: ['FLOAT', { default: 0.85, min: 0.0, max: 2.0 }],
+            start_percent: ['FLOAT', { default: 0.0, min: 0.0, max: 1.0 }],
+            end_percent: ['FLOAT', { default: 0.85, min: 0.0, max: 1.0 }],
+          },
+          optional: { vae: ['VAE'] },
+        },
+        output: ['CONDITIONING', 'CONDITIONING'],
+      },
       SaveImage: {
         name: 'SaveImage',
         category: 'image',
@@ -606,6 +754,53 @@ export class Rx9070XtSimulator {
         output: [],
       },
     };
+
+    if (customNodeSet.has('comfyui_controlnet_aux')) {
+      baseNodes.DWPreprocessor = {
+        name: 'DWPreprocessor',
+        category: 'ControlNet Preprocessors/Faces and Poses',
+        input: { required: { image: ['IMAGE'] } },
+        output: ['IMAGE'],
+      };
+      baseNodes.DepthAnythingV2Preprocessor = {
+        name: 'DepthAnythingV2Preprocessor',
+        category: 'ControlNet Preprocessors/Normal and Depth Estimators',
+        input: { required: { image: ['IMAGE'] } },
+        output: ['IMAGE'],
+      };
+      baseNodes.AnimeLineArtPreprocessor = {
+        name: 'AnimeLineArtPreprocessor',
+        category: 'ControlNet Preprocessors/Line Extractors',
+        input: { required: { image: ['IMAGE'] } },
+        output: ['IMAGE'],
+      };
+    }
+
+    if (customNodeSet.has('comfyui_gguf')) {
+      baseNodes.UnetLoaderGGUF = {
+        name: 'UnetLoaderGGUF',
+        category: 'bootleg',
+        input: { required: { unet_name: [[]] } },
+        output: ['MODEL'],
+      };
+    }
+
+    if (customNodeSet.has('comfyui_impact_pack')) {
+      baseNodes.UltralyticsDetectorProvider = {
+        name: 'UltralyticsDetectorProvider',
+        category: 'ImpactPack',
+        input: { required: { model_name: [['bbox/face_yolov8m.pt']] } },
+        output: ['BBOX_DETECTOR', 'SEGM_DETECTOR'],
+      };
+      baseNodes.FaceDetailer = {
+        name: 'FaceDetailer',
+        category: 'ImpactPack/Detailer',
+        input: { required: { image: ['IMAGE'], model: ['MODEL'] } },
+        output: ['IMAGE'],
+      };
+    }
+
+    return baseNodes;
   }
 
   private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -904,7 +1099,11 @@ export class Rx9070XtSimulator {
         }
       }
 
-      if (node.class_type === 'KSampler' || node.class_type === 'KSamplerAdvanced') {
+      if (
+        node.class_type === 'KSampler' ||
+        node.class_type === 'KSamplerAdvanced' ||
+        node.class_type === 'FaceDetailer'
+      ) {
         const steps = Math.max(1, Math.min(64, Math.trunc(Number(node.inputs.steps ?? 12))));
         const extractedSeed = extractSeedFromNode(node);
         if (extractedSeed !== null) {

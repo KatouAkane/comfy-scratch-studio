@@ -24,8 +24,9 @@
 - [x] **T009** 本机 RTX 5070 Laptop 8G（Blackwell `sm_120`）真机双架构全栈部署与实跑验收闭环（部署 `PyTorch 2.11+cu128` + `ComfyUI` + `19.8GB` Illustrious SDXL / Krea 2 Turbo NVFP4 / 双架构 LoRA 全套权重；新增 `cuda_nvidia` 启动档、Krea 2 真机节点与 Windows `_pinned` 路径自适应、异步 `/free` 显存回收差值采样；真卡实跑产出 `1728×972` 与 `1920×1080` 成图、捕获 24 帧实时去噪流并实测回收 `+4355.4MB` 显存，已挂载至 `DSH NEXT` 真机模式）
 - [x] **T010** 持久化自定义模板库 + `comfy_preset_manage` Agent 模板管理工具闭环（新增 `src/host/preset-library.ts` 原子持久化 `<ComfyUI-Shared>/templates/custom-presets.json`，接入 `/api/presets/*`、`comfy_preset_manage` `list/save/apply/delete`、`comfy_workspace_patch` 自定义模板展开、`EventSource` `presets_updated` 穷尽订阅及顶栏卡片/行内保存表单；代码轨 `npm run check` + 亮/暗色浏览器视觉轨验收全绿）
 - [x] **T011** 存量整合包（秋叶绘世包/便携版/Desktop/Stability Matrix）零配置原位互通、绘世启动器 `:8188` 和平附着、基于 DSH 内置 Python 3.12 (`cp312`) 的零环境一键自适应部署引擎与五大分类 10+1 款精选底座库（含共享组件去重计费、HTTP `206 Range` 断点续传、防 Zip-Slip、`EnvironmentSetupDrawer`、智能顶部引导条与第 8 个 Agent Tool `comfy_env_setup`）
+- [x] **T012** 黄金混合精准控图（图生图 `Img2Img` + 官方免插件 `Canny` / `Aux` 骨骼景深 `ControlNet` + 三模自适应防死锁修脸 `Detailer`）、四大锁定版本白名单扩展节点管家（含 PyTorch 版本约束锁防覆盖与 `.disabled` 一键隔离）及可扩展多显卡「零显存体验沙盒」画像系统（`twin-profiles.ts` + 自定义仿真显卡持久化）
 
 ## 当前指针
 
-- **最新完成**：`T011 存量整合包无损接管 + 零环境一键本地自适应部署与 10+1 款精选底座商店闭环`（8 个 Agent Tools + 代码轨 `npm run check` + 亮/暗色浏览器视觉轨验收全绿）
-- **开箱即用**：在「Comfy 积木工坊」点击顶栏 `🩺 环境/底座` 即可一键接入秋叶整合包、和平附着已运行的绘世启动器 `:8188`，或零前置依赖全自动部署本地 CUDA/ROCm 环境与精选底座
+- **最新完成**：`T012 黄金混合精准控图 + 三模安全修脸 + 白名单扩展节点管家 + 可扩展零显存仿真显卡画像`（`npm run check` 16 套件 91 测试全绿）
+- **下一里程碑**：`T013`（`.gguf` 二进制魔数安全校验与低显存量化加载 + 外部野生 `.png`/`.json` 工作流体检与红线自动清洗）

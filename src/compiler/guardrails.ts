@@ -9,6 +9,7 @@ import {
   type ComfyPromptGraph,
   type HardwareTierId,
   type MeasuredInpaintMaskInfo,
+  type MeasuredInputImageInfo,
   type ModelArch,
   type ScratchBlockNode,
   type ScratchWorkspaceAst,
@@ -40,11 +41,14 @@ export interface ActiveWorkflowTopology {
   readonly loraBlocks: readonly ScratchBlockNode[];
   readonly positivePrompts: readonly ScratchBlockNode[];
   readonly negativePrompts: readonly ScratchBlockNode[];
+  readonly controlNetBlocks: readonly ScratchBlockNode[];
   readonly latentBlocks: readonly ScratchBlockNode[];
   readonly inpaintBlocks: readonly ScratchBlockNode[];
+  readonly img2imgBlocks: readonly ScratchBlockNode[];
   readonly singleSamplers: readonly ScratchBlockNode[];
   readonly expertSecondSamplers: readonly ScratchBlockNode[];
   readonly vaeBlocks: readonly ScratchBlockNode[];
+  readonly faceDetailerBlocks: readonly ScratchBlockNode[];
   readonly upscaleBlocks: readonly ScratchBlockNode[];
   readonly outputBlocks: readonly ScratchBlockNode[];
 }
@@ -58,8 +62,12 @@ export interface AstGuardrailResult {
 export interface ValidateAstGuardrailsOptions {
   /** Authoritative host-measured PNG alpha mask ratios & SHA-256 fingerprints keyed by block.id. */
   readonly measuredMasks?: Readonly<Record<string, MeasuredInpaintMaskInfo>>;
-  /** When true (host compile/enqueue), unverified AST maskAreaKnown claims are rejected as unknown. */
+  /** Authoritative host-verified immutable input image snapshots for Img2Img & ControlNet blocks. */
+  readonly measuredInputImages?: Readonly<Record<string, MeasuredInputImageInfo>>;
+  /** When true (host compile/enqueue), unverified AST maskAreaKnown/frozen claims are rejected. */
   readonly requireHostMaskMeasurement?: boolean;
+  /** Optional list of enabled custom node IDs known on the active backend. */
+  readonly installedCustomNodeIds?: readonly string[];
 }
 
 export interface ComfyPromptGuardrailContext {
@@ -76,6 +84,7 @@ function isSamplerNodeClass(classType: string): boolean {
   return (
     classType === 'KSampler' ||
     classType === 'KSamplerAdvanced' ||
+    classType === 'FaceDetailer' ||
     classType.startsWith('SamplerCustom')
   );
 }
@@ -181,11 +190,14 @@ export function collectActiveWorkflowTopology(ast: ScratchWorkspaceAst): ActiveW
   const loraBlocks = activeBlocks.filter((b) => b.kind === 'lora_stack_item');
   const positivePrompts = activeBlocks.filter((b) => b.kind === 'prompt_positive');
   const negativePrompts = activeBlocks.filter((b) => b.kind === 'prompt_negative');
+  const controlNetBlocks = activeBlocks.filter((b) => b.kind === 'controlnet_guidance');
   const latentBlocks = activeBlocks.filter((b) => b.kind === 'latent_canvas_size');
   const inpaintBlocks = activeBlocks.filter((b) => b.kind === 'image_load_inpaint_mask');
+  const img2imgBlocks = activeBlocks.filter((b) => b.kind === 'image_load_img2img');
   const singleSamplers = activeBlocks.filter((b) => b.kind === 'sampler_single_pass');
   const expertSecondSamplers = activeBlocks.filter((b) => b.kind === 'sampler_second_pass_expert');
   const vaeBlocks = activeBlocks.filter((b) => b.kind === 'vae_unified_codec');
+  const faceDetailerBlocks = activeBlocks.filter((b) => b.kind === 'detailer_face_refine');
   const upscaleBlocks = activeBlocks.filter((b) => b.kind === 'image_pixel_upscale');
   const outputBlocks = activeBlocks.filter((b) => b.kind === 'image_output_stage');
 
@@ -214,11 +226,14 @@ export function collectActiveWorkflowTopology(ast: ScratchWorkspaceAst): ActiveW
     loraBlocks,
     positivePrompts,
     negativePrompts,
+    controlNetBlocks,
     latentBlocks,
     inpaintBlocks,
+    img2imgBlocks,
     singleSamplers,
     expertSecondSamplers,
     vaeBlocks,
+    faceDetailerBlocks,
     upscaleBlocks,
     outputBlocks,
   };
@@ -544,14 +559,198 @@ export function validateAstGuardrails(
     });
   }
 
-  if (topology.latentBlocks.length === 0 && topology.inpaintBlocks.length === 0) {
+  if (
+    topology.latentBlocks.length === 0 &&
+    topology.inpaintBlocks.length === 0 &&
+    topology.img2imgBlocks.length === 0
+  ) {
     diagnostics.push({
       code: 'E_SLOT_TYPE_MISMATCH',
       severity: 'BLOCK',
       ...(topology.rootHat ? { blockId: topology.rootHat.id } : {}),
-      messageZh: '工作流缺少潜空间输入源（需「潜空间画幅尺寸」或「参考图与局部重绘遮罩」）。',
-      remediationZh: '请拖入洋红「潜空间画幅尺寸」积木设定生成画幅。',
+      messageZh: '工作流缺少潜空间输入源（需「潜空间画幅尺寸」、「图生图参考底图」或「参考图与局部重绘遮罩」）。',
+      remediationZh: '请拖入洋红「潜空间画幅尺寸」或青蓝「图生图参考底图」积木。',
     });
+  }
+
+  if (topology.inpaintBlocks.length > 0 && topology.img2imgBlocks.length > 0) {
+    diagnostics.push({
+      code: 'E_SLOT_TYPE_MISMATCH',
+      severity: 'BLOCK',
+      blockId: topology.img2imgBlocks[0]!.id,
+      messageZh: '工作流同时挂载了「图生图参考底图」与「参考图与局部重绘遮罩」两个互斥像素源。',
+      remediationZh: '全图垫图改画风请仅保留「图生图参考底图」；带 Alpha 涂抹局部修改请仅保留「局部重绘遮罩」。',
+    });
+  }
+
+  if (topology.img2imgBlocks.length > 1) {
+    diagnostics.push({
+      code: 'E_SLOT_TYPE_MISMATCH',
+      severity: 'BLOCK',
+      blockId: topology.img2imgBlocks[1]!.id,
+      messageZh: '同一条工作流最多仅允许挂载 1 个「图生图参考底图」积木。',
+      remediationZh: '请移除多余的图生图底图积木。',
+    });
+  }
+
+  // Validate Img2Img blocks
+  for (const imgBlock of topology.img2imgBlocks) {
+    const rawImgPath =
+      typeof imgBlock.params.imagePath === 'string' ? imgBlock.params.imagePath.trim() : '';
+    if (rawImgPath.length === 0) {
+      diagnostics.push({
+        code: 'E_SLOT_TYPE_MISMATCH',
+        severity: 'BLOCK',
+        blockId: imgBlock.id,
+        messageZh: '「图生图参考底图」尚未选择或上传参考图片。',
+        remediationZh: '请在积木卡片内点击「上传/选择本地参考图」后再运行。',
+      });
+    }
+    const denoise = imgBlock.params.denoise;
+    if (
+      denoise !== undefined &&
+      (typeof denoise !== 'number' || !Number.isFinite(denoise) || denoise < 0.05 || denoise > 1.0)
+    ) {
+      diagnostics.push({
+        code: 'E_SLOT_TYPE_MISMATCH',
+        severity: 'BLOCK',
+        blockId: imgBlock.id,
+        messageZh: `图生图重绘幅度 denoise 超出安全范围（${String(denoise)}，须在 0.05 ~ 1.00 之间）。`,
+        remediationZh: '请将重绘幅度恢复至推荐值 0.35 ~ 0.75。',
+      });
+    }
+  }
+
+  // Validate ControlNet guidance blocks (.safetensors whitelist + optional aux node check)
+  const validPreprocessors = new Set([
+    'none',
+    'canny_native',
+    'openpose_dw',
+    'depth_anything_v2',
+    'lineart_anime',
+  ]);
+  const auxPreprocessors = new Set(['openpose_dw', 'depth_anything_v2', 'lineart_anime']);
+  for (const cnBlock of topology.controlNetBlocks) {
+    const rawCnImg =
+      typeof cnBlock.params.imagePath === 'string' ? cnBlock.params.imagePath.trim() : '';
+    if (rawCnImg.length === 0) {
+      diagnostics.push({
+        code: 'E_SLOT_TYPE_MISMATCH',
+        severity: 'BLOCK',
+        blockId: cnBlock.id,
+        messageZh: '「ControlNet 精准控图」尚未选择或上传控制参考图（线稿/骨骼/构图原图）。',
+        remediationZh: '请在积木卡片内点击「上传控图参考图」后再运行。',
+      });
+    }
+
+    const cnName =
+      typeof cnBlock.params.controlNetName === 'string'
+        ? cnBlock.params.controlNetName.trim()
+        : '';
+    if (cnName.length === 0 || !cnName.toLowerCase().endsWith('.safetensors')) {
+      diagnostics.push({
+        code: 'E_SLOT_TYPE_MISMATCH',
+        severity: 'BLOCK',
+        blockId: cnBlock.id,
+        messageZh: `安全格式拦截：ControlNet 权重「${cnName || '(空)'}」不是受信任的 .safetensors 格式（严禁 .ckpt/.pt/.pth/.pickle）。`,
+        remediationZh: '请在「环境向导 -> 📦 底座商城 -> 🎯 ControlNet」下载或选择 .safetensors 格式一合一控图模型。',
+      });
+    }
+
+    const preprocessor = String(cnBlock.params.preprocessor ?? 'canny_native');
+    if (!validPreprocessors.has(preprocessor)) {
+      diagnostics.push({
+        code: 'E_SLOT_TYPE_MISMATCH',
+        severity: 'BLOCK',
+        blockId: cnBlock.id,
+        messageZh: `ControlNet 预处理器模式无效（${preprocessor}）。`,
+        remediationZh: '请选择 canny_native（官方免插件边缘提取）或 none（直传现成线稿/骨骼图）。',
+      });
+    } else if (
+      auxPreprocessors.has(preprocessor) &&
+      options?.installedCustomNodeIds !== undefined &&
+      !options.installedCustomNodeIds.includes('comfyui_controlnet_aux')
+    ) {
+      diagnostics.push({
+        code: 'E_SLOT_TYPE_MISMATCH',
+        severity: 'BLOCK',
+        blockId: cnBlock.id,
+        messageZh: `当前后端未安装或未启用 comfyui_controlnet_aux 扩展节点包，无法执行「${preprocessor}」预处理。`,
+        remediationZh:
+          '点击「一键修复」可自动切回免插件官方「canny_native 线稿提取」，或前往「环境向导 -> 🧩 扩展节点」一键安装 comfyui_controlnet_aux。',
+      });
+    }
+
+    const strength = cnBlock.params.strength ?? 0.85;
+    const startPct = cnBlock.params.startPercent ?? 0;
+    const endPct = cnBlock.params.endPercent ?? 0.85;
+    if (
+      typeof strength !== 'number' ||
+      !Number.isFinite(strength) ||
+      strength < 0 ||
+      strength > 2.0 ||
+      typeof startPct !== 'number' ||
+      !Number.isFinite(startPct) ||
+      startPct < 0 ||
+      startPct > 1.0 ||
+      typeof endPct !== 'number' ||
+      !Number.isFinite(endPct) ||
+      endPct < 0 ||
+      endPct > 1.0 ||
+      startPct > endPct + FLOAT_EPSILON
+    ) {
+      diagnostics.push({
+        code: 'E_SLOT_TYPE_MISMATCH',
+        severity: 'BLOCK',
+        blockId: cnBlock.id,
+        messageZh: `ControlNet 强度或介入区间参数非法（strength=${String(strength)}, range=${String(startPct)}~${String(endPct)}）。`,
+        remediationZh: '请设置强度 0.0~2.0 且确保起始步比例 <= 结束步比例（0.0~1.0）。',
+      });
+    }
+  }
+
+  // Validate Face Detailer blocks
+  const validDetailerModes = new Set([
+    'zero_sampler_enhance',
+    'native_crop_512',
+    'impact_pack_yolo',
+  ]);
+  for (const detBlock of topology.faceDetailerBlocks) {
+    const engineMode = String(detBlock.params.engineMode ?? 'zero_sampler_enhance');
+    if (!validDetailerModes.has(engineMode)) {
+      diagnostics.push({
+        code: 'E_SLOT_TYPE_MISMATCH',
+        severity: 'BLOCK',
+        blockId: detBlock.id,
+        messageZh: `面部精修积木引擎模式无效（${engineMode}）。`,
+        remediationZh: '请切换为「zero_sampler_enhance（零采样超分锐化）」安全模式。',
+      });
+    } else if (engineMode === 'zero_sampler_enhance') {
+      const upModel = String(
+        detBlock.params.upscaleModelName ?? '4x-UltraSharp.safetensors',
+      ).trim();
+      if (!upModel.toLowerCase().endsWith('.safetensors')) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: detBlock.id,
+          messageZh: `安全格式拦截：精修超分模型「${upModel}」必须为 .safetensors 格式。`,
+          remediationZh: '请恢复使用 4x-UltraSharp.safetensors 或 4x-AnimeSharp.safetensors。',
+        });
+      }
+    } else if (
+      engineMode === 'impact_pack_yolo' &&
+      options?.installedCustomNodeIds !== undefined &&
+      !options.installedCustomNodeIds.includes('comfyui_impact_pack')
+    ) {
+      diagnostics.push({
+        code: 'E_SLOT_TYPE_MISMATCH',
+        severity: 'BLOCK',
+        blockId: detBlock.id,
+        messageZh: '当前后端未安装或未启用 ComfyUI-Impact-Pack 扩展包，无法启用 YOLO 检测精修引擎。',
+        remediationZh: '请切换为免插件的「零采样超分锐化」或高档「原生 512 局部重绘」模式，或安装 Impact-Pack。',
+      });
+    }
   }
 
   if (topology.singleSamplers.length === 0) {
@@ -640,40 +839,68 @@ export function validateAstGuardrails(
     }
   }
 
-  const totalSamplers = topology.singleSamplers.length + topology.expertSecondSamplers.length;
+  const detailerSecondPassBlocks = topology.faceDetailerBlocks.filter(
+    (b) =>
+      b.params.engineMode === 'native_crop_512' || b.params.engineMode === 'impact_pack_yolo',
+  );
+  const totalSamplers =
+    topology.singleSamplers.length +
+    topology.expertSecondSamplers.length +
+    detailerSecondPassBlocks.length;
   if (topology.tier === 'safe_720p' || topology.tier === 'balanced_864p') {
-    if (totalSamplers > 1 || topology.expertSecondSamplers.length > 0) {
+    if (
+      totalSamplers > 1 ||
+      topology.expertSecondSamplers.length > 0 ||
+      detailerSecondPassBlocks.length > 0
+    ) {
       const offendingSampler =
-        topology.expertSecondSamplers[0] ?? topology.singleSamplers[1] ?? topology.singleSamplers[0];
+        detailerSecondPassBlocks[0] ??
+        topology.expertSecondSamplers[0] ??
+        topology.singleSamplers[1] ??
+        topology.singleSamplers[0];
+      const isDetailerOffender = offendingSampler?.kind === 'detailer_face_refine';
       diagnostics.push({
         code: 'E_RX9070_IMPLICIT_SECOND_SAMPLER',
         severity: 'BLOCK',
         ...(offendingSampler ? { blockId: offendingSampler.id } : {}),
-        messageZh: `RX 9070 XT 红线 2 阻断：当前硬件档位（${topology.tier === 'safe_720p' ? '保底档 720p' : '中档 864p'}）强制单遍采样，严禁挂载第二个 KSampler（当前共 ${totalSamplers} 个）。`,
-        remediationZh: '请移除第二个采样器并改用青蓝「后期纯像素高清放大」积木；若确需专家二遍精修请切换至「高档 1080p」。',
+        messageZh: isDetailerOffender
+          ? `RX 9070 XT 红线 2 阻断：当前硬件档位（${topology.tier === 'safe_720p' ? '保底档 720p' : '中档 864p'}）强制单遍采样，「面部与焦点安全精修」严禁开启二遍重绘采样模式（${String(offendingSampler.params.engineMode)}）。`
+          : `RX 9070 XT 红线 2 阻断：当前硬件档位（${topology.tier === 'safe_720p' ? '保底档 720p' : '中档 864p'}）强制单遍采样，严禁挂载第二个 KSampler（当前共 ${totalSamplers} 个）。`,
+        remediationZh: isDetailerOffender
+          ? '请将面部精修模式切换为「🛡 零采样超分锐化融合（全档位通用）」或点击「一键修复」自动切换；若需局部采样重绘请切至「高档 1080p」。'
+          : '请移除第二个采样器并改用青蓝「后期纯像素高清放大」积木；若确需专家二遍精修请切换至「高档 1080p」。',
       });
     }
   } else {
     // high_1080p
     if (totalSamplers > 2 || topology.singleSamplers.length > 1) {
       const offendingSampler =
-        topology.singleSamplers[1] ?? topology.expertSecondSamplers[1] ?? topology.expertSecondSamplers[0];
+        detailerSecondPassBlocks[1] ??
+        (topology.expertSecondSamplers.length > 0 ? detailerSecondPassBlocks[0] : undefined) ??
+        topology.singleSamplers[1] ??
+        topology.expertSecondSamplers[1] ??
+        topology.expertSecondSamplers[0];
       diagnostics.push({
         code: 'E_RX9070_IMPLICIT_SECOND_SAMPLER',
         severity: 'BLOCK',
         ...(offendingSampler ? { blockId: offendingSampler.id } : {}),
-        messageZh: `RX 9070 XT 红线 2 阻断：高档最多仅允许 1 个主采样器 + 1 个显式专家二遍采样块（当前检测到 ${totalSamplers} 个采样器或重复主采样器）。`,
-        remediationZh: '请移除多余采样器，保持单遍主采样或单遍 + 单个「第二遍精细采样（专家块）」。',
+        messageZh: `RX 9070 XT 红线 2 阻断：高档最多仅允许 1 个主采样器 + 1 个显式二遍精修采样阶段（当前共检测到 ${totalSamplers} 个采样阶段）。`,
+        remediationZh:
+          '请勿同时启用「专家二遍采样块」与「重绘型面部精修」，或将面部精修切换为「零采样超分锐化」模式。',
       });
-    } else if (topology.singleSamplers.length === 1 && topology.expertSecondSamplers.length === 1) {
-      const expertBlock = topology.expertSecondSamplers[0]!;
+    } else if (
+      topology.singleSamplers.length === 1 &&
+      topology.expertSecondSamplers.length + detailerSecondPassBlocks.length === 1
+    ) {
+      const secondBlock = detailerSecondPassBlocks[0] ?? topology.expertSecondSamplers[0]!;
       diagnostics.push({
         code: 'W_RX9070_SECOND_KSAMPLER_SLOW',
         severity: 'WARN',
-        blockId: expertBlock.id,
+        blockId: secondBlock.id,
         messageZh:
-          'RX 9070 XT 红线 2 标黄告警：已挂载第二个 KSampler，Krea 2 / SDXL 组件换出将导致二遍采样掉速至 25~32 s/it，并伴随偶发 ROCm 死锁风险。',
-        remediationZh: '建议优先使用单遍采样 + 青蓝「后期纯像素高清放大」积木，或将任务放入「离开电脑 · 闲时队列」执行。',
+          'RX 9070 XT 红线 2 标黄告警：已开启第二个采样阶段（专家二遍采样或局部重绘修脸），组件换出可能导致耗时延长并伴随偶发 ROCm 死锁风险。',
+        remediationZh:
+          '日常快出图建议优先使用「🛡 零采样超分锐化」修脸 + 纯像素放大，或将高档任务放入「离开电脑 · 闲时队列」执行。',
       });
     }
   }
@@ -851,6 +1078,32 @@ export function validateAstGuardrails(
             `局部重绘输入（遮罩「${rawMaskPath || rawImagePath}」${needsSeparateImage ? `或底图「${rawImagePath}」` : ''}）尚未完成安全隔离快照固化，严禁回退使用原可变路径提交。`,
           remediationZh:
             '请确认遮罩 PNG（含 Alpha 通道）与局部重绘底图均存放于 ComfyUI-Shared/input 目录且格式合法。',
+        });
+      }
+    }
+
+    for (const refBlock of [...topology.img2imgBlocks, ...topology.controlNetBlocks]) {
+      const rawImgPath =
+        typeof refBlock.params.imagePath === 'string' ? refBlock.params.imagePath.trim() : '';
+      if (rawImgPath.length === 0) continue; // Already flagged by non-empty imagePath rule
+      const measuredImg = options.measuredInputImages?.[refBlock.id];
+      const hydratedFrozen =
+        typeof refBlock.params.imageFrozenPath === 'string' &&
+        refBlock.params.imageFrozenPath.trim().length > 0 &&
+        refBlock.params.imageMeasuredSource === rawImgPath
+          ? refBlock.params.imageFrozenPath.trim()
+          : '';
+      const effectiveFrozen = measuredImg?.frozenRelPath || hydratedFrozen;
+      if (!measuredImg?.valid || !effectiveFrozen) {
+        diagnostics.push({
+          code: 'E_INPAINT_INPUT_UNFROZEN',
+          severity: 'BLOCK',
+          blockId: refBlock.id,
+          messageZh:
+            measuredImg?.reasonZh ??
+            `参考输入图像「${rawImgPath}」尚未完成安全隔离快照固化或文件不存在，严禁回退原可变路径提交。`,
+          remediationZh:
+            '请通过积木卡片「上传本地参考图」导入合法 PNG/JPG/WebP 位图，或确认文件位于当前 input 目录。',
         });
       }
     }
@@ -1047,6 +1300,32 @@ export function validateComfyPromptGuardrails(
           blockId: nodeId,
           messageZh: `ComfyUI 后置校验阻断：Illustrious 节点图混入了 Krea 2 LoRA（${loraName}）。`,
           remediationZh: '请移除跨架构 LoRA 节点。',
+        });
+      }
+    }
+
+    if (node.class_type === 'ControlNetLoader') {
+      const cnName = String(node.inputs.control_net_name ?? '').trim();
+      if (!cnName.toLowerCase().endsWith('.safetensors')) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: nodeId,
+          messageZh: `ComfyUI 后置校验阻断：ControlNetLoader 节点 #${nodeId} 引用了非 .safetensors 权重（${cnName}）。`,
+          remediationZh: '仅允许加载 .safetensors 格式的 ControlNet 权重。',
+        });
+      }
+    }
+
+    if (node.class_type === 'UpscaleModelLoader') {
+      const upName = String(node.inputs.model_name ?? '').trim();
+      if (!upName.toLowerCase().endsWith('.safetensors')) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: nodeId,
+          messageZh: `ComfyUI 后置校验阻断：UpscaleModelLoader 节点 #${nodeId} 引用了非 .safetensors 模型（${upName}）。`,
+          remediationZh: '仅允许加载 .safetensors 格式超分模型。',
         });
       }
     }

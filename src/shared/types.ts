@@ -64,8 +64,28 @@ export type BlockKind =
   | 'sampler_second_pass_expert'  // 洋红（专家块，默认折叠）：第二遍精细采样（触发标黄降速/死锁告警）
   | 'vae_unified_codec'           // 翡翠绿：统一 VAE 编解码积木（DecodeTiled 硬锁 tile=512, overlap=64）
   | 'image_load_inpaint_mask'     // 青蓝：参考图与重绘遮罩输入（计算 maskAreaRatio）
+  | 'image_load_img2img'          // 青蓝：图生图参考底图与重绘幅度 denoise（免插件官方内核）
+  | 'controlnet_guidance'         // 琥珀金：ControlNet 精准构图锁定（内置免插件 Canny + 可选 Aux 骨骼/景深）
+  | 'detailer_face_refine'        // 青蓝：面部与焦点安全精修（零采样超分锐化 / 高档原生 512 局部重绘 / Impact-Pack）
   | 'image_pixel_upscale'         // 青蓝：纯像素/ESRGAN 后期放大（零 KSampler，保底档黄金搭档）
   | 'image_output_stage';         // 青蓝：保存至 ComfyUI-Shared/output 并推送预览舞台
+
+export type ControlNetPreprocessorMode =
+  | 'none'
+  | 'canny_native'
+  | 'openpose_dw'
+  | 'depth_anything_v2'
+  | 'lineart_anime';
+
+export type FaceDetailerEngineMode =
+  | 'zero_sampler_enhance'
+  | 'native_crop_512'
+  | 'impact_pack_yolo';
+
+export type FaceDetailerFocusPreset =
+  | 'portrait_upper_center'
+  | 'center_square'
+  | 'custom_box';
 
 /** 类 Scratch 积木实例节点（支持纵向凸榫堆叠 Stack 与嵌入式参数槽 Reporter） */
 export interface ScratchBlockNode {
@@ -141,6 +161,18 @@ export interface MeasuredInpaintMaskInfo {
   readonly frozenMaskAbsPath?: string;
   /** Absolute path to the isolated read-only frozen reference image snapshot on host disk. */
   readonly frozenImageAbsPath?: string;
+}
+
+export interface MeasuredInputImageInfo {
+  readonly sourcePath: string;
+  readonly fingerprint: string;
+  readonly valid: boolean;
+  readonly width?: number;
+  readonly height?: number;
+  readonly mime?: string;
+  readonly frozenRelPath?: string;
+  readonly frozenAbsPath?: string;
+  readonly reasonZh?: string;
 }
 
 export interface CompileOutput {
@@ -582,6 +614,8 @@ export interface EnvSnapshotManifest {
   readonly checkpoints: readonly string[];
   readonly loras: readonly string[];
   readonly upscaleModels: readonly string[];
+  readonly controlnetModels?: readonly string[];
+  readonly customNodes?: readonly string[];
 }
 
 export interface CustomStylePresetRecord {
@@ -608,6 +642,7 @@ export type SseEventType =
   | 'lora_download_progress'
   | 'training_status'
   | 'bootstrap_progress'
+  | 'custom_nodes_progress'
   | 'env_updated';
 
 export interface SseEventEnvelope<TPayload = unknown> {
@@ -735,6 +770,7 @@ export interface EnvironmentDiagnosticReport {
     readonly vae: number;
     readonly loras: number;
     readonly upscaleModels: number;
+    readonly controlnet?: number;
   };
   readonly installedModelFiles: {
     readonly checkpoints: readonly string[];
@@ -743,10 +779,14 @@ export interface EnvironmentDiagnosticReport {
     readonly vaeModels: readonly string[];
     readonly loras: readonly string[];
     readonly upscaleModels: readonly string[];
+    readonly controlnetModels?: readonly string[];
   };
   readonly krea2Ready: boolean;
   readonly illustriousReady: boolean;
   readonly discoveredDistrosCount: number;
+  readonly activeTwinProfileId?: TwinGpuProfileId;
+  readonly activeTwinProfileLabelZh?: string;
+  readonly installedCustomNodes?: readonly InstalledCustomNodeStatus[];
   readonly warningsZh: readonly string[];
   readonly tipsZh: readonly string[];
 }
@@ -756,6 +796,7 @@ export type BootstrapModelCategory =
   | 'photoreal_oriental'
   | 'fast_concept'
   | 'multimodal_llm'
+  | 'controlnet_models'
   | 'essential_kit';
 
 export type BootstrapModelPackId =
@@ -769,6 +810,8 @@ export type BootstrapModelPackId =
   | 'krea2_turbo_nvfp4'
   | 'krea2_turbo_fp8'
   | 'qwen_image_fp8'
+  | 'controlnet_union_sdxl_promax'
+  | 'controlnet_union_krea_flux_fp8'
   | 'essential_upscale_vae_kit';
 
 export type ModelSubfolderKind =
@@ -776,6 +819,7 @@ export type ModelSubfolderKind =
   | 'unet'
   | 'clip'
   | 'vae'
+  | 'controlnet'
   | 'upscale_models';
 
 export interface CuratedModelArtifactFile {
@@ -907,6 +951,115 @@ export interface BootstrapJobSnapshot {
   readonly logTail: readonly string[];
   readonly ticket: BootstrapApprovalTicket | null;
   readonly resumableCheckpointExists: boolean;
+  readonly errorZh: string | null;
+  readonly origin: 'ui' | 'agent_tool';
+  readonly updatedAt: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/* T012: Extensible Twin Sandbox Profiles & Whitelisted Custom Node Manager   */
+/* -------------------------------------------------------------------------- */
+
+export type BuiltinTwinGpuProfileId =
+  | 'mirror_host_gpu'
+  | 'rx9070xt_16g_rocm'
+  | 'rtx5070_8g_blackwell'
+  | 'rtx4060_8g_cuda'
+  | 'igpu_ultrabook';
+
+export type TwinGpuProfileId = BuiltinTwinGpuProfileId | (string & {});
+
+export interface TwinGpuProfileSpec {
+  readonly profileId: TwinGpuProfileId;
+  readonly builtin: boolean;
+  readonly labelZh: string;
+  readonly badgeZh: string;
+  readonly summaryZh: string;
+  readonly vendor: DetectedGpuVendor;
+  readonly modelName: string;
+  readonly vramTotalBytes: number;
+  readonly ramTotalBytes: number;
+  readonly pagefileTotalBytes: number;
+  readonly computeCapability?: string;
+  readonly isBlackwellSm120: boolean;
+  readonly isRdna3Or4: boolean;
+  readonly pytorchVersion: string;
+  readonly recommendedProfile: HardwareBackendProfile;
+  readonly hipTileCrashStrict: boolean;
+}
+
+export interface CustomTwinGpuProfileInput {
+  readonly profileId?: string;
+  readonly labelZh: string;
+  readonly summaryZh?: string;
+  readonly vendor: Exclude<DetectedGpuVendor, 'unknown'>;
+  readonly modelName: string;
+  readonly vramGb: number;
+  readonly ramGb?: number;
+  readonly isBlackwellSm120?: boolean;
+  readonly isRdna3Or4?: boolean;
+}
+
+export type CuratedCustomNodeId =
+  | 'comfyui_controlnet_aux'
+  | 'comfyui_gguf'
+  | 'comfyui_kjnodes'
+  | 'comfyui_impact_pack';
+
+export interface CuratedCustomNodePackSpec {
+  readonly nodeId: CuratedCustomNodeId;
+  readonly dirName: string;
+  readonly titleZh: string;
+  readonly subtitleZh: string;
+  readonly licenseSpdx: string;
+  readonly pinnedTag: string;
+  readonly repoUrl: string;
+  readonly domesticZipUrl: string;
+  readonly fallbackZipUrl: string;
+  readonly estimatedSizeBytes: number;
+  readonly heavyDepsWarningZh?: string;
+  readonly verifyNodeClasses: readonly string[];
+  readonly unlocksSummaryZh: string;
+}
+
+export interface InstalledCustomNodeStatus extends CuratedCustomNodePackSpec {
+  readonly state: 'not_installed' | 'installed_enabled' | 'installed_disabled';
+  readonly installedPath: string | null;
+  readonly runtimeLoaded: boolean | null;
+}
+
+export interface CustomNodeInstallTicket {
+  readonly ticketId: string;
+  readonly comfyCodeDir: string;
+  readonly customNodesDir: string;
+  readonly pythonExecPath: string;
+  readonly detectedTorchVersion: string | null;
+  readonly torchPinProtected: boolean;
+  readonly selectedNodes: readonly CuratedCustomNodeId[];
+  readonly estimatedTotalBytes: number;
+  readonly confirmationRequired: true;
+  readonly confirmationToken?: string;
+  readonly issuedAt: string;
+  readonly expiresAt: string;
+}
+
+export type CustomNodeJobStatus =
+  | 'idle'
+  | 'awaiting_confirmation'
+  | 'running'
+  | 'completed'
+  | 'failed';
+
+export interface CustomNodeJobSnapshot {
+  readonly jobId: string;
+  readonly status: CustomNodeJobStatus;
+  readonly selectedNodes: readonly CuratedCustomNodeId[];
+  readonly activeNodeId: CuratedCustomNodeId | null;
+  readonly overallPercent: number;
+  readonly stepDetailZh: string | null;
+  readonly torchPinSummaryZh: string | null;
+  readonly logTail: readonly string[];
+  readonly ticket: CustomNodeInstallTicket | null;
   readonly errorZh: string | null;
   readonly origin: 'ui' | 'agent_tool';
   readonly updatedAt: string;

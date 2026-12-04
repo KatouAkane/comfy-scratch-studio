@@ -88,6 +88,7 @@ export interface SharedModelsCatalog {
   readonly checkpoints: readonly string[];
   readonly loras: readonly string[];
   readonly upscaleModels: readonly string[];
+  readonly controlnetModels: readonly string[];
 }
 
 export interface ComfyClientOptions {
@@ -318,11 +319,12 @@ export async function scanSharedModelsDir(sharedDir: string): Promise<SharedMode
       checkpoints: [],
       loras: [],
       upscaleModels: [],
+      controlnetModels: [],
     };
   }
 
   const modelsRoot = path.join(resolvedRoot, 'models');
-  const [unetA, unetB, clipA, clipB, vaeModels, checkpoints, loras, upscaleModels] =
+  const [unetA, unetB, clipA, clipB, vaeModels, checkpoints, loras, upscaleModels, controlnetModels] =
     await Promise.all([
       collectSafetensorsInDir(path.join(modelsRoot, 'unet')),
       collectSafetensorsInDir(path.join(modelsRoot, 'diffusion_models')),
@@ -332,6 +334,7 @@ export async function scanSharedModelsDir(sharedDir: string): Promise<SharedMode
       collectSafetensorsInDir(path.join(modelsRoot, 'checkpoints')),
       collectSafetensorsInDir(path.join(modelsRoot, 'loras')),
       collectSafetensorsInDir(path.join(modelsRoot, 'upscale_models')),
+      collectSafetensorsInDir(path.join(modelsRoot, 'controlnet')),
     ]);
 
   return {
@@ -343,6 +346,7 @@ export async function scanSharedModelsDir(sharedDir: string): Promise<SharedMode
     checkpoints,
     loras,
     upscaleModels,
+    controlnetModels,
   };
 }
 
@@ -378,7 +382,7 @@ export async function scanMergedModelsCatalog(
     return dedupeSorted(lists);
   };
 
-  const [extraCkpts, extraUnets, extraClips, extraVaes, extraLoras, extraUpscales] = extra
+  const [extraCkpts, extraUnets, extraClips, extraVaes, extraLoras, extraUpscales, extraControlnets] = extra
     ? await Promise.all([
         scanMany(extra.checkpointsDirs),
         scanMany(extra.unetDirs),
@@ -386,8 +390,9 @@ export async function scanMergedModelsCatalog(
         scanMany(extra.vaeDirs),
         scanMany(extra.lorasDirs),
         scanMany(extra.upscaleModelsDirs),
+        scanMany(extra.controlnetDirs),
       ])
-    : [[], [], [], [], [], []];
+    : [[], [], [], [], [], [], []];
 
   return {
     sharedRoot: baseCatalog.sharedRoot,
@@ -421,6 +426,11 @@ export async function scanMergedModelsCatalog(
       baseCatalog.upscaleModels,
       codeCatalog?.upscaleModels ?? [],
       extraUpscales,
+    ]),
+    controlnetModels: dedupeSorted([
+      baseCatalog.controlnetModels,
+      codeCatalog?.controlnetModels ?? [],
+      extraControlnets,
     ]),
   };
 }
@@ -456,6 +466,7 @@ export function extractModelsFromObjectInfo(
       (x) => !/(^|[\\/])_pinned([\\/]|$)/i.test(x),
     ),
     upscaleModels: readComboChoices(objectInfo, 'UpscaleModelLoader', 'model_name'),
+    controlnetModels: readComboChoices(objectInfo, 'ControlNetLoader', 'control_net_name'),
   };
 }
 
@@ -1057,6 +1068,10 @@ export class ComfyClient {
         checkpoints: dedupeSorted([diskCatalog.checkpoints, remoteCatalog.checkpoints]),
         loras: dedupeSorted([diskCatalog.loras, remoteCatalog.loras]),
         upscaleModels: dedupeSorted([diskCatalog.upscaleModels, remoteCatalog.upscaleModels]),
+        controlnetModels: dedupeSorted([
+          diskCatalog.controlnetModels,
+          remoteCatalog.controlnetModels,
+        ]),
       };
     } catch {
       return diskCatalog;
