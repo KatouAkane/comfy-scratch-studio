@@ -398,3 +398,61 @@ export interface CompileOutput {
    - `injectSilentDeadlock({ afterStep: 6 })`：在第 6 步后完全冻结 WS 与日志输出，且令 `POST /interrupt` 空转失效，专门验证 Watchdog 在阈值到达后强杀子进程、8 秒重启、**且绝不重排相同 Seed**！
    - `injectHipTileCrash()`：若收到绕过前端直接打入的 `tile_size < 512` 请求，模拟 ROCm HIP 静默挂死。
    - `loadEnvSnapshot(filePath)`：支持一键导入目标实机导出的 `env_snapshot.json`（真实模型文件名、LoRA 清单、目录拓扑），实现开发机与 RX 9070 XT 实机 1:1 镜像联调。
+
+
+---
+
+## 10. 全谱系 Windows 显卡仿真矩阵、型号快选库与物理级水位联动契约（`T014` 冻结）
+
+针对 `T012` 初版仿真画像偏重单一测试机型号、主流显存梯度断档及 `/system_stats` 水位比例写死的问题，`T014` 在**严格保留 `PROJECT_RULES.md §2` 三条静态编译红线与既有 5 个内置画像 ID 向后兼容**的前提下，升级为三层参数化硬件仿真体系：
+
+### 10.1 硬件架构代际枚举与扩展契约（`src/shared/types.ts` + `src/shared/twin-profiles.ts`）
+
+1. **`GpuArchitectureFamily`（精确区分量化指令集与后端栈）**：
+   - `'nvidia_blackwell'`：RTX 50 系（`sm_120`，原生 `NVFP4 + FP8 + BF16`，`2.7.0+cu128`）
+   - `'nvidia_ada'`：RTX 40 系（`sm_89`，原生 `FP8 + BF16`，无 `NVFP4`，`2.6.0+cu126`）
+   - `'nvidia_ampere'`：RTX 30 系（`sm_86`，原生 `BF16/FP16`，**无原生 FP8 Tensor Core**，`2.6.0+cu126`）
+   - `'nvidia_turing'`：RTX 20 / GTX 16 系（`sm_75`，仅 `FP16`，无 `BF16/FP8`，`2.6.0+cu126`）
+   - `'amd_rdna4'`：RX 9000 系（`gfx1201`，ROCm + `FP8` + `hipTileCrashStrict: true`，`2.12.0+rocm7.14.0`）
+   - `'amd_rdna3'`：RX 7000 系（`gfx1100`，12G–24G ROCm + `hipTileCrashStrict: true`，`2.12.0+rocm7.14.0`）
+   - `'amd_rdna2'`：RX 6000 系（`gfx1030`，8G–16G ROCm + `hipTileCrashStrict: true`，`2.12.0+rocm7.14.0`）
+   - `'intel_arc_xpu'`：Intel Arc A/B 系独显（如 `Arc B580 12G` / `Arc A770 16G`，`vram >= 8GB` 可流畅体验 SDXL / GGUF Q4）
+   - `'igpu_shared'`：Intel Iris Xe / AMD Radeon 780M·890M 轻薄本共享显存核显兜底档（禁用重型本地部署）
+2. **扩展 `TwinGpuProfileSpec` 与 `CustomTwinGpuProfileInput`（向后兼容旧 `twin-profiles-state.json`）**：
+   - 新增可选/填充字段：`archFamily: GpuArchitectureFamily`、`supportsNativeFp8: boolean`、`computeThroughputIndex: number`（相对算力倍率 `0.25 ~ 3.2`，以 8G 主流卡 `1.0` 为基准）；`CustomTwinGpuProfileInput` 新增 `archFamily?: GpuArchitectureFamily`、`pagefileGb?: number`、`hipTileCrashStrict?: boolean`。
+   - 对旧持久化自定义画像缺失新字段时，在 `mergeTwinGpuProfiles` / `resolveTwinProfileDetectedGpu` 中按 `vendor + modelName + isBlackwellSm120` 无损推导默认值。
+3. **10 档标准阶梯内置画像（`BUILTIN_TWIN_GPU_PROFILES`，完整保留原 5 个 ID）**：
+   - `mirror_host_gpu`（自动镜像本机显卡，默认）
+   - `nvidia_entry_6g_ampere`（6GB 入门量化档 · RTX 3060 Laptop / 2060 6G）
+   - `rtx4060_8g_cuda`（8GB 主流甜品档 · RTX 4060 / 4060 Laptop Ada FP8）
+   - `rtx5070_8g_blackwell`（8GB 次世代甜品档 · RTX 5060 / 5070 Laptop Blackwell NVFP4）
+   - `nvidia_mid_12g_cuda`（12GB 均衡黄金档 · RTX 4070 Super / 5070 / 3060 12G）
+   - `nvidia_high_16g_cuda`（16GB 高清进阶档 N 卡 · RTX 4070 Ti Super / 5070 Ti / 4060 Ti 16G）
+   - `rx9070xt_16g_rocm`（16GB 高清进阶档 A 卡 · RX 9070 XT / 7800 XT + 8.7GB 紧页文件 ROCm 红线基准）
+   - `flagship_24g_plus`（24GB–32GB 旗舰满血档 · RTX 4090 24G / 5090 32G / RX 7900 XTX 24G，零换页基准）
+   - `intel_arc_12g_xpu`（12GB–16GB Intel Arc 独显档 · Arc B580 12G / A770 16G）
+   - `igpu_ultrabook`（轻薄本核显兜底档 · Iris Xe / Radeon 780M）
+4. **`WINDOWS_GPU_SKU_CATALOG`（24+ 款真实型号快选词典）**：
+   - 覆盖 NVIDIA 50/40/30/20 系、AMD RX 9000/7000/6000 系、Intel Arc A/B 系及主流核显；供前端下拉搜索一键填入精确 `vendor / archFamily / vramGb / ramGb / pagefileGb / hipTileCrashStrict`，用户仍可二次微调任意数值并保存。
+
+### 10.2 代际感知底座推荐与训练预检联动（`src/shared/model-packs.ts` + `src/host/trainer-hub.ts`）
+
+1. **`evaluatePackGpuFit` 精细化分级**：
+   - 区分 `nvidia_ampere` / `nvidia_turing`（`supportsNativeFp8 === false`）与 `nvidia_ada` / `nvidia_blackwell`：如 `RTX 3060 12G` 在 `krea2_turbo_gguf_q4km` 上提示「30系无原生 FP8 硬件加速，GGUF Q4 往往更轻快」；
+   - `vramGb >= 22`（24G/32G 旗舰卡）对 `krea2_turbo_fp8` / `qwen_image_fp8` 显示「🚀 24G+ 全驻留零换页满血直出」；
+   - 当 `vramGb < 18` 且 `pagefileTotalBytes < 12GB` 时，对 `17.4GB` 大模型包追加紧页文件换出风险提示。
+2. **`TrainerHub` 本地风险预检动态化**：
+   - 在 `simulatorMode === 'rx9070xt_twin'` 下读取当前激活仿真画像的真实 `vramTotalBytes` 与 `pagefileTotalBytes`（替代固定 15.92GB / 8.7GB 常量），使 24G+ 大内存画像与 8G 紧页文件画像呈现真实差异化的本地炼丹风险评估。
+
+### 10.3 物理级显存/页文件水位计算、步速联动与冷启同步（`src/simulator/rx9070xt-simulator.ts` + `src/host/`）
+
+1. **按真实节点图估算活跃显存足迹（`estimatePromptMemoryFootprint`）**：
+   - 根据提交图中的加载器与附加模块动态计算：`UnetLoaderGGUF`（约 `7.2GB`）、`nvfp4`（约 `8.4GB`）、`krea2_turbo_fp8_scaled`（约 `17.43GB`）、SDXL `CheckpointLoaderSimple`（约 `6.8GB`），叠加 `ControlNetLoader`（`+2.4GB`）与画幅分辨率激活开销。
+   - **`buildSystemStats()` 物理水位**：若 `footprint <= vramTotal * 0.92`，模型全驻留显存（`pagefile_free` 不额外掉血，`POST /free` 精确回收对应显存）；若 `footprint > vramTotal * 0.92`，显存打满至 `94%~96%`，溢出字节真实扣减 `ram_free` 与 `pagefile_free`。
+2. **相对步速体感模拟（零单测拖慢）**：
+   - 凡单测/集成测试显式传入 `options.stepIntervalMs` 时，严格遵守传入毫秒数（保证全量测试毫秒级跑完）；未显式锁死步长时，按 `computeThroughputIndex` 与是否发生 `RAM/Pagefile` 换页（`1.8x` 惩罚系数）动态调整交互态去噪帧间隔。
+3. **冷态切画像首单同步修复**：
+   - 在 `createHostRuntime` → `ProcessManager` 注入 `initialSimulatorSnapshotProvider`（或冷启后立即调用 `syncTwinSimulatorSnapshot`），确保后端处于 `cold_stopped` 时切换或新建的显卡画像在首单冷启仿真器时 100% 立即生效。
+4. **前端抽屉体验（`EnvironmentSetupDrawer.tsx`）**：
+   - 画像区顶部提供厂商/阵营筛选胶囊（`全部 / NVIDIA / AMD / Intel·核显 / 自定义`）；
+   - 自定义面板升级为「24+ 常见显卡型号下拉快填 + 架构代际 + 显存/内存/虚拟内存(页文件) GB 调节 + ROCm 严格分块死锁模拟开关」，保持 460px 右栏与亮/暗色高对比度零溢出。
