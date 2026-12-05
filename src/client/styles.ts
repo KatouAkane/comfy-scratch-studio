@@ -9092,10 +9092,16 @@ body[data-ds-dark-theme] .cs-drawer-icon--inpaint {
   color: #fb923c;
 }
 
+.cs-inpaint-header .cs-drawer-title-group {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
 .cs-inpaint-head-right {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .cs-inpaint-ratio-pill {
@@ -9104,6 +9110,8 @@ body[data-ds-dark-theme] .cs-drawer-icon--inpaint {
   corner-shape: round;
   font-size: 11.5px;
   font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .cs-inpaint-ratio-pill--safe {

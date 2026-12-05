@@ -499,6 +499,29 @@ describe('T015: Persistent Artwork Gallery, A/B Split Curtain & Non-Destructive 
         uploadInputImage: async () => uploadJson,
       },
     });
+    // P2-03: Also verify adopting a detached `image_load_inpaint_mask` via `targetBlockId` leaves ZERO orphan detached duplicates
+    const detachedStore = new StudioStore({
+      transport: {
+        uploadInputImage: async () => uploadJson,
+      },
+    });
+    const detachedId = detachedStore.addDetachedBlock('image_load_inpaint_mask');
+    expect(detachedStore.getSnapshot().workspace.detachedRootIds).toContain(detachedId);
+    detachedStore.openInpaintMaskModal({ targetBlockId: detachedId });
+    const detachedCommitted = await detachedStore.commitInpaintMaskPng({
+      filename: 'portrait_painted_mask.png',
+      dataBase64: uint8ArrayToBase64(pngBytes),
+      clientMaskAreaRatio: clientMetrics.maskAreaRatio,
+    });
+    expect(detachedCommitted).toBe(true);
+    const detachedSnap = detachedStore.getSnapshot();
+    expect(detachedSnap.workspace.detachedRootIds).not.toContain(detachedId);
+    const allInpaintBlocks = Object.values(detachedSnap.workspace.blocks).filter(
+      (b) => b.kind === 'image_load_inpaint_mask',
+    );
+    expect(allInpaintBlocks).toHaveLength(1);
+    expect(allInpaintBlocks[0]!.id).toBe(detachedId);
+
     const committed = await store.commitInpaintMaskPng({
       filename: 'portrait_painted_mask.png',
       dataBase64: uint8ArrayToBase64(pngBytes),
@@ -835,11 +858,13 @@ describe('T015: Persistent Artwork Gallery, A/B Split Curtain & Non-Destructive 
     expect(tvHtml).toContain('作品画廊管理');
     expect(tvHtml).toContain('打开作品画廊查看历史成图与对比');
 
-    // 4. Standalone popout stage HTML supports A/B split curtain & `gallery_updated`
+    // 4. Standalone popout stage HTML supports A/B split curtain, inline SVG handle & `gallery_updated` fallback
     const standaloneHtml = renderStandaloneStageHtml({ initialTheme: 'dark' });
     expect(standaloneHtml).toContain('data-split-compare="true"');
     expect(standaloneHtml).toContain('role="slider"');
     expect(standaloneHtml).toContain('gallery_updated');
+    expect(standaloneHtml).toContain('selectedGalleryEntryId');
     expect(standaloneHtml).toContain('clipPath');
+    expect(standaloneHtml).not.toContain('>⇄<');
   });
 });

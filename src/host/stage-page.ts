@@ -432,7 +432,7 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
         <span class="pop-split-badge pop-split-badge--a" id="splitLabelA">A · 基准</span>
         <span class="pop-split-badge pop-split-badge--b" id="splitLabelB">B · 当前</span>
         <div class="pop-split-divider" id="splitDivider" style="left:50%;"></div>
-        <div class="pop-split-handle" id="splitHandle" role="slider" tabindex="0" aria-label="调整 A/B 对比卷帘位置" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" style="left:50%;">⇄</div>
+        <div class="pop-split-handle" id="splitHandle" role="slider" tabindex="0" aria-label="调整 A/B 对比卷帘位置" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" style="left:50%;"><svg class="pop-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2v12"/><path d="M5 5.5L2.5 8 5 10.5"/><path d="M11 5.5L13.5 8 11 10.5"/></svg></div>
       </div>
       <div class="pop-empty" id="emptyHint">
         <strong id="emptyHintTitle">独立预览舞台已连接</strong>
@@ -455,6 +455,7 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
         galleryEntries: [],
         recoveryOffers: [],
         selectedJobId: null,
+        selectedGalleryEntryId: null,
         livePreviewByJob: new Map(),
         actualZoom: false,
         gpuLabel: '',
@@ -518,6 +519,7 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
       }
 
       function pickActiveJob() {
+        if (state.selectedGalleryEntryId) return null;
         if (state.selectedJobId) {
           const found = state.jobs.find((j) => j.jobId === state.selectedJobId);
           if (found) return found;
@@ -556,9 +558,11 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
         }
 
         const job = pickActiveJob();
-        const linkedGallery = job
-          ? state.galleryEntries.find((g) => g.jobId === job.jobId) || null
-          : null;
+        const linkedGallery = state.selectedGalleryEntryId
+          ? state.galleryEntries.find((g) => g.entryId === state.selectedGalleryEntryId) || null
+          : job
+            ? state.galleryEntries.find((g) => g.jobId === job.jobId) || null
+            : state.galleryEntries[0] || null;
         let src = '';
         if (job) {
           if (linkedGallery && linkedGallery.imageUrls && linkedGallery.imageUrls.length > 0) {
@@ -568,20 +572,22 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
           } else {
             src = state.livePreviewByJob.get(job.jobId) || job.previewDataUrl || '';
           }
+        } else if (linkedGallery && linkedGallery.imageUrls && linkedGallery.imageUrls.length > 0) {
+          src = toStageRelativeUrl(linkedGallery.imageUrls[0]);
         }
         const beforeUrl = toStageRelativeUrl(
           (linkedGallery && linkedGallery.beforeReferenceImageUrl) ||
             (job && job.beforeReferenceImageUrl) ||
             '',
         );
+        const activeSeed = job ? job.seed : linkedGallery ? linkedGallery.seed : null;
 
         let compareAUrl = '';
         let compareALabel = 'A · 基准';
-        let compareBLabel = 'B · 当前';
+        let compareBLabel = activeSeed !== null ? 'B · #' + activeSeed : 'B · 当前';
         if (state.pinnedAnchorA && src && state.pinnedAnchorA.url !== src) {
           compareAUrl = state.pinnedAnchorA.url;
           compareALabel = 'A · ' + state.pinnedAnchorA.label;
-          compareBLabel = job ? 'B · #' + job.seed : 'B · 当前';
         } else if (state.compareBeforeAfter && beforeUrl && src) {
           compareAUrl = beforeUrl;
           compareALabel = 'A · 原图';
@@ -637,51 +643,100 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
             '⬡ Tile ${RX9070XT_LOCKED_VAE_TILE_SIZE}/${RX9070XT_LOCKED_VAE_OVERLAP}',
           ];
           $telemetry.textContent = parts.join(' · ');
+        } else if (linkedGallery) {
+          const gSteps = linkedGallery.totalSteps || 12;
+          const parts = [
+            'Step ' + gSteps + '/' + gSteps,
+            typeof linkedGallery.secPerIter === 'number' ? linkedGallery.secPerIter.toFixed(2) + ' s/it' : '画廊成图',
+            'Seed ' + linkedGallery.seed,
+            '⬡ Tile ${RX9070XT_LOCKED_VAE_TILE_SIZE}/${RX9070XT_LOCKED_VAE_OVERLAP}',
+          ];
+          $telemetry.textContent = parts.join(' · ');
         } else {
           $telemetry.textContent = '待命中 · ⬡ Tile ${RX9070XT_LOCKED_VAE_TILE_SIZE}/${RX9070XT_LOCKED_VAE_OVERLAP}';
         }
 
         $filmstrip.textContent = '';
-        if (state.jobs.length === 0) {
+        const stripItems = [];
+        const seenJobIds = new Set();
+        for (const item of state.jobs.slice(0, 14)) {
+          seenJobIds.add(item.jobId);
+          const gMatch = state.galleryEntries.find((g) => g.jobId === item.jobId);
+          const thumbSrc =
+            (gMatch && gMatch.imageUrls && gMatch.imageUrls[0] && toStageRelativeUrl(gMatch.imageUrls[0])) ||
+            (item.outputImageUrls && item.outputImageUrls[0] && toStageRelativeUrl(item.outputImageUrls[0])) ||
+            state.livePreviewByJob.get(item.jobId) ||
+            item.previewDataUrl ||
+            '';
+          stripItems.push({
+            pinKey: 'job_' + item.jobId,
+            kind: 'job',
+            id: item.jobId,
+            seed: item.seed,
+            metaText: '#' + item.seed + ' · ' + item.progressStep + '/' + (item.totalSteps || 12),
+            thumbSrc,
+            isActive: !state.selectedGalleryEntryId && Boolean(job && job.jobId === item.jobId),
+          });
+        }
+        for (const entry of state.galleryEntries) {
+          if (stripItems.length >= 14) break;
+          if (seenJobIds.has(entry.jobId)) continue;
+          const thumbSrc =
+            (entry.imageUrls && entry.imageUrls[0] && toStageRelativeUrl(entry.imageUrls[0])) || '';
+          stripItems.push({
+            pinKey: 'gal_' + entry.entryId,
+            kind: 'gallery',
+            id: entry.entryId,
+            seed: entry.seed,
+            metaText: '#' + entry.seed + ' · 画廊',
+            thumbSrc,
+            isActive:
+              state.selectedGalleryEntryId === entry.entryId ||
+              (!job && !state.selectedGalleryEntryId && Boolean(linkedGallery && linkedGallery.entryId === entry.entryId)),
+          });
+        }
+
+        if (stripItems.length === 0) {
           const span = document.createElement('span');
           span.className = 'pop-status-bar';
           span.textContent = '暂无历史出图记录';
           $filmstrip.appendChild(span);
         } else {
-          for (const item of state.jobs.slice(0, 14)) {
+          for (const item of stripItems) {
             const btn = document.createElement('button');
             btn.type = 'button';
-            btn.className = 'pop-thumb' + (job && job.jobId === item.jobId ? ' active' : '');
-            const thumbSrc =
-              (item.outputImageUrls && item.outputImageUrls[0] && toStageRelativeUrl(item.outputImageUrls[0])) ||
-              state.livePreviewByJob.get(item.jobId) ||
-              item.previewDataUrl ||
-              '';
-            if (thumbSrc) {
+            btn.className = 'pop-thumb' + (item.isActive ? ' active' : '');
+            if (item.thumbSrc) {
               const img = document.createElement('img');
-              img.src = thumbSrc;
+              img.src = item.thumbSrc;
               img.alt = 'Seed ' + item.seed;
               btn.appendChild(img);
             }
             const meta = document.createElement('span');
-            meta.textContent = '#' + item.seed + ' · ' + item.progressStep + '/' + (item.totalSteps || 12);
+            meta.textContent = item.metaText;
             btn.appendChild(meta);
-            if (thumbSrc) {
+            if (item.thumbSrc) {
               const pin = document.createElement('span');
-              const isPinned = state.pinnedAnchorA && state.pinnedAnchorA.jobId === item.jobId;
+              const isPinned = state.pinnedAnchorA && state.pinnedAnchorA.pinKey === item.pinKey;
               pin.className = 'pop-thumb-pin' + (isPinned ? ' pinned' : '');
               pin.textContent = isPinned ? '基准A' : '钉A';
               pin.addEventListener('click', (ev) => {
                 ev.stopPropagation();
                 state.pinnedAnchorA = isPinned
                   ? null
-                  : { jobId: item.jobId, url: thumbSrc, label: '#' + item.seed };
+                  : { pinKey: item.pinKey, url: item.thumbSrc, label: '#' + item.seed };
                 render();
               });
               btn.appendChild(pin);
             }
             btn.addEventListener('click', () => {
-              state.selectedJobId = item.jobId;
+              if (item.kind === 'job') {
+                state.selectedGalleryEntryId = null;
+                state.selectedJobId = item.id;
+              } else {
+                state.selectedJobId = null;
+                state.selectedGalleryEntryId = item.id;
+              }
               render();
             });
             $filmstrip.appendChild(btn);
@@ -698,6 +753,7 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
           state.jobs.unshift(job);
         }
         if (job.status === 'running' || job.status === 'succeeded') {
+          state.selectedGalleryEntryId = null;
           state.selectedJobId = job.jobId;
         }
       }
@@ -734,6 +790,7 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
             if (typeof p.step === 'number') existing.progressStep = p.step;
             if (typeof p.totalSteps === 'number') existing.totalSteps = p.totalSteps;
           }
+          state.selectedGalleryEntryId = null;
           state.selectedJobId = p.jobId;
           render();
           return;

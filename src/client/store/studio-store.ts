@@ -3930,6 +3930,7 @@ export class StudioStore {
       const mounted = mountInputImageIntoWorkspace(this.workspace, {
         target: 'inpaint',
         relativePath: res.relativePath,
+        ...(this.inpaintModal.targetBlockId ? { targetBlockId: this.inpaintModal.targetBlockId } : {}),
         frozenRelPath: res.frozenRelPath ?? null,
         maskPath: res.relativePath,
         maskAreaKnown: maskKnown,

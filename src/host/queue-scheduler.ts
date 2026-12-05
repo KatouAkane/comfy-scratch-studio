@@ -710,7 +710,7 @@ export class QueueScheduler {
   }
 
   getJobsSnapshot(): QueueJobRecord[] {
-    return [...this.jobsById.values()].map((e) => e.record);
+    return [...this.jobsById.values()].reverse().map((e) => e.record);
   }
 
   getJob(jobId: string): QueueJobRecord | undefined {

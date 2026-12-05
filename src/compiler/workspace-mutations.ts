@@ -238,6 +238,7 @@ function findPredecessorInChain(
 export interface MountInputImageParams {
   readonly target: GallerySendToInputTarget;
   readonly relativePath: string;
+  readonly targetBlockId?: string | null;
   readonly frozenRelPath?: string | null;
   readonly maskPath?: string;
   readonly maskAreaKnown?: boolean;
@@ -388,8 +389,54 @@ export function mountInputImageIntoWorkspace(
   }
 
   if (params.target === 'inpaint') {
-    const existing = chainNodes.find((b) => b.kind === 'image_load_inpaint_mask');
-    const blockId = existing ? existing.id : generateBlockIdWithPrefix(blocks, 'inpaint');
+    const requestedTarget =
+      params.targetBlockId && blocks[params.targetBlockId]?.kind === 'image_load_inpaint_mask'
+        ? blocks[params.targetBlockId]
+        : undefined;
+    const requestedInChain = Boolean(requestedTarget && chainIds.includes(requestedTarget.id));
+    let existing = requestedInChain
+      ? requestedTarget
+      : chainNodes.find((b) => b.kind === 'image_load_inpaint_mask');
+
+    // Adopt a detached `targetBlockId` cleanly into the active stack (with zero leftover detached duplicate)
+    let adoptedDetachedNode: ScratchBlockNode | undefined;
+    if (requestedTarget && !requestedInChain) {
+      adoptedDetachedNode = requestedTarget;
+      const detachedSuccessor = requestedTarget.nextId;
+      for (const [id, node] of Object.entries(blocks)) {
+        if (id === requestedTarget.id) continue;
+        if (node.nextId === requestedTarget.id) {
+          if (detachedSuccessor) {
+            blocks[id] = { ...node, nextId: detachedSuccessor };
+          } else {
+            const { nextId: _drop, ...withoutNext } = node;
+            blocks[id] = withoutNext;
+          }
+        }
+      }
+      detachedRootIds = detachedRootIds.flatMap((rootId) => {
+        if (rootId !== requestedTarget.id) return [rootId];
+        return detachedSuccessor && blocks[detachedSuccessor] ? [detachedSuccessor] : [];
+      });
+      if (existing && existing.id !== requestedTarget.id) {
+        const prevExistingId = existing.id;
+        delete blocks[requestedTarget.id];
+        const cleanedOther = removeBlockKindFromWorkspaceMap(
+          blocks,
+          ast.rootHatId,
+          detachedRootIds,
+          'image_load_inpaint_mask',
+        );
+        removedBlockIds = [...removedBlockIds, ...cleanedOther.removedIds];
+        detachedRootIds = cleanedOther.nextDetachedRootIds;
+        if (prevExistingId) {
+          existing = undefined;
+        }
+      }
+    }
+
+    const baseNode = existing ?? adoptedDetachedNode;
+    const blockId = baseNode ? baseNode.id : generateBlockIdWithPrefix(blocks, 'inpaint');
     const effectiveMaskPath = params.maskPath ?? '';
     const maskKnown = params.maskAreaKnown === true;
     const ratio =
@@ -397,7 +444,7 @@ export function mountInputImageIntoWorkspace(
         ? Math.max(0, Math.min(1, params.maskAreaRatio))
         : 0;
     const nextParams: Record<string, BlockParamValue> = {
-      ...(existing ? existing.params : BLOCK_CATALOG.image_load_inpaint_mask.defaultParams),
+      ...(baseNode ? baseNode.params : BLOCK_CATALOG.image_load_inpaint_mask.defaultParams),
       imagePath: params.relativePath,
       maskPath: effectiveMaskPath,
       maskAreaKnown: maskKnown,
@@ -408,7 +455,7 @@ export function mountInputImageIntoWorkspace(
       imageFrozenPath: params.frozenRelPath ?? '',
     };
     const nextInputs: Record<string, string> = {
-      ...(existing ? existing.inputs : {}),
+      ...(baseNode ? baseNode.inputs : {}),
       ...(loaderBlock ? { vae_in: loaderBlock.id } : {}),
     };
 
@@ -420,11 +467,18 @@ export function mountInputImageIntoWorkspace(
         inputs: nextInputs,
       };
     } else {
+      const activeChainAfterClean = walkActiveStackIds({
+        ...ast,
+        blocks,
+        detachedRootIds,
+      });
       const anchorId =
-        latentBlock?.id ??
-        (samplerBlock ? findPredecessorInChain(blocks, chainIds, samplerBlock.id) : null) ??
-        promptPosBlock?.id ??
-        loaderBlock?.id ??
+        (latentBlock && blocks[latentBlock.id] ? latentBlock.id : null) ??
+        (samplerBlock && blocks[samplerBlock.id]
+          ? findPredecessorInChain(blocks, activeChainAfterClean, samplerBlock.id)
+          : null) ??
+        (promptPosBlock && blocks[promptPosBlock.id] ? promptPosBlock.id : null) ??
+        (loaderBlock && blocks[loaderBlock.id] ? loaderBlock.id : null) ??
         ast.rootHatId;
       insertAfter(anchorId, {
         id: blockId,
