@@ -252,14 +252,23 @@ export function compileWorkspaceAst(
         ? modelBlock.params.vaeName.trim()
         : String(BLOCK_CATALOG.model_krea2_loader.defaultParams.vaeName);
 
-    const unetNodeId = emitNode('UNETLoader', {
-      unet_name: unetName,
-      weight_dtype: weightDtype,
-    });
-    const clipNodeId = emitNode('CLIPLoader', {
-      clip_name: clipName,
-      type: clipType,
-    });
+    const unetNodeId = lowerUnet.endsWith('.gguf')
+      ? emitNode('UnetLoaderGGUF', {
+          unet_name: unetName,
+        })
+      : emitNode('UNETLoader', {
+          unet_name: unetName,
+          weight_dtype: weightDtype,
+        });
+    const clipNodeId = clipName.toLowerCase().endsWith('.gguf')
+      ? emitNode('CLIPLoaderGGUF', {
+          clip_name: clipName,
+          type: clipType,
+        })
+      : emitNode('CLIPLoader', {
+          clip_name: clipName,
+          type: clipType,
+        });
     const vaeNodeId = emitNode('VAELoader', {
       vae_name: vaeName,
     });
@@ -982,6 +991,9 @@ export function compileWorkspaceAst(
             ? { maskAreaRatio: firstInpaintMetrics.maskAreaRatio }
             : {}),
         }
+      : {}),
+    ...(options?.installedCustomNodeIds !== undefined
+      ? { installedCustomNodeIds: options.installedCustomNodeIds }
       : {}),
   });
 

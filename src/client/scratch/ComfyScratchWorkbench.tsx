@@ -14,6 +14,7 @@ import {
   EnvironmentSetupDrawer,
   LoraSearchDrawer,
   TrainingStudioDrawer,
+  WorkflowDoctorDrawer,
 } from '../drawers/index.js';
 import {
   createStageBroadcastBridge,
@@ -106,11 +107,17 @@ export function ComfyScratchWorkbench({
   const [savePresetBusy, setSavePresetBusy] = useState(false);
   const [savePresetError, setSavePresetError] = useState<string | null>(null);
   const [computeMenuOpen, setComputeMenuOpen] = useState(false);
+  const [externalFileDragOver, setExternalFileDragOver] = useState(false);
+  const fileDragDepthRef = useRef(0);
   const computeMenuRef = useRef<HTMLDivElement | null>(null);
   const resizeStateRef = useRef<{ startY: number; startHeight: number } | null>(null);
   const broadcastRef = useRef<StageBroadcastBridge | null>(null);
 
-  const hasModalDrawerOpen = snapshot.lora.open || snapshot.training.open || snapshot.env.open;
+  const hasModalDrawerOpen =
+    snapshot.lora.open ||
+    snapshot.training.open ||
+    snapshot.env.open ||
+    snapshot.workflowDoctor.open;
 
   useEffect(() => {
     if (!computeMenuOpen) return undefined;
@@ -322,13 +329,65 @@ export function ComfyScratchWorkbench({
     }
   };
 
+  const hasExternalFilePayload = (e: React.DragEvent): boolean =>
+    Array.from(e.dataTransfer?.types ?? []).includes('Files');
+
   return (
     <div
       className={`cs-studio-root cs-studio-root--${mode}`}
       data-cs-mode={mode}
       data-cs-arch={activeChainArch}
       data-cs-tier={activeTier}
+      onDragEnter={(e) => {
+        if (!hasExternalFilePayload(e) || hasModalDrawerOpen) return;
+        e.preventDefault();
+        fileDragDepthRef.current += 1;
+        setExternalFileDragOver(true);
+      }}
+      onDragOver={(e) => {
+        if (!hasExternalFilePayload(e) || hasModalDrawerOpen) return;
+        e.preventDefault();
+      }}
+      onDragLeave={(e) => {
+        if (!hasExternalFilePayload(e)) return;
+        fileDragDepthRef.current = Math.max(0, fileDragDepthRef.current - 1);
+        if (fileDragDepthRef.current === 0) {
+          setExternalFileDragOver(false);
+        }
+      }}
+      onDrop={(e) => {
+        if (!hasExternalFilePayload(e) || hasModalDrawerOpen) return;
+        fileDragDepthRef.current = 0;
+        setExternalFileDragOver(false);
+        const droppedFile = e.dataTransfer?.files?.[0];
+        if (!droppedFile) return;
+        const lower = droppedFile.name.toLowerCase();
+        if (
+          lower.endsWith('.json') ||
+          lower.endsWith('.png') ||
+          lower.endsWith('.jpg') ||
+          lower.endsWith('.jpeg') ||
+          lower.endsWith('.webp')
+        ) {
+          e.preventDefault();
+          void droppedFile.arrayBuffer().then((ab) =>
+            store.inspectWildWorkflowInput({
+              filename: droppedFile.name,
+              bytes: new Uint8Array(ab),
+            }),
+          );
+        }
+      }}
     >
+      {externalFileDragOver && (
+        <div className="cs-file-drop-overlay" aria-hidden="true">
+          <div className="cs-file-drop-card">
+            <UiIcon name="shield" size={20} />
+            <strong>松手体检外部 .png 成图或 .json 工作流</strong>
+            <span>自动识别底座、拦截死锁红线并转换为安全积木流</span>
+          </div>
+        </div>
+      )}
       {/* 1. Streamlined Global Control Bar (6 high-frequency controls + Compute Popover) */}
       <header className="cs-header-bar">
         <div className="cs-header-left">
@@ -828,6 +887,29 @@ export function ComfyScratchWorkbench({
             )}
           </form>
         )}
+
+        <button
+          type="button"
+          data-action="open-workflow-doctor"
+          className="cs-preset-card cs-preset-card--import"
+          title="体检外部 ComfyUI .png 成图或 .json 工作流，自动清洗死锁红线与高危权重后安全导入画布"
+          onClick={() => store.openWorkflowDoctorDrawer()}
+        >
+          <div className="cs-preset-card-top">
+            <strong className="cs-preset-card-title">
+              <UiIcon name="upload" size={12} />
+              导入工作流
+              {snapshot.workflowDoctor.unreadAgentReportCount > 0 && (
+                <span className="cs-lora-unread-badge">
+                  {snapshot.workflowDoctor.unreadAgentReportCount}
+                </span>
+              )}
+            </strong>
+          </div>
+          <div className="cs-preset-card-desc">
+            解析 .png 原图或 .json 并自动清洗防崩红线
+          </div>
+        </button>
       </section>
 
       {/* 3. Adaptive Workbench Body:
@@ -921,6 +1003,9 @@ export function ComfyScratchWorkbench({
 
       {/* T011: Distro Compatibility, Peaceful Attach & Auto-Adaptive Bootstrap Drawer */}
       <EnvironmentSetupDrawer store={store} snapshot={snapshot} />
+
+      {/* T013: Wild .png / .json Workflow Doctor & Redline Sanitizer Drawer */}
+      <WorkflowDoctorDrawer store={store} snapshot={snapshot} />
     </div>
   );
 }

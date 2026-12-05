@@ -7,3 +7,7 @@ export {
   EnvironmentSetupDrawer,
   type EnvironmentSetupDrawerProps,
 } from './EnvironmentSetupDrawer.js';
+export {
+  WorkflowDoctorDrawer,
+  type WorkflowDoctorDrawerProps,
+} from './WorkflowDoctorDrawer.js';

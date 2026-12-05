@@ -421,6 +421,17 @@ export function EnvironmentSetupDrawer({
                               {tag}
                             </span>
                           ))}
+                          {pack.requiresCustomNodeId === 'comfyui_gguf' && (
+                            <button
+                              type="button"
+                              className="cs-env-style-tag cs-env-style-tag--link"
+                              title="点击前往扩展节点页一键安装/启用 ComfyUI-GGUF"
+                              onClick={() => store.setEnvTab('nodes')}
+                            >
+                              <UiIcon name="puzzle" size={10} />
+                              <span>需启用 ComfyUI-GGUF</span>
+                            </button>
+                          )}
                         </div>
 
                         <div className="cs-env-pack-size">
@@ -498,7 +509,7 @@ export function EnvironmentSetupDrawer({
                     <div className="cs-env-ticket-head">
                       <strong>
                         <UiIcon name="lock" size={12} />
-                        下载确认单 · 需你手动确认（不会后台静默下载，仅 .safetensors）
+                        下载确认单 · 需你手动确认（不会后台静默下载，严格校验 .safetensors / .gguf 魔数）
                       </strong>
                       <span className="cs-mono">安装到：{pendingTicket.targetRootDir}</span>
                     </div>

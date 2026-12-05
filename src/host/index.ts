@@ -4,13 +4,16 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { inflateSync } from 'node:zlib';
 import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import {
   buildPresetWorkspaceAst,
   compileWorkspaceAst,
+  inspectAndSanitizeWildWorkflow,
   isHardwareTierId,
   QUICK_STYLE_PRESETS,
+  WorkflowInspectError,
 } from '../compiler/index.js';
 import type { LiveConfigValue } from '../dsh-ambient.js';
 import {
@@ -74,6 +77,11 @@ import {
   scanLocalComfyDistributions,
 } from './distro-detector.js';
 import {
+  assertSafeGgufFilename,
+  GgufSecurityError,
+  verifyGgufFile,
+} from './gguf-security.js';
+import {
   LoraHub,
   LoraHubError,
   mountLoraIntoWorkspace,
@@ -118,6 +126,7 @@ import { SilentDeadlockWatchdog } from './watchdog.js';
 
 export * from './comfy-client.js';
 export * from './distro-detector.js';
+export * from './gguf-security.js';
 export * from './bootstrap-provisioner.js';
 export * from './custom-node-manager.js';
 export * from './lora-hub.js';
@@ -3235,6 +3244,161 @@ export function apply(
             return;
           }
 
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/workflow/inspect`) {
+            const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+            let requestedName = urlObj.searchParams.get('filename') ?? 'imported-workflow.json';
+            let applyToWorkspace = urlObj.searchParams.get('apply') === 'true';
+
+            const nodeStatuses = await runtime.customNodeManager.listNodes().catch(() => []);
+            const installedCustomNodeIds = nodeStatuses
+              .filter((n) => n.state === 'installed_enabled')
+              .map((n) => n.nodeId);
+
+            const inflateZlibBytes = (compressed: Uint8Array, maxOutputBytes: number): Uint8Array =>
+              inflateSync(Buffer.from(compressed), { maxOutputLength: maxOutputBytes });
+
+            let report;
+            if (contentType.includes('application/json')) {
+              const body = await readJsonBody(req, 30 * 1024 * 1024);
+              if (typeof body.filename === 'string' && body.filename.trim()) {
+                requestedName = body.filename.trim();
+              }
+              if (body.applyToWorkspace === true) {
+                applyToWorkspace = true;
+              }
+
+              const rawB64 =
+                typeof body.dataBase64 === 'string' && body.dataBase64.trim()
+                  ? body.dataBase64.trim()
+                  : typeof body.dataUrl === 'string' && body.dataUrl.trim()
+                    ? body.dataUrl.replace(/^data:[^;]+;base64,/i, '').trim()
+                    : '';
+
+              if (rawB64) {
+                const rawBytes = Buffer.from(rawB64, 'base64');
+                if (rawBytes.length === 0 || rawBytes.length > 25 * 1024 * 1024) {
+                  sendJson(res, 413, { ok: false, error: 'Workflow file size must be between 1B and 25MB' });
+                  return;
+                }
+                report = inspectAndSanitizeWildWorkflow(
+                  { kind: 'bytes', bytes: rawBytes, filename: requestedName },
+                  { installedCustomNodeIds, inflateZlibBytes },
+                );
+              } else if (typeof body.jsonText === 'string' && body.jsonText.trim()) {
+                report = inspectAndSanitizeWildWorkflow(
+                  { kind: 'json_text', jsonText: body.jsonText, filename: requestedName },
+                  { installedCustomNodeIds, inflateZlibBytes },
+                );
+              } else if (
+                body.workflowJson !== null &&
+                typeof body.workflowJson === 'object' &&
+                !Array.isArray(body.workflowJson)
+              ) {
+                report = inspectAndSanitizeWildWorkflow(
+                  {
+                    kind: 'json_object',
+                    data: body.workflowJson as Record<string, unknown>,
+                    filename: requestedName,
+                  },
+                  { installedCustomNodeIds, inflateZlibBytes },
+                );
+              } else {
+                sendJson(res, 400, {
+                  ok: false,
+                  error: 'Provide dataBase64, dataUrl, jsonText, or workflowJson to inspect',
+                });
+                return;
+              }
+            } else {
+              const chunks: Buffer[] = [];
+              let total = 0;
+              for await (const chunk of req) {
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                total += buf.length;
+                if (total > 25 * 1024 * 1024) {
+                  sendJson(res, 413, { ok: false, error: 'Workflow payload exceeds 25MB limit' });
+                  return;
+                }
+                chunks.push(buf);
+              }
+              const rawBytes = Buffer.concat(chunks);
+              report = inspectAndSanitizeWildWorkflow(
+                { kind: 'bytes', bytes: rawBytes, filename: requestedName },
+                { installedCustomNodeIds, inflateZlibBytes },
+              );
+            }
+
+            let compiled = null;
+            if (applyToWorkspace) {
+              const effShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
+              activeWorkspace = hydrateWorkspaceForInstalledKreaWeights(
+                { ...report.sanitizedWorkspace, gateMode: 'review_first' },
+                effShared,
+                settings.simulatorMode,
+              );
+              compiled = compileWorkspaceAst(activeWorkspace, { installedCustomNodeIds });
+              broadcastSse('workspace_updated', {
+                workspace: activeWorkspace,
+                compiled,
+                source: 'http_api',
+                actionSummaryZh: report.headlineZh,
+              });
+            }
+
+            sendJson(res, 200, {
+              ok: true,
+              appliedToWorkspace: applyToWorkspace,
+              report,
+              ...(compiled ? { workspace: activeWorkspace, compiled } : {}),
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/models/verify-gguf`) {
+            const body = await readJsonBody(req);
+            const rawFilename = typeof body.filename === 'string' ? body.filename : '';
+            const safeName = assertSafeGgufFilename(rawFilename, 'GGUF 模型名');
+            const allowedSubfolders = new Set(['unet', 'diffusion_models', 'clip', 'text_encoders']);
+            const reqSub = typeof body.subfolder === 'string' ? body.subfolder.trim() : '';
+            const candidates =
+              reqSub && allowedSubfolders.has(reqSub)
+                ? [reqSub]
+                : ['unet', 'diffusion_models', 'clip', 'text_encoders'];
+
+            const sharedRoot = path.resolve(runtime.queueScheduler.resolveEffectiveSharedDirSync());
+            const modelsRoot = path.join(sharedRoot, 'models');
+            let verifiedMeta = null;
+            let resolvedSubfolder: string | null = null;
+            for (const sub of candidates) {
+              const candidatePath = path.join(modelsRoot, sub, safeName);
+              if (!isPathInsideRoot(modelsRoot, candidatePath)) {
+                sendJson(res, 403, { ok: false, error: 'GGUF path boundary violation' });
+                return;
+              }
+              if (existsSync(candidatePath)) {
+                verifiedMeta = await verifyGgufFile(candidatePath);
+                resolvedSubfolder = sub;
+                break;
+              }
+            }
+
+            if (!verifiedMeta) {
+              sendJson(res, 404, {
+                ok: false,
+                error: `未在 models/{unet,clip} 目录中找到 GGUF 文件：${safeName}`,
+              });
+              return;
+            }
+
+            sendJson(res, 200, {
+              ok: true,
+              filename: safeName,
+              subfolder: resolvedSubfolder,
+              metadata: verifiedMeta,
+            });
+            return;
+          }
+
           if (method === 'GET' && pathname === `${API_PREFIX}/api/events`) {
             res.statusCode = 200;
             res.setHeader('content-type', 'text/event-stream; charset=utf-8');
@@ -3311,6 +3475,22 @@ export function apply(
             return;
           }
           if (err instanceof CustomNodeError) {
+            sendJson(res, err.httpStatus, {
+              ok: false,
+              code: err.code,
+              error: err.message,
+            });
+            return;
+          }
+          if (err instanceof WorkflowInspectError) {
+            sendJson(res, err.httpStatus, {
+              ok: false,
+              code: err.code,
+              error: err.message,
+            });
+            return;
+          }
+          if (err instanceof GgufSecurityError) {
             sendJson(res, err.httpStatus, {
               ok: false,
               code: err.code,

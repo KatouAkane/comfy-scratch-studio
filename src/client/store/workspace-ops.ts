@@ -1024,6 +1024,21 @@ export function autoFixGuardrailDiagnostics(
           if (block.params.engineMode === 'impact_pack_yolo') {
             extraParamFixes.engineMode = 'zero_sampler_enhance';
           }
+        } else if (block.kind === 'model_krea2_loader') {
+          extraParamFixes.unetName = String(BLOCK_CATALOG.model_krea2_loader.defaultParams.unetName);
+          extraParamFixes.clipName = String(BLOCK_CATALOG.model_krea2_loader.defaultParams.clipName);
+          extraParamFixes.vaeName = String(BLOCK_CATALOG.model_krea2_loader.defaultParams.vaeName);
+        } else if (block.kind === 'model_illustrious_loader') {
+          const ckpt = String(block.params.ckptName ?? '').trim();
+          if (!ckpt.toLowerCase().endsWith('.safetensors')) {
+            extraParamFixes.ckptName = String(
+              BLOCK_CATALOG.model_illustrious_loader.defaultParams.ckptName,
+            );
+          }
+          const extVae = String(block.params.externalVaeName ?? '').trim();
+          if (extVae.length > 0 && !extVae.toLowerCase().endsWith('.safetensors')) {
+            extraParamFixes.externalVaeName = '';
+          }
         }
         nextAst = {
           ...nextAst,
@@ -1066,6 +1081,8 @@ const FRIENDLY_MODEL_NAME_MAP: Readonly<Record<string, string>> = {
   'krea2_turbo_fp8_scaled.safetensors': 'Krea 2 Turbo (FP8)',
   'krea2_turbo_nvfp4.safetensors': 'Krea 2 Turbo (NVFP4)',
   'krea2_turbo_nvfp4_mixed.safetensors': 'Krea 2 Turbo (NVFP4)',
+  'krea2_turbo_q4_k_m.gguf': 'Krea 2 Turbo (GGUF Q4)',
+  'flux1-dev-Q4_K_M.gguf': 'Flux.1 Dev (GGUF Q4)',
   'qwen_image_fp8_e4m3fn.safetensors': 'Qwen-Image (FP8)',
   'Illustrious-XL-v2.0.safetensors': 'Illustrious XL v2.0',
   'illustrious_xl_v11.safetensors': 'Illustrious XL v1.1',
@@ -1083,7 +1100,7 @@ const FRIENDLY_MODEL_NAME_MAP: Readonly<Record<string, string>> = {
 };
 
 /**
- * Converts a raw `.safetensors` filename into a clean, human-readable creator badge.
+ * Converts a raw `.safetensors` or `.gguf` filename into a clean, human-readable creator badge.
  */
 export function formatFriendlyModelLabel(rawFilename: string): string {
   const trimmed = rawFilename.trim();
@@ -1091,10 +1108,12 @@ export function formatFriendlyModelLabel(rawFilename: string): string {
   const base = trimmed.split(/[/\\]/).pop() ?? trimmed;
   const known = FRIENDLY_MODEL_NAME_MAP[base];
   if (known) return known;
-  return base
+  const isGguf = /\.gguf$/i.test(base);
+  const cleaned = base
     .replace(/\.(safetensors|gguf)$/i, '')
     .replace(/[_-]+/g, ' ')
     .trim();
+  return isGguf ? `${cleaned} (GGUF)` : cleaned;
 }
 
 const SMART_COMPACT_PLUMBING_KINDS: ReadonlySet<BlockKind> = new Set<BlockKind>([

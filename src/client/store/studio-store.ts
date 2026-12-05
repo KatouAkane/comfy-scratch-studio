@@ -1,4 +1,8 @@
-import { compileWorkspaceAst, resolveHardwareTierId } from '../../compiler/index.js';
+import {
+  compileWorkspaceAst,
+  inspectAndSanitizeWildWorkflow,
+  resolveHardwareTierId,
+} from '../../compiler/index.js';
 import {
   BUILTIN_TWIN_GPU_PROFILES,
   CURATED_CUSTOM_NODE_PACKS,
@@ -52,6 +56,7 @@ import {
   type TrainingVerifyCanvasResultPayload,
   type TwinGpuProfileId,
   type TwinGpuProfileSpec,
+  type WorkflowInspectionReport,
 } from '../../shared/index.js';
 import {
   addDetachedDraftBlock,
@@ -195,6 +200,15 @@ export interface EnvDrawerState {
   readonly localModels: InstalledModelsMap;
 }
 
+export interface WorkflowDoctorDrawerState {
+  readonly open: boolean;
+  readonly isInspecting: boolean;
+  readonly jsonDraftText: string;
+  readonly report: WorkflowInspectionReport | null;
+  readonly lastErrorZh: string | null;
+  readonly unreadAgentReportCount: number;
+}
+
 export interface StudioStoreSnapshot {
   readonly workspace: ScratchWorkspaceAst;
   readonly compiled: CompileOutput;
@@ -228,6 +242,7 @@ export interface StudioStoreSnapshot {
   readonly lora: LoraDrawerState;
   readonly training: TrainingDrawerState;
   readonly env: EnvDrawerState;
+  readonly workflowDoctor: WorkflowDoctorDrawerState;
 }
 
 export interface StudioTransport {
@@ -524,6 +539,18 @@ export interface StudioTransport {
     readonly health?: HealthSnapshotPayload;
     readonly error?: string;
   }>;
+  readonly inspectWorkflow?: (params: {
+    readonly filename?: string;
+    readonly jsonText?: string;
+    readonly dataBase64?: string;
+    readonly applyToWorkspace?: boolean;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly report?: WorkflowInspectionReport;
+    readonly workspace?: ScratchWorkspaceAst;
+    readonly compiled?: CompileOutput;
+    readonly error?: string;
+  }>;
   readonly openEventStream?: (
     onEvent: (envelope: SseEventEnvelope) => void,
     onStatus: (status: SseConnectionState) => void,
@@ -639,6 +666,15 @@ const DEFAULT_CUSTOM_NODE_LIST: readonly InstalledCustomNodeStatus[] = CURATED_C
     runtimeLoaded: null,
   }),
 );
+
+const DEFAULT_WORKFLOW_DOCTOR_STATE: WorkflowDoctorDrawerState = {
+  open: false,
+  isInspecting: false,
+  jsonDraftText: '',
+  report: null,
+  lastErrorZh: null,
+  unreadAgentReportCount: 0,
+};
 
 const DEFAULT_ENV_STATE: EnvDrawerState = {
   open: false,
@@ -1151,6 +1187,20 @@ export function createRelativeHostTransport(): StudioTransport {
         readonly error?: string;
       };
     },
+    async inspectWorkflow(params) {
+      const resp = await fetch('comfy-scratch/api/workflow/inspect', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly report?: WorkflowInspectionReport;
+        readonly workspace?: ScratchWorkspaceAst;
+        readonly compiled?: CompileOutput;
+        readonly error?: string;
+      };
+    },
     openEventStream(onEvent, onStatus) {
       if (typeof EventSource !== 'function') {
         onStatus('offline');
@@ -1172,6 +1222,7 @@ export function createRelativeHostTransport(): StudioTransport {
         'bootstrap_progress',
         'custom_nodes_progress',
         'env_updated',
+        'workflow_inspected',
       ];
       const handleMessage = (raw: Event) => {
         const msg = raw as MessageEvent<string>;
@@ -1238,6 +1289,7 @@ export class StudioStore {
   private lora: LoraDrawerState = DEFAULT_LORA_STATE;
   private training: TrainingDrawerState = DEFAULT_TRAINING_STATE;
   private env: EnvDrawerState = DEFAULT_ENV_STATE;
+  private workflowDoctor: WorkflowDoctorDrawerState = DEFAULT_WORKFLOW_DOCTOR_STATE;
 
   private noticeSeq = 0;
   private rejectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1315,6 +1367,7 @@ export class StudioStore {
       lora: this.lora,
       training: this.training,
       env: this.env,
+      workflowDoctor: this.workflowDoctor,
     };
   }
 
@@ -3245,6 +3298,148 @@ export class StudioStore {
     return true;
   }
 
+  /* ------------------------------------------------------------------------ */
+  /* T013: Wild .png / .json Workflow Doctor & Redline Sanitizer Actions      */
+  /* ------------------------------------------------------------------------ */
+
+  openWorkflowDoctorDrawer(): void {
+    this.workflowDoctor = {
+      ...this.workflowDoctor,
+      open: true,
+      unreadAgentReportCount: 0,
+      lastErrorZh: null,
+    };
+    this.emit();
+  }
+
+  closeWorkflowDoctorDrawer(): void {
+    if (!this.workflowDoctor.open) return;
+    this.workflowDoctor = {
+      ...this.workflowDoctor,
+      open: false,
+      lastErrorZh: null,
+    };
+    this.emit();
+  }
+
+  setWorkflowDoctorJsonDraft(text: string): void {
+    this.workflowDoctor = {
+      ...this.workflowDoctor,
+      jsonDraftText: text,
+      ...(this.workflowDoctor.lastErrorZh ? { lastErrorZh: null } : {}),
+    };
+    this.emit();
+  }
+
+  async inspectWildWorkflowInput(params: {
+    readonly filename: string;
+    readonly bytes?: Uint8Array;
+    readonly dataBase64?: string;
+    readonly jsonText?: string;
+  }): Promise<WorkflowInspectionReport | null> {
+    this.workflowDoctor = {
+      ...this.workflowDoctor,
+      open: true,
+      isInspecting: true,
+      unreadAgentReportCount: 0,
+      lastErrorZh: null,
+    };
+    this.emit();
+
+    const enabledCustomNodeIds = this.env.customNodes
+      .filter((n) => n.state === 'installed_enabled')
+      .map((n) => n.nodeId);
+
+    try {
+      if (this.transport.inspectWorkflow) {
+        let b64 = params.dataBase64;
+        if (!b64 && params.bytes) {
+          let binary = '';
+          const chunk = 0x8000;
+          for (let i = 0; i < params.bytes.length; i += chunk) {
+            binary += String.fromCharCode(...params.bytes.subarray(i, i + chunk));
+          }
+          b64 = typeof btoa === 'function' ? btoa(binary) : '';
+        }
+        const res = await this.transport.inspectWorkflow({
+          filename: params.filename,
+          ...(b64 ? { dataBase64: b64 } : {}),
+          ...(params.jsonText ? { jsonText: params.jsonText } : {}),
+        });
+        if (!res.ok || !res.report) {
+          this.workflowDoctor = {
+            ...this.workflowDoctor,
+            isInspecting: false,
+            lastErrorZh: res.error ?? '工作流体检未通过，请检查文件完整性',
+          };
+          this.emit();
+          return null;
+        }
+        this.workflowDoctor = {
+          ...this.workflowDoctor,
+          isInspecting: false,
+          report: res.report,
+          lastErrorZh: null,
+        };
+        this.emit();
+        return res.report;
+      }
+
+      // Offline / unit-test deterministic fallback
+      const report = params.bytes
+        ? inspectAndSanitizeWildWorkflow(
+            { kind: 'bytes', bytes: params.bytes, filename: params.filename },
+            { installedCustomNodeIds: enabledCustomNodeIds },
+          )
+        : inspectAndSanitizeWildWorkflow(
+            {
+              kind: 'json_text',
+              jsonText: params.jsonText ?? '',
+              filename: params.filename,
+            },
+            { installedCustomNodeIds: enabledCustomNodeIds },
+          );
+      this.workflowDoctor = {
+        ...this.workflowDoctor,
+        isInspecting: false,
+        report,
+        lastErrorZh: null,
+      };
+      this.emit();
+      return report;
+    } catch (err) {
+      this.workflowDoctor = {
+        ...this.workflowDoctor,
+        isInspecting: false,
+        lastErrorZh: err instanceof Error ? err.message : '解析工作流文件失败',
+      };
+      this.emit();
+      return null;
+    }
+  }
+
+  applyInspectedWorkflowToCanvas(): boolean {
+    const report = this.workflowDoctor.report;
+    if (!report) return false;
+    const safeWs: ScratchWorkspaceAst = {
+      ...report.sanitizedWorkspace,
+      gateMode: 'review_first',
+      updatedAt: new Date().toISOString(),
+    };
+    this.commitWorkspace(safeWs, '导入清洗工作流', {
+      syncHost: true,
+      markDirty: true,
+      showUndoToastMessage: '已清洗并导入积木工作流（已开启先审再跑保护，可随时撤销）',
+    });
+    this.workflowDoctor = {
+      ...this.workflowDoctor,
+      open: false,
+      lastErrorZh: null,
+    };
+    this.emit();
+    return true;
+  }
+
   private async hydrateOrInitTrainingSession(): Promise<TrainingSessionSnapshot | null> {
     this.training = { ...this.training, isLoading: true, lastErrorZh: null };
     this.emit();
@@ -4061,6 +4256,31 @@ export class StudioStore {
           ...this.lora,
           allLocalLoras: rep.installedModelFiles.loras,
         };
+        this.emit();
+      }
+      return;
+    }
+
+    if (envelope.type === 'workflow_inspected') {
+      const rawObj = payload as {
+        readonly report?: WorkflowInspectionReport;
+        readonly origin?: string;
+      };
+      if (rawObj?.report && typeof rawObj.report.inspectionId === 'string') {
+        const fromAgent = rawObj.origin === 'agent_tool';
+        this.workflowDoctor = {
+          ...this.workflowDoctor,
+          report: rawObj.report,
+          isInspecting: false,
+          lastErrorZh: null,
+          unreadAgentReportCount:
+            fromAgent && !this.workflowDoctor.open
+              ? this.workflowDoctor.unreadAgentReportCount + 1
+              : this.workflowDoctor.unreadAgentReportCount,
+        };
+        if (fromAgent && !this.workflowDoctor.open) {
+          this.flashStatus('DeepSeek 已完成野生工作流体检与红线清洗，点击「导入工作流」可核对详情');
+        }
         this.emit();
       }
     }

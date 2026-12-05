@@ -8,6 +8,7 @@ export type ComfyToolViewCardProps = ToolCallViewProps & {
   readonly onOpenLoraDrawer?: () => void;
   readonly onOpenTrainingDrawer?: () => void;
   readonly onOpenEnvDrawer?: () => void;
+  readonly onOpenWorkflowDoctorDrawer?: () => void;
 };
 
 interface ParsedToolCardState {
@@ -66,6 +67,11 @@ const TOOL_TITLES: Record<string, { titleZh: string; icon: UiIconName; accentCla
   comfy_env_setup: {
     titleZh: '本地环境与精选底座向导',
     icon: 'cpu',
+    accentClass: 'cs-tv--vae',
+  },
+  comfy_workflow_import: {
+    titleZh: '工作流体检与红线清洗',
+    icon: 'shield',
     accentClass: 'cs-tv--vae',
   },
 };
@@ -382,6 +388,22 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
             >
               <UiIcon name="cpu" size={13} />
               打开环境与精选底座抽屉查看详情并确认
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* T013: Wild Workflow Doctor & Redline Sanitizer CTA (NEVER silent generate) */}
+      {props.toolName === 'comfy_workflow_import' && props.phase === 'result' && (
+        <div className="cs-tv-train-grid">
+          {(props.onOpenWorkflowDoctorDrawer || props.onOpenWorkbench) && (
+            <button
+              type="button"
+              className="cs-tv-cta-btn"
+              onClick={props.onOpenWorkflowDoctorDrawer ?? props.onOpenWorkbench}
+            >
+              <UiIcon name="shield" size={13} />
+              打开工作流体检面板查看清洗明细
             </button>
           )}
         </div>

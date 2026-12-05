@@ -643,7 +643,8 @@ export type SseEventType =
   | 'training_status'
   | 'bootstrap_progress'
   | 'custom_nodes_progress'
-  | 'env_updated';
+  | 'env_updated'
+  | 'workflow_inspected';
 
 export interface SseEventEnvelope<TPayload = unknown> {
   readonly seq: number;
@@ -681,7 +682,8 @@ export type ComfyAgentToolName =
   | 'comfy_queue_control'
   | 'comfy_lora_search'
   | 'comfy_train_prepare'
-  | 'comfy_env_setup';
+  | 'comfy_env_setup'
+  | 'comfy_workflow_import';
 
 export type StagePopoutChannelMode = 'same_origin' | 'browser_auth' | 'native_float_only';
 
@@ -808,6 +810,7 @@ export type BootstrapModelPackId =
   | 'helloworld_xl_70'
   | 'dreamshaper_xl_lightning'
   | 'krea2_turbo_nvfp4'
+  | 'krea2_turbo_gguf_q4km'
   | 'krea2_turbo_fp8'
   | 'qwen_image_fp8'
   | 'controlnet_union_sdxl_promax'
@@ -842,6 +845,7 @@ export interface CuratedModelPackSpec {
   readonly arch: ModelArch;
   readonly minVramGbRecommended: number;
   readonly requiresBlackwellNvfp4?: boolean;
+  readonly requiresCustomNodeId?: CuratedCustomNodeId;
   readonly files: readonly CuratedModelArtifactFile[];
   readonly nominalTotalBytes: number;
   readonly canvasBinding?: {
@@ -1063,4 +1067,102 @@ export interface CustomNodeJobSnapshot {
   readonly errorZh: string | null;
   readonly origin: 'ui' | 'agent_tool';
   readonly updatedAt: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/* T013: GGUF Binary Security & Wild .png / .json Workflow Doctor Contracts   */
+/* -------------------------------------------------------------------------- */
+
+export interface GgufHeaderMetadataSummary {
+  readonly version: 2 | 3;
+  readonly tensorCount: number;
+  readonly metadataKvCount: number;
+  readonly architecture: string | null;
+  readonly modelName: string | null;
+  readonly fileTypeCode: number | null;
+  readonly quantizationLabel: string;
+  readonly alignment: number;
+  readonly headerBytes: number;
+  readonly dataSectionOffset: number;
+  readonly sizeBytes: number;
+}
+
+export type WildWorkflowSourceFormat =
+  | 'png_embedded'
+  | 'api_json'
+  | 'ui_litegraph_json'
+  | 'scratch_workspace_json';
+
+export type WorkflowFindingCategory =
+  | 'redline_1_vae'
+  | 'redline_2_sampler'
+  | 'redline_3_cfg'
+  | 'security_weight'
+  | 'custom_node_compat'
+  | 'model_availability'
+  | 'topology_normalized';
+
+export type WorkflowFindingSeverity =
+  | 'CRITICAL_REDLINE'
+  | 'SECURITY_BLOCK'
+  | 'COMPAT_WARN'
+  | 'AUTO_OPTIMIZED';
+
+export interface WorkflowHealthFinding {
+  readonly id: string;
+  readonly category: WorkflowFindingCategory;
+  readonly severity: WorkflowFindingSeverity;
+  readonly titleZh: string;
+  readonly beforeSummaryZh: string;
+  readonly afterActionZh: string;
+  readonly nodeRef?: string;
+}
+
+export interface WorkflowExtractedLoraRef {
+  readonly loraName: string;
+  readonly strengthModel: number;
+  readonly strengthClip: number;
+}
+
+export interface WorkflowExtractedProfile {
+  readonly inferredArch: Exclude<ModelArch, 'universal'>;
+  readonly archConfidence: 'exact' | 'heuristic_fallback';
+  readonly rawNodeCount: number;
+  readonly rawSamplerCount: number;
+  readonly originalWidth: number;
+  readonly originalHeight: number;
+  readonly mappedTier: HardwareTierId;
+  readonly seed: number;
+  readonly steps: number;
+  readonly rawCfg: number;
+  readonly sanitizedCfg: number;
+  readonly samplerName: string;
+  readonly scheduler: string;
+  readonly positivePrompt: string;
+  readonly negativePrompt: string;
+  readonly detectedBaseModel: string | null;
+  readonly usesGgufQuantization: boolean;
+  readonly keptSafeLoras: readonly WorkflowExtractedLoraRef[];
+  readonly strippedUnsafeWeights: readonly string[];
+  readonly unsupportedCustomNodesSkipped: readonly string[];
+  readonly requiredCustomNodeIds: readonly CuratedCustomNodeId[];
+  readonly missingCustomNodeIds: readonly CuratedCustomNodeId[];
+}
+
+export interface WorkflowInspectionReport {
+  readonly inspectionId: string;
+  readonly inspectedAt: string;
+  readonly sourceFilename: string;
+  readonly sourceFormat: WildWorkflowSourceFormat;
+  readonly pngChunkSource?: 'prompt_and_workflow' | 'prompt_only' | 'workflow_only';
+  readonly headlineZh: string;
+  readonly safeWithoutChanges: boolean;
+  readonly redlineInterceptCount: number;
+  readonly securityInterceptCount: number;
+  readonly compatNoticeCount: number;
+  readonly findings: readonly WorkflowHealthFinding[];
+  readonly extracted: WorkflowExtractedProfile;
+  readonly sanitizedWorkspace: ScratchWorkspaceAst;
+  readonly compileVerifiedOk: boolean;
+  readonly compileDiagnostics: readonly CompileDiagnostic[];
 }

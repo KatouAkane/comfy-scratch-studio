@@ -48,6 +48,12 @@ export interface DeterministicPngOptions {
   readonly totalSteps: number;
   readonly seed: number;
   readonly arch: ModelArch;
+  /** Optional uncompressed PNG `tEXt` metadata chunks (e.g. ComfyUI `prompt` & `workflow`). */
+  readonly textChunks?: Readonly<Record<string, string>>;
+  /** Optional compressed PNG `zTXt` metadata chunks. */
+  readonly ztxtChunks?: Readonly<Record<string, string>>;
+  /** Optional UTF-8 PNG `iTXt` metadata chunks. */
+  readonly itxtChunks?: Readonly<Record<string, { readonly text: string; readonly compressed?: boolean }>>;
 }
 
 /**
@@ -111,9 +117,41 @@ export function encodeDeterministicPng(options: DeterministicPngOptions): Buffer
 
   const idatData = deflateSync(rawScanlines, { level: 3 });
 
+  const metaChunks: Buffer[] = [];
+  if (options.textChunks) {
+    for (const [key, val] of Object.entries(options.textChunks)) {
+      const keyBuf = Buffer.from(key, 'latin1');
+      const valBuf = Buffer.from(val, 'utf8');
+      metaChunks.push(makeChunk('tEXt', Buffer.concat([keyBuf, Buffer.from([0]), valBuf])));
+    }
+  }
+  if (options.ztxtChunks) {
+    for (const [key, val] of Object.entries(options.ztxtChunks)) {
+      const keyBuf = Buffer.from(key, 'latin1');
+      const compressed = deflateSync(Buffer.from(val, 'utf8'), { level: 6 });
+      metaChunks.push(makeChunk('zTXt', Buffer.concat([keyBuf, Buffer.from([0, 0]), compressed])));
+    }
+  }
+  if (options.itxtChunks) {
+    for (const [key, spec] of Object.entries(options.itxtChunks)) {
+      const keyBuf = Buffer.from(key, 'latin1');
+      const rawText = Buffer.from(spec.text, 'utf8');
+      const isComp = spec.compressed === true;
+      const body = isComp ? deflateSync(rawText, { level: 6 }) : rawText;
+      // keyword\0 + compression_flag(1B) + compression_method(1B) + lang_tag\0 + translated_key\0 + text
+      metaChunks.push(
+        makeChunk(
+          'iTXt',
+          Buffer.concat([keyBuf, Buffer.from([0, isComp ? 1 : 0, 0, 0, 0]), body]),
+        ),
+      );
+    }
+  }
+
   return Buffer.concat([
     PNG_SIGNATURE,
     makeChunk('IHDR', ihdr),
+    ...metaChunks,
     makeChunk('IDAT', idatData),
     makeChunk('IEND', Buffer.alloc(0)),
   ]);

@@ -378,6 +378,42 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
     },
   },
   {
+    packId: 'krea2_turbo_gguf_q4km',
+    category: 'multimodal_llm',
+    titleZh: 'Krea 2 Turbo (GGUF Q4_K_M) · 6G/8G 全显卡低显存量化版',
+    subtitleZh:
+      '专为 6G/8G 主流显卡（RTX 30/40系、AMD RX 6000/7000系）打造的 GGUF 4-bit 量化多模态底座，与 Krea 2 共享 CLIP/VAE（需启用 ComfyUI-GGUF 扩展）',
+    styleTagsZh: ['6G/8G全卡可跑', 'GGUF Q4量化', '共享CLIP免重下'],
+    arch: 'krea2',
+    minVramGbRecommended: 6,
+    requiresCustomNodeId: 'comfyui_gguf',
+    files: [
+      {
+        artifactKey: 'unet/krea2_turbo_q4_k_m.gguf',
+        subfolder: 'unet',
+        filename: 'krea2_turbo_q4_k_m.gguf',
+        sizeBytes: Math.round(6.85 * GB),
+        domesticUrl:
+          'https://hf-mirror.com/city96/FLUX.1-dev-gguf/resolve/main/flux1-dev-Q4_K_M.gguf',
+        fallbackUrl:
+          'https://huggingface.co/city96/FLUX.1-dev-gguf/resolve/main/flux1-dev-Q4_K_M.gguf',
+      },
+      SHARED_QWEN3VL_CLIP_ARTIFACT,
+      SHARED_QWEN_IMAGE_VAE_ARTIFACT,
+    ],
+    canvasBinding: {
+      arch: 'krea2',
+      unetName: 'krea2_turbo_q4_k_m.gguf',
+      weightDtype: 'default',
+      clipName: 'qwen3vl_4b_fp8_scaled.safetensors',
+      vaeName: 'qwen_image_vae.safetensors',
+      recommendedSteps: 12,
+      recommendedCfg: 1.0,
+      samplePromptZhOrTags:
+        '电影级雨夜霓虹街角咖啡馆特写，暖黄钨丝灯光透过雨滴玻璃形成柔和焦外散景，35mm胶片颗粒质感',
+    },
+  },
+  {
     packId: 'krea2_turbo_fp8',
     category: 'multimodal_llm',
     titleZh: 'Krea 2 Turbo (FP8) · 满血自然语言电影光影',
@@ -602,6 +638,35 @@ export function evaluatePackGpuFit(
     return {
       fitBadgeKind: 'blackwell_exclusive',
       fitBadgeZh: '🔒 需 RTX 50系 Blackwell 架构支持',
+      defaultRecommended: false,
+    };
+  }
+
+  if (pack.packId === 'krea2_turbo_gguf_q4km') {
+    if (gpu.vendor === 'nvidia' && gpu.isBlackwellSm120) {
+      return {
+        fitBadgeKind: 'smooth_fit',
+        fitBadgeZh: '✅ 可选 GGUF Q4 量化（50系推荐优先选 NVFP4）',
+        defaultRecommended: false,
+      };
+    }
+    if (vramGb >= 5.8 && vramGb < 11.5) {
+      return {
+        fitBadgeKind: 'recommended_best',
+        fitBadgeZh: '🚀 6G/8G 跑多模态首选 · 需启用 ComfyUI-GGUF',
+        defaultRecommended: false,
+      };
+    }
+    if (vramGb >= 11.5) {
+      return {
+        fitBadgeKind: 'smooth_fit',
+        fitBadgeZh: '✅ 极省显存量化版（12G+ 亦可直选 FP8 满血版）',
+        defaultRecommended: false,
+      };
+    }
+    return {
+      fitBadgeKind: 'swap_warning',
+      fitBadgeZh: '⚠ 建议 >=6G 显存配合 ComfyUI-GGUF 运行',
       defaultRecommended: false,
     };
   }

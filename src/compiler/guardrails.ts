@@ -78,6 +78,7 @@ export interface ComfyPromptGuardrailContext {
   readonly hasInpaintMask?: boolean;
   readonly maskAreaKnown?: boolean;
   readonly maskAreaRatio?: number;
+  readonly installedCustomNodeIds?: readonly string[];
 }
 
 function isSamplerNodeClass(classType: string): boolean {
@@ -484,11 +485,64 @@ export function validateAstGuardrails(
     }
   }
 
-  // Cross-architecture asset filename checks (VAE & LoRA + .safetensors whitelist)
+  // Cross-architecture asset filename checks (VAE, LoRA, .safetensors + GGUF UNet/CLIP whitelist)
   for (const loader of topology.modelLoaders) {
     if (loader.kind === 'model_krea2_loader') {
-      const vaeName = String(loader.params.vaeName ?? '').toLowerCase();
-      if (vaeName.includes('sdxl') || vaeName.includes('illustrious')) {
+      const rawUnet = String(
+        loader.params.unetName ?? BLOCK_CATALOG.model_krea2_loader.defaultParams.unetName,
+      ).trim();
+      const rawClip = String(
+        loader.params.clipName ?? BLOCK_CATALOG.model_krea2_loader.defaultParams.clipName,
+      ).trim();
+      const rawVae = String(
+        loader.params.vaeName ?? BLOCK_CATALOG.model_krea2_loader.defaultParams.vaeName,
+      ).trim();
+      const lowerUnet = rawUnet.toLowerCase();
+      const lowerClip = rawClip.toLowerCase();
+      const lowerVae = rawVae.toLowerCase();
+
+      if (!lowerUnet.endsWith('.safetensors') && !lowerUnet.endsWith('.gguf')) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: loader.id,
+          messageZh: `安全格式拦截：多模态主底座「${rawUnet || '(空)'}」仅允许 .safetensors 或 .gguf 量化格式（严禁 .ckpt/.pt/.pth/.pickle）。`,
+          remediationZh: '请切换为受信任的 .safetensors 或 .gguf 模型权重文件。',
+        });
+      }
+      if (!lowerClip.endsWith('.safetensors') && !lowerClip.endsWith('.gguf')) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: loader.id,
+          messageZh: `安全格式拦截：文本编码器「${rawClip || '(空)'}」仅允许 .safetensors 或 .gguf 量化格式。`,
+          remediationZh: '请恢复使用 qwen3vl_4b_fp8_scaled.safetensors 或合法的 .gguf 编码器。',
+        });
+      }
+      if (!lowerVae.endsWith('.safetensors')) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: loader.id,
+          messageZh: `安全格式拦截：VAE 权重「${rawVae || '(空)'}」必须为 .safetensors 格式。`,
+          remediationZh: '请恢复使用 qwen_image_vae.safetensors。',
+        });
+      }
+      if (
+        (lowerUnet.endsWith('.gguf') || lowerClip.endsWith('.gguf')) &&
+        options?.installedCustomNodeIds !== undefined &&
+        !options.installedCustomNodeIds.includes('comfyui_gguf')
+      ) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: loader.id,
+          messageZh: `当前后端尚未安装或启用 ComfyUI-GGUF 扩展包，无法加载低显存量化权重（${lowerUnet.endsWith('.gguf') ? rawUnet : rawClip}）。`,
+          remediationZh:
+            '点击「一键修复」可自动切回免扩展 .safetensors 底座，或打开「环境/底座 -> 扩展节点」一键免 Git 安装 ComfyUI-GGUF。',
+        });
+      }
+      if (lowerVae.includes('sdxl') || lowerVae.includes('illustrious')) {
         diagnostics.push({
           code: 'E_ARCH_SLOT_MISMATCH',
           severity: 'BLOCK',
@@ -498,7 +552,29 @@ export function validateAstGuardrails(
         });
       }
     } else if (loader.kind === 'model_illustrious_loader') {
-      const extVae = String(loader.params.externalVaeName ?? '').toLowerCase();
+      const rawCkpt = String(
+        loader.params.ckptName ?? BLOCK_CATALOG.model_illustrious_loader.defaultParams.ckptName,
+      ).trim();
+      const rawExtVae = String(loader.params.externalVaeName ?? '').trim();
+      const extVae = rawExtVae.toLowerCase();
+      if (!rawCkpt.toLowerCase().endsWith('.safetensors')) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: loader.id,
+          messageZh: `安全格式拦截：Illustrious 底座「${rawCkpt || '(空)'}」必须为 .safetensors 格式（严禁加载含 Pickle 风险的 .ckpt/.pt）。`,
+          remediationZh: '请更换为 .safetensors 格式的 Illustrious / SDXL 底座。',
+        });
+      }
+      if (rawExtVae.length > 0 && !extVae.endsWith('.safetensors')) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: loader.id,
+          messageZh: `安全格式拦截：外挂 VAE「${rawExtVae}」必须为 .safetensors 格式。`,
+          remediationZh: '请留空使用内置 VAE 或选择 sdxl_vae_fp16fix.safetensors。',
+        });
+      }
       if (extVae.includes('qwen') || extVae.includes('krea2')) {
         diagnostics.push({
           code: 'E_ARCH_SLOT_MISMATCH',
@@ -1129,10 +1205,10 @@ function inferComfyPromptArch(
   let hasIllustriousLoader = false;
 
   for (const node of Object.values(prompt)) {
-    if (node.class_type === 'UNETLoader') {
+    if (node.class_type === 'UNETLoader' || node.class_type === 'UnetLoaderGGUF') {
       hasKrea2Loader = true;
     } else if (
-      node.class_type === 'CLIPLoader' &&
+      (node.class_type === 'CLIPLoader' || node.class_type === 'CLIPLoaderGGUF') &&
       (node.inputs.type === 'qwen_image' || node.inputs.type === 'krea2')
     ) {
       hasKrea2Loader = true;
@@ -1313,6 +1389,96 @@ export function validateComfyPromptGuardrails(
           blockId: nodeId,
           messageZh: `ComfyUI 后置校验阻断：ControlNetLoader 节点 #${nodeId} 引用了非 .safetensors 权重（${cnName}）。`,
           remediationZh: '仅允许加载 .safetensors 格式的 ControlNet 权重。',
+        });
+      }
+    }
+
+    if (node.class_type === 'UNETLoader') {
+      const unetName = String(node.inputs.unet_name ?? '').trim();
+      if (!unetName.toLowerCase().endsWith('.safetensors')) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: nodeId,
+          messageZh: `ComfyUI 后置校验阻断：UNETLoader 节点 #${nodeId} 引用了非 .safetensors 文件（${unetName}）。`,
+          remediationZh: '.gguf 量化模型请使用 UnetLoaderGGUF，严禁加载 .ckpt/.pt/.pickle。',
+        });
+      }
+    } else if (node.class_type === 'UnetLoaderGGUF') {
+      const unetName = String(node.inputs.unet_name ?? '').trim();
+      if (!unetName.toLowerCase().endsWith('.gguf')) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: nodeId,
+          messageZh: `ComfyUI 后置校验阻断：UnetLoaderGGUF 节点 #${nodeId} 引用了非 .gguf 文件（${unetName}）。`,
+          remediationZh: 'UnetLoaderGGUF 仅允许加载通过魔数校验的 .gguf 量化模型。',
+        });
+      } else if (
+        context.installedCustomNodeIds !== undefined &&
+        !context.installedCustomNodeIds.includes('comfyui_gguf')
+      ) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: nodeId,
+          messageZh: `ComfyUI 后置校验阻断：节点 #${nodeId} 需要 ComfyUI-GGUF 扩展支持（当前未安装或已停用）。`,
+          remediationZh: '请安装并启用 ComfyUI-GGUF 扩展包，或切换为 .safetensors 底座。',
+        });
+      }
+    } else if (node.class_type === 'CLIPLoader') {
+      const clipName = String(node.inputs.clip_name ?? '').trim();
+      if (!clipName.toLowerCase().endsWith('.safetensors')) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: nodeId,
+          messageZh: `ComfyUI 后置校验阻断：CLIPLoader 节点 #${nodeId} 引用了非 .safetensors 文件（${clipName}）。`,
+          remediationZh: '.gguf 量化编码器请使用 CLIPLoaderGGUF，严禁加载 .ckpt/.pt/.pickle。',
+        });
+      }
+    } else if (node.class_type === 'CLIPLoaderGGUF') {
+      const clipName = String(node.inputs.clip_name ?? '').trim();
+      if (!clipName.toLowerCase().endsWith('.gguf')) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: nodeId,
+          messageZh: `ComfyUI 后置校验阻断：CLIPLoaderGGUF 节点 #${nodeId} 引用了非 .gguf 文件（${clipName}）。`,
+          remediationZh: 'CLIPLoaderGGUF 仅允许加载通过魔数校验的 .gguf 编码器。',
+        });
+      } else if (
+        context.installedCustomNodeIds !== undefined &&
+        !context.installedCustomNodeIds.includes('comfyui_gguf')
+      ) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: nodeId,
+          messageZh: `ComfyUI 后置校验阻断：节点 #${nodeId} 需要 ComfyUI-GGUF 扩展支持（当前未安装或已停用）。`,
+          remediationZh: '请安装并启用 ComfyUI-GGUF 扩展包，或切换为 .safetensors 编码器。',
+        });
+      }
+    } else if (node.class_type === 'CheckpointLoaderSimple') {
+      const ckptName = String(node.inputs.ckpt_name ?? '').trim();
+      if (!ckptName.toLowerCase().endsWith('.safetensors')) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: nodeId,
+          messageZh: `ComfyUI 后置校验阻断：CheckpointLoaderSimple 节点 #${nodeId} 引用了非 .safetensors 模型（${ckptName}）。`,
+          remediationZh: '严禁加载 .ckpt/.pt/.pickle，仅允许 .safetensors 格式底座。',
+        });
+      }
+    } else if (node.class_type === 'VAELoader') {
+      const vaeName = String(node.inputs.vae_name ?? '').trim();
+      if (!vaeName.toLowerCase().endsWith('.safetensors')) {
+        diagnostics.push({
+          code: 'E_SLOT_TYPE_MISMATCH',
+          severity: 'BLOCK',
+          blockId: nodeId,
+          messageZh: `ComfyUI 后置校验阻断：VAELoader 节点 #${nodeId} 引用了非 .safetensors VAE（${vaeName}）。`,
+          remediationZh: '仅允许加载 .safetensors 格式 VAE。',
         });
       }
     }

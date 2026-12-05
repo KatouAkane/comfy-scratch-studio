@@ -693,11 +693,22 @@ function renderBlockControls({
       const unetVal = String(block.params.unetName ?? '');
       const clipVal = String(block.params.clipName ?? '');
       const vaeVal = String(block.params.vaeName ?? '');
+      const isGgufSelected =
+        unetVal.trim().toLowerCase().endsWith('.gguf') ||
+        clipVal.trim().toLowerCase().endsWith('.gguf');
+      const ggufNodeMissing =
+        isGgufSelected &&
+        installedCustomNodes !== undefined &&
+        installedCustomNodes.length > 0 &&
+        !installedCustomNodes.some(
+          (n) => n.nodeId === 'comfyui_gguf' && n.state === 'installed_enabled',
+        );
       const unetSuggestions = [
         ...new Set([
           ...(localModels?.unetModels ?? []),
           'krea2_turbo_fp8_scaled.safetensors',
           'krea2_turbo_nvfp4.safetensors',
+          'krea2_turbo_q4_k_m.gguf',
           'qwen_image_fp8_e4m3fn.safetensors',
         ]),
       ];
@@ -730,7 +741,7 @@ function renderBlockControls({
               <button
                 type="button"
                 className="cs-lora-block-search-btn"
-                title="打开精选底座库（Krea 2 NVFP4/FP8、Qwen-Image 等）"
+                title="打开精选底座库（Krea 2 NVFP4/GGUF/FP8、Qwen-Image 等）"
                 onClick={(e) => {
                   e.stopPropagation();
                   onOpenEnvModelsDrawer();
@@ -741,6 +752,27 @@ function renderBlockControls({
               </button>
             )}
           </div>
+          {isGgufSelected && (
+            <div className="cs-gguf-inline-bar">
+              <span className="cs-gguf-inline-tag">
+                <UiIcon name="shield" size={11} />
+                <span>GGUF 低显存量化推理 · 自动校验魔数头</span>
+              </span>
+              {ggufNodeMissing && onOpenCustomNodesDrawer && (
+                <button
+                  type="button"
+                  className="cs-well-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenCustomNodesDrawer();
+                  }}
+                >
+                  <UiIcon name="puzzle" size={11} />
+                  <span>启用 GGUF 扩展</span>
+                </button>
+              )}
+            </div>
+          )}
           <div
             className="cs-paired-subline"
             title={`CLIP: ${clipVal} | VAE: ${vaeVal}`}

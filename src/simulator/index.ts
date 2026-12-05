@@ -36,3 +36,5 @@ export type {
 } from './bootstrap-simulator.js';
 export { CustomNodeSimulator } from './custom-node-simulator.js';
 export type { CustomNodeSimulatorOptions } from './custom-node-simulator.js';
+export { createValidGgufBuffer } from './gguf-generator.js';
+export type { SyntheticGgufOptions } from './gguf-generator.js';

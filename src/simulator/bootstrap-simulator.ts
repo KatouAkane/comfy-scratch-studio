@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { createValidGgufBuffer } from './gguf-generator.js';
 import { createValidSafetensorsBuffer } from './lora-hub-simulator.js';
 
 export interface ZipEntryInput {
@@ -213,15 +214,18 @@ export class BootstrapSimulator {
 
     if (pathname.startsWith('/models/')) {
       const modelKey = pathname.slice('/models/'.length);
+      const isGgufTarget = modelKey.toLowerCase().endsWith('.gguf');
       const fullPayload = this.injectCorruptModelHeader
-        ? Buffer.from('PK\x03\x04corrupt_zip_disguised_as_safetensors_payload_padding', 'utf8')
-        : createValidSafetensorsBuffer({
-            metadata: {
-              sim_model: modelKey,
-              format: 'pt',
-            },
-            tensorByteLength: 512,
-          }).buffer;
+        ? Buffer.from('PK\x03\x04corrupt_zip_disguised_as_model_payload_padding_bytes', 'utf8')
+        : isGgufTarget
+          ? createValidGgufBuffer({ modelName: modelKey })
+          : createValidSafetensorsBuffer({
+              metadata: {
+                sim_model: modelKey,
+                format: 'pt',
+              },
+              tensorByteLength: 512,
+            }).buffer;
 
       const rangeHeader = req.headers.range;
       let startOffset = 0;

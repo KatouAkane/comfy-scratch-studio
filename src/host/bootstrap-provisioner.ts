@@ -34,6 +34,7 @@ import {
 } from '../shared/index.js';
 import type { BootstrapSimulator } from '../simulator/index.js';
 import { resolveDshBundledPython312 } from './distro-detector.js';
+import { verifyGgufFile } from './gguf-security.js';
 import { verifySafetensorsFile } from './lora-hub.js';
 import {
   atomicReplaceFileWithBackup,
@@ -1645,11 +1646,15 @@ export class BootstrapProvisioner {
     readonly signal: AbortSignal;
     readonly onBytesProgress: (receivedBytes: number, speedBps: number) => void;
   }): Promise<number> {
-    if (!params.file.filename.toLowerCase().endsWith('.safetensors')) {
+    const lowerFilename = params.file.filename.toLowerCase();
+    const isAllowedGguf =
+      lowerFilename.endsWith('.gguf') &&
+      (params.file.subfolder === 'unet' || params.file.subfolder === 'clip');
+    if (!lowerFilename.endsWith('.safetensors') && !isAllowedGguf) {
       throw new BootstrapError(
         'E_BOOTSTRAP_MODEL_VERIFY',
         422,
-        `严禁下载非 .safetensors 权重格式：${params.file.filename}`,
+        `严禁下载非 .safetensors / .gguf (仅限 UNet/CLIP) 权重格式：${params.file.filename}`,
       );
     }
 
@@ -1738,10 +1743,16 @@ export class BootstrapProvisioner {
             );
           }
 
-          // Strict binary `.safetensors` header & tensor bounds verification BEFORE atomic replace!
-          let verifiedHeader: Awaited<ReturnType<typeof verifySafetensorsFile>>;
+          // Strict binary `.safetensors` OR `.gguf` magic/header/bounds verification BEFORE atomic replace!
+          let verifiedSizeBytes = 0;
           try {
-            verifiedHeader = await verifySafetensorsFile(resumePath);
+            if (isAllowedGguf) {
+              const ggufMeta = await verifyGgufFile(resumePath);
+              verifiedSizeBytes = ggufMeta.sizeBytes;
+            } else {
+              const stMeta = await verifySafetensorsFile(resumePath);
+              verifiedSizeBytes = stMeta.sizeBytes;
+            }
           } catch (verifyErr) {
             await rm(resumePath, { force: true });
             throw new BootstrapError(
@@ -1768,7 +1779,7 @@ export class BootstrapProvisioner {
             ownerId: params.file.artifactKey,
             source: 'bootstrap_provisioner',
           });
-          return verifiedHeader.sizeBytes;
+          return verifiedSizeBytes;
         } catch (err) {
           if (err instanceof BootstrapError && err.code === 'E_BOOTSTRAP_MODEL_VERIFY') {
             throw err;

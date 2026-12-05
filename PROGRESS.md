@@ -27,8 +27,9 @@
 - [x] **T012** 黄金混合精准控图（图生图 `Img2Img` + 官方免插件 `Canny` / `Aux` 骨骼景深 `ControlNet` + 三模自适应防死锁修脸 `Detailer`）、四大锁定版本白名单扩展节点管家（含 PyTorch 版本约束锁防覆盖与 `.disabled` 一键隔离）及可扩展多显卡「零显存体验沙盒」画像系统（`twin-profiles.ts` + 自定义仿真显卡持久化）
 - [x] **T012-UI** 全界面视觉减负与文案精修（线性矢量图标体系 `UiIcons.tsx`、顶栏 14→6 精简合并 + 算力气泡菜单 + 分裂生成入队按钮、积木去工程化文案与模型友好简称胶囊、一键「精简视图」主链高度压缩 `58.6%`、窄栏 `460px` 横排预设条及抽屉单行可展开安全护盾条；代码轨 + 浏览器亮/暗色视觉轨全绿）
 - [x] **UI-R2** 商业级深度 UI/交互与微文案精修及盲审收口（`UiIcons` 扩至 45 枚并全量替换主工作台/抽屉/独立预览窗 `/stage` 的系统 emoji、`display-copy.ts` 展示层清洗、宽屏 grid `minmax(0,1fr)` 防裁切、460px 顶栏 2 行 + 窄态限定预设芯片 + 右栏全屏容器自适应 + 积木箱左侧滑出面板与分层 `Esc` 守卫、算力气泡窄栏锚定、三大抽屉与 Store 提示去工程化文案；`npm run check` 16 套件 91 测试全绿 + 浏览器视觉验收零报错 + `dsh:fast-sync`）
+- [x] **T013** `.gguf` 二进制魔数安全校验与低显存量化加载 + 外部野生 `.png`/`.json` 工作流体检与红线自动清洗（新增 `src/host/gguf-security.ts` GGUF v2/v3 魔数/KV/张量边界校验、`krea2_turbo_gguf_q4km` 6G/8G 量化底座、`UnetLoaderGGUF`/`CLIPLoaderGGUF` 编译路由与运行前磁盘体检、`src/compiler/workflow-inspector.ts` PNG `tEXt/zTXt/iTXt` 与 API/LiteGraph 双格式体检及三条红线/`.ckpt` 自动清洗、`comfy_workflow_import` 第 9 工具与 `WorkflowDoctorDrawer` 拖放导入；`npm run check` 18 套件 96 测试全绿 + 浏览器亮/暗色与 460px 视觉轨验收通过 + `dsh:fast-sync`）
 
 ## 当前指针
 
-- **最新完成**：`UI-R2 商业级深度 UI/交互与微文案精修`（`npm run check` 16 套件 91 测试全绿）
-- **下一里程碑**：`T013`（`.gguf` 二进制魔数安全校验与低显存量化加载 + 外部野生 `.png`/`.json` 工作流体检与红线自动清洗）
+- **最新完成**：`T013`（`.gguf` 魔数安全校验与量化加载 + 野生 `.png`/`.json` 工作流体检与红线自动清洗；18 套件 96 测试全绿）
+- **下一里程碑**：待规划（建议新开洁净会话推进下一阶段能力或执行全仓红队复审）

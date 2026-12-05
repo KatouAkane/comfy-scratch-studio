@@ -28,6 +28,9 @@
    - **免扩展原生开箱控图与修脸**：内置「图生图参考底图（Img2Img）」、「ControlNet 精准控图（内置免插件官方 `Canny` 线稿提取 + Union 一合一权重商店）」与「面部与焦点安全精修（保底/中档默认零额外采样 4x 超分羽化融合，0 死锁；高档可选原生 512 裁剪重绘 + `VAEDecodeTiled 512/64`）」，所有参考图强制经位图魔数校验与 `frozen_inputs` 只读快照固化。
    - **防炸环境社区扩展管家**：提供 `controlnet_aux`、`ComfyUI-GGUF`、`KJNodes`、`Impact-Pack` 四大锁定稳定 Release 版本的免 Git 安装与 `.disabled` 秒级隔离切换；安装依赖时**自动锁定当前 GPU 版 PyTorch 版本并剥离裸 `torch` 项**，100% 杜绝把 CUDA/ROCm 环境覆盖为 CPU 版。
    - **可扩展零显存体验沙盒**：默认镜像本机显卡型号，内置 5 套代表性显卡测试画像（含 RTX 5070 Blackwell、RX 9070 XT ROCm、RTX 4060 8G、核显轻薄本），并支持在面板随时新增/保存任意自定义仿真显卡。
+7. **GGUF 二进制魔数校验量化推理 + 外部野生 `.png`/`.json` 工作流体检与红线清洗（`T013`）**
+   - **`.gguf` 安全白名单与低显存多模态加载**：内置 GGUF v2/v3 二进制魔数（`0x47475546`）、KV 元数据头与张量边界校验器，严密阻断伪装为 `.gguf` 的 `.pt`/`.ckpt`/Pickle/HTML 文件；支持 6G/8G 全显卡通过 `UnetLoaderGGUF` / `CLIPLoaderGGUF` 流畅运行 `Krea 2 Turbo (GGUF Q4_K_M)`。
+   - **野生工作流 X 光体检与自动清洗**：支持拖入社区 `.png` 原图（解析 `tEXt`/`zTXt`/`iTXt` 内嵌元数据）或 `.json` 节点图（兼容 API 图与 UI LiteGraph），自动拦截裸 `VAEDecode` / `256` 分块、潜空间二遍 Hires.fix、Krea 2 `CFG > 1.0` 及高危 `.ckpt/.pt` 权重，一键重构为可撤销的安全单遍 Scratch 积木流（含第 9 个官方工具 `comfy_workflow_import`）。
 
 ---
 

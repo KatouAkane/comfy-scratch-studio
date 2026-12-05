@@ -1,9 +1,12 @@
+import path from 'node:path';
+import { inflateSync } from 'node:zlib';
 import type { Context } from '@deepseek-ai/cordis';
 import {
   applyHardwareTierToWorkspace,
   buildPresetWorkspaceAst,
   compileWorkspaceAst,
   HARDWARE_TIER_PRESETS,
+  inspectAndSanitizeWildWorkflow,
   isHardwareTierId,
   isQuickStylePresetId,
   QUICK_STYLE_PRESETS,
@@ -54,6 +57,7 @@ import {
   evaluateLocalHardwareRiskPrecheck,
   type TrainerHub,
 } from './trainer-hub.js';
+import { PathBoundaryViolationError, readFileWithinRealRoot } from './network-security.js';
 
 export interface HostToolsSettingsView {
   readonly comfySharedDir: string;
@@ -101,6 +105,7 @@ export const COMFY_AGENT_TOOL_NAMES: readonly ComfyAgentToolName[] = [
   'comfy_lora_search',
   'comfy_train_prepare',
   'comfy_env_setup',
+  'comfy_workflow_import',
 ];
 
 function createAbortError(signal: AbortSignal): Error {
@@ -3137,7 +3142,9 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
             } else if (pref === 'multimodal') {
               chosenPacks = gpu.isBlackwellSm120
                 ? ['krea2_turbo_nvfp4', 'qwen_image_fp8', 'essential_upscale_vae_kit']
-                : ['krea2_turbo_fp8', 'qwen_image_fp8', 'essential_upscale_vae_kit'];
+                : gpu.vramTotalBytes > 0 && gpu.vramTotalBytes < 11.5 * 1024 ** 3
+                  ? ['krea2_turbo_gguf_q4km', 'essential_upscale_vae_kit']
+                  : ['krea2_turbo_fp8', 'qwen_image_fp8', 'essential_upscale_vae_kit'];
             } else {
               const { getRecommendedInitialPacksForGpu } = await import('../shared/index.js');
               chosenPacks = [...getRecommendedInitialPacksForGpu(gpu)];
@@ -3215,6 +3222,214 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
     },
   };
 
+  // ---------------------------------------------------------------------------
+  // 9. comfy_workflow_import (Wild .png / .json Workflow X-Ray & Redline Sanitizer)
+  // ---------------------------------------------------------------------------
+  const workflowImportTool: ToolDefinition = {
+    name: 'comfy_workflow_import',
+    description:
+      '体检外部野生 ComfyUI .png 成图（解析 tEXt/iTXt/zTXt 元数据）或 .json 工作流（兼容 API 节点图与 UI LiteGraph），检测 RX 9070 XT 16G / 8G 三条崩溃红线（裸 VAEDecode / 256 分块、潜空间二遍 Hires.fix、Krea 2 CFG>1.0）及高危 .ckpt/.pt/.pickle 权重，并可清洗转换为安全 Scratch 积木流推送至画布（严禁静默出图，导入后保持先审再跑模式）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['inspect', 'apply_sanitized'],
+          description:
+            'inspect=只读体检并推送报告至工作台抽屉；apply_sanitized=执行红线清洗并将安全积木链加载到画布（不自动出图）。',
+        },
+        workflowJson: {
+          type: 'string',
+          description: '可选：ComfyUI API JSON 或 UI LiteGraph JSON 文本。',
+        },
+        filePath: {
+          type: 'string',
+          description:
+            '可选：位于 ComfyUI-Shared 的 input / output / workflows 目录内的 .png 成图或 .json 相对路径。',
+        },
+        filename: {
+          type: 'string',
+          description: '可选：展示用源文件名（如 wild_4090_workflow.json）。',
+        },
+      },
+      required: ['action'],
+    },
+    isConcurrencySafe(rawArgs: unknown): boolean {
+      const a = asRecord(rawArgs);
+      return (typeof a.action === 'string' ? a.action.trim() : 'inspect') === 'inspect';
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          action: { type: 'string' },
+          appliedToCanvas: { type: 'boolean' },
+          autoRunExemptBlocked: { type: 'boolean' },
+          summaryZh: { type: 'string' },
+          report: {
+            oneOf: [{ type: 'object' }, { type: 'null' }],
+          },
+        },
+        required: [
+          'ok',
+          'action',
+          'appliedToCanvas',
+          'autoRunExemptBlocked',
+          'summaryZh',
+          'report',
+        ],
+      },
+      render(_args: unknown, rawResult: unknown): ContentBlock[] {
+        const r = asRecord(rawResult);
+        const lines: string[] = [
+          `Workflow Doctor (${String(r.action ?? 'inspect')}): ${sanitizeAngleBracketsForToolText(String(r.summaryZh ?? ''))}`,
+        ];
+        const rep = asRecord(r.report);
+        const ext = asRecord(rep.extracted);
+        if (Object.keys(ext).length > 0) {
+          lines.push(
+            `Arch: ${String(ext.inferredArch ?? 'unknown')} | Tier: ${String(ext.mappedTier ?? 'balanced_864p')} | Redlines Fixed: ${String(rep.redlineInterceptCount ?? 0)} | Unsafe Weights Stripped: ${String(rep.securityInterceptCount ?? 0)}`,
+          );
+        }
+        const findings = Array.isArray(rep.findings) ? rep.findings : [];
+        for (const f of findings.slice(0, 5)) {
+          const rec = asRecord(f);
+          lines.push(
+            `- [${String(rec.severity ?? 'INFO')}] ${sanitizeAngleBracketsForToolText(String(rec.titleZh ?? ''))} -> ${sanitizeAngleBracketsForToolText(String(rec.afterActionZh ?? ''))}`,
+          );
+        }
+        return [{ type: 'text', text: lines.join('\n') }];
+      },
+    },
+    async execute(rawArgs: unknown, runCtx: ToolRunContext): Promise<unknown> {
+      throwIfAborted(runCtx.signal);
+      const args = asRecord(rawArgs);
+      const action = args.action === 'apply_sanitized' ? 'apply_sanitized' : 'inspect';
+      const workflowJson = typeof args.workflowJson === 'string' ? args.workflowJson.trim() : '';
+      const rawFilePath = typeof args.filePath === 'string' ? args.filePath.trim() : '';
+      const explicitName = typeof args.filename === 'string' ? args.filename.trim() : '';
+
+      try {
+        const nodeList = controller.customNodeManager
+          ? await controller.customNodeManager.listNodes().catch(() => [])
+          : [];
+        const installedCustomNodeIds = nodeList
+          .filter((n) => n.state === 'installed_enabled')
+          .map((n) => n.nodeId);
+        const inflateZlibBytes = (compressed: Uint8Array, maxOutputBytes: number): Uint8Array =>
+          inflateSync(Buffer.from(compressed), { maxOutputLength: maxOutputBytes });
+
+        let report;
+        if (workflowJson) {
+          report = inspectAndSanitizeWildWorkflow(
+            {
+              kind: 'json_text',
+              jsonText: workflowJson,
+              filename: explicitName || 'agent-workflow.json',
+            },
+            { installedCustomNodeIds, inflateZlibBytes },
+          );
+        } else if (rawFilePath) {
+          const sharedDir = path.resolve(
+            controller.resolveSharedDir
+              ? await controller.resolveSharedDir()
+              : controller.settings.comfySharedDir,
+          );
+          const candidateRoots = [
+            path.join(sharedDir, 'input'),
+            path.join(sharedDir, 'output'),
+            path.join(sharedDir, 'workflows'),
+            sharedDir,
+          ];
+          let loadedBytes: Buffer | null = null;
+          let resolvedName = explicitName || path.basename(rawFilePath);
+          for (const root of candidateRoots) {
+            const candidate = path.isAbsolute(rawFilePath)
+              ? path.resolve(rawFilePath)
+              : path.resolve(root, rawFilePath);
+            try {
+              const found = await readFileWithinRealRoot(root, candidate);
+              if (found) {
+                loadedBytes = found.bytes;
+                resolvedName = explicitName || path.basename(found.realPath);
+                break;
+              }
+            } catch (err) {
+              if (err instanceof PathBoundaryViolationError) {
+                continue;
+              }
+              throw err;
+            }
+          }
+          if (!loadedBytes) {
+            return {
+              ok: false,
+              action,
+              appliedToCanvas: false,
+              autoRunExemptBlocked: true,
+              summaryZh: `安全边界或文件不存在：仅允许读取 ComfyUI-Shared 目录内的 .png/.json 文件（未找到 ${rawFilePath}）。`,
+              report: null,
+            };
+          }
+          report = inspectAndSanitizeWildWorkflow(
+            { kind: 'bytes', bytes: loadedBytes, filename: resolvedName },
+            { installedCustomNodeIds, inflateZlibBytes },
+          );
+        } else {
+          return {
+            ok: false,
+            action,
+            appliedToCanvas: false,
+            autoRunExemptBlocked: true,
+            summaryZh: '请提供 workflowJson 文本或位于 ComfyUI-Shared 内的 filePath（.png/.json）。',
+            report: null,
+          };
+        }
+
+        throwIfAborted(runCtx.signal);
+        controller.broadcastSse('workflow_inspected', {
+          report,
+          origin: 'agent_tool',
+          appliedToCanvas: action === 'apply_sanitized',
+        });
+
+        let appliedToCanvas = false;
+        if (action === 'apply_sanitized') {
+          controller.setWorkspace(
+            { ...report.sanitizedWorkspace, gateMode: 'review_first' },
+            {
+              source: 'agent_tool',
+              actionSummaryZh: report.headlineZh,
+              awaitingUserApproval: true,
+            },
+          );
+          appliedToCanvas = true;
+        }
+
+        return {
+          ok: true,
+          action,
+          appliedToCanvas,
+          autoRunExemptBlocked: true,
+          summaryZh: appliedToCanvas
+            ? `${report.headlineZh}（已加载至积木画布并保持「先审积木再跑」门禁，请用户核对后点击生成）。`
+            : `${report.headlineZh}（体检报告已同步至工作台「工作流体检」抽屉）。`,
+          report,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          action,
+          appliedToCanvas: false,
+          autoRunExemptBlocked: true,
+          summaryZh: err instanceof Error ? err.message : '工作流体检异常',
+          report: null,
+        };
+      }
+    },
+  };
+
   return [
     workspaceGetTool,
     workspacePatchTool,
@@ -3224,11 +3439,12 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
     loraSearchTool,
     trainPrepareTool,
     envSetupTool,
+    workflowImportTool,
   ];
 }
 
 /**
- * Registers all 6 Comfy Scratch Agent Tools on `ctx.tools` with automatic
+ * Registers all 9 Comfy Scratch Agent Tools on `ctx.tools` with automatic
  * lifecycle disposal via `ctx.effect`.
  */
 export function registerComfyAgentTools(

@@ -211,7 +211,7 @@ describe('T011: Distro Out-of-the-Box Compatibility, Peaceful Attach & Auto-Adap
   });
 
   it('routes 10+1 curated model packs across Blackwell NVFP4, RX 9070 XT 16G WMI cap, and deduplicates shared Qwen3VL/VAE bytes', () => {
-    expect(CURATED_BASE_MODEL_PACKS.length).toBe(13);
+    expect(CURATED_BASE_MODEL_PACKS.length).toBe(14);
 
     const rtx5070 = parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8188, 12.0')!;
     expect(rtx5070.vendor).toBe('nvidia');

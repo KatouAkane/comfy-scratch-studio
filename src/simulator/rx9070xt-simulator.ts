@@ -131,7 +131,12 @@ function topologicalSortPrompt(prompt: ComfyPromptGraph): string[] {
 
 function detectPromptArch(prompt: ComfyPromptGraph): Exclude<ModelArch, 'universal'> {
   for (const node of Object.values(prompt)) {
-    if (node.class_type === 'UNETLoader' || node.class_type === 'CLIPLoader') {
+    if (
+      node.class_type === 'UNETLoader' ||
+      node.class_type === 'UnetLoaderGGUF' ||
+      node.class_type === 'CLIPLoader' ||
+      node.class_type === 'CLIPLoaderGGUF'
+    ) {
       return 'krea2';
     }
     const serialized = JSON.stringify(node.inputs).toLowerCase();
@@ -777,11 +782,29 @@ export class Rx9070XtSimulator {
     }
 
     if (customNodeSet.has('comfyui_gguf')) {
+      const ggufUnets = [
+        ...new Set([
+          ...snap.unetModels.filter((m) => m.toLowerCase().endsWith('.gguf')),
+          'krea2_turbo_q4_k_m.gguf',
+        ]),
+      ];
+      const ggufClips = snap.clipModels.filter((m) => m.toLowerCase().endsWith('.gguf'));
       baseNodes.UnetLoaderGGUF = {
         name: 'UnetLoaderGGUF',
         category: 'bootleg',
-        input: { required: { unet_name: [[]] } },
+        input: { required: { unet_name: [ggufUnets] } },
         output: ['MODEL'],
+      };
+      baseNodes.CLIPLoaderGGUF = {
+        name: 'CLIPLoaderGGUF',
+        category: 'bootleg',
+        input: {
+          required: {
+            clip_name: [ggufClips],
+            type: [['krea2', 'qwen_image', 'sdxl', 'stable_diffusion', 'flux']],
+          },
+        },
+        output: ['CLIP'],
       };
     }
 
@@ -1189,6 +1212,9 @@ export class Rx9070XtSimulator {
           totalSteps: 12,
           seed: activeSeed,
           arch,
+          textChunks: {
+            prompt: JSON.stringify(entry.prompt),
+          },
         });
         await writeFile(path.join(this.outputDir, filename), finalPng);
         const images: HistoryImageEntry[] = [{ filename, subfolder: '', type: 'output' }];

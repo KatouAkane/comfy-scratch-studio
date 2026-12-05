@@ -35,6 +35,7 @@ import {
   type ComfyWsMessageEvent,
   type ComfyWsSession,
 } from './comfy-client.js';
+import { verifyGgufFile } from './gguf-security.js';
 import {
   measureWorkspaceInpaintMasks,
   measureWorkspaceInpaintMasksSync,
@@ -275,12 +276,74 @@ function sharedModelFileExists(
  * 3. Preserves native pre-scaled quantization (`weight_dtype='default'`) for `nvfp4`/`fp8_scaled`/`int8`/`mxfp8`.
  * 4. Sets `strength_clip=0` on Krea 2 `LoraLoader` nodes (official Krea 2 LoRAs are UNet-only weights).
  */
+function resolveExistingSharedModelPath(
+  sharedDir: string,
+  subdirs: readonly string[],
+  filename: string,
+): string | null {
+  if (!sharedDir || !filename) return null;
+  const cleanRel = filename.replace(/\\/g, '/');
+  if (cleanRel.includes('..') || path.isAbsolute(cleanRel)) return null;
+  for (const sub of subdirs) {
+    const candidate = path.join(sharedDir, 'models', sub, cleanRel);
+    try {
+      accessSync(candidate);
+      return candidate;
+    } catch {
+      // try next subdir
+    }
+  }
+  return null;
+}
+
+export async function verifyPromptGgufAssetsOnDisk(
+  prompt: ComfyPromptGraph,
+  sharedDir: string,
+): Promise<void> {
+  if (!sharedDir) return;
+  for (const [nodeId, spec] of Object.entries(prompt)) {
+    if (spec.class_type === 'UnetLoaderGGUF') {
+      const unetName = typeof spec.inputs.unet_name === 'string' ? spec.inputs.unet_name.trim() : '';
+      const resolved = resolveExistingSharedModelPath(
+        sharedDir,
+        ['unet', 'diffusion_models'],
+        unetName,
+      );
+      if (resolved) {
+        await verifyGgufFile(resolved).catch((err: unknown) => {
+          throw new ComfyPromptRejectedError(
+            `UnetLoaderGGUF (#${nodeId}) GGUF 安全校验拦截：${err instanceof Error ? err.message : String(err)}`,
+            422,
+          );
+        });
+      }
+    } else if (spec.class_type === 'CLIPLoaderGGUF') {
+      const clipName = typeof spec.inputs.clip_name === 'string' ? spec.inputs.clip_name.trim() : '';
+      const resolved = resolveExistingSharedModelPath(
+        sharedDir,
+        ['clip', 'text_encoders'],
+        clipName,
+      );
+      if (resolved) {
+        await verifyGgufFile(resolved).catch((err: unknown) => {
+          throw new ComfyPromptRejectedError(
+            `CLIPLoaderGGUF (#${nodeId}) GGUF 安全校验拦截：${err instanceof Error ? err.message : String(err)}`,
+            422,
+          );
+        });
+      }
+    }
+  }
+}
+
 export function adaptComfyPromptForRealBackend(
   prompt: ComfyPromptGraph,
   sharedDir: string,
   options?: { readonly normalizeWindowsBackslash?: boolean },
 ): ComfyPromptGraph {
-  const hasKrea2Unet = Object.values(prompt).some((n) => n.class_type === 'UNETLoader');
+  const hasKrea2Unet = Object.values(prompt).some(
+    (n) => n.class_type === 'UNETLoader' || n.class_type === 'UnetLoaderGGUF',
+  );
   const useWinSep = options?.normalizeWindowsBackslash === true;
   const normWinRel = (val: unknown): unknown =>
     useWinSep && typeof val === 'string' ? val.replace(/\//g, '\\') : val;
@@ -292,6 +355,8 @@ export function adaptComfyPromptForRealBackend(
       inputs.ckpt_name = normWinRel(inputs.ckpt_name);
     } else if (spec.class_type === 'VAELoader' && typeof inputs.vae_name === 'string') {
       inputs.vae_name = normWinRel(inputs.vae_name);
+    } else if (spec.class_type === 'UnetLoaderGGUF' && typeof inputs.unet_name === 'string') {
+      inputs.unet_name = normWinRel(inputs.unet_name.trim());
     } else if (spec.class_type === 'UNETLoader') {
       let unetName = typeof inputs.unet_name === 'string' ? inputs.unet_name.trim() : '';
       if (
@@ -315,7 +380,7 @@ export function adaptComfyPromptForRealBackend(
       ) {
         inputs.weight_dtype = 'default';
       }
-    } else if (spec.class_type === 'CLIPLoader') {
+    } else if (spec.class_type === 'CLIPLoader' || spec.class_type === 'CLIPLoaderGGUF') {
       inputs.clip_name = normWinRel(inputs.clip_name);
       const clipName = typeof inputs.clip_name === 'string' ? inputs.clip_name.toLowerCase() : '';
       if (hasKrea2Unet && clipName.includes('qwen3vl') && inputs.type === 'qwen_image') {
@@ -2481,6 +2546,8 @@ export class QueueScheduler {
         seed: entry.record.seed,
       });
 
+      const activeSharedRoot = await this.resolveEffectiveSharedDirAsync();
+      await verifyPromptGgufAssetsOnDisk(entry.comfyPrompt, activeSharedRoot);
       let effectivePrompt = entry.comfyPrompt;
       if (this.settings.simulatorMode === 'disabled') {
         let normalizeWindowsBackslash = false;
@@ -2505,7 +2572,7 @@ export class QueueScheduler {
         }
         effectivePrompt = adaptComfyPromptForRealBackend(
           entry.comfyPrompt,
-          await this.resolveEffectiveSharedDirAsync(),
+          activeSharedRoot,
           { normalizeWindowsBackslash },
         );
       }

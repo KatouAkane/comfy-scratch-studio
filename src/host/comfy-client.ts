@@ -1,4 +1,4 @@
-import { access, readdir } from 'node:fs/promises';
+import { access, open, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { ComfyPromptGraph, ComfySystemStatsPayload } from '../shared/index.js';
 import type { ParsedExtraModelPaths } from './distro-detector.js';
@@ -262,7 +262,29 @@ export function parseComfyJsonFrame(rawText: string): ComfyWsMessageEvent | null
   }
 }
 
-async function collectSafetensorsInDir(baseDir: string, currentRel = ''): Promise<string[]> {
+async function hasValidGgufMagicPrefix(filePath: string): Promise<boolean> {
+  let fh;
+  try {
+    fh = await open(filePath, 'r');
+    const head = Buffer.alloc(8);
+    const { bytesRead } = await fh.read(head, 0, 8, 0);
+    if (bytesRead < 8) return false;
+    const isMagic =
+      head[0] === 0x47 && head[1] === 0x47 && head[2] === 0x55 && head[3] === 0x46; // 'GGUF'
+    const version = head.readUInt32LE(4);
+    return isMagic && (version === 2 || version === 3);
+  } catch {
+    return false;
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
+async function collectModelFilesInDir(
+  baseDir: string,
+  currentRel = '',
+  allowGguf = false,
+): Promise<string[]> {
   const fullDir = currentRel ? path.join(baseDir, currentRel) : baseDir;
   let entries;
   try {
@@ -277,12 +299,24 @@ async function collectSafetensorsInDir(baseDir: string, currentRel = ''): Promis
     }
     const relPath = currentRel ? `${currentRel}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
-      collected.push(...(await collectSafetensorsInDir(baseDir, relPath)));
-    } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.safetensors')) {
-      collected.push(relPath);
+      collected.push(...(await collectModelFilesInDir(baseDir, relPath, allowGguf)));
+    } else if (entry.isFile()) {
+      const lower = entry.name.toLowerCase();
+      if (lower.endsWith('.safetensors')) {
+        collected.push(relPath);
+      } else if (allowGguf && lower.endsWith('.gguf')) {
+        const fullFile = path.join(baseDir, relPath);
+        if (await hasValidGgufMagicPrefix(fullFile)) {
+          collected.push(relPath);
+        }
+      }
     }
   }
   return collected.sort((a, b) => a.localeCompare(b));
+}
+
+async function collectSafetensorsInDir(baseDir: string, currentRel = ''): Promise<string[]> {
+  return collectModelFilesInDir(baseDir, currentRel, false);
 }
 
 function dedupeSorted(lists: readonly (readonly string[])[]): string[] {
@@ -326,10 +360,10 @@ export async function scanSharedModelsDir(sharedDir: string): Promise<SharedMode
   const modelsRoot = path.join(resolvedRoot, 'models');
   const [unetA, unetB, clipA, clipB, vaeModels, checkpoints, loras, upscaleModels, controlnetModels] =
     await Promise.all([
-      collectSafetensorsInDir(path.join(modelsRoot, 'unet')),
-      collectSafetensorsInDir(path.join(modelsRoot, 'diffusion_models')),
-      collectSafetensorsInDir(path.join(modelsRoot, 'clip')),
-      collectSafetensorsInDir(path.join(modelsRoot, 'text_encoders')),
+      collectModelFilesInDir(path.join(modelsRoot, 'unet'), '', true),
+      collectModelFilesInDir(path.join(modelsRoot, 'diffusion_models'), '', true),
+      collectModelFilesInDir(path.join(modelsRoot, 'clip'), '', true),
+      collectModelFilesInDir(path.join(modelsRoot, 'text_encoders'), '', true),
       collectSafetensorsInDir(path.join(modelsRoot, 'vae')),
       collectSafetensorsInDir(path.join(modelsRoot, 'checkpoints')),
       collectSafetensorsInDir(path.join(modelsRoot, 'loras')),
@@ -376,21 +410,24 @@ export async function scanMergedModelsCatalog(
   }
 
   const codeCatalog = hasDistinctCodeDir ? await scanSharedModelsDir(codeDir) : null;
-  const scanMany = async (dirs: readonly string[] | undefined): Promise<string[]> => {
+  const scanMany = async (
+    dirs: readonly string[] | undefined,
+    allowGguf = false,
+  ): Promise<string[]> => {
     if (!dirs || dirs.length === 0) return [];
-    const lists = await Promise.all(dirs.map((d) => collectSafetensorsInDir(d)));
+    const lists = await Promise.all(dirs.map((d) => collectModelFilesInDir(d, '', allowGguf)));
     return dedupeSorted(lists);
   };
 
   const [extraCkpts, extraUnets, extraClips, extraVaes, extraLoras, extraUpscales, extraControlnets] = extra
     ? await Promise.all([
-        scanMany(extra.checkpointsDirs),
-        scanMany(extra.unetDirs),
-        scanMany(extra.clipDirs),
-        scanMany(extra.vaeDirs),
-        scanMany(extra.lorasDirs),
-        scanMany(extra.upscaleModelsDirs),
-        scanMany(extra.controlnetDirs),
+        scanMany(extra.checkpointsDirs, false),
+        scanMany(extra.unetDirs, true),
+        scanMany(extra.clipDirs, true),
+        scanMany(extra.vaeDirs, false),
+        scanMany(extra.lorasDirs, false),
+        scanMany(extra.upscaleModelsDirs, false),
+        scanMany(extra.controlnetDirs, false),
       ])
     : [[], [], [], [], [], [], []];
 
@@ -458,8 +495,14 @@ export function extractModelsFromObjectInfo(
   return {
     sharedRoot,
     directoryExists: false,
-    unetModels: readComboChoices(objectInfo, 'UNETLoader', 'unet_name'),
-    clipModels: readComboChoices(objectInfo, 'CLIPLoader', 'clip_name'),
+    unetModels: dedupeSorted([
+      readComboChoices(objectInfo, 'UNETLoader', 'unet_name'),
+      readComboChoices(objectInfo, 'UnetLoaderGGUF', 'unet_name'),
+    ]),
+    clipModels: dedupeSorted([
+      readComboChoices(objectInfo, 'CLIPLoader', 'clip_name'),
+      readComboChoices(objectInfo, 'CLIPLoaderGGUF', 'clip_name'),
+    ]),
     vaeModels: readComboChoices(objectInfo, 'VAELoader', 'vae_name'),
     checkpoints: readComboChoices(objectInfo, 'CheckpointLoaderSimple', 'ckpt_name'),
     loras: readComboChoices(objectInfo, 'LoraLoader', 'lora_name').filter(
