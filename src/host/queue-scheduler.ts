@@ -135,6 +135,22 @@ export interface SubmitWorkspaceParams {
   readonly measuredInputImages?: Readonly<Record<string, MeasuredInputImageInfo>>;
   /** When true, unmeasured AST mask claims cannot satisfy maskAreaKnown. */
   readonly requireHostMaskMeasurement?: boolean;
+  /**
+   * T016 §12.1: When true, defers idle-timeout Auto-Purge after this job succeeds so the next
+   * same-architecture serial batch cell can reuse warm VRAM without redundant unload/reload.
+   * Always overridden by user-return pause, failure, cancel, deadlock, or explicit release.
+   */
+  readonly deferAutoPurge?: boolean;
+}
+
+export interface QueueJobLifecycleListener {
+  readonly onJobUpdated?: (job: QueueJobRecord) => void;
+  readonly onJobSucceeded?: (info: {
+    readonly job: QueueJobRecord;
+    readonly workspaceSnapshot: ScratchWorkspaceAst;
+    readonly outputImages: readonly ComfyOutputImageRef[];
+  }) => void;
+  readonly onDeadlockTerminated?: (event: WatchdogDeadlockEventPayload) => void;
 }
 
 export type SubmitWorkspaceResult =
@@ -238,6 +254,8 @@ interface InternalJobEntry {
   readonly boundMeasuredMasks?: Readonly<Record<string, MeasuredInpaintMaskInfo>>;
   /** R2-15: Immutable enqueue-time frozen Img2Img/ControlNet reference bindings (never re-read from mutable inputDir). */
   readonly boundMeasuredInputImages?: Readonly<Record<string, MeasuredInputImageInfo>>;
+  /** T016 §12.1: Defer idle-timeout Auto-Purge when succeeding mid-batch on unchanged arch. */
+  readonly deferAutoPurge: boolean;
 }
 
 interface ActiveRunControl {
@@ -617,6 +635,8 @@ export class QueueScheduler {
   private lastPurgeReclaimedVramBytes: number | null = null;
   private lastPurgeError: string | null = null;
   private pendingImmediatePurgeOnReturn = false;
+  private lastCompletedJobDeferredAutoPurge = false;
+  private readonly jobLifecycleListeners = new Set<QueueJobLifecycleListener>();
 
   private awayModeEnabled = false;
   private autoIdleDetectionEnabled = false;
@@ -788,6 +808,7 @@ export class QueueScheduler {
     readonly offer: DeadlockRecoveryOffer;
   }): void {
     this.modelsPotentiallyLoaded = false;
+    this.lastCompletedJobDeferredAutoPurge = false;
     const entry = this.jobsById.get(params.jobId);
     if (entry) {
       this.recoveryOffers.set(params.jobId, params.offer);
@@ -805,11 +826,19 @@ export class QueueScheduler {
       if (this.activeRun?.entry.record.jobId === params.jobId) {
         this.activeRun.finish('deadlock');
       }
-      this.onJobUpdated?.(entry.record);
-      this.onDeadlockTerminated?.({
+      this.notifyJobUpdated(entry.record);
+      const deadlockEvent: WatchdogDeadlockEventPayload = {
         job: entry.record,
         recoveryOffer: params.offer,
-      });
+      };
+      this.onDeadlockTerminated?.(deadlockEvent);
+      for (const listener of this.jobLifecycleListeners) {
+        try {
+          listener.onDeadlockTerminated?.(deadlockEvent);
+        } catch {
+          // isolate listener errors
+        }
+      }
     }
 
     this.clearUncertainBackendBarrier();
@@ -856,6 +885,59 @@ export class QueueScheduler {
 
   getLastPurgeError(): string | null {
     return this.lastPurgeError;
+  }
+
+  addJobLifecycleListener(listener: QueueJobLifecycleListener): () => void {
+    this.jobLifecycleListeners.add(listener);
+    return () => {
+      this.jobLifecycleListeners.delete(listener);
+    };
+  }
+
+  isSeedForbidden(workspaceId: string, seed: number): boolean {
+    return this.watchdog.isSeedForbidden(workspaceId, seed);
+  }
+
+  getForbiddenSeeds(workspaceId?: string): readonly number[] {
+    return this.watchdog.getForbiddenSeeds(workspaceId);
+  }
+
+  verifyPinnedLoraShaForWorkspace(workspace: ScratchWorkspaceAst): CompileDiagnostic | null {
+    return this.verifyPinnedLoraShaSync(workspace);
+  }
+
+  /**
+   * T016 §12.1: Releases any warm mid-batch Auto-Purge deferral and ensures R2-16 shared
+   * idempotent `POST /free` Auto-Purge runs when the queue is idle and models may be loaded.
+   */
+  async releaseDeferredAutoPurge(options?: {
+    readonly immediate?: boolean;
+    readonly reason?: VramPurgeReason;
+  }): Promise<VramPurgedEventPayload | null> {
+    this.lastCompletedJobDeferredAutoPurge = false;
+    if (
+      this.disposed ||
+      this.activeRun ||
+      this.normalQueue.length > 0 ||
+      (this.idleQueue.length > 0 && this.isIdleQueueRunnable())
+    ) {
+      return null;
+    }
+    if (!this.modelsPotentiallyLoaded || this.processManager.state !== 'ready_idle') {
+      return null;
+    }
+    if (options?.immediate === true) {
+      try {
+        return await this.purgeNow(options.reason ?? 'idle_timeout');
+      } catch (err) {
+        const errorObj = err instanceof Error ? err : new Error(String(err));
+        this.lastPurgeError = errorObj.message;
+        this.onBackgroundPurgeError?.(options.reason ?? 'idle_timeout', errorObj);
+        return null;
+      }
+    }
+    this.scheduleAutoPurgeIfIdle();
+    return null;
   }
 
   private engageUncertainBackendBarrier(ctx: {
@@ -1645,6 +1727,7 @@ export class QueueScheduler {
       ...(maskCheck.measuredInputImages
         ? { boundMeasuredInputImages: maskCheck.measuredInputImages }
         : {}),
+      deferAutoPurge: params.deferAutoPurge === true,
     };
 
     this.jobsById.set(jobRecord.jobId, entry);
@@ -1657,7 +1740,7 @@ export class QueueScheduler {
       this.clearAutoPurgeTimer();
     }
 
-    this.onJobUpdated?.(entry.record);
+    this.notifyJobUpdated(entry.record);
     void this.pump();
 
     return {
@@ -2351,6 +2434,8 @@ export class QueueScheduler {
     this.resolveDeadlockBarrier = null;
     this.deadlockRecoveryBarrier = null;
     releaseDeadlock?.();
+    this.lastCompletedJobDeferredAutoPurge = false;
+    this.jobLifecycleListeners.clear();
     if (this.activeRun) {
       this.activeRun.wsSession?.close();
       this.activeRun.finish('cancelled');
@@ -2359,6 +2444,7 @@ export class QueueScheduler {
 
   private handleReturnWhileIdleQueueActive(): void {
     this.pausedByReturn = true;
+    this.lastCompletedJobDeferredAutoPurge = false;
     if (this.activeRun && this.activeRun.entry.lane === 'idle' && !this.activeRun.settled) {
       this.pendingImmediatePurgeOnReturn = true;
     } else if (!this.activeRun && this.modelsPotentiallyLoaded) {
@@ -2408,7 +2494,12 @@ export class QueueScheduler {
 
     if (this.pendingImmediatePurgeOnReturn) {
       this.pendingImmediatePurgeOnReturn = false;
+      this.lastCompletedJobDeferredAutoPurge = false;
       this.runBackgroundPurge('idle_queue_paused_on_return');
+      return;
+    }
+
+    if (this.lastCompletedJobDeferredAutoPurge) {
       return;
     }
 
@@ -2545,7 +2636,24 @@ export class QueueScheduler {
             outputImageUrls: urls.length > 0 ? urls : entry.record.outputImageUrls,
             finishedAt,
           };
+          const finalizedRecord: QueueJobRecord = {
+            ...entry.record,
+            ...succeededPatch,
+          };
           const finalizeSucceeded = () => {
+            this.lastCompletedJobDeferredAutoPurge =
+              entry.deferAutoPurge && !this.pausedByReturn && !this.pendingImmediatePurgeOnReturn;
+            for (const listener of this.jobLifecycleListeners) {
+              try {
+                listener.onJobSucceeded?.({
+                  job: finalizedRecord,
+                  workspaceSnapshot: entry.workspaceSnapshot,
+                  outputImages: [...collectedImages],
+                });
+              } catch {
+                // isolate listener errors
+              }
+            }
             this.updateJobRecord(entry, succeededPatch);
             if (this.activeRun === runControl) {
               this.activeRun = null;
@@ -2553,10 +2661,6 @@ export class QueueScheduler {
             resolveDone();
           };
           if (this.onJobSucceeded) {
-            const finalizedRecord: QueueJobRecord = {
-              ...entry.record,
-              ...succeededPatch,
-            };
             void Promise.resolve(
               this.onJobSucceeded({
                 job: finalizedRecord,
@@ -2571,16 +2675,20 @@ export class QueueScheduler {
           finalizeSucceeded();
           return;
         } else if (outcome === 'failed') {
+          this.lastCompletedJobDeferredAutoPurge = false;
           this.updateJobRecord(entry, {
             status: 'failed',
             finishedAt,
             errorMessage: errorMsg ?? '任务执行失败',
           });
         } else if (outcome === 'cancelled') {
+          this.lastCompletedJobDeferredAutoPurge = false;
           this.updateJobRecord(entry, {
             status: 'cancelled',
             finishedAt,
           });
+        } else if (outcome === 'deadlock') {
+          this.lastCompletedJobDeferredAutoPurge = false;
         }
 
         if (this.activeRun === runControl) {
@@ -2590,6 +2698,7 @@ export class QueueScheduler {
       },
     };
 
+    this.lastCompletedJobDeferredAutoPurge = false;
     this.activeRun = runControl;
     this.updateJobRecord(entry, {
       promptId,
@@ -3164,6 +3273,17 @@ export class QueueScheduler {
     runControl.finish('succeeded');
   }
 
+  private notifyJobUpdated(record: QueueJobRecord): void {
+    this.onJobUpdated?.(record);
+    for (const listener of this.jobLifecycleListeners) {
+      try {
+        listener.onJobUpdated?.(record);
+      } catch {
+        // isolate listener errors
+      }
+    }
+  }
+
   private updateJobRecord(
     entry: InternalJobEntry,
     patch: Partial<QueueJobRecord>,
@@ -3174,7 +3294,7 @@ export class QueueScheduler {
       ...patch,
     };
     if (emitEvent) {
-      this.onJobUpdated?.(entry.record);
+      this.notifyJobUpdated(entry.record);
     }
   }
 }

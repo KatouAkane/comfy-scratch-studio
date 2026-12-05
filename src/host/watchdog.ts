@@ -238,6 +238,17 @@ export class SilentDeadlockWatchdog {
     return Boolean(this.forbiddenSeedsByWorkspace.get(workspaceId)?.has(normalized));
   }
 
+  getForbiddenSeeds(workspaceId?: string): readonly number[] {
+    const merged = new Set<number>(this.globalForbiddenSeeds);
+    if (workspaceId) {
+      const scoped = this.forbiddenSeedsByWorkspace.get(workspaceId);
+      if (scoped) {
+        for (const s of scoped) merged.add(s);
+      }
+    }
+    return [...merged];
+  }
+
   generateReplacementSeed(forbiddenSeed: number, workspaceId?: string): number {
     const normalizedForbidden = Math.trunc(forbiddenSeed);
     const workspaceSet = workspaceId ? this.forbiddenSeedsByWorkspace.get(workspaceId) : undefined;

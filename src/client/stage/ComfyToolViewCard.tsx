@@ -10,6 +10,7 @@ export type ComfyToolViewCardProps = ToolCallViewProps & {
   readonly onOpenEnvDrawer?: () => void;
   readonly onOpenWorkflowDoctorDrawer?: () => void;
   readonly onOpenGalleryDrawer?: () => void;
+  readonly onOpenSweepDrawer?: () => void;
 };
 
 interface ParsedToolCardState {
@@ -79,6 +80,11 @@ const TOOL_TITLES: Record<string, { titleZh: string; icon: UiIconName; accentCla
     titleZh: '作品画廊管理',
     icon: 'gallery',
     accentClass: 'cs-tv--image',
+  },
+  comfy_batch_sweep: {
+    titleZh: '连抽与 X/Y 参数对比',
+    icon: 'table',
+    accentClass: 'cs-tv--sampler',
   },
 };
 
@@ -426,6 +432,22 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
             >
               <UiIcon name="gallery" size={13} />
               打开作品画廊查看历史成图与对比
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* T016: Serial Safe Seed N-Draw & X/Y Parameter Grid CTA (NEVER silent generate) */}
+      {props.toolName === 'comfy_batch_sweep' && props.phase === 'result' && (
+        <div className="cs-tv-train-grid">
+          {(props.onOpenSweepDrawer || props.onOpenWorkbench) && (
+            <button
+              type="button"
+              className="cs-tv-cta-btn"
+              onClick={props.onOpenSweepDrawer ?? props.onOpenWorkbench}
+            >
+              <UiIcon name="table" size={13} />
+              打开连抽与 X/Y 参数对比工坊查看或确认
             </button>
           )}
         </div>

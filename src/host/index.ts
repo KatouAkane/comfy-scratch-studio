@@ -13,7 +13,9 @@ import {
   compileWorkspaceAst,
   inspectAndSanitizeWildWorkflow,
   isHardwareTierId,
+  isValidSweepAxisKind,
   QUICK_STYLE_PRESETS,
+  SweepPlanError,
   WorkflowInspectError,
 } from '../compiler/index.js';
 import type { LiveConfigValue } from '../dsh-ambient.js';
@@ -27,6 +29,7 @@ import {
   normalizeTwinGpuProfile,
   resolveTwinProfileDetectedGpu,
   SANDBOX_DISPLAY_NAME_ZH,
+  type BatchSweepPlanRequest,
   type BootstrapJobSnapshot,
   type BootstrapModelPackId,
   type CustomStylePresetRecord,
@@ -44,10 +47,12 @@ import {
   type ModelArch,
   type QuickStylePresetId,
   type ScratchWorkspaceAst,
+  type SeedDrawCount,
   type SimulatorMode,
   type SseEventEnvelope,
   type SseEventType,
   type StagePopoutInfoPayload,
+  type SweepAxisSpec,
   type TwinGpuProfileId,
   type TwinGpuProfileSpec,
 } from '../shared/index.js';
@@ -59,6 +64,10 @@ import {
   TrainerCloudSimulator,
   type Rx9070XtSimulator,
 } from '../simulator/index.js';
+import {
+  BatchSweepError,
+  BatchSweepManager,
+} from './batch-sweep-manager.js';
 import {
   BootstrapError,
   BootstrapProvisioner,
@@ -155,6 +164,8 @@ export * from './queue-scheduler.js';
 export * from './stage-page.js';
 export * from './tools.js';
 export * from './trainer-hub.js';
+export * from './xy-grid-compositor.js';
+export * from './batch-sweep-manager.js';
 
 export const PLUGIN_VERSION = '0.1.0';
 export const API_PREFIX = '/comfy-scratch';
@@ -1592,6 +1603,85 @@ function isScratchWorkspaceCandidate(raw: unknown): raw is ScratchWorkspaceAst {
   );
 }
 
+function parseSweepAxisFromBody(raw: unknown, label: string): SweepAxisSpec {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new SweepPlanError('E_SWEEP_INVALID_AXIS', `${label} 必须是合法对象。`);
+  }
+  const rec = raw as Record<string, unknown>;
+  if (!isValidSweepAxisKind(rec.kind)) {
+    throw new SweepPlanError('E_SWEEP_INVALID_AXIS', `${label}.kind 非法：${String(rec.kind)}`);
+  }
+  const values = Array.isArray(rec.values)
+    ? rec.values.filter((v): v is number | string => typeof v === 'number' || typeof v === 'string')
+    : [];
+  return {
+    kind: rec.kind,
+    values,
+    ...(typeof rec.labelZh === 'string' && rec.labelZh.trim() ? { labelZh: rec.labelZh.trim() } : {}),
+    ...(typeof rec.targetBlockId === 'string' && rec.targetBlockId.trim()
+      ? { targetBlockId: rec.targetBlockId.trim() }
+      : {}),
+    ...(rec.promptVariantMode === 'append_suffix' || rec.promptVariantMode === 'replace_segment'
+      ? { promptVariantMode: rec.promptVariantMode }
+      : {}),
+    ...(typeof rec.promptReplaceTarget === 'string' && rec.promptReplaceTarget.trim()
+      ? { promptReplaceTarget: rec.promptReplaceTarget.trim() }
+      : {}),
+  };
+}
+
+function parseBatchSweepRequestBody(body: Record<string, unknown>): BatchSweepPlanRequest {
+  const mode = body.mode === 'seed_draw' || body.mode === 'xy_grid' ? body.mode : null;
+  if (!mode) {
+    throw new SweepPlanError(
+      'E_SWEEP_INVALID_MODE',
+      `缺少或非法批次 mode（${String(body.mode)}），仅支持 seed_draw 或 xy_grid。`,
+    );
+  }
+  const targetQueue: 'normal' | 'idle' = body.targetQueue === 'idle' ? 'idle' : 'normal';
+  const generatePoster = body.generatePoster !== false;
+  const titleZh =
+    typeof body.titleZh === 'string' && body.titleZh.trim() ? body.titleZh.trim() : undefined;
+  const baseSeed =
+    typeof body.baseSeed === 'number' && Number.isFinite(body.baseSeed)
+      ? Math.trunc(body.baseSeed)
+      : undefined;
+  const workspace = isScratchWorkspaceCandidate(body.workspace) ? body.workspace : undefined;
+
+  if (mode === 'seed_draw') {
+    const rawCount =
+      typeof body.seedDrawCount === 'number' && Number.isFinite(body.seedDrawCount)
+        ? Math.trunc(body.seedDrawCount)
+        : 4;
+    return {
+      mode: 'seed_draw',
+      seedDrawCount: rawCount as SeedDrawCount,
+      targetQueue,
+      generatePoster,
+      ...(baseSeed !== undefined ? { baseSeed } : {}),
+      ...(titleZh ? { titleZh } : {}),
+      ...(workspace ? { workspace } : {}),
+    };
+  }
+
+  const xAxis = parseSweepAxisFromBody(body.xAxis, 'xAxis');
+  const yAxis =
+    body.yAxis !== undefined && body.yAxis !== null
+      ? parseSweepAxisFromBody(body.yAxis, 'yAxis')
+      : undefined;
+
+  return {
+    mode: 'xy_grid',
+    xAxis,
+    ...(yAxis ? { yAxis } : {}),
+    targetQueue,
+    generatePoster,
+    ...(baseSeed !== undefined ? { baseSeed } : {}),
+    ...(titleZh ? { titleZh } : {}),
+    ...(workspace ? { workspace } : {}),
+  };
+}
+
 function hydrateWorkspaceForInstalledKreaWeights(
   ast: ScratchWorkspaceAst,
   sharedDir: string,
@@ -2047,11 +2137,27 @@ export function apply(
     })
     .catch(() => {});
 
+  const batchSweepManager = new BatchSweepManager({
+    queueScheduler: runtime.queueScheduler,
+    comfyClient: runtime.comfyClient,
+    processManager: runtime.processManager,
+    galleryLibrary: runtime.galleryLibrary,
+    compileWorkspaceOnHost,
+    resolveSharedDir: () => runtime.queueScheduler.resolveEffectiveSharedDirSync(),
+    onSweepUpdated: (sweep, origin) => {
+      broadcastSse('sweep_updated', { sweep, origin });
+    },
+    onGalleryUpdated: (payload) => {
+      broadcastSse('gallery_updated', payload);
+    },
+  });
+
   const buildSnapshotPayload = (): Record<string, unknown> => ({
     health: buildHealthSnapshot(),
     workspace: activeWorkspace,
     customPresets: runtime.presetLibrary.getCachedList(),
     galleryEntries: runtime.galleryLibrary.getCachedList(),
+    activeSweep: batchSweepManager.getActiveSweep(),
     jobs: runtime.queueScheduler.getJobsSnapshot(),
     idleState: runtime.queueScheduler.getIdlePolicyState(),
     recoveryOffers: runtime.queueScheduler.getRecoveryOffersSnapshot(),
@@ -2077,6 +2183,7 @@ export function apply(
     trainerHub: runtime.trainerHub,
     presetLibrary: runtime.presetLibrary,
     galleryLibrary: runtime.galleryLibrary,
+    batchSweepManager,
     bootstrapProvisioner: runtime.bootstrapProvisioner,
     customNodeManager: runtime.customNodeManager,
     inspectEnvironment: () => runtime.inspectEnvironment(),
@@ -3435,6 +3542,132 @@ export function apply(
             return;
           }
 
+          /* ------------------------------------------------------------------ */
+          /* T016: Serial Safe Seed N-Draw & X/Y Parameter Grid Studio Routes   */
+          /* ------------------------------------------------------------------ */
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/sweep/status`) {
+            sendJson(res, 200, {
+              ok: true,
+              sweep: batchSweepManager.getActiveSweep(),
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/sweep/preview`) {
+            const body = await readJsonBody(req);
+            const planReq = parseBatchSweepRequestBody(body);
+            const targetWorkspace = planReq.workspace ?? activeWorkspace;
+            const preview = await batchSweepManager.previewSweep(planReq, targetWorkspace);
+            sendJson(res, 200, {
+              ok: true,
+              preview,
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/sweep/start`) {
+            const body = await readJsonBody(req);
+            const sweepId =
+              typeof body.sweepId === 'string' && body.sweepId.trim()
+                ? body.sweepId.trim()
+                : undefined;
+            const userApproved = body.userApproved === true;
+            const hasExplicitPlan = body.mode !== undefined;
+            const planReq = hasExplicitPlan ? parseBatchSweepRequestBody(body) : undefined;
+
+            const result = await batchSweepManager.startSweep({
+              ...(planReq ? { request: planReq } : {}),
+              ...(sweepId ? { sweepId } : {}),
+              baseWorkspace: planReq?.workspace ?? activeWorkspace,
+              userApproved,
+              origin: 'ui',
+            });
+
+            if (!result.accepted) {
+              if (result.status === 'draft_awaiting_approval') {
+                sendJson(res, 202, {
+                  ok: true,
+                  status: result.status,
+                  sweep: result.sweep,
+                  preview: result.preview,
+                });
+                return;
+              }
+              sendJson(res, 422, {
+                ok: false,
+                status: result.status,
+                preview: result.preview,
+                error: result.errorZh,
+              });
+              return;
+            }
+
+            sendJson(res, 200, {
+              ok: true,
+              status: result.status,
+              sweep: result.sweep,
+              preview: result.preview,
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/sweep/cancel`) {
+            const body = await readJsonBody(req);
+            const sweepId =
+              typeof body.sweepId === 'string' && body.sweepId.trim()
+                ? body.sweepId.trim()
+                : undefined;
+            const sweep = await batchSweepManager.cancelSweep(sweepId);
+            sendJson(res, 200, {
+              ok: true,
+              sweep,
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/sweep/apply-cell`) {
+            const body = await readJsonBody(req);
+            const rawCellIdx = body.cellIndex;
+            if (typeof rawCellIdx !== 'number' || !Number.isFinite(rawCellIdx) || rawCellIdx < 0) {
+              sendJson(res, 400, {
+                ok: false,
+                error: 'cellIndex must be a non-negative integer',
+              });
+              return;
+            }
+            const sweepId =
+              typeof body.sweepId === 'string' && body.sweepId.trim()
+                ? body.sweepId.trim()
+                : undefined;
+            const applied = batchSweepManager.getCellWorkspaceForApply({
+              cellIndex: Math.trunc(rawCellIdx),
+              ...(sweepId ? { sweepId } : {}),
+            });
+            const effShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
+            activeWorkspace = hydrateWorkspaceForInstalledKreaWeights(
+              applied.workspace,
+              effShared,
+              settings.simulatorMode,
+            );
+            const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
+            broadcastSse('workspace_updated', {
+              workspace: activeWorkspace,
+              compiled: hostCompiled.compiled,
+              source: 'http_api',
+              awaitingUserApproval: true,
+              actionSummaryZh: `已采纳批次第 ${applied.cell.cellIndex + 1} 格参数（Seed #${applied.cell.seed}）并保持「先审积木再跑」`,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              sweepId: applied.sweepId,
+              cellIndex: applied.cell.cellIndex,
+              seed: applied.cell.seed,
+              workspace: activeWorkspace,
+              compiled: hostCompiled.compiled,
+            });
+            return;
+          }
+
           if (method === 'GET' && pathname === `${API_PREFIX}/api/media/view`) {
             const filename = urlObj.searchParams.get('filename') ?? '';
             const subfolder = urlObj.searchParams.get('subfolder') ?? '';
@@ -4014,6 +4247,23 @@ export function apply(
             });
             return;
           }
+          if (err instanceof SweepPlanError) {
+            sendJson(res, err.httpStatus, {
+              ok: false,
+              code: err.code,
+              error: err.message,
+            });
+            return;
+          }
+          if (err instanceof BatchSweepError) {
+            sendJson(res, err.httpStatus, {
+              ok: false,
+              code: err.code,
+              ...(err.preview ? { preview: err.preview } : {}),
+              error: err.message,
+            });
+            return;
+          }
           const status =
             typeof err === 'object' && err !== null && 'status' in err && typeof err.status === 'number'
               ? err.status
@@ -4034,7 +4284,7 @@ export function apply(
         }
       }
       sseClients.clear();
-      void runtime.dispose();
+      void batchSweepManager.dispose().finally(() => runtime.dispose());
     };
   });
 }

@@ -438,6 +438,74 @@ export function PreviewStagePanel({
         </div>
       )}
 
+      {/* T016: Active Serial Batch Sweep Progress / Approval Bar */}
+      {snapshot.sweep.activeSweep &&
+        !collapsed &&
+        (snapshot.sweep.activeSweep.status === 'running' ||
+          snapshot.sweep.activeSweep.status === 'draft_awaiting_approval' ||
+          Boolean(snapshot.sweep.activeSweep.posterImageUrl)) && (
+          <div
+            className={`cs-stage-sweep-bar cs-stage-sweep-bar--${snapshot.sweep.activeSweep.status}`}
+            data-stage-sweep-bar={snapshot.sweep.activeSweep.status}
+          >
+            <div className="cs-stage-sweep-info">
+              <UiIcon
+                name={
+                  snapshot.sweep.activeSweep.status === 'running'
+                    ? 'activity'
+                    : snapshot.sweep.activeSweep.status === 'draft_awaiting_approval'
+                      ? 'shield'
+                      : 'table'
+                }
+                size={12}
+              />
+              {snapshot.sweep.activeSweep.status === 'running' ? (
+                <span className="cs-mono">
+                  批次{' '}
+                  {Math.min(
+                    snapshot.sweep.activeSweep.totalCells,
+                    (snapshot.sweep.activeSweep.currentCellIndex ??
+                      snapshot.sweep.activeSweep.completedCount) + 1,
+                  )}{' '}
+                  / {snapshot.sweep.activeSweep.totalCells} · 串行安全
+                </span>
+              ) : snapshot.sweep.activeSweep.status === 'draft_awaiting_approval' ? (
+                <span>
+                  批次草案待确认（{snapshot.sweep.activeSweep.totalCells} 格 · 0 任务入队）
+                </span>
+              ) : (
+                <span>
+                  {snapshot.sweep.activeSweep.titleZh}（{snapshot.sweep.activeSweep.succeededCount}/
+                  {snapshot.sweep.activeSweep.totalCells} 格）
+                </span>
+              )}
+            </div>
+            <div className="cs-stage-sweep-actions">
+              <button
+                type="button"
+                className="cs-stage-mini-btn cs-stage-mini-btn--text"
+                data-stage-action="open-sweep-drawer"
+                onClick={() => store.openSweepDrawer()}
+              >
+                {snapshot.sweep.activeSweep.status === 'draft_awaiting_approval'
+                  ? '审阅确认'
+                  : '查看网格'}
+              </button>
+              {snapshot.sweep.activeSweep.status === 'running' && (
+                <button
+                  type="button"
+                  className="cs-stage-mini-btn cs-stage-mini-btn--text cs-stage-mini-btn--danger"
+                  data-stage-action="cancel-sweep"
+                  onClick={() => void store.cancelBatchSweep()}
+                >
+                  <UiIcon name="stop" size={10} />
+                  <span>停止剩余格</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
       {/* Non-intrusive Option B Desktop Pop-out Guide Line */}
       {snapshot.popoutGuideNoticeZh && !collapsed && (
         <div className="cs-stage-guide-line" role="status" data-popout-guide="true">

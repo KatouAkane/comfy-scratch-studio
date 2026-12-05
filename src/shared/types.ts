@@ -130,6 +130,8 @@ export type GuardrailRuleCode =
   | 'E_SLOT_TYPE_MISMATCH'              // [BLOCK] 槽口几何类型不匹配（如非 VAE 接入翡翠绿六角槽）
   | 'E_INPAINT_INPUT_UNFROZEN'          // [BLOCK] R1-07：局部重绘遮罩或独立参考图未完成安全隔离快照固化，禁止回退原路径
   | 'E_LORA_ARTIFACT_SUPERSEDED'        // [BLOCK] R1-17：验收画布绑定的 LoRA 权重文件摘要已被替换失效，禁止错挂提交
+  | 'E_WATCHDOG_SAME_SEED_FORBIDDEN'    // [BLOCK] R1-09 / T016：Seed 已被 Watchdog 标记为静默死锁禁用种子，严禁重排
+  | 'E_GGUF_SECURITY_INVALID'           // [BLOCK] T013 / T016：GGUF 量化模型魔数/路径/实体核验未通过
   | 'W_KREA2_NEGATIVE_IGNORED';         // [INFO]  Krea 2 cfg=1.0 下负向提示词不生效提示
 
 export interface CompileDiagnostic {
@@ -653,7 +655,8 @@ export type SseEventType =
   | 'custom_nodes_progress'
   | 'env_updated'
   | 'workflow_inspected'
-  | 'gallery_updated';
+  | 'gallery_updated'
+  | 'sweep_updated';
 
 export interface SseEventEnvelope<TPayload = unknown> {
   readonly seq: number;
@@ -693,7 +696,8 @@ export type ComfyAgentToolName =
   | 'comfy_train_prepare'
   | 'comfy_env_setup'
   | 'comfy_workflow_import'
-  | 'comfy_gallery_manage';
+  | 'comfy_gallery_manage'
+  | 'comfy_batch_sweep';
 
 export type StagePopoutChannelMode = 'same_origin' | 'browser_auth' | 'native_float_only';
 
@@ -1288,4 +1292,175 @@ export interface GallerySendToInputResultPayload {
   readonly removedBlockIds: readonly string[];
   readonly workspace: ScratchWorkspaceAst;
   readonly compiled: CompileOutput;
+}
+
+/* -------------------------------------------------------------------------- */
+/* T016: Serial Safe Seed N-Draw & X/Y Parameter Grid Studio Contracts        */
+/* -------------------------------------------------------------------------- */
+
+export const MAX_BATCH_CELLS = 16 as const;
+export const SEED_DRAW_ALLOWED_COUNTS = [2, 4, 8] as const;
+export type SeedDrawCount = (typeof SEED_DRAW_ALLOWED_COUNTS)[number];
+
+export type BatchSweepMode = 'seed_draw' | 'xy_grid';
+
+export type SweepAxisKind =
+  | 'seed'
+  | 'steps'
+  | 'cfg'
+  | 'denoise'
+  | 'lora_strength'
+  | 'controlnet_strength'
+  | 'prompt_variant'
+  | 'tier';
+
+export type SweepPromptVariantMode = 'append_suffix' | 'replace_segment';
+
+export interface SweepAxisSpec {
+  readonly kind: SweepAxisKind;
+  readonly values: readonly (number | string)[];
+  readonly labelZh?: string;
+  readonly targetBlockId?: string;
+  readonly promptVariantMode?: SweepPromptVariantMode;
+  readonly promptReplaceTarget?: string;
+}
+
+export interface BatchSweepPlanRequest {
+  readonly mode: BatchSweepMode;
+  readonly targetQueue?: 'normal' | 'idle';
+  readonly seedDrawCount?: SeedDrawCount;
+  readonly baseSeed?: number;
+  readonly xAxis?: SweepAxisSpec;
+  readonly yAxis?: SweepAxisSpec;
+  readonly generatePoster?: boolean;
+  readonly titleZh?: string;
+  readonly workspace?: ScratchWorkspaceAst;
+}
+
+export type BatchSweepCellStatus =
+  | 'pending'
+  | 'queued'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'skipped_cancelled'
+  | 'deadlocked_stopped';
+
+export interface BatchSweepPromptVariantLegendEntry {
+  readonly code: string;
+  readonly axis: 'x' | 'y';
+  readonly text: string;
+}
+
+export interface BatchSweepCellSpec {
+  readonly cellIndex: number;
+  readonly row: number;
+  readonly col: number;
+  readonly xLabel: string;
+  readonly yLabel?: string;
+  readonly xAxisLabelAscii: string;
+  readonly yAxisLabelAscii?: string;
+  readonly xRawValue: number | string;
+  readonly yRawValue?: number | string;
+  readonly seed: number;
+  readonly arch: Exclude<ModelArch, 'universal'>;
+  readonly tier: HardwareTierId;
+  readonly summaryZh: string;
+  readonly workspace: ScratchWorkspaceAst;
+}
+
+export interface BatchSweepCellRuntime {
+  readonly cellIndex: number;
+  readonly row: number;
+  readonly col: number;
+  readonly xLabel: string;
+  readonly yLabel?: string;
+  readonly xAxisLabelAscii: string;
+  readonly yAxisLabelAscii?: string;
+  readonly xRawValue: number | string;
+  readonly yRawValue?: number | string;
+  readonly seed: number;
+  readonly arch: Exclude<ModelArch, 'universal'>;
+  readonly tier: HardwareTierId;
+  readonly summaryZh: string;
+  readonly status: BatchSweepCellStatus;
+  readonly jobId?: string;
+  readonly galleryEntryId?: string;
+  readonly outputImageUrl?: string;
+  readonly progressStep?: number;
+  readonly totalSteps?: number;
+  readonly secPerIter?: number;
+  readonly errorMessage?: string;
+  readonly compileOk: boolean;
+  readonly diagnostics: readonly CompileDiagnostic[];
+  readonly workspaceSnapshot: ScratchWorkspaceAst;
+}
+
+export interface BatchSweepPreviewResult {
+  readonly ok: boolean;
+  readonly mode: BatchSweepMode;
+  readonly targetQueue: 'normal' | 'idle';
+  readonly rows: number;
+  readonly cols: number;
+  readonly totalCells: number;
+  readonly baseSeed: number;
+  readonly xAxisKind?: SweepAxisKind;
+  readonly yAxisKind?: SweepAxisKind;
+  readonly xAxisSummaryZh: string;
+  readonly yAxisSummaryZh?: string;
+  readonly xHeaders: readonly string[];
+  readonly yHeaders: readonly string[];
+  readonly blockedCellIndices: readonly number[];
+  readonly warningCount: number;
+  readonly promptVariantLegend?: readonly BatchSweepPromptVariantLegendEntry[];
+  readonly cells: readonly BatchSweepCellRuntime[];
+  readonly summaryZh: string;
+}
+
+export type BatchSweepStatus =
+  | 'draft_awaiting_approval'
+  | 'running'
+  | 'completed'
+  | 'partial_stopped'
+  | 'cancelled'
+  | 'failed';
+
+export interface BatchSweepSnapshot {
+  readonly sweepId: string;
+  readonly mode: BatchSweepMode;
+  readonly status: BatchSweepStatus;
+  readonly origin: 'ui' | 'agent_tool';
+  readonly targetQueue: 'normal' | 'idle';
+  readonly titleZh: string;
+  readonly rows: number;
+  readonly cols: number;
+  readonly totalCells: number;
+  readonly completedCount: number;
+  readonly succeededCount: number;
+  readonly failedCount: number;
+  readonly currentCellIndex: number | null;
+  readonly baseSeed: number;
+  readonly xAxisKind?: SweepAxisKind;
+  readonly yAxisKind?: SweepAxisKind;
+  readonly xAxisLabelZh: string;
+  readonly yAxisLabelZh?: string;
+  readonly xHeaders: readonly string[];
+  readonly yHeaders: readonly string[];
+  readonly promptVariantLegend?: readonly BatchSweepPromptVariantLegendEntry[];
+  readonly cells: readonly BatchSweepCellRuntime[];
+  readonly posterImageUrl?: string;
+  readonly posterGalleryEntryId?: string;
+  readonly posterErrorZh?: string;
+  readonly stopReasonZh?: string;
+  readonly deadlockForbiddenSeed?: number;
+  readonly requiresManualApproval: boolean;
+  readonly createdAt: string;
+  readonly startedAt?: string;
+  readonly finishedAt?: string;
+  readonly updatedAt: string;
+}
+
+export interface SweepUpdatedEventPayload {
+  readonly sweep: BatchSweepSnapshot | null;
+  readonly origin?: 'ui' | 'agent_tool';
 }

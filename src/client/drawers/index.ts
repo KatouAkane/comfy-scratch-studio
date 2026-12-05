@@ -15,3 +15,7 @@ export {
   GalleryDrawer,
   type GalleryDrawerProps,
 } from './GalleryDrawer.js';
+export {
+  BatchSweepDrawer,
+  type BatchSweepDrawerProps,
+} from './BatchSweepDrawer.js';

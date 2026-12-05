@@ -34,6 +34,7 @@ export const COMFY_TOOLVIEW_KEYS: readonly ComfyAgentToolName[] = [
   'comfy_env_setup',
   'comfy_workflow_import',
   'comfy_gallery_manage',
+  'comfy_batch_sweep',
 ];
 
 const CLIENT_DICT_ZH: Record<string, string> = {
@@ -189,6 +190,10 @@ export function apply(ctx: Context): void {
       onOpenGalleryDrawer={() => {
         openWorkbenchPanel();
         getSharedStudioStore().openGalleryDrawer();
+      }}
+      onOpenSweepDrawer={() => {
+        openWorkbenchPanel();
+        getSharedStudioStore().openSweepDrawer();
       }}
     />
   );

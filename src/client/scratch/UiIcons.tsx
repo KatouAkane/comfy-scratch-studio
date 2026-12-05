@@ -55,7 +55,9 @@ export type UiIconName =
   | 'invert'
   | 'trash'
   | 'pin'
-  | 'restore';
+  | 'restore'
+  | 'stop'
+  | 'table';
 
 export interface UiIconProps {
   readonly name: UiIconName;
@@ -517,6 +519,21 @@ export function UiIcon({ name, size = 14, className }: UiIconProps): React.React
           <path d="M3.2 4.6v3.2h3.2" />
           <path d="M3.5 7.8a5 5 0 1 1 1.2 4" />
           <path d="M8 5.2v3l2 1.2" />
+        </svg>
+      );
+
+    case 'stop':
+      return (
+        <svg {...common}>
+          <rect x="4" y="4" width="8" height="8" rx="1.6" fill="currentColor" stroke="none" />
+        </svg>
+      );
+
+    case 'table':
+      return (
+        <svg {...common}>
+          <rect x="2.2" y="2.6" width="11.6" height="10.8" rx="1.8" />
+          <path d="M2.2 6.2h11.6M2.2 9.8h11.6M6.4 2.6v10.8M10.4 6.2v7.2" />
         </svg>
       );
   }

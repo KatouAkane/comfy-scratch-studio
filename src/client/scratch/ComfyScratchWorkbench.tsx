@@ -11,6 +11,7 @@ import {
   type QuickStylePresetId,
 } from '../../shared/index.js';
 import {
+  BatchSweepDrawer,
   EnvironmentSetupDrawer,
   GalleryDrawer,
   LoraSearchDrawer,
@@ -109,9 +110,11 @@ export function ComfyScratchWorkbench({
   const [savePresetBusy, setSavePresetBusy] = useState(false);
   const [savePresetError, setSavePresetError] = useState<string | null>(null);
   const [computeMenuOpen, setComputeMenuOpen] = useState(false);
+  const [runMenuOpen, setRunMenuOpen] = useState(false);
   const [externalFileDragOver, setExternalFileDragOver] = useState(false);
   const fileDragDepthRef = useRef(0);
   const computeMenuRef = useRef<HTMLDivElement | null>(null);
+  const runMenuRef = useRef<HTMLDivElement | null>(null);
   const resizeStateRef = useRef<{ startY: number; startHeight: number } | null>(null);
   const broadcastRef = useRef<StageBroadcastBridge | null>(null);
 
@@ -121,6 +124,7 @@ export function ComfyScratchWorkbench({
     snapshot.env.open ||
     snapshot.workflowDoctor.open ||
     snapshot.gallery.open ||
+    snapshot.sweep.open ||
     snapshot.inpaintModal.open;
 
   useEffect(() => {
@@ -145,15 +149,36 @@ export function ComfyScratchWorkbench({
   }, [computeMenuOpen, hasModalDrawerOpen]);
 
   useEffect(() => {
+    if (!runMenuOpen) return undefined;
+    const onPointerDown = (e: PointerEvent) => {
+      const wrap = runMenuRef.current;
+      if (wrap && !wrap.contains(e.target as Node)) {
+        setRunMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !hasModalDrawerOpen) {
+        setRunMenuOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [runMenuOpen, hasModalDrawerOpen]);
+
+  useEffect(() => {
     if (mode !== 'right-dock' || !paletteOpenInCompact) return undefined;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
-      if (hasModalDrawerOpen || computeMenuOpen) return;
+      if (hasModalDrawerOpen || computeMenuOpen || runMenuOpen) return;
       setPaletteOpenInCompact(false);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mode, paletteOpenInCompact, hasModalDrawerOpen, computeMenuOpen]);
+  }, [mode, paletteOpenInCompact, hasModalDrawerOpen, computeMenuOpen, runMenuOpen]);
 
   // Dock palette sheet overlays the canvas: slide it away once a tile drag actually starts
   const dragFromPaletteActive =
@@ -591,8 +616,51 @@ export function ComfyScratchWorkbench({
             </div>
           </div>
 
-          {/* Primary Split Generate / Guardrail Fix Action */}
-          <div className="cs-run-group">
+          {/* Active Serial Batch Progress / Draft Approval Pill */}
+          {snapshot.sweep.activeSweep?.status === 'running' && (
+            <div className="cs-header-sweep-pill" data-header-sweep="running">
+              <button
+                type="button"
+                className="cs-header-sweep-main"
+                title="打开连抽与对比网格工坊查看进度"
+                onClick={() => store.openSweepDrawer()}
+              >
+                <UiIcon name="activity" size={12} />
+                <span className="cs-mono">
+                  批次 {Math.min(
+                    snapshot.sweep.activeSweep.totalCells,
+                    (snapshot.sweep.activeSweep.currentCellIndex ?? snapshot.sweep.activeSweep.completedCount) + 1,
+                  )} / {snapshot.sweep.activeSweep.totalCells}
+                </span>
+              </button>
+              <button
+                type="button"
+                data-action="cancel-active-sweep"
+                className="cs-header-sweep-stop"
+                title="停止剩余格并释放显存"
+                aria-label="停止剩余格"
+                onClick={() => void store.cancelBatchSweep()}
+              >
+                <UiIcon name="stop" size={10} />
+                <span>停止</span>
+              </button>
+            </div>
+          )}
+          {snapshot.sweep.activeSweep?.status === 'draft_awaiting_approval' && (
+            <button
+              type="button"
+              className="cs-header-sweep-draft-pill"
+              data-header-sweep="draft"
+              title="查看并人工确认批次草案"
+              onClick={() => store.openSweepDrawer()}
+            >
+              <UiIcon name="shield" size={12} />
+              <span>批次待确认（{snapshot.sweep.activeSweep.totalCells} 格）</span>
+            </button>
+          )}
+
+          {/* Primary Split Generate / Batch Sweep Menu / Guardrail Fix Action */}
+          <div className="cs-run-group" ref={runMenuRef}>
             {!compiled.ok ? (
               <button
                 type="button"
@@ -625,16 +693,93 @@ export function ComfyScratchWorkbench({
                 </button>
                 <button
                   type="button"
-                  data-action="enqueue-idle"
+                  data-action="open-run-menu"
                   disabled={snapshot.isSubmitting}
                   className={`cs-run-btn cs-run-btn--split-idle ${
                     warnCount > 0 ? 'cs-run-btn--warn' : 'cs-run-btn--ready'
                   }`}
-                  title="加入闲时队列（离开电脑时自动出图）"
-                  aria-label="加入闲时队列"
-                  onClick={() => void store.submitGenerate('idle')}
+                  title="展开连抽、X/Y 参数对比网格与闲时队列"
+                  aria-label="展开生成与批量连抽菜单"
+                  aria-expanded={runMenuOpen}
+                  aria-haspopup="menu"
+                  onClick={() => {
+                    setComputeMenuOpen(false);
+                    setRunMenuOpen((v) => !v);
+                  }}
+                >
+                  <UiIcon name="chevron-down" size={13} />
+                  {snapshot.sweep.unreadAgentDraftCount > 0 && (
+                    <span className="cs-run-menu-dot" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+            )}
+
+            {runMenuOpen && compiled.ok && (
+              <div
+                className="cs-run-menu-popover"
+                role="menu"
+                aria-label="批量连抽与参数对比菜单"
+                data-run-menu="true"
+              >
+                <div className="cs-run-menu-section-label">串行安全抽卡（严格 batch_size=1）</div>
+                {([2, 4, 8] as const).map((cnt) => (
+                  <button
+                    key={cnt}
+                    type="button"
+                    role="menuitem"
+                    data-action={`quick-seed-${cnt}`}
+                    className="cs-run-menu-item"
+                    disabled={snapshot.sweep.activeSweep?.status === 'running'}
+                    onClick={() => {
+                      setRunMenuOpen(false);
+                      void store.quickSeedDraw(cnt, 'normal');
+                    }}
+                  >
+                    <UiIcon name="dice" size={13} />
+                    <div className="cs-run-menu-text">
+                      <strong>{cnt} 连抽（串行安全）</strong>
+                      <span>逐张单潜空间出图 · 自动避开死锁 Seed</span>
+                    </div>
+                  </button>
+                ))}
+
+                <div className="cs-run-menu-sep" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-action="open-sweep-xy"
+                  className="cs-run-menu-item"
+                  onClick={() => {
+                    setRunMenuOpen(false);
+                    store.openSweepDrawer('xy_grid');
+                  }}
+                >
+                  <UiIcon name="table" size={13} />
+                  <div className="cs-run-menu-text">
+                    <strong>X/Y 参数对比网格工坊…</strong>
+                    <span>步数/CFG/LoRA/重绘/画幅对照 + PNG 总览海报</span>
+                  </div>
+                </button>
+
+                <div className="cs-run-menu-sep" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-action="enqueue-idle"
+                  className="cs-run-menu-item"
+                  onClick={() => {
+                    setRunMenuOpen(false);
+                    void store.submitGenerate('idle');
+                  }}
                 >
                   <UiIcon name="clock" size={13} />
+                  <div className="cs-run-menu-text">
+                    <strong>加入闲时队列（单张）</strong>
+                    <span>离开电脑时以低优先级错峰出图</span>
+                  </div>
                 </button>
               </div>
             )}
@@ -1028,6 +1173,9 @@ export function ComfyScratchWorkbench({
 
       {/* T015: Persistent Artwork Gallery Drawer */}
       <GalleryDrawer store={store} snapshot={snapshot} />
+
+      {/* T016: Serial Safe Seed N-Draw & X/Y Parameter Grid Studio Drawer */}
+      <BatchSweepDrawer store={store} snapshot={snapshot} />
 
       {/* T015: Non-Destructive RGBA Canvas Inpaint Mask Painter Modal */}
       <InpaintMaskModal store={store} snapshot={snapshot} />
