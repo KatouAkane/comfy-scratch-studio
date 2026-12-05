@@ -771,6 +771,8 @@ export interface EnvironmentDiagnosticReport {
   readonly distroLabelZh: string;
   readonly gpuLabel: string;
   readonly detectedGpu: DetectedGpuHardwareInfo;
+  /** Physical host GPU detected prior to twin sandbox profile override (for `mirror_host_gpu` UI card). */
+  readonly hostPhysicalGpu?: DetectedGpuHardwareInfo;
   readonly diskVolumes: readonly DiskVolumeSpaceInfo[];
   readonly dshBundledPythonPath: string | null;
   readonly dshBundledPythonReady: boolean;

@@ -623,5 +623,50 @@ describe('T014: Full-Spectrum Windows GPU Matrix, 24+ SKU Catalog & Physics Memo
     expect(html).toContain('data-twin-profile="intel_arc_12g_xpu"');
     expect(html).toContain('data-twin-profile="nvidia_entry_6g_ampere"');
     expect(html).toContain('data-twin-profile="rx9070xt_16g_rocm"');
+    expect(html).toContain('自动同步本机真实显卡型号与显存规格');
+  });
+
+  it('surfaces real hostPhysicalGpu on mirror_host_gpu card even while previewing another twin profile', async () => {
+    const tempDir = await makeTempDir('t014-mirror-card-');
+    const settings = createHostSettingsReader({
+      simulatorMode: 'rx9070xt_twin',
+      comfySharedDir: path.join(tempDir, 'shared'),
+    });
+    const fakeHost5070 = parseNvidiaSmiGpuOutput(
+      'NVIDIA GeForce RTX 5070 Laptop GPU, 8192, 12.0',
+    )!;
+    const runtime = createHostRuntime(settings, {
+      runtimeTempDir: path.join(tempDir, 'rt'),
+      gpuDetector: async () => fakeHost5070,
+      diskScanner: async () => [],
+      distroScanner: async () => [],
+    });
+    cleanupTasks.push(() => runtime.dispose());
+
+    const switchedReport = await runtime.selectTwinProfile('flagship_24g_plus');
+    expect(switchedReport.detectedGpu.modelName).toContain('RTX 4090');
+    expect(switchedReport.hostPhysicalGpu?.modelName).toBe('NVIDIA GeForce RTX 5070 Laptop GPU');
+    expect(switchedReport.hostPhysicalGpu?.archFamily).toBe('nvidia_blackwell');
+
+    const store = new StudioStore({
+      initialWorkspace: buildPresetWorkspaceAst('break_dimension_cinema_lighting'),
+      transport: {
+        inspectEnvironment: async () => ({
+          ok: true,
+          report: switchedReport,
+          discoveredDistros: [],
+          curatedPacks: [],
+        }),
+      },
+    });
+    await store.openEnvDrawer({ tab: 'inspect' });
+    const html = renderToStaticMarkup(
+      React.createElement(EnvironmentSetupDrawer, {
+        store,
+        snapshot: store.getSnapshot(),
+      }),
+    );
+    expect(html).toContain('本机 · RTX 5070 Laptop GPU');
+    expect(html).toContain('Blackwell · NVFP4');
   });
 });

@@ -1238,6 +1238,20 @@ export function EnvironmentSetupDrawer({
                     ) : (
                       filteredTwinProfiles.map((prof) => {
                         const active = env.twinActiveProfileId === prof.profileId;
+                        const isMirrorCard = prof.profileId === 'mirror_host_gpu';
+                        const mirroredHost =
+                          isMirrorCard &&
+                          env.report?.hostPhysicalGpu &&
+                          env.report.hostPhysicalGpu.vendor !== 'unknown'
+                            ? env.report.hostPhysicalGpu
+                            : null;
+                        const mirrorShortName = mirroredHost
+                          ? mirroredHost.modelName
+                              .replace(/^NVIDIA\s+GeForce\s+/i, '')
+                              .replace(/^AMD\s+Radeon\s+/i, '')
+                              .replace(/^Intel\(R\)\s+/i, 'Intel ')
+                              .trim()
+                          : '';
                         return (
                           <div
                             key={prof.profileId}
@@ -1259,22 +1273,64 @@ export function EnvironmentSetupDrawer({
                                 </span>
                               </div>
                               <div className="cs-twin-profile-specs">
-                                <span className="cs-twin-spec-pill cs-mono">
-                                  {formatGbCompact(prof.vramTotalBytes)} VRAM
-                                </span>
-                                <span className="cs-twin-spec-pill cs-mono">
-                                  {formatGbCompact(prof.pagefileTotalBytes)} 页文件
-                                </span>
-                                <span className="cs-twin-spec-pill">
-                                  {getArchShortTagZh(prof.archFamily)}
-                                </span>
-                                <span className="cs-twin-spec-pill cs-mono">
-                                  {(prof.computeThroughputIndex ?? 1).toFixed(2)}x
-                                </span>
-                                {prof.hipTileCrashStrict && (
-                                  <span className="cs-twin-spec-pill cs-twin-spec-pill--warn">
-                                    ROCm 严苛分块
-                                  </span>
+                                {isMirrorCard ? (
+                                  mirroredHost ? (
+                                    <>
+                                      <span className="cs-twin-spec-pill">
+                                        本机 · {mirrorShortName}
+                                      </span>
+                                      {mirroredHost.vramTotalBytes > 0 && (
+                                        <span className="cs-twin-spec-pill cs-mono">
+                                          {formatGbCompact(mirroredHost.vramTotalBytes)} VRAM
+                                        </span>
+                                      )}
+                                      {typeof mirroredHost.pagefileTotalBytes === 'number' &&
+                                        mirroredHost.pagefileTotalBytes > 0 && (
+                                          <span className="cs-twin-spec-pill cs-mono">
+                                            {formatGbCompact(mirroredHost.pagefileTotalBytes)} 页文件
+                                          </span>
+                                        )}
+                                      {mirroredHost.archFamily && (
+                                        <span className="cs-twin-spec-pill">
+                                          {getArchShortTagZh(mirroredHost.archFamily)}
+                                        </span>
+                                      )}
+                                      {typeof mirroredHost.computeThroughputIndex === 'number' && (
+                                        <span className="cs-twin-spec-pill cs-mono">
+                                          {mirroredHost.computeThroughputIndex.toFixed(2)}x
+                                        </span>
+                                      )}
+                                      {mirroredHost.vendor === 'amd' && (
+                                        <span className="cs-twin-spec-pill cs-twin-spec-pill--warn">
+                                          ROCm 严苛分块
+                                        </span>
+                                      )}
+                                    </>
+                                  ) : (
+                                    <span className="cs-twin-spec-pill">
+                                      自动同步本机真实显卡型号与显存规格
+                                    </span>
+                                  )
+                                ) : (
+                                  <>
+                                    <span className="cs-twin-spec-pill cs-mono">
+                                      {formatGbCompact(prof.vramTotalBytes)} VRAM
+                                    </span>
+                                    <span className="cs-twin-spec-pill cs-mono">
+                                      {formatGbCompact(prof.pagefileTotalBytes)} 页文件
+                                    </span>
+                                    <span className="cs-twin-spec-pill">
+                                      {getArchShortTagZh(prof.archFamily)}
+                                    </span>
+                                    <span className="cs-twin-spec-pill cs-mono">
+                                      {(prof.computeThroughputIndex ?? 1).toFixed(2)}x
+                                    </span>
+                                    {prof.hipTileCrashStrict && (
+                                      <span className="cs-twin-spec-pill cs-twin-spec-pill--warn">
+                                        ROCm 严苛分块
+                                      </span>
+                                    )}
+                                  </>
                                 )}
                               </div>
                               <span className="cs-twin-profile-sub">{prof.summaryZh}</span>

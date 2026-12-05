@@ -1119,6 +1119,7 @@ export function createHostRuntime(
       distroLabelZh,
       gpuLabel,
       detectedGpu: gpu,
+      hostPhysicalGpu: hostGpu,
       diskVolumes,
       dshBundledPythonPath: bundledPy,
       dshBundledPythonReady: Boolean(bundledPy),
