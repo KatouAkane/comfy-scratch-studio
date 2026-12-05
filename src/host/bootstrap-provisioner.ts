@@ -2,9 +2,14 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import {
+  lstat,
   mkdir,
+  mkdtemp,
   open,
+  readdir,
   readFile,
+  realpath,
+  rename,
   rm,
   stat,
   statfs,
@@ -93,6 +98,7 @@ export type BootstrapErrorCode =
   | 'E_BOOTSTRAP_CONFIRMATION_REQUIRED'
   | 'E_BOOTSTRAP_INSUFFICIENT_DISK'
   | 'E_BOOTSTRAP_ZIP_SLIP'
+  | 'E_BOOTSTRAP_ZIP_BUDGET_EXCEEDED'
   | 'E_BOOTSTRAP_BUSY'
   | 'E_BOOTSTRAP_INVALID_PACK'
   | 'E_BOOTSTRAP_INVALID_TARGET'
@@ -157,12 +163,141 @@ function computeCrc32(buf: Buffer): number {
  * while strictly blocking Zip-Slip (`..`, absolute paths, drive letters, null bytes, symlinks)
  * BEFORE writing a single byte to disk.
  */
+export const DEFAULT_ZIP_MAX_ENTRIES = 20_000;
+export const DEFAULT_ZIP_MAX_SINGLE_FILE_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES = 512 * 1024 * 1024;
+
+export interface ExtractZipBufferSafeOptions {
+  readonly stripSingleTopFolder?: boolean;
+  readonly maxEntries?: number;
+  readonly maxSingleFileBytes?: number;
+  readonly maxTotalUncompressedBytes?: number;
+  readonly trustedRootDir?: string;
+}
+
+async function assertNoReparsePointsInExistingTree(rootPath: string): Promise<void> {
+  const queue: string[] = [rootPath];
+  while (queue.length > 0) {
+    const cur = queue.pop()!;
+    const st = await lstat(cur);
+    if (st.isSymbolicLink()) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_ZIP_SLIP',
+        422,
+        `安全拦截（重解析点）：目标目录树包含已有符号链接或目录联接（${cur}），已拒绝写入。`,
+      );
+    }
+    if (st.isDirectory()) {
+      const children = await readdir(cur);
+      for (const name of children) {
+        queue.push(path.join(cur, name));
+      }
+    }
+  }
+}
+
+async function ensureParentDirsWithoutSymlinks(
+  targetParentDir: string,
+  trustedRootDir?: string,
+): Promise<void> {
+  const resolvedParent = path.resolve(targetParentDir);
+  if (trustedRootDir) {
+    const resolvedTrusted = path.resolve(trustedRootDir);
+    if (!isPathInsideRoot(resolvedTrusted, resolvedParent, { allowEqual: true })) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_ZIP_SLIP',
+        422,
+        `安全拦截：解压目标父目录超出受控根目录边界（${resolvedParent}）。`,
+      );
+    }
+    let rootSt;
+    try {
+      rootSt = await lstat(resolvedTrusted);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+      await mkdir(resolvedTrusted, { recursive: true });
+      rootSt = await lstat(resolvedTrusted);
+    }
+    if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_ZIP_SLIP',
+        422,
+        '安全拦截：受控根目录为符号链接或目录联接，已拒绝解压。',
+      );
+    }
+    const rel = path.relative(resolvedTrusted, resolvedParent);
+    const segs = rel ? rel.split(path.sep).filter((s) => s.length > 0) : [];
+    let cur = resolvedTrusted;
+    for (const seg of segs) {
+      cur = path.join(cur, seg);
+      try {
+        const st = await lstat(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new BootstrapError(
+            'E_BOOTSTRAP_ZIP_SLIP',
+            422,
+            `安全拦截：解压父路径存在符号链接或目录联接（${cur}），已拒绝解压。`,
+          );
+        }
+      } catch (err) {
+        if (err instanceof BootstrapError) throw err;
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          await mkdir(cur);
+        } else {
+          throw err;
+        }
+      }
+    }
+    return;
+  }
+
+  // Without explicit trustedRootDir, walk existing ancestors from resolvedParent upward only to reject symlink at resolvedParent,
+  // then create missing tail segments without following links.
+  const missingTail: string[] = [];
+  let cursor = resolvedParent;
+  while (true) {
+    try {
+      const st = await lstat(cursor);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new BootstrapError(
+          'E_BOOTSTRAP_ZIP_SLIP',
+          422,
+          `安全拦截：解压目标父路径包含符号链接或目录联接（${cursor}），已拒绝解压。`,
+        );
+      }
+      break;
+    } catch (err) {
+      if (err instanceof BootstrapError) throw err;
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      missingTail.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+  let buildPath = cursor;
+  for (let i = missingTail.length - 1; i >= 0; i -= 1) {
+    buildPath = path.join(buildPath, missingTail[i]!);
+    await mkdir(buildPath);
+  }
+}
+
 export async function extractZipBufferSafe(
   zipBytes: Buffer,
   destRootDir: string,
-  options?: { readonly stripSingleTopFolder?: boolean },
+  options?: ExtractZipBufferSafeOptions,
 ): Promise<{ readonly extractedFilesCount: number }> {
   const resolvedDest = path.resolve(destRootDir);
+  const maxEntries = Math.max(1, options?.maxEntries ?? DEFAULT_ZIP_MAX_ENTRIES);
+  const maxSingleFileBytes = Math.max(
+    1,
+    options?.maxSingleFileBytes ?? DEFAULT_ZIP_MAX_SINGLE_FILE_BYTES,
+  );
+  const maxTotalUncompressedBytes = Math.max(
+    1,
+    options?.maxTotalUncompressedBytes ?? DEFAULT_ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES,
+  );
+
   if (zipBytes.length < 22) {
     throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, '压缩包体积异常，无法解析 ZIP 中央目录。');
   }
@@ -183,6 +318,20 @@ export async function extractZipBufferSafe(
   const totalEntries = zipBytes.readUInt16LE(eocdOffset + 10);
   const centralDirSize = zipBytes.readUInt32LE(eocdOffset + 12);
   const centralDirOffset = zipBytes.readUInt32LE(eocdOffset + 16);
+  if (totalEntries === 0xffff || centralDirSize === 0xffffffff || centralDirOffset === 0xffffffff) {
+    throw new BootstrapError(
+      'E_BOOTSTRAP_ZIP_BUDGET_EXCEEDED',
+      422,
+      '安全拦截：不支持超大 ZIP64 归档或溢出条目数，已拒绝解压。',
+    );
+  }
+  if (totalEntries > maxEntries) {
+    throw new BootstrapError(
+      'E_BOOTSTRAP_ZIP_BUDGET_EXCEEDED',
+      422,
+      `安全拦截（ZIP 预算超限）：归档条目数（${totalEntries}）超过允许上限（${maxEntries}），零落盘拒绝解压。`,
+    );
+  }
   if (centralDirOffset + centralDirSize > eocdOffset) {
     throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, 'ZIP 中央目录偏移越界，拒绝解压。');
   }
@@ -210,6 +359,7 @@ export async function extractZipBufferSafe(
   }> = [];
 
   let cursor = centralDirOffset;
+  let declaredTotalUncompressed = 0;
   for (let idx = 0; idx < totalEntries; idx += 1) {
     if (cursor + 46 > centralDirOffset + centralDirSize) {
       throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, 'ZIP 中央目录条目截断，拒绝解压。');
@@ -274,6 +424,25 @@ export async function extractZipBufferSafe(
     }
     if (segments.length === 0) continue;
 
+    // 3. Enforce single-file & cumulative uncompressed budget BEFORE touching disk! (R2-04)
+    if (!isDirectory) {
+      if (uncompressedSize > maxSingleFileBytes) {
+        throw new BootstrapError(
+          'E_BOOTSTRAP_ZIP_BUDGET_EXCEEDED',
+          422,
+          `安全拦截（ZIP 预算超限）：单文件「${rawEntryName}」声明大小（${uncompressedSize}B）超过单文件上限（${maxSingleFileBytes}B），零落盘拒绝解压。`,
+        );
+      }
+      declaredTotalUncompressed += uncompressedSize;
+      if (declaredTotalUncompressed > maxTotalUncompressedBytes) {
+        throw new BootstrapError(
+          'E_BOOTSTRAP_ZIP_BUDGET_EXCEEDED',
+          422,
+          `安全拦截（ZIP 预算超限）：归档累计展开总量（${declaredTotalUncompressed}B）超过总预算上限（${maxTotalUncompressedBytes}B），零落盘拒绝解压。`,
+        );
+      }
+    }
+
     rawItems.push({
       rawEntryName,
       normalizedSegments: segments,
@@ -330,14 +499,42 @@ export async function extractZipBufferSafe(
     });
   }
 
-  // Pass 2: Extract only after ALL entries in the archive passed validation
-  await mkdir(resolvedDest, { recursive: true });
-  let extractedFilesCount = 0;
+  // R2-05: Pre-flight check destination & existing tree for reparse points (symlinks / junctions) BEFORE staging
+  if (options?.trustedRootDir) {
+    const resolvedTrusted = path.resolve(options.trustedRootDir);
+    if (!isPathInsideRoot(resolvedTrusted, resolvedDest, { allowEqual: false })) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_ZIP_SLIP',
+        422,
+        `安全拦截：解压目标目录超出可信根目录边界（${resolvedDest}）。`,
+      );
+    }
+  }
+  let destExisted = false;
+  try {
+    const destStat = await lstat(resolvedDest);
+    if (destStat.isSymbolicLink() || !destStat.isDirectory()) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_ZIP_SLIP',
+        422,
+        `安全拦截（重解析点）：解压目标目录为符号链接、目录联接或非目录（${resolvedDest}），已拒绝写入。`,
+      );
+    }
+    await assertNoReparsePointsInExistingTree(resolvedDest);
+    destExisted = true;
+  } catch (err) {
+    if (err instanceof BootstrapError) throw err;
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
+
+  // Pass 2: Decompress and verify ALL entries into memory/actual byte accounting BEFORE touching filesystem
+  // so that any forged-header deflate bomb fails with ZERO disk writes (R2-04).
+  const decodedEntries: Array<{ readonly relPosix: string; readonly isDirectory: boolean; readonly bytes?: Buffer }> = [];
+  let actualTotalBytes = 0;
 
   for (const item of validated) {
-    const outPath = path.resolve(resolvedDest, ...item.strippedRelPosix.split('/'));
     if (item.isDirectory) {
-      await mkdir(outPath, { recursive: true });
+      decodedEntries.push({ relPosix: item.strippedRelPosix, isDirectory: true });
       continue;
     }
 
@@ -356,12 +553,48 @@ export async function extractZipBufferSafe(
       throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, 'ZIP 压缩数据体越界。');
     }
 
+    const remainingTotalBudget = maxTotalUncompressedBytes - actualTotalBytes;
+    const entryBudgetCap = Math.min(maxSingleFileBytes, remainingTotalBudget);
+    if (entryBudgetCap < 0 || item.uncompressedSize > entryBudgetCap) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_ZIP_BUDGET_EXCEEDED',
+        422,
+        `安全拦截（ZIP 预算超限）：条目「${item.rawEntryName}」超出剩余解压字节预算。`,
+      );
+    }
+
     const rawSlice = zipBytes.subarray(dataStart, dataEnd);
     let plainBytes: Buffer;
     if (item.method === 0) {
+      if (rawSlice.length > entryBudgetCap) {
+        throw new BootstrapError(
+          'E_BOOTSTRAP_ZIP_BUDGET_EXCEEDED',
+          422,
+          `安全拦截（ZIP 预算超限）：条目「${item.rawEntryName}」实际字节数超过预算上限。`,
+        );
+      }
       plainBytes = rawSlice;
     } else if (item.method === 8) {
-      plainBytes = inflateRawSync(rawSlice, { maxOutputLength: Math.max(1024, item.uncompressedSize + 64) });
+      try {
+        // Bound inflate directly by product budget (never trusting archive-declared size alone)
+        plainBytes = inflateRawSync(rawSlice, {
+          maxOutputLength: Math.max(1, entryBudgetCap),
+        });
+      } catch (inflateErr) {
+        const code = (inflateErr as NodeJS.ErrnoException)?.code;
+        if (code === 'ERR_BUFFER_TOO_LARGE' || inflateErr instanceof RangeError) {
+          throw new BootstrapError(
+            'E_BOOTSTRAP_ZIP_BUDGET_EXCEEDED',
+            422,
+            `安全拦截（ZIP 预算超限）：条目「${item.rawEntryName}」实际解压字节数超出安全预算上限（${entryBudgetCap}B），零落盘终止。`,
+          );
+        }
+        throw new BootstrapError(
+          'E_BOOTSTRAP_ZIP_SLIP',
+          422,
+          `ZIP 条目解压失败（${item.rawEntryName}）：${inflateErr instanceof Error ? inflateErr.message : String(inflateErr)}`,
+        );
+      }
     } else {
       throw new BootstrapError(
         'E_BOOTSTRAP_ZIP_SLIP',
@@ -370,6 +603,13 @@ export async function extractZipBufferSafe(
       );
     }
 
+    if (plainBytes.length > entryBudgetCap) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_ZIP_BUDGET_EXCEEDED',
+        422,
+        `安全拦截（ZIP 预算超限）：条目「${item.rawEntryName}」实际展开字节数（${plainBytes.length}B）超出剩余预算（${entryBudgetCap}B）。`,
+      );
+    }
     if (plainBytes.length !== item.uncompressedSize) {
       throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, `ZIP 条目长度校验不匹配（${item.rawEntryName}）。`);
     }
@@ -377,9 +617,83 @@ export async function extractZipBufferSafe(
       throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, `ZIP 条目 CRC32 校验失败（${item.rawEntryName}）。`);
     }
 
-    await mkdir(path.dirname(outPath), { recursive: true });
-    await writeFile(outPath, plainBytes);
-    extractedFilesCount += 1;
+    actualTotalBytes += plainBytes.length;
+    if (actualTotalBytes > maxTotalUncompressedBytes) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_ZIP_BUDGET_EXCEEDED',
+        422,
+        `安全拦截（ZIP 预算超限）：实际累计展开字节数（${actualTotalBytes}B）超出总预算（${maxTotalUncompressedBytes}B）。`,
+      );
+    }
+
+    decodedEntries.push({
+      relPosix: item.strippedRelPosix,
+      isDirectory: false,
+      bytes: plainBytes,
+    });
+  }
+
+  // Pass 3 (R2-05): Extract strictly into a brand-new exclusive sibling staging dir, then publish atomically
+  const parentDir = path.dirname(resolvedDest);
+  await ensureParentDirsWithoutSymlinks(parentDir, options?.trustedRootDir);
+  const realParentDir = await realpath(parentDir);
+  const stageDir = await mkdtemp(path.join(realParentDir, '.dsh-zip-stage-'));
+  let extractedFilesCount = 0;
+
+  try {
+    for (const entry of decodedEntries) {
+      const outPath = path.resolve(stageDir, ...entry.relPosix.split('/'));
+      if (!isPathInsideRoot(stageDir, outPath, { allowEqual: false })) {
+        throw new BootstrapError('E_BOOTSTRAP_ZIP_SLIP', 422, `暂存解压路径越界（${entry.relPosix}）。`);
+      }
+      if (entry.isDirectory) {
+        await mkdir(outPath, { recursive: true });
+      } else {
+        await mkdir(path.dirname(outPath), { recursive: true });
+        await writeFile(outPath, entry.bytes!);
+        extractedFilesCount += 1;
+      }
+    }
+
+    // Final reparse check on destination immediately prior to atomic directory publish
+    let liveDestExists = false;
+    try {
+      const st = await lstat(resolvedDest);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new BootstrapError(
+          'E_BOOTSTRAP_ZIP_SLIP',
+          422,
+          `安全拦截（重解析点）：发布前检测到目标目录变为符号链接或目录联接（${resolvedDest}）。`,
+        );
+      }
+      await assertNoReparsePointsInExistingTree(resolvedDest);
+      liveDestExists = true;
+    } catch (err) {
+      if (err instanceof BootstrapError) throw err;
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    }
+
+    if (!liveDestExists && !destExisted) {
+      await rename(stageDir, resolvedDest);
+    } else if (!liveDestExists) {
+      await rename(stageDir, resolvedDest);
+    } else {
+      const backupDir = path.join(
+        realParentDir,
+        `.dsh-zip-old-${process.pid}-${randomBytes(6).toString('hex')}`,
+      );
+      await rename(resolvedDest, backupDir);
+      try {
+        await rename(stageDir, resolvedDest);
+      } catch (swapErr) {
+        await rename(backupDir, resolvedDest).catch(() => {});
+        throw swapErr;
+      }
+      await rm(backupDir, { recursive: true, force: true }).catch(() => {});
+    }
+  } catch (err) {
+    await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
   }
 
   return { extractedFilesCount };
@@ -567,11 +881,11 @@ export class BootstrapProvisioner {
   }
 
   getActiveJob(): BootstrapJobSnapshot | null {
-    return this.currentJob;
+    return this.sanitizeJobForPublic(this.currentJob);
   }
 
-  /** Strips `confirmationToken` so LLM Agent Tools can NEVER auto-confirm bootstrap downloads. */
-  sanitizeJobForAgent(snapshot: BootstrapJobSnapshot | null): BootstrapJobSnapshot | null {
+  /** R2-01: Strips `confirmationToken` from any snapshot serialized for SSE progress, initial snapshots, or Agent Tools. */
+  sanitizeJobForPublic(snapshot: BootstrapJobSnapshot | null): BootstrapJobSnapshot | null {
     if (!snapshot) return null;
     if (!snapshot.ticket) return snapshot;
     const { confirmationToken: _stripped, ...safeTicket } = snapshot.ticket;
@@ -582,18 +896,65 @@ export class BootstrapProvisioner {
     };
   }
 
+  /** Strips `confirmationToken` so LLM Agent Tools can NEVER auto-confirm bootstrap downloads. */
+  sanitizeJobForAgent(snapshot: BootstrapJobSnapshot | null): BootstrapJobSnapshot | null {
+    return this.sanitizeJobForPublic(snapshot);
+  }
+
+  /** R2-01: Dedicated human-UI credential claim for an active awaiting_confirmation bootstrap plan. */
+  claimConfirmationToken(planId: string): {
+    readonly planId: string;
+    readonly confirmationToken: string;
+    readonly expiresAt: string;
+  } {
+    const stored = this.tickets.get(planId.trim());
+    if (!stored || this.now() > stored.expiresAtMs) {
+      this.tickets.delete(planId.trim());
+      throw new BootstrapError(
+        'E_BOOTSTRAP_CONFIRMATION_REQUIRED',
+        404,
+        '未找到有效的待确认部署单或确认单已过期，请重新生成确认单。',
+      );
+    }
+    return {
+      planId: stored.ticket.planId,
+      confirmationToken: stored.tokenSecret,
+      expiresAt: stored.ticket.expiresAt,
+    };
+  }
+
+  private throwIfAborted(signal?: AbortSignal): void {
+    if (!signal?.aborted) return;
+    const reason = signal.reason;
+    if (reason instanceof Error) {
+      if (reason.name !== 'AbortError') {
+        const wrapped = new Error(reason.message || 'Bootstrap operation aborted');
+        wrapped.name = 'AbortError';
+        throw wrapped;
+      }
+      throw reason;
+    }
+    const err = new Error(typeof reason === 'string' && reason ? reason : 'Bootstrap operation aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
+
   async getHydratedCatalog(params?: {
     readonly selectedPackIds?: readonly BootstrapModelPackId[];
     readonly targetAssetRoot?: string;
+    readonly signal?: AbortSignal;
   }): Promise<{
     readonly gpu: DetectedGpuHardwareInfo;
     readonly packs: readonly HydratedModelPackCard[];
   }> {
+    this.throwIfAborted(params?.signal);
     const gpu = await this.opts.detectGpu();
+    this.throwIfAborted(params?.signal);
     const assetRoot = params?.targetAssetRoot?.trim() || this.opts.getCurrentActiveAssetRoot();
     const installedFiles = assetRoot
       ? await this.opts.getInstalledModelFiles(assetRoot)
       : { checkpoints: [], unetModels: [], clipModels: [], vaeModels: [], upscaleModels: [] };
+    this.throwIfAborted(params?.signal);
 
     const packs = hydrateCuratedModelPacks({
       gpu,
@@ -627,8 +988,10 @@ export class BootstrapProvisioner {
     };
   }
 
-  async probeMirrors(): Promise<BootstrapMirrorStatus> {
+  async probeMirrors(signal?: AbortSignal): Promise<BootstrapMirrorStatus> {
+    this.throwIfAborted(signal);
     const sim = await this.resolveActiveSimulator();
+    this.throwIfAborted(signal);
     if (sim) {
       return {
         pypiSourceLabelZh: '清华 TUNA 镜像源（仿真器高速通道）',
@@ -644,6 +1007,7 @@ export class BootstrapProvisioner {
     const policy = this.buildOutboundPolicy();
 
     const quickCheck = async (url: string): Promise<boolean> => {
+      if (signal?.aborted) return false;
       try {
         const resp = await performSafeHttpRequest({
           url,
@@ -666,6 +1030,7 @@ export class BootstrapProvisioner {
       quickCheck('https://hf-mirror.com/'),
       quickCheck('https://huggingface.co/'),
     ]);
+    this.throwIfAborted(signal);
 
     const domesticPreferred = tunaOk || hfMirrorOk || !officialHfOk;
     const requiresProxyWarning = !hfMirrorOk && !officialHfOk && !proxyUrl;
@@ -692,7 +1057,9 @@ export class BootstrapProvisioner {
     readonly hardwareProfile?: HardwareBackendProfile;
     readonly selectedPacks?: readonly BootstrapModelPackId[];
     readonly origin?: 'ui' | 'agent_tool';
+    readonly signal?: AbortSignal;
   }): Promise<BootstrapJobSnapshot> {
+    this.throwIfAborted(params.signal);
     if (this.currentJob?.status === 'running') {
       throw new BootstrapError(
         'E_BOOTSTRAP_BUSY',
@@ -722,6 +1089,7 @@ export class BootstrapProvisioner {
     }
 
     const gpu = await this.opts.detectGpu();
+    this.throwIfAborted(params.signal);
     const effectiveHardwareProfile: HardwareBackendProfile =
       params.hardwareProfile ?? gpu.recommendedProfile;
 
@@ -751,12 +1119,14 @@ export class BootstrapProvisioner {
     }
 
     const installedFiles = await this.opts.getInstalledModelFiles(primaryAssetRoot);
+    this.throwIfAborted(params.signal);
     const dedupPlan = computeDeduplicatedSelectionPlan({
       selectedPackIds: selectedPacks,
       installedFiles,
     });
 
     const checkpoint = await this.readCheckpoint(targetRootDir);
+    this.throwIfAborted(params.signal);
     const engineAlreadyReady =
       mode === 'models_only' ||
       Boolean(checkpoint?.venvCreated && checkpoint?.comfyExtracted && checkpoint?.torchDepsInstalled);
@@ -780,6 +1150,7 @@ export class BootstrapProvisioner {
     } catch {
       // fallback if synthetic path in virtual environment
     }
+    this.throwIfAborted(params.signal);
 
     const diskSpaceSufficient = targetFreeBytes >= totalRequiredBytes + safetyMarginBytes;
     const reqGb = ((totalRequiredBytes + safetyMarginBytes) / GB).toFixed(1);
@@ -788,7 +1159,9 @@ export class BootstrapProvisioner {
       ? `磁盘空间充足：可用 ${freeGb} GB ≥ 预计占用含安全余量 ${reqGb} GB`
       : `磁盘剩余空间不足：当前可用 ${freeGb} GB，至少需要 ${reqGb} GB（含安全余量），请切换其他盘符或减少勾选模型包`;
 
-    const mirrorStatus = await this.probeMirrors();
+    const mirrorStatus = await this.probeMirrors(params.signal);
+    // R2-22: Final abort guard IMMEDIATELY before issuing ticket or publishing SSE state!
+    this.throwIfAborted(params.signal);
     const nowMs = this.now();
     const planId = 'bplan_' + randomBytes(8).toString('hex');
     const tokenSecret = randomBytes(24).toString('hex');
@@ -850,8 +1223,9 @@ export class BootstrapProvisioner {
       updatedAt: issuedAt,
     };
 
-    this.currentJob = snapshot;
-    this.opts.onProgress?.(snapshot);
+    const publicSnapshot = this.sanitizeJobForPublic(snapshot)!;
+    this.currentJob = publicSnapshot;
+    this.opts.onProgress?.(publicSnapshot);
     return snapshot;
   }
 
@@ -1327,6 +1701,7 @@ export class BootstrapProvisioner {
           const zipBytes = await this.downloadSmallBufferWithFallback(releaseUrls, policy, proxyUrl, signal);
           const extracted = await extractZipBufferSafe(zipBytes, ticket.comfyCodeDir, {
             stripSingleTopFolder: true,
+            trustedRootDir: ticket.targetRootDir,
           });
           this.pushLog(`✓ 已安全校验并解压 ComfyUI 源码（${extracted.extractedFilesCount} 个文件，零路径穿越）`);
           cp = await this.saveCheckpoint(ticket.targetRootDir, {
@@ -1456,6 +1831,7 @@ export class BootstrapProvisioner {
             policy,
             proxyUrl,
             signal,
+            skipCatalogSha256: Boolean(simOrigin),
             onBytesProgress: (currentFileBytes, speedBps) => {
               const aggregate = completedFilesBytes + currentFileBytes;
               const ratio =
@@ -1644,6 +2020,7 @@ export class BootstrapProvisioner {
     readonly policy: OutboundPolicy;
     readonly proxyUrl: string;
     readonly signal: AbortSignal;
+    readonly skipCatalogSha256?: boolean;
     readonly onBytesProgress: (receivedBytes: number, speedBps: number) => void;
   }): Promise<number> {
     const lowerFilename = params.file.filename.toLowerCase();
@@ -1659,8 +2036,90 @@ export class BootstrapProvisioner {
     }
 
     const resumePath = `${params.destPath}.resume`;
+    const metaPath = `${resumePath}.meta.json`;
+    const expectedSha256 =
+      !params.skipCatalogSha256 && params.file.sha256?.trim()
+        ? params.file.sha256.trim().toLowerCase()
+        : null;
     const maxRetries = Math.max(1, this.opts.maxResumeRetriesPerFile ?? 3);
     let lastErr: unknown = null;
+
+    interface ResumeMetaSidecar {
+      readonly url: string;
+      readonly finalUrl: string | null;
+      readonly etag: string | null;
+      readonly lastModified: string | null;
+      readonly totalLength: number | null;
+      readonly expectedSha256: string | null;
+    }
+
+    const readResumeMeta = async (): Promise<ResumeMetaSidecar | null> => {
+      try {
+        const raw = await readFile(metaPath, 'utf8');
+        const parsed = JSON.parse(raw) as Partial<ResumeMetaSidecar>;
+        if (!parsed || typeof parsed !== 'object' || typeof parsed.url !== 'string') {
+          return null;
+        }
+        return {
+          url: parsed.url,
+          finalUrl: typeof parsed.finalUrl === 'string' ? parsed.finalUrl : null,
+          etag: typeof parsed.etag === 'string' && parsed.etag.trim() ? parsed.etag.trim() : null,
+          lastModified:
+            typeof parsed.lastModified === 'string' && parsed.lastModified.trim()
+              ? parsed.lastModified.trim()
+              : null,
+          totalLength:
+            typeof parsed.totalLength === 'number' && Number.isFinite(parsed.totalLength) && parsed.totalLength > 0
+              ? parsed.totalLength
+              : null,
+          expectedSha256:
+            typeof parsed.expectedSha256 === 'string' && parsed.expectedSha256.trim()
+              ? parsed.expectedSha256.trim().toLowerCase()
+              : null,
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const writeResumeMeta = async (meta: ResumeMetaSidecar): Promise<void> => {
+      await writeFile(metaPath, JSON.stringify(meta), 'utf8').catch(() => {});
+    };
+
+    const clearResumeState = async (): Promise<void> => {
+      await rm(resumePath, { force: true }).catch(() => {});
+      await rm(metaPath, { force: true }).catch(() => {});
+    };
+
+    // RFC 9110 entity-tag: one quoted opaque tag with no embedded quotes or spaces.
+    const isStrongEtag = (value: string | null): boolean =>
+      value !== null && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(value);
+
+    const hasTrustedFullDigest = Boolean(
+      expectedSha256 && /^[a-f0-9]{64}$/.test(expectedSha256),
+    );
+
+    const parseContentRangeHeader = (
+      headerVal: string | undefined,
+    ): { readonly start: number; readonly end: number; readonly total: number } | null => {
+      if (!headerVal) return null;
+      const m = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(headerVal.trim());
+      if (!m) return null;
+      const start = Number.parseInt(m[1]!, 10);
+      const end = Number.parseInt(m[2]!, 10);
+      const total = Number.parseInt(m[3]!, 10);
+      if (
+        !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) ||
+        !Number.isSafeInteger(total) ||
+        start < 0 ||
+        end < start ||
+        end >= total
+      ) {
+        return null;
+      }
+      return { start, end, total };
+    };
 
     for (const url of params.candidateUrls) {
       for (let attempt = 0; attempt < maxRetries; attempt += 1) {
@@ -1669,13 +2128,42 @@ export class BootstrapProvisioner {
         }
 
         let existingOffset = 0;
+        let savedMeta: ResumeMetaSidecar | null = null;
         try {
           const st = await stat(resumePath);
           if (st.isFile() && st.size > 0) {
             existingOffset = st.size;
+            savedMeta = await readResumeMeta();
+            // R2-11: Discard resume state unless bound by EITHER a trusted full SHA-256 digest
+            // OR a same-origin strong ETag validator! Without either, restart cleanly from byte 0.
+            const validDigestResume =
+              hasTrustedFullDigest &&
+              savedMeta !== null &&
+              savedMeta.expectedSha256 === expectedSha256;
+            const validSameOriginStrongEtagResume =
+              !hasTrustedFullDigest &&
+              savedMeta !== null &&
+              savedMeta.url === url &&
+              savedMeta.finalUrl !== null &&
+              isStrongEtag(savedMeta.etag);
+
+            if (!savedMeta || (!validDigestResume && !validSameOriginStrongEtagResume)) {
+              await clearResumeState();
+              existingOffset = 0;
+              savedMeta = null;
+            } else if (
+              savedMeta.totalLength !== null &&
+              existingOffset >= savedMeta.totalLength
+            ) {
+              // Stale or oversized partial file -> let 416 or reset clear it cleanly
+              await clearResumeState();
+              existingOffset = 0;
+              savedMeta = null;
+            }
           }
         } catch {
           existingOffset = 0;
+          savedMeta = null;
         }
 
         const startedAtMs = this.now();
@@ -1684,6 +2172,9 @@ export class BootstrapProvisioner {
           const headers: Record<string, string> = {};
           if (existingOffset > 0) {
             headers.Range = `bytes=${existingOffset}-`;
+            if (savedMeta?.etag && isStrongEtag(savedMeta.etag)) {
+              headers['If-Range'] = savedMeta.etag;
+            }
           }
 
           const resp = await performSafeHttpRequest({
@@ -1697,21 +2188,118 @@ export class BootstrapProvisioner {
             ...(this.opts.fetchImpl ? { fetchImpl: this.opts.fetchImpl } : {}),
           });
 
+          // R2-11: On 416 Range Not Satisfiable, immediately wipe stale .resume & sidecar and retry from offset 0
+          if (resp.status === 416) {
+            resp.bodyStream.destroy();
+            resp.dispose();
+            await clearResumeState();
+            throw new Error('HTTP 416 Range Not Satisfiable（已重置断点准备从 0 重新下载）');
+          }
+
           if (resp.status !== 200 && resp.status !== 206) {
             resp.bodyStream.destroy();
             resp.dispose();
             throw new Error(`HTTP ${resp.status} 下载失败`);
           }
 
-          const isPartial206 = existingOffset > 0 && resp.status === 206;
-          if (!isPartial206 && existingOffset > 0) {
-            await rm(resumePath, { force: true });
-          }
-          const baseOffset = isPartial206 ? existingOffset : 0;
+          const respEtag =
+            typeof resp.headers.etag === 'string' && resp.headers.etag.trim()
+              ? resp.headers.etag.trim()
+              : null;
+          const respLastMod =
+            typeof resp.headers['last-modified'] === 'string' &&
+            resp.headers['last-modified'].trim()
+              ? resp.headers['last-modified'].trim()
+              : null;
           const contentLen = Number.parseInt(resp.headers['content-length'] ?? '', 10);
           const expectedBodyLen =
             Number.isFinite(contentLen) && contentLen >= 0 ? contentLen : null;
 
+          let isPartial206 = false;
+          let expectedFullTotalLength: number | null = expectedBodyLen;
+          let expectedSliceBytes: number | null = expectedBodyLen;
+
+          if (resp.status === 206) {
+            if (existingOffset <= 0 || !savedMeta) {
+              resp.bodyStream.destroy();
+              resp.dispose();
+              await clearResumeState();
+              throw new Error('收到非预期的 HTTP 206 响应（缺少本地断点上下文），准备从 0 重新下载');
+            }
+            const parsedRange = parseContentRangeHeader(resp.headers['content-range']);
+            if (!parsedRange || parsedRange.start !== existingOffset) {
+              resp.bodyStream.destroy();
+              resp.dispose();
+              await clearResumeState();
+              throw new Error(
+                `HTTP 206 Content-Range 校验失败（期望起点 ${existingOffset}，实际 ${resp.headers['content-range'] ?? '缺失'}），已重置断点`,
+              );
+            }
+            if (
+              savedMeta.totalLength !== null &&
+              parsedRange.total !== savedMeta.totalLength
+            ) {
+              resp.bodyStream.destroy();
+              resp.dispose();
+              await clearResumeState();
+              throw new Error(
+                `远端文件总长度发生变更（旧=${savedMeta.totalLength}，新=${parsedRange.total}），已重置断点`,
+              );
+            }
+            const rangeSliceLen = parsedRange.end - parsedRange.start + 1;
+            if (expectedBodyLen !== null && expectedBodyLen !== rangeSliceLen) {
+              resp.bodyStream.destroy();
+              resp.dispose();
+              await clearResumeState();
+              throw new Error(
+                `HTTP 206 Content-Length(${expectedBodyLen}) 与 Content-Range 区间长度(${rangeSliceLen}) 不一致，已重置断点`,
+              );
+            }
+
+            // R2-11: Strict remote entity validator binding across retries and mirrors!
+            // Without a trusted full SHA-256 digest, 206 resume REQUIRES matching same-origin strong ETag!
+            const etagChanged =
+              (savedMeta.etag !== null && respEtag !== savedMeta.etag) ||
+              (savedMeta.etag === null && respEtag !== null);
+            const lastModChanged =
+              (savedMeta.lastModified !== null && respLastMod !== savedMeta.lastModified) ||
+              (savedMeta.lastModified === null && respLastMod !== null);
+            const missingRequiredStrongEtag =
+              !hasTrustedFullDigest &&
+              (savedMeta.url !== url ||
+                savedMeta.finalUrl !== resp.finalUrl ||
+                !isStrongEtag(savedMeta.etag) ||
+                !isStrongEtag(respEtag) ||
+                respEtag !== savedMeta.etag);
+
+            if (etagChanged || lastModChanged || missingRequiredStrongEtag) {
+              resp.bodyStream.destroy();
+              resp.dispose();
+              await clearResumeState();
+              throw new Error('检测到远端实体标识缺失或发生变化，已丢弃旧断点并从 0 重下');
+            }
+
+            isPartial206 = true;
+            expectedFullTotalLength = parsedRange.total;
+            expectedSliceBytes = rangeSliceLen;
+          } else {
+            // HTTP 200 OK: full replacement from byte 0
+            if (existingOffset > 0) {
+              await clearResumeState();
+            }
+            expectedFullTotalLength = expectedBodyLen;
+            expectedSliceBytes = expectedBodyLen;
+            await writeResumeMeta({
+              url,
+              finalUrl: resp.finalUrl,
+              etag: respEtag,
+              lastModified: respLastMod,
+              totalLength: expectedFullTotalLength,
+              expectedSha256,
+            });
+          }
+
+          const baseOffset = isPartial206 ? existingOffset : 0;
           let receivedInAttempt = 0;
           const maxModelBytes = 25 * GB;
           const fh = await open(resumePath, isPartial206 ? 'a' : 'w');
@@ -1737,9 +2325,26 @@ export class BootstrapProvisioner {
             resp.dispose();
           }
 
-          if (expectedBodyLen !== null && receivedInAttempt < expectedBodyLen) {
+          if (expectedSliceBytes !== null && receivedInAttempt !== expectedSliceBytes) {
+            if (receivedInAttempt > expectedSliceBytes) {
+              await clearResumeState();
+              throw new Error(
+                `接收字节数（${receivedInAttempt}）超过声明区间长度（${expectedSliceBytes}），已丢弃损坏断点`,
+              );
+            }
             throw new Error(
               `连接中途断开（已保存断点 ${baseOffset + receivedInAttempt} bytes，准备断点续传）`,
+            );
+          }
+
+          const finalStat = await stat(resumePath);
+          if (
+            expectedFullTotalLength !== null &&
+            finalStat.size !== expectedFullTotalLength
+          ) {
+            await clearResumeState();
+            throw new Error(
+              `落盘总字节数（${finalStat.size}）与远端完整长度（${expectedFullTotalLength}）不匹配，已重置断点`,
             );
           }
 
@@ -1754,7 +2359,7 @@ export class BootstrapProvisioner {
               verifiedSizeBytes = stMeta.sizeBytes;
             }
           } catch (verifyErr) {
-            await rm(resumePath, { force: true });
+            await clearResumeState();
             throw new BootstrapError(
               'E_BOOTSTRAP_MODEL_VERIFY',
               422,
@@ -1763,8 +2368,8 @@ export class BootstrapProvisioner {
           }
 
           const sha256 = await computeFileSha256(resumePath);
-          if (params.file.sha256 && sha256.toLowerCase() !== params.file.sha256.toLowerCase()) {
-            await rm(resumePath, { force: true });
+          if (expectedSha256 && sha256.toLowerCase() !== expectedSha256) {
+            await clearResumeState();
             throw new BootstrapError(
               'E_BOOTSTRAP_MODEL_VERIFY',
               422,
@@ -1773,6 +2378,7 @@ export class BootstrapProvisioner {
           }
 
           await atomicReplaceFileWithBackup(resumePath, params.destPath);
+          await rm(metaPath, { force: true }).catch(() => {});
           recordCommittedWeightFile({
             absolutePath: params.destPath,
             sha256,

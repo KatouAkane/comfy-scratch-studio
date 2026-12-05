@@ -454,6 +454,13 @@ export interface StudioTransport {
     readonly code?: string;
     readonly error?: string;
   }>;
+  readonly claimBootstrapToken?: (planId: string) => Promise<{
+    readonly ok: boolean;
+    readonly planId?: string;
+    readonly confirmationToken?: string;
+    readonly expiresAt?: string;
+    readonly error?: string;
+  }>;
   readonly startApprovedBootstrap?: (params: {
     readonly planId: string;
     readonly confirmationToken: string;
@@ -489,6 +496,13 @@ export interface StudioTransport {
   readonly prepareCustomNodes?: (selectedNodes: readonly CuratedCustomNodeId[]) => Promise<{
     readonly ok: boolean;
     readonly job?: CustomNodeJobSnapshot;
+    readonly error?: string;
+  }>;
+  readonly claimCustomNodeToken?: (ticketId: string) => Promise<{
+    readonly ok: boolean;
+    readonly ticketId?: string;
+    readonly confirmationToken?: string;
+    readonly expiresAt?: string;
     readonly error?: string;
   }>;
   readonly startApprovedCustomNodes?: (params: {
@@ -1036,6 +1050,21 @@ export function createRelativeHostTransport(): StudioTransport {
         readonly error?: string;
       };
     },
+    async claimBootstrapToken(planId) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持领取部署确认凭证' };
+      const resp = await fetch('comfy-scratch/api/env/bootstrap/claim', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ planId }),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly planId?: string;
+        readonly confirmationToken?: string;
+        readonly expiresAt?: string;
+        readonly error?: string;
+      };
+    },
     async startApprovedBootstrap(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持启动部署' };
       const resp = await fetch('comfy-scratch/api/env/bootstrap/start', {
@@ -1103,6 +1132,21 @@ export function createRelativeHostTransport(): StudioTransport {
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly job?: CustomNodeJobSnapshot;
+        readonly error?: string;
+      };
+    },
+    async claimCustomNodeToken(ticketId) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持领取扩展确认凭证' };
+      const resp = await fetch('comfy-scratch/api/env/nodes/claim', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ticketId }),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly ticketId?: string;
+        readonly confirmationToken?: string;
+        readonly expiresAt?: string;
         readonly error?: string;
       };
     },
@@ -2978,7 +3022,23 @@ export class StudioStore {
 
   async confirmAndStartCustomNodeInstall(): Promise<boolean> {
     if (!this.transport.startApprovedCustomNodes) return false;
-    const ticket = this.env.customNodeJob?.ticket;
+    let ticket = this.env.customNodeJob?.ticket;
+    if (ticket && !ticket.confirmationToken && this.transport.claimCustomNodeToken) {
+      const claimed = await this.transport.claimCustomNodeToken(ticket.ticketId);
+      if (claimed.ok && claimed.confirmationToken && this.env.customNodeJob?.ticket) {
+        ticket = {
+          ...this.env.customNodeJob.ticket,
+          confirmationToken: claimed.confirmationToken,
+        };
+        this.env = {
+          ...this.env,
+          customNodeJob: {
+            ...this.env.customNodeJob,
+            ticket,
+          },
+        };
+      }
+    }
     if (!ticket?.confirmationToken) {
       this.env = {
         ...this.env,
@@ -3226,9 +3286,25 @@ export class StudioStore {
 
   async confirmAndStartBootstrap(): Promise<boolean> {
     if (!this.transport.startApprovedBootstrap) return false;
-    const ticket = this.env.job?.ticket;
+    let ticket = this.env.job?.ticket;
+    if (ticket && !ticket.confirmationToken && this.transport.claimBootstrapToken) {
+      const claimed = await this.transport.claimBootstrapToken(ticket.planId);
+      if (claimed.ok && claimed.confirmationToken && this.env.job?.ticket) {
+        ticket = {
+          ...this.env.job.ticket,
+          confirmationToken: claimed.confirmationToken,
+        };
+        this.env = {
+          ...this.env,
+          job: {
+            ...this.env.job,
+            ticket,
+          },
+        };
+      }
+    }
     if (!ticket || !ticket.confirmationToken) {
-      // If ticket came from Agent Tool (stripped token), refresh via UI prepare first so user gets a UI-bound token!
+      // If ticket came from Agent Tool (stripped token) and claim unavailable, refresh via UI prepare first!
       const prepared = await this.prepareBootstrapTicket(this.env.job?.mode);
       if (!prepared || !this.env.job?.ticket?.confirmationToken) {
         return false;
@@ -3877,15 +3953,38 @@ export class StudioStore {
         };
       }
       if (payload.bootstrapJob && typeof payload.bootstrapJob === 'object') {
+        const incomingJob = payload.bootstrapJob as BootstrapJobSnapshot;
+        const retainedToken =
+          incomingJob.status === 'awaiting_confirmation' &&
+          !incomingJob.ticket?.confirmationToken &&
+          this.env.job?.jobId === incomingJob.jobId
+            ? this.env.job.ticket?.confirmationToken
+            : undefined;
         this.env = {
           ...this.env,
-          job: payload.bootstrapJob as BootstrapJobSnapshot,
+          job:
+            retainedToken && incomingJob.ticket
+              ? { ...incomingJob, ticket: { ...incomingJob.ticket, confirmationToken: retainedToken } }
+              : incomingJob,
         };
       }
       if (payload.customNodeJob && typeof payload.customNodeJob === 'object') {
+        const incomingNodeJob = payload.customNodeJob as CustomNodeJobSnapshot;
+        const retainedToken =
+          incomingNodeJob.status === 'awaiting_confirmation' &&
+          !incomingNodeJob.ticket?.confirmationToken &&
+          this.env.customNodeJob?.jobId === incomingNodeJob.jobId
+            ? this.env.customNodeJob.ticket?.confirmationToken
+            : undefined;
         this.env = {
           ...this.env,
-          customNodeJob: payload.customNodeJob as CustomNodeJobSnapshot,
+          customNodeJob:
+            retainedToken && incomingNodeJob.ticket
+              ? {
+                  ...incomingNodeJob,
+                  ticket: { ...incomingNodeJob.ticket, confirmationToken: retainedToken },
+                }
+              : incomingNodeJob,
         };
       }
       if (payload.twinProfiles && typeof payload.twinProfiles === 'object') {
@@ -4194,10 +4293,20 @@ export class StudioStore {
       if (!incomingJob || typeof incomingJob.jobId !== 'string') return;
       const isAgentPlan =
         incomingJob.origin === 'agent_tool' && incomingJob.status === 'awaiting_confirmation';
+      const retainedToken =
+        incomingJob.status === 'awaiting_confirmation' &&
+        !incomingJob.ticket?.confirmationToken &&
+        this.env.job?.jobId === incomingJob.jobId
+          ? this.env.job.ticket?.confirmationToken
+          : undefined;
+      const mergedJob =
+        retainedToken && incomingJob.ticket
+          ? { ...incomingJob, ticket: { ...incomingJob.ticket, confirmationToken: retainedToken } }
+          : incomingJob;
 
       this.env = {
         ...this.env,
-        job: incomingJob,
+        job: mergedJob,
         unreadAgentPlanCount:
           isAgentPlan && !this.env.open ? 1 : this.env.unreadAgentPlanCount,
         lastErrorZh: incomingJob.errorZh ?? null,
@@ -4218,10 +4327,23 @@ export class StudioStore {
       const isAgentNodePlan =
         incomingNodeJob.origin === 'agent_tool' &&
         incomingNodeJob.status === 'awaiting_confirmation';
+      const retainedToken =
+        incomingNodeJob.status === 'awaiting_confirmation' &&
+        !incomingNodeJob.ticket?.confirmationToken &&
+        this.env.customNodeJob?.jobId === incomingNodeJob.jobId
+          ? this.env.customNodeJob.ticket?.confirmationToken
+          : undefined;
+      const mergedNodeJob =
+        retainedToken && incomingNodeJob.ticket
+          ? {
+              ...incomingNodeJob,
+              ticket: { ...incomingNodeJob.ticket, confirmationToken: retainedToken },
+            }
+          : incomingNodeJob;
 
       this.env = {
         ...this.env,
-        customNodeJob: incomingNodeJob,
+        customNodeJob: mergedNodeJob,
         activeTab: isAgentNodePlan && this.env.open ? 'nodes' : this.env.activeTab,
         unreadAgentPlanCount:
           isAgentNodePlan && !this.env.open ? 1 : this.env.unreadAgentPlanCount,

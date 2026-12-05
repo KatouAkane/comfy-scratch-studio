@@ -375,7 +375,8 @@ describe('T012: Hybrid ControlNet + Img2Img + Safe Face Detailer, Custom Node Ma
     await nodeSim.start();
     cleanupCallbacks.push(() => nodeSim.stop());
 
-    const capturedPipRuns: Array<{ args: readonly string[]; constraintTxt: string; filteredTxt: string }> = [];
+    const capturedDryRuns: Array<{ args: readonly string[]; constraintTxt: string; filteredTxt: string }> = [];
+    const capturedOfflineInstalls: Array<{ args: readonly string[]; lockTxt: string }> = [];
     const manager = new CustomNodeManager({
       getTargetEnvironment: () => ({
         simulatorMode: 'disabled',
@@ -387,12 +388,36 @@ describe('T012: Hybrid ControlNet + Img2Img + Safe Face Detailer, Custom Node Ma
         proxyUrl: '',
       }),
       simulator: nodeSim,
+      allowedOutboundOrigins: [nodeSim.baseUrl],
+      pypiIndexUrl: `${nodeSim.baseUrl}/simple`,
       subprocessRunner: async ({ args }) => {
         const rIdx = args.indexOf('-r');
         const cIdx = args.indexOf('-c');
-        const filteredTxt = rIdx >= 0 ? await readFile(args[rIdx + 1]!, 'utf8') : '';
-        const constraintTxt = cIdx >= 0 ? await readFile(args[cIdx + 1]!, 'utf8') : '';
-        capturedPipRuns.push({ args, constraintTxt, filteredTxt });
+        if (args.includes('--dry-run')) {
+          const filteredTxt = rIdx >= 0 ? await readFile(args[rIdx + 1]!, 'utf8') : '';
+          const constraintTxt = cIdx >= 0 ? await readFile(args[cIdx + 1]!, 'utf8') : '';
+          capturedDryRuns.push({ args, constraintTxt, filteredTxt });
+          const reportIdx = args.indexOf('--report');
+          const pkgLines = filteredTxt
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+          const installEntries = pkgLines.map((line) => {
+            const name = line.split(/[<>=!~;\s]/)[0]!;
+            const whl = nodeSim.getMockWheelArtifact(name, '1.0.0');
+            return {
+              metadata: { name, version: '1.0.0' },
+              download_info: {
+                url: whl.url,
+                archive_info: { hashes: { sha256: whl.sha256 } },
+              },
+            };
+          });
+          await writeFile(args[reportIdx + 1]!, JSON.stringify({ install: installEntries }), 'utf8');
+          return;
+        }
+        const lockTxt = rIdx >= 0 ? await readFile(args[rIdx + 1]!, 'utf8') : '';
+        capturedOfflineInstalls.push({ args, lockTxt });
       },
     });
 
@@ -439,10 +464,15 @@ describe('T012: Hybrid ControlNet + Img2Img + Safe Face Detailer, Custom Node Ma
       userConfirmed: true,
     });
     expect(completed.status).toBe('completed');
-    expect(capturedPipRuns.length).toBe(2);
-    expect(capturedPipRuns[0]!.constraintTxt).toBe('torch==2.11.0+cu128\n');
-    expect(capturedPipRuns[0]!.filteredTxt).not.toContain('torch');
-    expect(capturedPipRuns[0]!.filteredTxt).toContain('einox');
+    expect(capturedDryRuns.length).toBe(2);
+    expect(capturedDryRuns[0]!.constraintTxt).toBe('torch==2.11.0+cu128\n');
+    expect(capturedDryRuns[0]!.filteredTxt).not.toContain('torch');
+    expect(capturedDryRuns[0]!.filteredTxt).toContain('einox');
+    expect(capturedOfflineInstalls.length).toBe(2);
+    expect(capturedOfflineInstalls[0]!.args).toContain('--no-index');
+    expect(capturedOfflineInstalls[0]!.args).toContain('--no-deps');
+    expect(capturedOfflineInstalls[0]!.args).toContain('--require-hashes');
+    expect(capturedOfflineInstalls[0]!.lockTxt).toContain('einox==1.0.0 --hash=sha256:');
 
     // Toggle disable (.disabled) and re-enable
     const afterDisable = await manager.toggleNode({

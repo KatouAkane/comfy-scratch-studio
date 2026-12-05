@@ -51,6 +51,8 @@ export interface DshProfileMountOptions {
   ) => Promise<{ readonly stdout: string; readonly stderr: string }>;
   readonly packRunner?: (pluginRoot: string, destinationDir: string) => Promise<string>;
   readonly extractRunner?: (tarballPath: string, targetModuleDir: string) => Promise<void>;
+  readonly copyFileImpl?: (src: string, dest: string) => Promise<void>;
+  readonly renameImpl?: (oldPath: string, newPath: string) => Promise<void>;
 }
 
 export interface DshProfileStatusReport {

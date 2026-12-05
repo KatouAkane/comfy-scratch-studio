@@ -9,6 +9,8 @@ import {
   type BlockParamValue,
   type ComfyNodeSpec,
   type ComfyPromptGraph,
+  type CompileDiagnostic,
+  type CompileOutput,
   type CuratedCustomNodeId,
   type HardwareTierId,
   type ModelArch,
@@ -22,8 +24,52 @@ import {
 import { compileWorkspaceAst } from './compile.js';
 import { normalizeDeterministicSeed, resolveArchSamplingDefaults, resolveHardwareTierId } from './presets.js';
 
+export interface WorkflowApplyDecision {
+  readonly allowed: boolean;
+  readonly remainingBlocks: readonly CompileDiagnostic[];
+  readonly reasonZh: string;
+}
+
+/**
+ * R2-21: Shared gate used by both HTTP `/api/workflow/inspect?apply=true` and
+ * Agent Tool `comfy_workflow_import(action='apply_sanitized')`.
+ * Application is allowed ONLY when final compilation succeeded with ZERO remaining `BLOCK` diagnostics.
+ */
+export function canApplySanitizedWorkflow(
+  report: WorkflowInspectionReport,
+  recompiled?: CompileOutput | null,
+): WorkflowApplyDecision {
+  const reportBlocks = report.compileDiagnostics.filter((d) => d.severity === 'BLOCK');
+  const recompiledBlocks = recompiled
+    ? recompiled.diagnostics.filter((d) => d.severity === 'BLOCK')
+    : [];
+  const remainingBlocks = recompiled ? recompiledBlocks : reportBlocks;
+  const allowed =
+    report.compileVerifiedOk === true &&
+    reportBlocks.length === 0 &&
+    (recompiled ? recompiled.ok === true && recompiledBlocks.length === 0 : true);
+
+  if (allowed) {
+    return {
+      allowed: true,
+      remainingBlocks: [],
+      reasonZh: '最终编译校验通过，允许导入至积木画布。',
+    };
+  }
+
+  const firstSummary = remainingBlocks[0]?.messageZh ?? '工作流存在未解决的编译阻断红线';
+  return {
+    allowed: false,
+    remainingBlocks: remainingBlocks.length > 0 ? remainingBlocks : reportBlocks,
+    reasonZh: `安全拦截：工作流清洗后仍有 ${Math.max(1, remainingBlocks.length || reportBlocks.length)} 项未解决的 BLOCK 冲突，已保留原画布未替换（${firstSummary}）。`,
+  };
+}
+
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
 const MAX_COMPRESSED_TEXT_BYTES = 8 * 1024 * 1024;
+const DEFAULT_MAX_PNG_TOTAL_CHUNKS = 4096;
+const DEFAULT_MAX_PNG_TEXT_CHUNKS = 64;
+const DEFAULT_MAX_PNG_DUPLICATE_KEY_OCCURRENCES = 1;
 
 export type WorkflowInspectErrorCode =
   | 'E_WORKFLOW_EMPTY_INPUT'
@@ -31,6 +77,7 @@ export type WorkflowInspectErrorCode =
   | 'E_WORKFLOW_STRIPPED_IMAGE_META'
   | 'E_WORKFLOW_PNG_NO_COMFY_META'
   | 'E_WORKFLOW_PNG_COMPRESSED_UNSUPPORTED'
+  | 'E_WORKFLOW_PNG_META_BUDGET_EXCEEDED'
   | 'E_WORKFLOW_INVALID_JSON'
   | 'E_WORKFLOW_UNRECOGNIZED_SCHEMA';
 
@@ -60,7 +107,23 @@ export interface InspectWildWorkflowOptions {
   };
   /** Optional zlib inflate callback injected by Node host for compressed `zTXt`/`iTXt` chunks. */
   readonly inflateZlibBytes?: (compressed: Uint8Array, maxOutputBytes: number) => Uint8Array;
+  /** R2-03: Cumulative byte ceiling across all decoded/inflated ComfyUI PNG metadata chunks. */
+  readonly maxTotalDecodedBytes?: number;
+  /** R2-03: Maximum total PNG chunks scanned in a file. */
+  readonly maxTotalChunks?: number;
+  /** R2-03: Maximum PNG text chunks (`tEXt`/`zTXt`/`iTXt`) allowed in a file. */
+  readonly maxTextChunks?: number;
+  /** R2-03: Maximum occurrences allowed per canonical metadata key (`prompt`/`workflow`). */
+  readonly maxDuplicateKeyOccurrences?: number;
   readonly nowIso?: string;
+}
+
+export interface ExtractPngMetadataOptions {
+  readonly inflateZlibBytes?: (compressed: Uint8Array, maxBytes: number) => Uint8Array;
+  readonly maxTotalDecodedBytes?: number;
+  readonly maxTotalChunks?: number;
+  readonly maxTextChunks?: number;
+  readonly maxDuplicateKeyOccurrences?: number;
 }
 
 export interface ExtractedPngComfyMeta {
@@ -100,7 +163,7 @@ function findZeroByte(bytes: Uint8Array, start = 0): number {
  */
 export function extractComfyMetadataFromPng(
   bytes: Uint8Array,
-  options?: { readonly inflateZlibBytes?: (compressed: Uint8Array, maxBytes: number) => Uint8Array },
+  options?: ExtractPngMetadataOptions,
 ): ExtractedPngComfyMeta {
   if (bytes.length < 24) {
     throw new WorkflowInspectError(
@@ -145,12 +208,111 @@ export function extractComfyMetadataFromPng(
     }
   }
 
+  const maxTotalDecodedBytes = Math.max(
+    1,
+    options?.maxTotalDecodedBytes ?? MAX_COMPRESSED_TEXT_BYTES,
+  );
+  const maxTotalChunks = Math.max(1, options?.maxTotalChunks ?? DEFAULT_MAX_PNG_TOTAL_CHUNKS);
+  const maxTextChunks = Math.max(1, options?.maxTextChunks ?? DEFAULT_MAX_PNG_TEXT_CHUNKS);
+  const maxDuplicateKeyOccurrences = Math.max(
+    1,
+    options?.maxDuplicateKeyOccurrences ?? DEFAULT_MAX_PNG_DUPLICATE_KEY_OCCURRENCES,
+  );
+
+  const resolveNeededKey = (rawKey: string): 'prompt' | 'workflow' | null => {
+    if (rawKey === 'prompt' || rawKey === 'Prompt') return 'prompt';
+    if (rawKey === 'workflow' || rawKey === 'Workflow') return 'workflow';
+    return null;
+  };
+
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const textMap: Record<string, string> = {};
+  const seenKeyCounts: Record<'prompt' | 'workflow', number> = { prompt: 0, workflow: 0 };
+  let totalDecodedBytes = 0;
+  let totalChunkCount = 0;
+  let textChunkCount = 0;
   let sawCompressedChunkWithoutInflater = false;
   let offset = 8;
 
+  const consumeBudgetAndRecord = (
+    canonicalKey: 'prompt' | 'workflow',
+    rawKey: string,
+    mode: 'raw' | 'zlib',
+    payload: Uint8Array,
+  ): void => {
+    seenKeyCounts[canonicalKey] += 1;
+    if (seenKeyCounts[canonicalKey] > maxDuplicateKeyOccurrences) {
+      throw new WorkflowInspectError(
+        'E_WORKFLOW_PNG_META_BUDGET_EXCEEDED',
+        413,
+        `PNG 元数据安全拦截：检测到重复键「${canonicalKey}」超过允许上限（${maxDuplicateKeyOccurrences} 次），已终止解析。`,
+      );
+    }
+
+    const remainingBudget = maxTotalDecodedBytes - totalDecodedBytes;
+    if (remainingBudget <= 0) {
+      throw new WorkflowInspectError(
+        'E_WORKFLOW_PNG_META_BUDGET_EXCEEDED',
+        413,
+        `PNG 元数据安全拦截：整文件累计解压预算（${maxTotalDecodedBytes}B）已耗尽，已提前终止解析。`,
+      );
+    }
+
+    let decodedBytes: Uint8Array;
+    if (mode === 'raw') {
+      if (payload.byteLength > remainingBudget) {
+        throw new WorkflowInspectError(
+          'E_WORKFLOW_PNG_META_BUDGET_EXCEEDED',
+          413,
+          `PNG 元数据安全拦截：键「${canonicalKey}」明文长度（${payload.byteLength}B）超过剩余整文件预算（${remainingBudget}B）。`,
+        );
+      }
+      decodedBytes = payload;
+    } else {
+      if (!options?.inflateZlibBytes) {
+        sawCompressedChunkWithoutInflater = true;
+        return;
+      }
+      try {
+        decodedBytes = options.inflateZlibBytes(payload, remainingBudget);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ERR_BUFFER_TOO_LARGE' || err instanceof RangeError) {
+          throw new WorkflowInspectError(
+            'E_WORKFLOW_PNG_META_BUDGET_EXCEEDED',
+            413,
+            `PNG 元数据安全拦截：压缩块「${canonicalKey}」解压体积超出整文件剩余预算（${remainingBudget}B）。`,
+          );
+        }
+        throw new WorkflowInspectError(
+          'E_WORKFLOW_NOT_PNG_OR_JSON',
+          422,
+          `PNG 压缩元数据块「${canonicalKey}」解压失败：${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (decodedBytes.byteLength > remainingBudget) {
+        throw new WorkflowInspectError(
+          'E_WORKFLOW_PNG_META_BUDGET_EXCEEDED',
+          413,
+          `PNG 元数据安全拦截：压缩块「${canonicalKey}」返回长度（${decodedBytes.byteLength}B）超过整文件剩余预算（${remainingBudget}B）。`,
+        );
+      }
+    }
+
+    totalDecodedBytes += decodedBytes.byteLength;
+    textMap[rawKey] = decodeUtf8(decodedBytes);
+  };
+
   while (offset + 12 <= bytes.length) {
+    totalChunkCount += 1;
+    if (totalChunkCount > maxTotalChunks) {
+      throw new WorkflowInspectError(
+        'E_WORKFLOW_PNG_META_BUDGET_EXCEEDED',
+        413,
+        `PNG 元数据安全拦截：总数据块数超过允许上限（${maxTotalChunks}）。`,
+      );
+    }
+
     const chunkLen = view.getUint32(offset, false);
     const typeCode = decodeLatin1(bytes.subarray(offset + 4, offset + 8));
     const dataStart = offset + 8;
@@ -164,12 +326,25 @@ export function extractComfyMetadataFromPng(
     }
 
     const chunkData = bytes.subarray(dataStart, dataEnd);
+    if (typeCode === 'tEXt' || typeCode === 'zTXt' || typeCode === 'iTXt') {
+      textChunkCount += 1;
+      if (textChunkCount > maxTextChunks) {
+        throw new WorkflowInspectError(
+          'E_WORKFLOW_PNG_META_BUDGET_EXCEEDED',
+          413,
+          `PNG 元数据安全拦截：文本元数据块数超过允许上限（${maxTextChunks}）。`,
+        );
+      }
+    }
+
     if (typeCode === 'tEXt') {
       const nul = findZeroByte(chunkData, 0);
       if (nul > 0) {
         const key = decodeLatin1(chunkData.subarray(0, nul)).trim();
-        const val = decodeUtf8(chunkData.subarray(nul + 1));
-        if (key) textMap[key] = val;
+        const canonical = resolveNeededKey(key);
+        if (canonical) {
+          consumeBudgetAndRecord(canonical, key, 'raw', chunkData.subarray(nul + 1));
+        }
       }
     } else if (typeCode === 'zTXt') {
       const nul = findZeroByte(chunkData, 0);
@@ -177,13 +352,9 @@ export function extractComfyMetadataFromPng(
         const key = decodeLatin1(chunkData.subarray(0, nul)).trim();
         const compMethod = chunkData[nul + 1];
         const compBody = chunkData.subarray(nul + 2);
-        if (compMethod === 0 && key) {
-          if (options?.inflateZlibBytes) {
-            const inflated = options.inflateZlibBytes(compBody, MAX_COMPRESSED_TEXT_BYTES);
-            textMap[key] = decodeUtf8(inflated);
-          } else {
-            sawCompressedChunkWithoutInflater = true;
-          }
+        const canonical = resolveNeededKey(key);
+        if (compMethod === 0 && canonical) {
+          consumeBudgetAndRecord(canonical, key, 'zlib', compBody);
         }
       }
     } else if (typeCode === 'iTXt') {
@@ -195,17 +366,13 @@ export function extractComfyMetadataFromPng(
         const nulLang = findZeroByte(chunkData, nulKey + 3);
         if (nulLang >= 0) {
           const nulTrans = findZeroByte(chunkData, nulLang + 1);
-          if (nulTrans >= 0 && key) {
+          const canonical = resolveNeededKey(key);
+          if (nulTrans >= 0 && canonical) {
             const payload = chunkData.subarray(nulTrans + 1);
             if (compFlag === 0) {
-              textMap[key] = decodeUtf8(payload);
+              consumeBudgetAndRecord(canonical, key, 'raw', payload);
             } else if (compFlag === 1 && compMethod === 0) {
-              if (options?.inflateZlibBytes) {
-                const inflated = options.inflateZlibBytes(payload, MAX_COMPRESSED_TEXT_BYTES);
-                textMap[key] = decodeUtf8(inflated);
-              } else {
-                sawCompressedChunkWithoutInflater = true;
-              }
+              consumeBudgetAndRecord(canonical, key, 'zlib', payload);
             }
           }
         }
@@ -684,10 +851,21 @@ export function inspectAndSanitizeWildWorkflow(
     const firstNonWs = decodeUtf8(input.bytes.subarray(0, Math.min(64, input.bytes.length))).trimStart();
 
     if (looksLikePng || (!firstNonWs.startsWith('{') && /\.(png|jpg|jpeg|webp)$/i.test(sourceFilename))) {
-      const pngMeta = extractComfyMetadataFromPng(
-        input.bytes,
-        options.inflateZlibBytes ? { inflateZlibBytes: options.inflateZlibBytes } : undefined,
-      );
+      const pngMeta = extractComfyMetadataFromPng(input.bytes, {
+        ...(options.inflateZlibBytes ? { inflateZlibBytes: options.inflateZlibBytes } : {}),
+        ...(options.maxTotalDecodedBytes !== undefined
+          ? { maxTotalDecodedBytes: options.maxTotalDecodedBytes }
+          : {}),
+        ...(options.maxTotalChunks !== undefined
+          ? { maxTotalChunks: options.maxTotalChunks }
+          : {}),
+        ...(options.maxTextChunks !== undefined
+          ? { maxTextChunks: options.maxTextChunks }
+          : {}),
+        ...(options.maxDuplicateKeyOccurrences !== undefined
+          ? { maxDuplicateKeyOccurrences: options.maxDuplicateKeyOccurrences }
+          : {}),
+      });
       sourceFormat = 'png_embedded';
       pngChunkSource =
         pngMeta.promptRaw && pngMeta.workflowRaw
@@ -740,12 +918,10 @@ export function inspectAndSanitizeWildWorkflow(
 
   // Branch A: Native ScratchWorkspaceAst JSON -> compile & sanitize any tampered block parameters
   if (importedScratchWs) {
-    const initialCompile = compileWorkspaceAst(
-      importedScratchWs,
-      options.installedCustomNodeIds
-        ? { installedCustomNodeIds: options.installedCustomNodeIds }
-        : undefined,
-    );
+    const compileOpts = options.installedCustomNodeIds
+      ? { installedCustomNodeIds: options.installedCustomNodeIds }
+      : undefined;
+    const initialCompile = compileWorkspaceAst(importedScratchWs, compileOpts);
     const findings: WorkflowHealthFinding[] = [];
     let sanitizedWs: ScratchWorkspaceAst = {
       ...importedScratchWs,
@@ -753,28 +929,19 @@ export function inspectAndSanitizeWildWorkflow(
       updatedAt: inspectedAt,
     };
 
+    const diagToCategory = (code: CompileDiagnostic['code']): WorkflowHealthFinding['category'] =>
+      code === 'E_RX9070_VAE_TILE_UNSAFE'
+        ? 'redline_1_vae'
+        : code === 'E_RX9070_IMPLICIT_SECOND_SAMPLER'
+          ? 'redline_2_sampler'
+          : code === 'E_KREA2_CFG_LOCKED' || code === 'E_KREA2_CFG_LARGE_MASK_DEADLOCK'
+            ? 'redline_3_cfg'
+            : 'security_weight';
+
     if (!initialCompile.ok) {
       const fixedBlocks: Record<string, ScratchBlockNode> = { ...sanitizedWs.blocks };
       for (const diag of initialCompile.diagnostics) {
         if (diag.severity !== 'BLOCK') continue;
-        const category =
-          diag.code === 'E_RX9070_VAE_TILE_UNSAFE'
-            ? 'redline_1_vae'
-            : diag.code === 'E_RX9070_IMPLICIT_SECOND_SAMPLER'
-              ? 'redline_2_sampler'
-              : diag.code === 'E_KREA2_CFG_LOCKED' || diag.code === 'E_KREA2_CFG_LARGE_MASK_DEADLOCK'
-                ? 'redline_3_cfg'
-                : 'security_weight';
-        findings.push({
-          id: `fix_${findings.length + 1}`,
-          category,
-          severity: category === 'security_weight' ? 'SECURITY_BLOCK' : 'CRITICAL_REDLINE',
-          titleZh: '已自动修复积木画布冲突项',
-          beforeSummaryZh: diag.messageZh,
-          afterActionZh: diag.remediationZh,
-          ...(diag.blockId ? { nodeRef: diag.blockId } : {}),
-        });
-
         for (const [bid, b] of Object.entries(fixedBlocks)) {
           if (b.kind === 'vae_unified_codec') {
             fixedBlocks[bid] = {
@@ -800,13 +967,53 @@ export function inspectAndSanitizeWildWorkflow(
       sanitizedWs = { ...sanitizedWs, blocks: fixedBlocks };
     }
 
-    const verified = compileWorkspaceAst(sanitizedWs);
+    // R2-21: Final compile determines real sanitization status (passing same installedCustomNodeIds)
+    const verified = compileWorkspaceAst(sanitizedWs, compileOpts);
+    const remainingBlockDiags = verified.diagnostics.filter((d) => d.severity === 'BLOCK');
+    const remainingBlockKeys = new Set(
+      remainingBlockDiags.map((d) => `${d.code}::${d.blockId ?? ''}`),
+    );
+
+    // Record resolved fixes (present in initial BLOCKs, gone after final compile)
+    const initialBlockDiags = initialCompile.diagnostics.filter((d) => d.severity === 'BLOCK');
+    let resolvedCount = 0;
+    for (const diag of initialBlockDiags) {
+      const key = `${diag.code}::${diag.blockId ?? ''}`;
+      if (remainingBlockKeys.has(key)) continue;
+      const category = diagToCategory(diag.code);
+      resolvedCount += 1;
+      findings.push({
+        id: `fix_${findings.length + 1}`,
+        category,
+        severity: category === 'security_weight' ? 'SECURITY_BLOCK' : 'CRITICAL_REDLINE',
+        titleZh: '已自动修复积木画布冲突项',
+        beforeSummaryZh: diag.messageZh,
+        afterActionZh: diag.remediationZh,
+        ...(diag.blockId ? { nodeRef: diag.blockId } : {}),
+      });
+    }
+
+    // Record unresolved BLOCKs honestly so callers never mistake unfixed conflicts for safe imports
+    for (const diag of remainingBlockDiags) {
+      const category = diagToCategory(diag.code);
+      findings.push({
+        id: `unresolved_${findings.length + 1}`,
+        category,
+        severity: category === 'security_weight' ? 'SECURITY_BLOCK' : 'CRITICAL_REDLINE',
+        titleZh: '存在未自动解决的阻断冲突（禁止直接应用）',
+        beforeSummaryZh: diag.messageZh,
+        afterActionZh: diag.remediationZh,
+        ...(diag.blockId ? { nodeRef: diag.blockId } : {}),
+      });
+    }
+
     const tier = resolveHardwareTierId(sanitizedWs.blocks[sanitizedWs.rootHatId]?.params.tier);
     const arch: Exclude<ModelArch, 'universal'> =
       verified.arch === 'krea2' ? 'krea2' : 'illustrious';
     const defaults = resolveArchSamplingDefaults(arch, tier);
     const redlineCount = findings.filter((f) => f.severity === 'CRITICAL_REDLINE').length;
     const secCount = findings.filter((f) => f.severity === 'SECURITY_BLOCK').length;
+    const hasRemainingBlocks = !verified.ok || remainingBlockDiags.length > 0;
 
     return {
       inspectionId,
@@ -814,11 +1021,12 @@ export function inspectAndSanitizeWildWorkflow(
       sourceFilename,
       sourceFormat,
       ...(pngChunkSource ? { pngChunkSource } : {}),
-      headlineZh:
-        findings.length === 0
+      headlineZh: hasRemainingBlocks
+        ? `清洗后仍有 ${Math.max(1, remainingBlockDiags.length)} 项未解决的阻断冲突（已自动修复 ${resolvedCount} 项），禁止直接替换当前画布`
+        : findings.length === 0
           ? '积木工作流体检通过：零崩溃红线与安全风险，可直接导入画布'
-          : `已拦截并自动清洗 ${findings.length} 项配置冲突，可安全导入画布`,
-      safeWithoutChanges: findings.length === 0,
+          : `已拦截并自动清洗 ${resolvedCount} 项配置冲突，可安全导入画布`,
+      safeWithoutChanges: !hasRemainingBlocks && findings.length === 0,
       redlineInterceptCount: redlineCount,
       securityInterceptCount: secCount,
       compatNoticeCount: 0,
@@ -848,7 +1056,7 @@ export function inspectAndSanitizeWildWorkflow(
         missingCustomNodeIds: [],
       },
       sanitizedWorkspace: sanitizedWs,
-      compileVerifiedOk: verified.ok,
+      compileVerifiedOk: verified.ok && remainingBlockDiags.length === 0,
       compileDiagnostics: verified.diagnostics,
     };
   }
@@ -1540,13 +1748,20 @@ export function inspectAndSanitizeWildWorkflow(
   // Final compile verification (without blocking on uninstalled optional GGUF node so the AST itself is structurally verified;
   // also report runtime custom-node readiness diagnostics honestly)
   const compileCheck = compileWorkspaceAst(sanitizedWs);
+  const remainingBranchBBlocks = compileCheck.diagnostics.filter((d) => d.severity === 'BLOCK');
   const redlineInterceptCount = findings.filter((f) => f.severity === 'CRITICAL_REDLINE').length;
   const securityInterceptCount = findings.filter((f) => f.severity === 'SECURITY_BLOCK').length;
   const compatNoticeCount = findings.filter((f) => f.severity === 'COMPAT_WARN').length;
-  const safeWithoutChanges = redlineInterceptCount === 0 && securityInterceptCount === 0;
+  const safeWithoutChanges =
+    compileCheck.ok &&
+    remainingBranchBBlocks.length === 0 &&
+    redlineInterceptCount === 0 &&
+    securityInterceptCount === 0;
 
   let headlineZh: string;
-  if (redlineInterceptCount > 0 && securityInterceptCount > 0) {
+  if (!compileCheck.ok || remainingBranchBBlocks.length > 0) {
+    headlineZh = `清洗后仍有 ${Math.max(1, remainingBranchBBlocks.length)} 项未解决的阻断红线/冲突，禁止直接替换当前画布`;
+  } else if (redlineInterceptCount > 0 && securityInterceptCount > 0) {
     headlineZh = `已拦截 ${redlineInterceptCount} 项显卡死锁红线与 ${securityInterceptCount} 项危险权重，自动清洗为安全单遍积木流`;
   } else if (redlineInterceptCount > 0) {
     headlineZh = `已自动修复 ${redlineInterceptCount} 项高危崩溃红线（分块 VAE 512/64 与单遍采样保护已生效）`;

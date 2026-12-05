@@ -19,6 +19,18 @@ export interface ComfyPromptHistoryEntry {
 }
 
 /**
+ * R2-06: Authoritative entity identity proof returned by an external ComfyUI instance
+ * for a pinned LoRA path so Host can cryptographically verify digest equivalence.
+ */
+export interface ExternalLoraIdentityProof {
+  readonly loraName?: string;
+  readonly sha256?: string;
+  readonly resolvedPath?: string;
+  readonly dev?: string | number | bigint;
+  readonly ino?: string | number | bigint;
+}
+
+/**
  * Thrown ONLY when ComfyUI HTTP `/prompt` explicitly parsed and rejected the prompt
  * (HTTP 400..499 or non-empty `node_errors`), proving the backend did NOT enqueue `promptId` (R1-10 P0).
  * Transport timeouts, socket resets, and HTTP 5xx errors do NOT use this class because the backend
@@ -488,6 +500,12 @@ function readComboChoices(
   return (fieldTuple[0] as unknown[]).filter((x): x is string => typeof x === 'string');
 }
 
+export function extractRawLoraChoicesFromObjectInfo(
+  objectInfo: Readonly<Record<string, unknown>>,
+): string[] {
+  return readComboChoices(objectInfo, 'LoraLoader', 'lora_name');
+}
+
 export function extractModelsFromObjectInfo(
   objectInfo: Readonly<Record<string, unknown>>,
   sharedRoot: string,
@@ -615,6 +633,49 @@ export class ComfyClient {
         throw new Error(`GET ${suffix} failed with HTTP ${resp.status}`);
       }
       return (await resp.json()) as Record<string, unknown>;
+    } finally {
+      cleanup();
+    }
+  }
+
+  /**
+   * R2-06: Queries an external ComfyUI backend for verifiable entity identity (SHA-256 / resolvedPath / dev+ino)
+   * of a pinned LoRA filename. Standard ComfyUI backends that do not implement this endpoint return 404 -> `null`,
+   * causing `QueueScheduler` to fail closed rather than blindly trusting a same-name relative path.
+   */
+  async getLoraEntityIdentity(
+    loraName: string,
+    signal?: AbortSignal,
+  ): Promise<ExternalLoraIdentityProof | null> {
+    const { signal: merged, cleanup } = createTimeoutSignal(this.defaultTimeoutMs, signal);
+    try {
+      const suffix = `/comfy_scratch/lora_identity?name=${encodeURIComponent(loraName)}`;
+      const resp = await this.fetchFn(`${this.baseUrl}${suffix}`, {
+        method: 'GET',
+        signal: merged,
+      });
+      if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
+        return null;
+      }
+      if (!resp.ok) {
+        throw new Error(`GET ${suffix} failed with HTTP ${resp.status}`);
+      }
+      const parsed = (await resp.json()) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return null;
+      }
+      const rec = parsed as Record<string, unknown>;
+      return {
+        ...(typeof rec.loraName === 'string' ? { loraName: rec.loraName } : {}),
+        ...(typeof rec.sha256 === 'string' ? { sha256: rec.sha256 } : {}),
+        ...(typeof rec.resolvedPath === 'string' ? { resolvedPath: rec.resolvedPath } : {}),
+        ...(typeof rec.dev === 'string' || typeof rec.dev === 'number' || typeof rec.dev === 'bigint'
+          ? { dev: rec.dev }
+          : {}),
+        ...(typeof rec.ino === 'string' || typeof rec.ino === 'number' || typeof rec.ino === 'bigint'
+          ? { ino: rec.ino }
+          : {}),
+      };
     } finally {
       cleanup();
     }

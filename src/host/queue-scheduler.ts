@@ -1,13 +1,14 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, readFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
   applyHardwareTierToWorkspace,
   compileWorkspaceAst,
   resolveArchSamplingDefaults,
+  validateComfyPromptGuardrails,
 } from '../compiler/index.js';
 import type {
   CompileDiagnostic,
@@ -18,6 +19,7 @@ import type {
   HardwareTierId,
   MeasuredInpaintMaskInfo,
   MeasuredInputImageInfo,
+  ModelArch,
   QueueJobRecord,
   ScratchBlockNode,
   ScratchWorkspaceAst,
@@ -26,6 +28,7 @@ import type {
 import {
   ComfyPromptRejectedError,
   extractModelsFromObjectInfo,
+  extractRawLoraChoicesFromObjectInfo,
   isConfirmedTerminalHistoryEntry,
   isValidComfyQueueEntry,
   validateUploadedInputImageReceipt,
@@ -34,13 +37,19 @@ import {
   type ComfyPromptHistoryEntry,
   type ComfyWsMessageEvent,
   type ComfyWsSession,
+  type ExternalLoraIdentityProof,
 } from './comfy-client.js';
-import { verifyGgufFile } from './gguf-security.js';
+import {
+  assertSafeGgufFilename,
+  verifyGgufFileWithinRealRoot,
+} from './gguf-security.js';
+import { verifyImpactPackDecodeCapability } from './custom-node-manager.js';
 import {
   measureWorkspaceInpaintMasks,
   measureWorkspaceInpaintMasksSync,
   measureWorkspaceInputImages,
   measureWorkspaceInputImagesSync,
+  resolveIsolatedFrozenStagingRoot,
 } from './mask-inspector.js';
 import {
   getCommittedWeightRecord,
@@ -163,6 +172,16 @@ export interface QueueSchedulerSettingsView {
   readonly simulatorMode?: SimulatorMode;
 }
 
+export interface PinnedLoraArtifact {
+  readonly blockId: string;
+  readonly requestedLoraName: string;
+  readonly pinnedRelPath: string;
+  readonly expectedSha256: string;
+  readonly pinnedAbsPath: string;
+  readonly pinnedRealPath: string;
+  readonly lorasBaseDir: string;
+}
+
 export interface QueueSchedulerOptions {
   readonly settings: QueueSchedulerSettingsView;
   readonly comfyClient: ComfyClient;
@@ -173,6 +192,8 @@ export interface QueueSchedulerOptions {
   readonly getActiveFrozenInputDir?: () => string;
   readonly resolveSharedDir?: () => Promise<string> | string;
   readonly resolveExtraLoraDirs?: () => readonly string[];
+  /** R2-25: Resolves ComfyUI `custom_nodes` dir so QueueScheduler can verify pinned Impact-Pack receipt before submitting FaceDetailer. */
+  readonly resolveCustomNodesDir?: () => string | null;
   readonly getCurrentGateMode?: () => ExecutionGateMode;
   readonly getSystemIdleMs?: () => Promise<number> | number;
   readonly idlePollIntervalMs?: number;
@@ -187,6 +208,10 @@ export interface QueueSchedulerOptions {
   readonly onIdleStateChanged?: (state: IdleQueuePolicyState) => void;
   /** Optional FS hooks for deterministic `_pinned` read-only / boundary fault-injection testing (R1-17). */
   readonly pinFsOps?: PinImmutableFileFsOps;
+  /** Optional authoritative verifier returning the external backend's resolved LoRA entity proof (R2-06). */
+  readonly verifyExternalLoraEntity?: (
+    artifact: PinnedLoraArtifact,
+  ) => Promise<ExternalLoraIdentityProof | null>;
 }
 
 /**
@@ -203,6 +228,10 @@ interface InternalJobEntry {
   readonly lane: QueueLane;
   readonly workspaceSnapshot: ScratchWorkspaceAst;
   comfyPrompt: ComfyPromptGraph;
+  /** R2-15: Immutable enqueue-time frozen mask/inpaint-base bindings (never re-read from mutable inputDir). */
+  readonly boundMeasuredMasks?: Readonly<Record<string, MeasuredInpaintMaskInfo>>;
+  /** R2-15: Immutable enqueue-time frozen Img2Img/ControlNet reference bindings (never re-read from mutable inputDir). */
+  readonly boundMeasuredInputImages?: Readonly<Record<string, MeasuredInputImageInfo>>;
 }
 
 interface ActiveRunControl {
@@ -276,62 +305,92 @@ function sharedModelFileExists(
  * 3. Preserves native pre-scaled quantization (`weight_dtype='default'`) for `nvfp4`/`fp8_scaled`/`int8`/`mxfp8`.
  * 4. Sets `strength_clip=0` on Krea 2 `LoraLoader` nodes (official Krea 2 LoRAs are UNet-only weights).
  */
-function resolveExistingSharedModelPath(
-  sharedDir: string,
-  subdirs: readonly string[],
-  filename: string,
-): string | null {
-  if (!sharedDir || !filename) return null;
-  const cleanRel = filename.replace(/\\/g, '/');
-  if (cleanRel.includes('..') || path.isAbsolute(cleanRel)) return null;
-  for (const sub of subdirs) {
-    const candidate = path.join(sharedDir, 'models', sub, cleanRel);
-    try {
-      accessSync(candidate);
-      return candidate;
-    } catch {
-      // try next subdir
-    }
-  }
-  return null;
-}
-
 export async function verifyPromptGgufAssetsOnDisk(
   prompt: ComfyPromptGraph,
   sharedDir: string,
 ): Promise<void> {
-  if (!sharedDir) return;
+  const loaders: Array<{
+    readonly nodeId: string;
+    readonly classType: 'UnetLoaderGGUF' | 'CLIPLoaderGGUF';
+    readonly modelName: string;
+    readonly subdirs: readonly string[];
+  }> = [];
+
   for (const [nodeId, spec] of Object.entries(prompt)) {
     if (spec.class_type === 'UnetLoaderGGUF') {
-      const unetName = typeof spec.inputs.unet_name === 'string' ? spec.inputs.unet_name.trim() : '';
-      const resolved = resolveExistingSharedModelPath(
-        sharedDir,
-        ['unet', 'diffusion_models'],
-        unetName,
-      );
-      if (resolved) {
-        await verifyGgufFile(resolved).catch((err: unknown) => {
-          throw new ComfyPromptRejectedError(
-            `UnetLoaderGGUF (#${nodeId}) GGUF 安全校验拦截：${err instanceof Error ? err.message : String(err)}`,
-            422,
-          );
-        });
-      }
+      const unetName = typeof spec.inputs.unet_name === 'string' ? spec.inputs.unet_name : '';
+      loaders.push({
+        nodeId,
+        classType: 'UnetLoaderGGUF',
+        modelName: unetName,
+        subdirs: ['unet', 'diffusion_models'],
+      });
     } else if (spec.class_type === 'CLIPLoaderGGUF') {
-      const clipName = typeof spec.inputs.clip_name === 'string' ? spec.inputs.clip_name.trim() : '';
-      const resolved = resolveExistingSharedModelPath(
-        sharedDir,
-        ['clip', 'text_encoders'],
-        clipName,
+      const clipName = typeof spec.inputs.clip_name === 'string' ? spec.inputs.clip_name : '';
+      loaders.push({
+        nodeId,
+        classType: 'CLIPLoaderGGUF',
+        modelName: clipName,
+        subdirs: ['clip', 'text_encoders'],
+      });
+    }
+  }
+
+  if (loaders.length === 0) return;
+
+  const resolvedShared = sharedDir.trim() ? path.resolve(sharedDir) : '';
+  if (!resolvedShared) {
+    throw new ComfyPromptRejectedError(
+      '安全阻断（R2-13）：缺少可信 ComfyUI-Shared 根目录，无法核验 GGUF 实体文件，已阻断提交。',
+      422,
+    );
+  }
+
+  for (const loader of loaders) {
+    let safeName: string;
+    try {
+      safeName = assertSafeGgufFilename(loader.modelName, `${loader.classType} (#${loader.nodeId})`);
+    } catch (err) {
+      throw new ComfyPromptRejectedError(
+        `${loader.classType} (#${loader.nodeId}) GGUF 文件名安全校验拦截：${err instanceof Error ? err.message : String(err)}`,
+        422,
       );
-      if (resolved) {
-        await verifyGgufFile(resolved).catch((err: unknown) => {
+    }
+    if (safeName !== loader.modelName) {
+      throw new ComfyPromptRejectedError(
+        `${loader.classType} (#${loader.nodeId}) GGUF 核验对象（${safeName}）与提交原名（${loader.modelName}）不一致，已阻断提交。`,
+        422,
+      );
+    }
+
+    let verified = false;
+    for (const sub of loader.subdirs) {
+      const candidatePath = path.join(resolvedShared, 'models', sub, safeName);
+      try {
+        const meta = await verifyGgufFileWithinRealRoot(resolvedShared, candidatePath);
+        if (meta) {
+          verified = true;
+          break;
+        }
+      } catch (err) {
+        if (err instanceof PathBoundaryViolationError) {
           throw new ComfyPromptRejectedError(
-            `CLIPLoaderGGUF (#${nodeId}) GGUF 安全校验拦截：${err instanceof Error ? err.message : String(err)}`,
-            422,
+            `${loader.classType} (#${loader.nodeId}) GGUF 路径边界安全拦截：${err.message}`,
+            403,
           );
-        });
+        }
+        throw new ComfyPromptRejectedError(
+          `${loader.classType} (#${loader.nodeId}) GGUF 安全校验拦截：${err instanceof Error ? err.message : String(err)}`,
+          422,
+        );
       }
+    }
+
+    if (!verified) {
+      throw new ComfyPromptRejectedError(
+        `${loader.classType} (#${loader.nodeId}) GGUF 实体文件缺失或仅后端可见无法确认身份（${safeName}），已阻断提交。`,
+        422,
+      );
     }
   }
 }
@@ -356,7 +415,7 @@ export function adaptComfyPromptForRealBackend(
     } else if (spec.class_type === 'VAELoader' && typeof inputs.vae_name === 'string') {
       inputs.vae_name = normWinRel(inputs.vae_name);
     } else if (spec.class_type === 'UnetLoaderGGUF' && typeof inputs.unet_name === 'string') {
-      inputs.unet_name = normWinRel(inputs.unet_name.trim());
+      inputs.unet_name = normWinRel(inputs.unet_name);
     } else if (spec.class_type === 'UNETLoader') {
       let unetName = typeof inputs.unet_name === 'string' ? inputs.unet_name.trim() : '';
       if (
@@ -495,6 +554,7 @@ export class QueueScheduler {
   private readonly getActiveFrozenInputDirFn?: () => string;
   private readonly resolveSharedDirFn?: () => Promise<string> | string;
   private readonly resolveExtraLoraDirsFn?: () => readonly string[];
+  private readonly resolveCustomNodesDirFn?: () => string | null;
   private readonly getCurrentGateModeFn?: () => ExecutionGateMode;
   private readonly getSystemIdleMs: () => Promise<number> | number;
   private readonly idlePollIntervalMs: number;
@@ -508,6 +568,9 @@ export class QueueScheduler {
   private readonly onBackgroundPurgeError?: (reason: VramPurgeReason, error: Error) => void;
   private readonly onIdleStateChanged?: (state: IdleQueuePolicyState) => void;
   private readonly pinFsOps?: PinImmutableFileFsOps;
+  private readonly verifyExternalLoraEntityFn?: (
+    artifact: PinnedLoraArtifact,
+  ) => Promise<ExternalLoraIdentityProof | null>;
 
   private readonly jobsById = new Map<string, InternalJobEntry>();
   private readonly normalQueue: InternalJobEntry[] = [];
@@ -529,6 +592,8 @@ export class QueueScheduler {
   private cachedResolvedSharedDir: string | null = null;
 
   private autoPurgeTimer: ReturnType<typeof setTimeout> | null = null;
+  /** R2-16: Shared in-flight auto-purge Promise registered SYNCHRONOUSLY before first `await` so overlapping return/idle triggers coalesce and `pump()` waits until completion. */
+  private activeAutoPurgePromise: Promise<VramPurgedEventPayload> | null = null;
   private modelsPotentiallyLoaded = false;
   /** R1-19: Monotonic generation incremented whenever a job begins loading models so late /free responses cannot clear a newer job's flag. */
   private modelLoadGeneration = 0;
@@ -567,6 +632,9 @@ export class QueueScheduler {
     }
     if (options.resolveSharedDir) this.resolveSharedDirFn = options.resolveSharedDir;
     if (options.resolveExtraLoraDirs) this.resolveExtraLoraDirsFn = options.resolveExtraLoraDirs;
+    if (options.resolveCustomNodesDir) {
+      this.resolveCustomNodesDirFn = options.resolveCustomNodesDir;
+    }
     if (options.getCurrentGateMode) this.getCurrentGateModeFn = options.getCurrentGateMode;
     this.getSystemIdleMs = options.getSystemIdleMs ?? queryWindowsSystemIdleMs;
     this.idlePollIntervalMs = Math.max(25, options.idlePollIntervalMs ?? 5_000);
@@ -580,6 +648,9 @@ export class QueueScheduler {
     this.onBackgroundPurgeError = options.onBackgroundPurgeError;
     this.onIdleStateChanged = options.onIdleStateChanged;
     if (options.pinFsOps) this.pinFsOps = options.pinFsOps;
+    if (options.verifyExternalLoraEntity) {
+      this.verifyExternalLoraEntityFn = options.verifyExternalLoraEntity;
+    }
 
     this.unsubscribeStepOutput = this.processManager.onStepOutput((evt) => {
       const parsed = this.watchdog.recordProcessOutputLine(evt.line);
@@ -1019,16 +1090,31 @@ export class QueueScheduler {
   private async verifyAndPinLoraWeightsAsync(workspace: ScratchWorkspaceAst): Promise<{
     readonly error: string | null;
     readonly pinnedLoraPaths: Readonly<Record<string, string>>;
+    readonly pinnedLoraArtifacts: readonly PinnedLoraArtifact[];
+    readonly unpinnedLoraNames: readonly string[];
   }> {
+    const activeLoraBlocks = Object.values(workspace.blocks).filter(
+      (b) =>
+        b.kind === 'lora_stack_item' &&
+        !b.disabled &&
+        typeof b.params.loraName === 'string' &&
+        b.params.loraName.trim().length > 0,
+    );
     const sharedDirRaw = await this.resolveEffectiveSharedDirAsync();
     if (!sharedDirRaw) {
-      return { error: null, pinnedLoraPaths: {} };
+      return {
+        error: null,
+        pinnedLoraPaths: {},
+        pinnedLoraArtifacts: [],
+        unpinnedLoraNames: activeLoraBlocks.map((b) => String(b.params.loraName).trim()),
+      };
     }
     const lorasBase = path.resolve(sharedDirRaw, 'models', 'loras');
     const pinnedLoraPaths: Record<string, string> = {};
+    const pinnedLoraArtifacts: PinnedLoraArtifact[] = [];
+    const unpinnedLoraNames: string[] = [];
 
-    for (const block of Object.values(workspace.blocks)) {
-      if (block.kind !== 'lora_stack_item' || block.disabled) continue;
+    for (const block of activeLoraBlocks) {
       const expectedSha =
         typeof block.params.expectedLoraSha256 === 'string'
           ? block.params.expectedLoraSha256.trim().toLowerCase()
@@ -1042,6 +1128,8 @@ export class QueueScheduler {
         return {
           error: `提交后端前检测到 LoRA 路径「${loraName}」越出安全目录边界，已终止提交。`,
           pinnedLoraPaths: {},
+          pinnedLoraArtifacts: [],
+          unpinnedLoraNames: [],
         };
       }
 
@@ -1111,9 +1199,15 @@ export class QueueScheduler {
       }));
 
       if ('error' in sourceOutcome) {
-        return { error: sourceOutcome.error, pinnedLoraPaths: {} };
+        return {
+          error: sourceOutcome.error,
+          pinnedLoraPaths: {},
+          pinnedLoraArtifacts: [],
+          unpinnedLoraNames: [],
+        };
       }
       if ('skipUnpinnedMissing' in sourceOutcome) {
+        unpinnedLoraNames.push(loraName);
         continue;
       }
 
@@ -1129,8 +1223,9 @@ export class QueueScheduler {
         ? `${cleanRelDir}/_pinned/${sourceOutcome.actualSha}.safetensors`
         : `_pinned/${sourceOutcome.actualSha}.safetensors`;
 
+      let pinnedResult: { readonly pinnedAbsPath: string; readonly realPath: string };
       try {
-        await materializeImmutablePinnedFileWithinRealRoot({
+        pinnedResult = await materializeImmutablePinnedFileWithinRealRoot({
           rootDir: lorasBase,
           pinnedRelPath,
           expectedBytes: sourceOutcome.bytes,
@@ -1141,13 +1236,208 @@ export class QueueScheduler {
         return {
           error: `核验并固化不可变 LoRA 权重「${loraName}」失败：${err instanceof Error ? err.message : String(err)}`,
           pinnedLoraPaths: {},
+          pinnedLoraArtifacts: [],
+          unpinnedLoraNames: [],
         };
       }
 
       pinnedLoraPaths[block.id] = pinnedRelPath;
+      pinnedLoraArtifacts.push({
+        blockId: block.id,
+        requestedLoraName: loraName,
+        pinnedRelPath,
+        expectedSha256: sourceOutcome.actualSha,
+        pinnedAbsPath: pinnedResult.pinnedAbsPath,
+        pinnedRealPath: pinnedResult.realPath,
+        lorasBaseDir: lorasBase,
+      });
     }
 
-    return { error: null, pinnedLoraPaths };
+    return { error: null, pinnedLoraPaths, pinnedLoraArtifacts, unpinnedLoraNames };
+  }
+
+  /**
+   * R2-06: For external unmanaged ComfyUI instances, provably verify BEFORE `submitPrompt` that:
+   * 1. Host could pin every active LoRA to an immutable SHA-256 copy;
+   * 2. External `/object_info` exposes the exact `_pinned/<sha256>.safetensors` path (never raw mutable name);
+   * 3. External backend identity proof confirms the loaded entity matches our pinned copy's SHA-256 digest
+   *    (fail closed when identity cannot be queried, lacks digest/entity proof, or mismatches!).
+   */
+  private async verifyExternalPinnedLoraEntitiesAsync(params: {
+    readonly pinnedLoraArtifacts: readonly PinnedLoraArtifact[];
+    readonly unpinnedLoraNames: readonly string[];
+  }): Promise<string | null> {
+    if (params.unpinnedLoraNames.length > 0) {
+      return `安全阻断（E_LORA_EXTERNAL_PINNED_UNVERIFIED）：外部 ComfyUI 实例引用了本地未能摘要固化的 LoRA（${params.unpinnedLoraNames.join('、')}），无法核验后端加载实体摘要，已拒绝提交。`;
+    }
+    if (params.pinnedLoraArtifacts.length === 0) {
+      return null;
+    }
+
+    if (typeof this.comfyClient.getObjectInfo !== 'function') {
+      return '安全阻断（E_LORA_EXTERNAL_IDENTITY_UNAVAILABLE）：外部 ComfyUI 客户端缺少 /object_info 查询能力，无法核验已摘要固化 LoRA 固定副本身份，已拒绝提交。';
+    }
+
+    let remoteRawChoices: readonly string[];
+    try {
+      const objInfo = await this.comfyClient.getObjectInfo();
+      remoteRawChoices = extractRawLoraChoicesFromObjectInfo(objInfo);
+    } catch (err) {
+      return `安全阻断（E_LORA_EXTERNAL_IDENTITY_UNAVAILABLE）：无法查询外部 ComfyUI /object_info 核验已摘要固化的 LoRA 固定副本（${err instanceof Error ? err.message : String(err)}）。请同步共享 loras/_pinned 目录后重试。`;
+    }
+
+    const normSet = new Set(remoteRawChoices.map((x) => x.replace(/\\/g, '/')));
+    const normLowerSet = new Set(
+      remoteRawChoices.map((x) => x.replace(/\\/g, '/').toLowerCase()),
+    );
+    const missingPinned: string[] = [];
+    for (const artifact of params.pinnedLoraArtifacts) {
+      const normalized = artifact.pinnedRelPath.replace(/\\/g, '/');
+      const available =
+        process.platform === 'win32'
+          ? normLowerSet.has(normalized.toLowerCase())
+          : normSet.has(normalized);
+      if (!available) {
+        missingPinned.push(normalized);
+      }
+    }
+    if (missingPinned.length > 0) {
+      return `安全阻断（E_LORA_EXTERNAL_PINNED_MISSING）：外部 ComfyUI 实例未列出已核验 SHA-256 摘要的 LoRA 固定副本（${missingPinned.join('、')}），禁止降级使用可变原名。请同步或通过 extra_model_paths.yaml 挂载共享 loras/_pinned 目录并刷新外部实例后重试。`;
+    }
+
+    const parseBigIntId = (val: string | number | bigint | undefined): bigint | null => {
+      if (typeof val === 'bigint') return val;
+      if (typeof val === 'number' && Number.isSafeInteger(val) && val >= 0) return BigInt(val);
+      if (typeof val === 'string' && /^\d+$/.test(val.trim())) return BigInt(val.trim());
+      return null;
+    };
+
+    const sameNormalizedPath = (a: string, b: string): boolean => {
+      const na = path.resolve(a);
+      const nb = path.resolve(b);
+      return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+    };
+
+    for (const artifact of params.pinnedLoraArtifacts) {
+      const normalizedRel = artifact.pinnedRelPath.replace(/\\/g, '/');
+      let proof: ExternalLoraIdentityProof | null = null;
+      try {
+        if (this.verifyExternalLoraEntityFn) {
+          proof = await this.verifyExternalLoraEntityFn(artifact);
+        } else if (typeof this.comfyClient.getLoraEntityIdentity === 'function') {
+          proof = await this.comfyClient.getLoraEntityIdentity(normalizedRel);
+        } else {
+          return `安全阻断（E_LORA_EXTERNAL_IDENTITY_UNAVAILABLE）：外部 ComfyUI 客户端未提供 LoRA 实体身份核验接口，无法证实「${normalizedRel}」与本地固定副本摘要一致，已拒绝提交。`;
+        }
+      } catch (err) {
+        return `安全阻断（E_LORA_EXTERNAL_IDENTITY_UNAVAILABLE）：查询外部 ComfyUI LoRA 实体身份失败（${normalizedRel}：${err instanceof Error ? err.message : String(err)}），已拒绝提交。`;
+      }
+
+      if (!proof || typeof proof !== 'object') {
+        return `安全阻断（E_LORA_EXTERNAL_IDENTITY_UNVERIFIED）：外部 ComfyUI 实例虽列出同名固定路径「${normalizedRel}」，但未能提供可证实的实体摘要或身份证明，禁止提交。`;
+      }
+
+      if (proof.loraName !== undefined) {
+        const proofRel = proof.loraName.replace(/\\/g, '/');
+        const matchesRel =
+          process.platform === 'win32'
+            ? proofRel.toLowerCase() === normalizedRel.toLowerCase()
+            : proofRel === normalizedRel;
+        if (!matchesRel) {
+          return `安全阻断（E_LORA_EXTERNAL_IDENTITY_MISMATCH）：外部后端返回的 LoRA 名称（${proofRel}）与预期固定副本（${normalizedRel}）不一致，已拒绝提交。`;
+        }
+      }
+
+      let pinnedStat;
+      try {
+        pinnedStat = await lstat(artifact.pinnedRealPath, { bigint: true });
+      } catch (err) {
+        return `安全阻断（E_LORA_EXTERNAL_IDENTITY_UNVERIFIED）：本地固定 LoRA 副本不可读取（${err instanceof Error ? err.message : String(err)}），已拒绝提交。`;
+      }
+      if (
+        pinnedStat.isSymbolicLink() ||
+        !pinnedStat.isFile() ||
+        pinnedStat.nlink !== 1n ||
+        (Number(pinnedStat.mode) & 0o222) !== 0
+      ) {
+        return `安全阻断（E_LORA_EXTERNAL_IDENTITY_UNVERIFIED）：本地固定 LoRA 副本不再满足只读不可变约束，已拒绝提交。`;
+      }
+
+      if (typeof proof.sha256 !== 'string' || proof.sha256.trim().toLowerCase() !== artifact.expectedSha256) {
+        return '安全阻断（E_LORA_EXTERNAL_IDENTITY_MISMATCH）：外部后端未提供与固定副本一致的已加载实体 SHA-256，已拒绝提交。';
+      }
+      if (proof.dev !== undefined || proof.ino !== undefined) {
+        const proofDev = parseBigIntId(proof.dev);
+        const proofIno = parseBigIntId(proof.ino);
+        if (
+          proofDev === null ||
+          proofIno === null ||
+          proofDev !== pinnedStat.dev ||
+          proofIno !== pinnedStat.ino
+        ) {
+          return `安全阻断（E_LORA_EXTERNAL_IDENTITY_MISMATCH）：外部后端报告的 LoRA 文件身份（dev/ino）与本地固定副本不一致，已拒绝提交。`;
+        }
+      }
+
+      // An external path belongs to the backend's filesystem. Never open it on this host.
+      if (proof.resolvedPath !== undefined &&
+          (!path.isAbsolute(proof.resolvedPath) ||
+           !sameNormalizedPath(proof.resolvedPath, artifact.pinnedRealPath))) {
+        return '安全阻断（E_LORA_EXTERNAL_IDENTITY_MISMATCH）：后端报告的固定副本路径不匹配，已拒绝提交。';
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * R2-25: Verifies BOTH the static 512/64 FaceDetailer hook contract AND live backend Impact-Pack
+   * decode capability (distinguishing directory existence from verified pinned version + confirmed
+   * `/object_info` schema + live probe availability) BEFORE `POST /prompt`!
+   */
+  private async verifyPromptImpactPackCapabilityAsync(
+    prompt: ComfyPromptGraph,
+    arch: ModelArch,
+    tier: HardwareTierId,
+  ): Promise<void> {
+    const hasFaceDetailer = Object.values(prompt).some((n) => n.class_type === 'FaceDetailer');
+    if (!hasFaceDetailer) return;
+
+    const concreteArch: 'krea2' | 'illustrious' =
+      arch === 'illustrious' ? 'illustrious' : 'krea2';
+    const postDiags = validateComfyPromptGuardrails(prompt, {
+      arch: concreteArch,
+      tier,
+      allowExpertSecondSampler: tier === 'high_1080p',
+    });
+    const blockingDiag = postDiags.find((d) => d.severity === 'BLOCK');
+    if (blockingDiag) {
+      throw new ComfyPromptRejectedError(blockingDiag.messageZh, 422);
+    }
+
+    let objectInfo: Readonly<Record<string, unknown>> | null = null;
+    let probeAvailable = false;
+    if (typeof this.comfyClient.getObjectInfo === 'function') {
+      try {
+        objectInfo = await this.comfyClient.getObjectInfo();
+        probeAvailable = Boolean(objectInfo && typeof objectInfo === 'object');
+      } catch {
+        probeAvailable = false;
+      }
+    }
+
+    const customNodesDir = this.resolveCustomNodesDirFn?.() ?? null;
+    const capability = await verifyImpactPackDecodeCapability({
+      objectInfo,
+      probeAvailable,
+      simulatorMode: this.settings.simulatorMode ?? 'disabled',
+      customNodesDir,
+      isExternalUnmanaged: this.processManager.isExternalUnmanagedInstance,
+      pinnedAtManagedStart: this.processManager.pinnedImpactAtStart,
+    });
+    if (!capability.verified) {
+      throw new ComfyPromptRejectedError(capability.reasonZh, 422);
+    }
   }
 
   private async resolveMaskMetricsForWorkspaceAsync(
@@ -1329,9 +1619,14 @@ export class QueueScheduler {
       lane: targetQueue,
       workspaceSnapshot: applySeedToWorkspace(maskCheck.workspace, compiled.seed),
       comfyPrompt: compiled.comfyPrompt,
+      ...(maskCheck.measuredMasks ? { boundMeasuredMasks: maskCheck.measuredMasks } : {}),
+      ...(maskCheck.measuredInputImages
+        ? { boundMeasuredInputImages: maskCheck.measuredInputImages }
+        : {}),
     };
 
     this.jobsById.set(jobRecord.jobId, entry);
+    this.modelLoadGeneration += 1;
     if (targetQueue === 'idle') {
       this.idleQueue.push(entry);
       this.ensureIdlePollTimer();
@@ -1756,126 +2051,177 @@ export class QueueScheduler {
    * Never cold-starts a stopped ComfyUI backend!
    * R1-19: Binds `modelLoadGeneration` before awaiting `/free` so a late purge response NEVER
    * clears `modelsPotentiallyLoaded` for a newer job that started in the meantime.
+   * R2-16: Registers a shared `activeAutoPurgePromise` SYNCHRONOUSLY BEFORE the first `await` so
+   * overlapping return-from-away and idle-timeout purges coalesce into a single `/free` operation
+   * and `pump()` waits until completion before dispatching any newly enqueued job.
    */
-  async purgeNow(reason: VramPurgeReason = 'manual'): Promise<VramPurgedEventPayload> {
+  purgeNow(reason: VramPurgeReason = 'manual'): Promise<VramPurgedEventPayload> {
     this.clearAutoPurgeTimer();
+    const isAutoPurge = reason !== 'manual';
+
+    // R2-16: Coalesce overlapping return-from-away / idle auto-purge triggers BEFORE any `await`!
+    if (isAutoPurge && this.activeAutoPurgePromise) {
+      return this.activeAutoPurgePromise;
+    }
+
     const observedGeneration = this.modelLoadGeneration;
     const state = this.processManager.state;
     const timestamp = new Date(this.now()).toISOString();
+
+    const buildSkippedPayload = (): VramPurgedEventPayload => ({
+      reason,
+      timestamp,
+      purgeCount: this.purgeCount,
+      manualPurgeCount: this.manualPurgeCount,
+      autoPurgeCount: this.autoPurgeCount,
+      skippedColdBackend: true,
+      vramFreeBeforeBytes: null,
+      vramFreeAfterBytes: null,
+      vramTotalBytes: null,
+      reclaimedVramBytes: 0,
+      pagefileFreeBeforeBytes: null,
+      pagefileFreeAfterBytes: null,
+      reclaimedPagefileBytes: 0,
+    });
+
+    const isAutoPurgeBlockedByWork = (): boolean =>
+      this.disposed ||
+      Boolean(this.activeRun) ||
+      this.modelLoadGeneration !== observedGeneration ||
+      (isAutoPurge &&
+        (this.normalQueue.length > 0 || (this.idleQueue.length > 0 && this.isIdleQueueRunnable())));
 
     if (state === 'cold_stopped' || state === 'error') {
       if (this.modelLoadGeneration === observedGeneration && !this.activeRun) {
         this.modelsPotentiallyLoaded = false;
       }
       this.lastPurgeError = null;
-      const skippedPayload: VramPurgedEventPayload = {
+      return Promise.resolve(buildSkippedPayload());
+    }
+
+    if (isAutoPurgeBlockedByWork()) {
+      return Promise.resolve(buildSkippedPayload());
+    }
+
+    const executePurge = async (): Promise<VramPurgedEventPayload> => {
+      if (!isAutoPurge && this.activeAutoPurgePromise) {
+        await this.activeAutoPurgePromise.catch(() => {});
+        if (this.disposed || Boolean(this.activeRun)) {
+          return buildSkippedPayload();
+        }
+      }
+
+      const readStatsSafe = async () => {
+        if (typeof this.comfyClient.getSystemStats !== 'function') return null;
+        try {
+          return await this.comfyClient.getSystemStats();
+        } catch {
+          return null;
+        }
+      };
+
+      const beforeStats = await readStatsSafe();
+
+      // R2-16: Re-check active job, queue, and generation RIGHT BEFORE issuing POST /free!
+      if (isAutoPurgeBlockedByWork()) {
+        return buildSkippedPayload();
+      }
+
+      await this.comfyClient.freeMemory({ unloadModels: true, freeMemory: true });
+      let afterStats = await readStatsSafe();
+      if (this.settings.simulatorMode === 'disabled' && beforeStats) {
+        const beforeFree = beforeStats.devices?.[0]?.vram_free;
+        for (let i = 0; i < 5; i += 1) {
+          const currentFree = afterStats?.devices?.[0]?.vram_free;
+          if (
+            typeof beforeFree === 'number' &&
+            typeof currentFree === 'number' &&
+            currentFree - beforeFree >= 64 * 1024 * 1024
+          ) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 180));
+          afterStats = await readStatsSafe();
+        }
+      }
+
+      if (this.modelLoadGeneration === observedGeneration && !this.activeRun) {
+        this.modelsPotentiallyLoaded = false;
+      }
+      this.lastPurgeError = null;
+      this.purgeCount += 1;
+      if (reason === 'manual') {
+        this.manualPurgeCount += 1;
+      } else {
+        this.autoPurgeCount += 1;
+      }
+      this.lastPurgeReason = reason;
+      this.lastPurgeAt = timestamp;
+
+      const beforeDev = beforeStats?.devices?.[0];
+      const afterDev = afterStats?.devices?.[0];
+      const vramFreeBeforeBytes =
+        typeof beforeDev?.vram_free === 'number' ? beforeDev.vram_free : null;
+      const vramFreeAfterBytes =
+        typeof afterDev?.vram_free === 'number' ? afterDev.vram_free : null;
+      const vramTotalBytes =
+        typeof afterDev?.vram_total === 'number'
+          ? afterDev.vram_total
+          : typeof beforeDev?.vram_total === 'number'
+            ? beforeDev.vram_total
+            : null;
+      const reclaimedVramBytes =
+        vramFreeBeforeBytes !== null && vramFreeAfterBytes !== null
+          ? Math.max(0, vramFreeAfterBytes - vramFreeBeforeBytes)
+          : null;
+
+      const pagefileFreeBeforeBytes =
+        typeof beforeStats?.system?.pagefile_free === 'number'
+          ? beforeStats.system.pagefile_free
+          : null;
+      const pagefileFreeAfterBytes =
+        typeof afterStats?.system?.pagefile_free === 'number'
+          ? afterStats.system.pagefile_free
+          : null;
+      const reclaimedPagefileBytes =
+        pagefileFreeBeforeBytes !== null && pagefileFreeAfterBytes !== null
+          ? Math.max(0, pagefileFreeAfterBytes - pagefileFreeBeforeBytes)
+          : null;
+
+      this.lastPurgeReclaimedVramBytes = reclaimedVramBytes;
+
+      const payload: VramPurgedEventPayload = {
         reason,
         timestamp,
         purgeCount: this.purgeCount,
         manualPurgeCount: this.manualPurgeCount,
         autoPurgeCount: this.autoPurgeCount,
-        skippedColdBackend: true,
-        vramFreeBeforeBytes: null,
-        vramFreeAfterBytes: null,
-        vramTotalBytes: null,
-        reclaimedVramBytes: 0,
-        pagefileFreeBeforeBytes: null,
-        pagefileFreeAfterBytes: null,
-        reclaimedPagefileBytes: 0,
+        skippedColdBackend: false,
+        vramFreeBeforeBytes,
+        vramFreeAfterBytes,
+        vramTotalBytes,
+        reclaimedVramBytes,
+        pagefileFreeBeforeBytes,
+        pagefileFreeAfterBytes,
+        reclaimedPagefileBytes,
       };
-      return skippedPayload;
-    }
-
-    const readStatsSafe = async () => {
-      if (typeof this.comfyClient.getSystemStats !== 'function') return null;
-      try {
-        return await this.comfyClient.getSystemStats();
-      } catch {
-        return null;
-      }
+      this.onVramPurged?.(payload);
+      return payload;
     };
 
-    const beforeStats = await readStatsSafe();
-    await this.comfyClient.freeMemory({ unloadModels: true, freeMemory: true });
-    let afterStats = await readStatsSafe();
-    if (this.settings.simulatorMode === 'disabled' && beforeStats) {
-      const beforeFree = beforeStats.devices?.[0]?.vram_free;
-      for (let i = 0; i < 5; i += 1) {
-        const currentFree = afterStats?.devices?.[0]?.vram_free;
-        if (
-          typeof beforeFree === 'number' &&
-          typeof currentFree === 'number' &&
-          currentFree - beforeFree >= 64 * 1024 * 1024
-        ) {
-          break;
+    if (isAutoPurge) {
+      let opPromise!: Promise<VramPurgedEventPayload>;
+      opPromise = Promise.resolve().then(executePurge).finally(() => {
+        if (this.activeAutoPurgePromise === opPromise) {
+          this.activeAutoPurgePromise = null;
         }
-        await new Promise((r) => setTimeout(r, 180));
-        afterStats = await readStatsSafe();
-      }
+      });
+      // Register SYNCHRONOUSLY before returning (before first await resolves!)
+      this.activeAutoPurgePromise = opPromise;
+      return opPromise;
     }
 
-    if (this.modelLoadGeneration === observedGeneration && !this.activeRun) {
-      this.modelsPotentiallyLoaded = false;
-    }
-    this.lastPurgeError = null;
-    this.purgeCount += 1;
-    if (reason === 'manual') {
-      this.manualPurgeCount += 1;
-    } else {
-      this.autoPurgeCount += 1;
-    }
-    this.lastPurgeReason = reason;
-    this.lastPurgeAt = timestamp;
-
-    const beforeDev = beforeStats?.devices?.[0];
-    const afterDev = afterStats?.devices?.[0];
-    const vramFreeBeforeBytes =
-      typeof beforeDev?.vram_free === 'number' ? beforeDev.vram_free : null;
-    const vramFreeAfterBytes =
-      typeof afterDev?.vram_free === 'number' ? afterDev.vram_free : null;
-    const vramTotalBytes =
-      typeof afterDev?.vram_total === 'number'
-        ? afterDev.vram_total
-        : typeof beforeDev?.vram_total === 'number'
-          ? beforeDev.vram_total
-          : null;
-    const reclaimedVramBytes =
-      vramFreeBeforeBytes !== null && vramFreeAfterBytes !== null
-        ? Math.max(0, vramFreeAfterBytes - vramFreeBeforeBytes)
-        : null;
-
-    const pagefileFreeBeforeBytes =
-      typeof beforeStats?.system?.pagefile_free === 'number'
-        ? beforeStats.system.pagefile_free
-        : null;
-    const pagefileFreeAfterBytes =
-      typeof afterStats?.system?.pagefile_free === 'number'
-        ? afterStats.system.pagefile_free
-        : null;
-    const reclaimedPagefileBytes =
-      pagefileFreeBeforeBytes !== null && pagefileFreeAfterBytes !== null
-        ? Math.max(0, pagefileFreeAfterBytes - pagefileFreeBeforeBytes)
-        : null;
-
-    this.lastPurgeReclaimedVramBytes = reclaimedVramBytes;
-
-    const payload: VramPurgedEventPayload = {
-      reason,
-      timestamp,
-      purgeCount: this.purgeCount,
-      manualPurgeCount: this.manualPurgeCount,
-      autoPurgeCount: this.autoPurgeCount,
-      skippedColdBackend: false,
-      vramFreeBeforeBytes,
-      vramFreeAfterBytes,
-      vramTotalBytes,
-      reclaimedVramBytes,
-      pagefileFreeBeforeBytes,
-      pagefileFreeAfterBytes,
-      reclaimedPagefileBytes,
-    };
-    this.onVramPurged?.(payload);
-    return payload;
+    return executePurge();
   }
 
   /**
@@ -2078,12 +2424,19 @@ export class QueueScheduler {
     this.pumpInFlight = true;
     try {
       while (!this.disposed && !this.activeRun) {
-        while (this.deadlockRecoveryBarrier || this.uncertainBackendBarrier) {
+        while (
+          this.deadlockRecoveryBarrier ||
+          this.uncertainBackendBarrier ||
+          this.activeAutoPurgePromise
+        ) {
           if (this.deadlockRecoveryBarrier) {
             await this.deadlockRecoveryBarrier;
           }
           if (this.uncertainBackendBarrier) {
             await this.uncertainBackendBarrier;
+          }
+          if (this.activeAutoPurgePromise) {
+            await this.activeAutoPurgePromise.catch(() => {});
           }
           if (this.disposed) return;
         }
@@ -2225,45 +2578,138 @@ export class QueueScheduler {
         return;
       }
       const effectivePinnedMap: Record<string, string> = { ...pinnedLoras.pinnedLoraPaths };
-      if (
-        this.processManager.isExternalUnmanagedInstance &&
-        Object.keys(effectivePinnedMap).length > 0 &&
-        typeof this.comfyClient.getObjectInfo === 'function'
-      ) {
-        try {
-          const objInfo = await this.comfyClient.getObjectInfo();
-          const remoteChoices = extractModelsFromObjectInfo(objInfo, '').loras;
-          if (remoteChoices.length > 0) {
-            const normSet = new Set(remoteChoices.map((x) => x.replace(/\\/g, '/')));
-            for (const [blockId, pinnedRel] of Object.entries(effectivePinnedMap)) {
-              if (normSet.has(pinnedRel)) continue;
-              const rawLora = String(
-                entry.workspaceSnapshot.blocks[blockId]?.params.loraName ?? '',
-              )
-                .trim()
-                .replace(/\\/g, '/');
-              if (rawLora && normSet.has(rawLora)) {
-                effectivePinnedMap[blockId] = rawLora;
-              }
-            }
-          }
-        } catch {
-          // keep default pinned map when `/object_info` is unavailable
+      if (this.processManager.isExternalUnmanagedInstance) {
+        const externalLoraErr = await this.verifyExternalPinnedLoraEntitiesAsync({
+          pinnedLoraArtifacts: pinnedLoras.pinnedLoraArtifacts,
+          unpinnedLoraNames: pinnedLoras.unpinnedLoraNames,
+        });
+        if (externalLoraErr) {
+          runControl.finish('failed', externalLoraErr);
+          return;
         }
       }
       const hasPinnedLoras = Object.keys(effectivePinnedMap).length > 0;
 
-      const preSubmitMask = await this.resolveMaskMetricsForWorkspaceAsync(entry.workspaceSnapshot);
-      if (preSubmitMask.measuredMasks || preSubmitMask.measuredInputImages) {
-        let boundMeasuredMasks = preSubmitMask.measuredMasks;
-        let boundMeasuredInputImages = preSubmitMask.measuredInputImages;
+      // R2-15: Verify enqueue-time immutable frozen snapshots directly (NEVER re-read mutable inputDir!)
+      const hasInpaintBlocks = Object.values(entry.workspaceSnapshot.blocks).some(
+        (b) => b.kind === 'image_load_inpaint_mask' && !b.disabled,
+      );
+      const hasRefInputBlocks = Object.values(entry.workspaceSnapshot.blocks).some(
+        (b) =>
+          (b.kind === 'image_load_img2img' || b.kind === 'controlnet_guidance') && !b.disabled,
+      );
+      const needsFrozenVerification =
+        hasInpaintBlocks ||
+        hasRefInputBlocks ||
+        Boolean(entry.boundMeasuredMasks) ||
+        Boolean(entry.boundMeasuredInputImages);
+
+      if (needsFrozenVerification) {
+        const inputDirForStaging = this.getActiveInputDirFn
+          ? this.getActiveInputDirFn()
+          : this.processManager.activeInputDir;
+        const isolatedStagingRoot = resolveIsolatedFrozenStagingRoot(
+          inputDirForStaging,
+          this.resolveFrozenStagingDir(),
+        );
+
+        const verifyFrozenSnapshotDigest = async (
+          absPath: string | undefined,
+          expectedFp: string | undefined,
+          label: string,
+        ): Promise<Buffer> => {
+          if (!absPath || !expectedFp || !expectedFp.startsWith('sha256:')) {
+            throw new Error(`${label} 缺少入队绑定的不可变快照路径或 SHA-256 指纹，已终止任务。`);
+          }
+          const readSnap = await readFileWithinRealRoot(isolatedStagingRoot, absPath);
+          if (!readSnap) {
+            throw new Error(`${label} 入队绑定的不可变输入快照已缺失，拒绝回退读取可变原图，已终止任务。`);
+          }
+          const actualFp = `sha256:${createHash('sha256').update(readSnap.bytes).digest('hex')}`;
+          if (actualFp !== expectedFp) {
+            throw new Error(
+              `${label} 入队快照摘要不匹配（期望 ${expectedFp.slice(0, 19)}…，实际 ${actualFp.slice(0, 19)}…），已终止任务。`,
+            );
+          }
+          return readSnap.bytes;
+        };
+
+        let boundMeasuredMasks = entry.boundMeasuredMasks;
+        let boundMeasuredInputImages = entry.boundMeasuredInputImages;
+        const verifiedMaskBytes = new Map<string, Buffer>();
+        const verifiedMaskImageBytes = new Map<string, Buffer>();
+        const verifiedInputBytes = new Map<string, Buffer>();
+
+        if (hasInpaintBlocks && (!boundMeasuredMasks || Object.keys(boundMeasuredMasks).length === 0)) {
+          runControl.finish('failed', '局部重绘任务缺少入队时固化的不可变遮罩快照，已终止任务。');
+          return;
+        }
+        if (
+          hasRefInputBlocks &&
+          (!boundMeasuredInputImages || Object.keys(boundMeasuredInputImages).length === 0)
+        ) {
+          runControl.finish('failed', 'Img2Img/ControlNet 任务缺少入队时固化的不可变输入快照，已终止任务。');
+          return;
+        }
+
+        try {
+          if (boundMeasuredMasks) {
+            for (const [blockId, info] of Object.entries(boundMeasuredMasks)) {
+              if (!info.maskAreaKnown || !info.frozenRelPath) {
+                throw new Error(`局部重绘遮罩（${blockId}）入队固化状态无效，已终止任务。`);
+              }
+              const mBytes = await verifyFrozenSnapshotDigest(
+                info.frozenMaskAbsPath,
+                info.fingerprint,
+                `局部重绘遮罩（${blockId}）`,
+              );
+              verifiedMaskBytes.set(blockId, mBytes);
+              if (info.frozenImageRelPath) {
+                const expectedImgFp =
+                  info.imageFingerprint ??
+                  `sha256:${path.posix.basename(info.frozenImageRelPath, path.posix.extname(info.frozenImageRelPath))}`;
+                const iBytes = await verifyFrozenSnapshotDigest(
+                  info.frozenImageAbsPath,
+                  expectedImgFp,
+                  `局部重绘底图（${blockId}）`,
+                );
+                verifiedMaskImageBytes.set(blockId, iBytes);
+              }
+            }
+          }
+          if (boundMeasuredInputImages) {
+            for (const [blockId, refInfo] of Object.entries(boundMeasuredInputImages)) {
+              if (!refInfo.valid || !refInfo.frozenRelPath) {
+                throw new Error(`参考输入图像（${blockId}）入队固化状态无效，已终止任务。`);
+              }
+              const rBytes = await verifyFrozenSnapshotDigest(
+                refInfo.frozenAbsPath,
+                refInfo.fingerprint,
+                `参考输入图像（${blockId}）`,
+              );
+              verifiedInputBytes.set(blockId, rBytes);
+            }
+          }
+        } catch (snapErr) {
+          runControl.finish(
+            'failed',
+            snapErr instanceof Error ? snapErr.message : String(snapErr),
+          );
+          return;
+        }
+
+        const preSubmitMask = {
+          workspace: entry.workspaceSnapshot,
+          measuredMasks: boundMeasuredMasks,
+          measuredInputImages: boundMeasuredInputImages,
+        };
 
         const initialCompiled = compileWorkspaceAst(preSubmitMask.workspace, {
           seedOverride: entry.record.seed,
           ...(boundMeasuredMasks ? { measuredMasks: boundMeasuredMasks } : {}),
           ...(boundMeasuredInputImages ? { measuredInputImages: boundMeasuredInputImages } : {}),
           requireHostMaskMeasurement: true,
-          ...(hasPinnedLoras ? { pinnedLoraPaths: pinnedLoras.pinnedLoraPaths } : {}),
+          ...(hasPinnedLoras ? { pinnedLoraPaths: effectivePinnedMap } : {}),
         });
         if (!initialCompiled.ok || !initialCompiled.comfyPrompt) {
           runControl.finish('failed', initialCompiled.summaryZh);
@@ -2296,7 +2742,7 @@ export class QueueScheduler {
                   );
                   return;
                 }
-                const maskBytes = await readFile(info.frozenMaskAbsPath);
+                const maskBytes = verifiedMaskBytes.get(blockId) ?? (await readFile(info.frozenMaskAbsPath));
                 const maskDir = path.posix.dirname(info.frozenRelPath);
                 const rawMaskReceipt = await this.comfyClient.uploadInputImage({
                   filename: path.posix.basename(info.frozenRelPath),
@@ -2317,7 +2763,7 @@ export class QueueScheduler {
                   );
                   return;
                 }
-                const imgBytes = await readFile(info.frozenImageAbsPath);
+                const imgBytes = verifiedMaskImageBytes.get(blockId) ?? (await readFile(info.frozenImageAbsPath));
                 const imgDir = path.posix.dirname(info.frozenImageRelPath);
                 const rawImgReceipt = await this.comfyClient.uploadInputImage({
                   filename: path.posix.basename(info.frozenImageRelPath),
@@ -2348,7 +2794,7 @@ export class QueueScheduler {
                 );
                 return;
               }
-              const refBytes = await readFile(refInfo.frozenAbsPath);
+              const refBytes = verifiedInputBytes.get(blockId) ?? (await readFile(refInfo.frozenAbsPath));
               const refDir = path.posix.dirname(refInfo.frozenRelPath);
               const rawRefReceipt = await this.comfyClient.uploadInputImage({
                 filename: path.posix.basename(refInfo.frozenRelPath),
@@ -2548,6 +2994,7 @@ export class QueueScheduler {
 
       const activeSharedRoot = await this.resolveEffectiveSharedDirAsync();
       await verifyPromptGgufAssetsOnDisk(entry.comfyPrompt, activeSharedRoot);
+      await this.verifyPromptImpactPackCapabilityAsync(entry.comfyPrompt, entry.record.arch, entry.record.tier);
       let effectivePrompt = entry.comfyPrompt;
       if (this.settings.simulatorMode === 'disabled') {
         let normalizeWindowsBackslash = false;

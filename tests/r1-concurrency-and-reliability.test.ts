@@ -4259,7 +4259,24 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       } as unknown as ComfyClient;
 
       const pinSettings = createHostSettingsReader({ comfySharedDir: pinRoot, simulatorMode: 'disabled' });
-      const pinPm = new ProcessManager({ settings: pinSettings, probeReady: async () => true });
+      let pinSpawned = false;
+      let pinChild: FakeChildProcess | null = null;
+      const pinPm = new ProcessManager({
+        settings: pinSettings,
+        probeReady: async () => pinSpawned,
+        runtimeTempDir: path.join(pinRoot, 'rt-pin'),
+        spawner: () => {
+          pinSpawned = true;
+          pinChild = new FakeChildProcess(6101);
+          return pinChild;
+        },
+        processTreeKiller: async () => {
+          pinChild?.kill();
+          pinChild?.emit('exit', 0, null);
+        },
+        pollIntervalMs: 10,
+        isPidAlive: () => false,
+      });
       const pinWd = new SilentDeadlockWatchdog({
         getSilentThresholdMs: () => 600_000,
         forceKillAndRestart: async () => ({ baseUrl: 'http://127.0.0.1:8188', recoveredInMs: 1, generation: 2 }),
@@ -4278,6 +4295,7 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       cleanups.push(async () => {
         pinWd.dispose();
         await pinSched.dispose();
+        await pinPm.stop();
       });
 
       const subRes = pinSched.submitWorkspace({ workspace: pinnedWs, userApproved: true });
@@ -4440,7 +4458,24 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         } as unknown as ComfyClient;
 
         const st = createHostSettingsReader({ comfySharedDir: guardRoot, simulatorMode: 'disabled' });
-        const pm = new ProcessManager({ settings: st, probeReady: async () => true });
+        let gSpawned = false;
+        let gChild: FakeChildProcess | null = null;
+        const pm = new ProcessManager({
+          settings: st,
+          probeReady: async () => gSpawned,
+          runtimeTempDir: path.join(guardRoot, 'rt-guard'),
+          spawner: () => {
+            gSpawned = true;
+            gChild = new FakeChildProcess(6102);
+            return gChild;
+          },
+          processTreeKiller: async () => {
+            gChild?.kill();
+            gChild?.emit('exit', 0, null);
+          },
+          pollIntervalMs: 10,
+          isPidAlive: () => false,
+        });
         const wd = new SilentDeadlockWatchdog({
           getSilentThresholdMs: () => 600_000,
           forceKillAndRestart: async () => ({ baseUrl: 'http://127.0.0.1:8188', recoveredInMs: 1, generation: 2 }),
@@ -4465,6 +4500,7 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         } finally {
           wd.dispose();
           await sched.dispose();
+          await pm.stop();
         }
       };
 
@@ -4587,7 +4623,24 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         async freeMemory() {},
       } as unknown as ComfyClient;
       const psSt = createHostSettingsReader({ comfySharedDir: guardRoot, simulatorMode: 'disabled' });
-      const psPm = new ProcessManager({ settings: psSt, probeReady: async () => true });
+      let psSpawned = false;
+      let psChild: FakeChildProcess | null = null;
+      const psPm = new ProcessManager({
+        settings: psSt,
+        probeReady: async () => psSpawned,
+        runtimeTempDir: path.join(guardRoot, 'rt-ps'),
+        spawner: () => {
+          psSpawned = true;
+          psChild = new FakeChildProcess(6103);
+          return psChild;
+        },
+        processTreeKiller: async () => {
+          psChild?.kill();
+          psChild?.emit('exit', 0, null);
+        },
+        pollIntervalMs: 10,
+        isPidAlive: () => false,
+      });
       const psWd = new SilentDeadlockWatchdog({
         getSilentThresholdMs: () => 600_000,
         forceKillAndRestart: async () => ({ baseUrl: 'http://127.0.0.1:8188', recoveredInMs: 1, generation: 2 }),
@@ -4617,6 +4670,7 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
       } finally {
         psWd.dispose();
         await psSched.dispose();
+        await psPm.stop();
       }
 
       // (e) R1-17 P1#7 (R1-V6): Directory identity binding BEFORE temp creation/write/chmod/rename & cleanup!

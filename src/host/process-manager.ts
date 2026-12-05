@@ -1,4 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { matchesPinnedImpactImplementation } from './impact-pack-integrity.js';
 import { existsSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -375,6 +377,8 @@ export class ProcessManager {
   private childExited = false;
   private childExitPromise: Promise<void> | null = null;
   private managedExternalInstance = false;
+  private pinnedImpactChild: ManagedChildProcessHandle | null = null;
+
   private lastLaunchSpec: ComfyLaunchSpec | null = null;
   private resolvedBaseUrl = '';
   private currentGeneration = 0;
@@ -473,6 +477,11 @@ export class ProcessManager {
   /** R1-07: Host-private write-isolated directory where immutable `_frozen_masks/` snapshots reside. */
   get activeFrozenInputDir(): string {
     return path.join(this.runtimeTempDir, 'frozen_inputs');
+  }
+
+  get pinnedImpactAtStart(): boolean {
+    return !this.managedExternalInstance && !this.childExited && this.pinnedImpactChild !== null &&
+      this.pinnedImpactChild === this.childProcess;
   }
 
   get isExternalUnmanagedInstance(): boolean {
@@ -853,11 +862,18 @@ export class ProcessManager {
           : {}),
       });
       this.assertNoLiveManagedProcess();
-      this.lastLaunchSpec = spec;
       this.resolvedBaseUrl = `http://${spec.listenHost}:${spec.listenPort}`;
       this.managedExternalInstance = false;
 
-      child = this.spawner(spec);
+      const pinnedImpact = await matchesPinnedImpactImplementation(path.join(spec.cwd, 'custom_nodes'));
+      this.assertNoLiveManagedProcess();
+      const launchSpec = pinnedImpact ? {
+        ...spec,
+        args: ['-B', '-X', 'pycache_prefix=' + path.join(this.runtimeTempDir, 'pycache-' + randomUUID()), ...spec.args],
+      } : spec;
+      this.lastLaunchSpec = launchSpec;
+      child = this.spawner(launchSpec);
+      this.pinnedImpactChild = pinnedImpact ? child : null;
       this.childProcess = child;
       this.lastManagedPid = typeof child.pid === 'number' ? child.pid : null;
       this.childExited = false;

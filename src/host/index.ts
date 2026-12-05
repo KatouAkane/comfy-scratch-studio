@@ -9,6 +9,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import {
   buildPresetWorkspaceAst,
+  canApplySanitizedWorkflow,
   compileWorkspaceAst,
   inspectAndSanitizeWildWorkflow,
   isHardwareTierId,
@@ -79,7 +80,7 @@ import {
 import {
   assertSafeGgufFilename,
   GgufSecurityError,
-  verifyGgufFile,
+  verifyGgufFileWithinRealRoot,
 } from './gguf-security.js';
 import {
   LoraHub,
@@ -95,10 +96,13 @@ import {
 import {
   isAllowedWriteSecFetchSite,
   isPathInsideRoot,
+  MAX_WORKFLOW_IMPORT_BYTES,
   PathBoundaryViolationError,
   readFileWithinRealRoot,
   SAFE_IMAGE_RESPONSE_HEADERS,
   sniffSafeRasterImage,
+  withFileCommitLock,
+  writeFileAtomicallyWithinRealRoot,
   type AtomicReplaceFsOps,
   type DnsLookupFn,
 } from './network-security.js';
@@ -285,6 +289,8 @@ export interface HostRuntimeDeps {
   readonly diskScanner?: () => Promise<readonly DiskVolumeSpaceInfo[]>;
   readonly distroScanner?: (customRootDir?: string) => Promise<readonly DiscoveredDistroCandidate[]>;
   readonly dshHome?: string;
+  readonly maxWorkflowImportBytes?: number;
+  readonly inspectWorkflow?: typeof inspectAndSanitizeWildWorkflow;
 }
 
 export interface HostRuntimeInstance {
@@ -550,6 +556,14 @@ export function createHostRuntime(
     watchdog,
     resolveSharedDir: resolveEffectiveSharedDir,
     resolveExtraLoraDirs: () => resolveCurrentDistroLayout().extraModelPaths?.lorasDirs ?? [],
+    resolveCustomNodesDir: () => {
+      if (settings.simulatorMode === 'rx9070xt_twin') {
+        return path.join(resolveEffectiveSharedDir(), 'custom_nodes');
+      }
+      const layout = resolveCurrentDistroLayout();
+      const codeDir = layout.comfyCodeDir || settings.comfyInstallDir;
+      return codeDir ? path.join(codeDir, 'custom_nodes') : null;
+    },
     ...(deps.getCurrentGateMode ? { getCurrentGateMode: deps.getCurrentGateMode } : {}),
     ...(deps.cancelConfirmTimeoutMs !== undefined
       ? { cancelConfirmTimeoutMs: deps.cancelConfirmTimeoutMs }
@@ -841,6 +855,7 @@ export function createHostRuntime(
         return {
           simulatorMode: 'disabled',
           comfyCodeDir: codeDir,
+          pinnedImpactAtStart: processManager.pinnedImpactAtStart,
           customNodesDir: path.join(codeDir, 'custom_nodes'),
           pythonExecPath: layout.pythonExecPath,
           pythonExists: layout.pythonExists,
@@ -859,7 +874,10 @@ export function createHostRuntime(
         callbacks?.onStateSnapshotChange?.();
       },
       onProgress: (snap: CustomNodeJobSnapshot) => {
-        callbacks?.onSseBroadcast?.('custom_nodes_progress', snap);
+        callbacks?.onSseBroadcast?.(
+          'custom_nodes_progress',
+          customNodeManager.sanitizeJobForPublic(snap),
+        );
       },
       ...(deps.customNodeSimulator ? { simulator: deps.customNodeSimulator } : {}),
       ...(resolveCustomNodeSimulator ? { resolveSimulator: resolveCustomNodeSimulator } : {}),
@@ -931,7 +949,10 @@ export function createHostRuntime(
         }
       },
       onProgress: (snap: BootstrapJobSnapshot) => {
-        callbacks?.onSseBroadcast?.('bootstrap_progress', snap);
+        callbacks?.onSseBroadcast?.(
+          'bootstrap_progress',
+          bootstrapProvisioner.sanitizeJobForPublic(snap),
+        );
       },
       ...(deps.bootstrapSimulator ? { simulator: deps.bootstrapSimulator } : {}),
       ...(resolveBootstrapSimulator ? { resolveSimulator: resolveBootstrapSimulator } : {}),
@@ -1624,55 +1645,57 @@ export function apply(
     }
   ).__bindRuntimeOverrides?.(persistAndApplyEnvOverrides);
 
-  // Persist & restore extensible Twin GPU Profiles (`twin-profiles-state.json`)
+  // R2-19: Parse existing Twin GPU Profiles tolerantly, ALWAYS register serialized atomic `onPersist`!
   const twinStateFilePath = path.join(stateStorageDir, 'twin-profiles-state.json');
-  try {
-    if (existsSync(twinStateFilePath)) {
+  let restoredTwinProfileId: TwinGpuProfileId | undefined;
+  let restoredCustomTwinProfiles: TwinGpuProfileSpec[] | undefined;
+  if (existsSync(twinStateFilePath)) {
+    try {
       const parsedTwin = JSON.parse(readFileSync(twinStateFilePath, 'utf8')) as {
         activeProfileId?: TwinGpuProfileId;
         customProfiles?: TwinGpuProfileSpec[];
       };
-      (
-        runtime as HostRuntimeInstance & {
-          __hydrateTwinState?: (s: {
-            activeProfileId?: TwinGpuProfileId;
-            customProfiles?: readonly TwinGpuProfileSpec[];
-            onPersist?: (next: {
-              activeProfileId: TwinGpuProfileId;
-              customProfiles: readonly TwinGpuProfileSpec[];
-            }) => Promise<void>;
-          }) => void;
+      if (parsedTwin && typeof parsedTwin === 'object') {
+        if (typeof parsedTwin.activeProfileId === 'string' && parsedTwin.activeProfileId.trim()) {
+          restoredTwinProfileId = parsedTwin.activeProfileId;
         }
-      ).__hydrateTwinState?.({
-        ...(parsedTwin.activeProfileId ? { activeProfileId: parsedTwin.activeProfileId } : {}),
-        ...(Array.isArray(parsedTwin.customProfiles)
-          ? { customProfiles: parsedTwin.customProfiles }
-          : {}),
-        onPersist: async (nextState) => {
-          await mkdir(path.dirname(twinStateFilePath), { recursive: true });
-          await writeFile(twinStateFilePath, JSON.stringify(nextState, null, 2), 'utf8');
-        },
-      });
-    } else {
-      (
-        runtime as HostRuntimeInstance & {
-          __hydrateTwinState?: (s: {
-            onPersist?: (next: {
-              activeProfileId: TwinGpuProfileId;
-              customProfiles: readonly TwinGpuProfileSpec[];
-            }) => Promise<void>;
-          }) => void;
+        if (Array.isArray(parsedTwin.customProfiles)) {
+          restoredCustomTwinProfiles = parsedTwin.customProfiles;
         }
-      ).__hydrateTwinState?.({
-        onPersist: async (nextState) => {
-          await mkdir(path.dirname(twinStateFilePath), { recursive: true });
-          await writeFile(twinStateFilePath, JSON.stringify(nextState, null, 2), 'utf8');
-        },
-      });
+      }
+    } catch {
+      // Corrupt state file: fall back to defaults while keeping onPersist active so subsequent saves recover disk state!
     }
-  } catch {
-    // ignore corrupt state file
   }
+  const persistTwinStateAtomic = async (nextState: {
+    activeProfileId: TwinGpuProfileId;
+    customProfiles: readonly TwinGpuProfileSpec[];
+  }): Promise<void> => {
+    await withFileCommitLock(twinStateFilePath, async () => {
+      await writeFileAtomicallyWithinRealRoot({
+        rootDir: stateStorageDir,
+        targetPath: twinStateFilePath,
+        data: `${JSON.stringify(nextState, null, 2)}\n`,
+        encoding: 'utf8',
+      });
+    });
+  };
+  (
+    runtime as HostRuntimeInstance & {
+      __hydrateTwinState?: (s: {
+        activeProfileId?: TwinGpuProfileId;
+        customProfiles?: readonly TwinGpuProfileSpec[];
+        onPersist?: (next: {
+          activeProfileId: TwinGpuProfileId;
+          customProfiles: readonly TwinGpuProfileSpec[];
+        }) => Promise<void>;
+      }) => void;
+    }
+  ).__hydrateTwinState?.({
+    ...(restoredTwinProfileId ? { activeProfileId: restoredTwinProfileId } : {}),
+    ...(restoredCustomTwinProfiles ? { customProfiles: restoredCustomTwinProfiles } : {}),
+    onPersist: persistTwinStateAtomic,
+  });
 
   const compileWorkspaceOnHost = async (
     workspace: ScratchWorkspaceAst,
@@ -1848,8 +1871,12 @@ export function apply(
     loraProbe: runtime.loraHub.getLastProbe(),
     loraSearch: runtime.loraHub.getLastSearch(),
     trainingSession: runtime.trainerHub.getActiveSession(),
-    bootstrapJob: runtime.bootstrapProvisioner.getActiveJob(),
-    customNodeJob: runtime.customNodeManager.getActiveJob(),
+    bootstrapJob: runtime.bootstrapProvisioner.sanitizeJobForPublic(
+      runtime.bootstrapProvisioner.getActiveJob(),
+    ),
+    customNodeJob: runtime.customNodeManager.sanitizeJobForPublic(
+      runtime.customNodeManager.getActiveJob(),
+    ),
     twinProfiles: runtime.getTwinProfiles(),
   });
   buildSnapshotPayloadRef = buildSnapshotPayload;
@@ -1867,6 +1894,10 @@ export function apply(
     inspectEnvironment: () => runtime.inspectEnvironment(),
     scanLocalDistros: (customRootDir) => runtime.scanLocalDistros(customRootDir),
     resolveSharedDir: () => runtime.queueScheduler.resolveEffectiveSharedDirSync(),
+    ...(runtimeDeps?.maxWorkflowImportBytes !== undefined
+      ? { maxWorkflowImportBytes: runtimeDeps.maxWorkflowImportBytes }
+      : {}),
+    ...(runtimeDeps?.inspectWorkflow ? { inspectWorkflow: runtimeDeps.inspectWorkflow } : {}),
     getWorkspace: () => activeWorkspace,
     setWorkspace: (nextWorkspace, meta) => {
       const effShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
@@ -2303,6 +2334,14 @@ export function apply(
             return;
           }
 
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/env/bootstrap/claim`) {
+            const body = await readJsonBody(req);
+            const planId = typeof body.planId === 'string' ? body.planId.trim() : '';
+            const claimed = runtime.bootstrapProvisioner.claimConfirmationToken(planId);
+            sendJson(res, 200, { ok: true, ...claimed });
+            return;
+          }
+
           if (method === 'POST' && pathname === `${API_PREFIX}/api/env/bootstrap/start`) {
             const body = await readJsonBody(req);
             const planId = typeof body.planId === 'string' ? body.planId.trim() : '';
@@ -2368,6 +2407,14 @@ export function apply(
               origin: 'ui',
             });
             sendJson(res, 200, { ok: true, job });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/env/nodes/claim`) {
+            const body = await readJsonBody(req);
+            const ticketId = typeof body.ticketId === 'string' ? body.ticketId.trim() : '';
+            const claimed = runtime.customNodeManager.claimConfirmationToken(ticketId);
+            sendJson(res, 200, { ok: true, ...claimed });
             return;
           }
 
@@ -3216,13 +3263,13 @@ export function apply(
             const safeFilename = `${safeStem}_${sha8}${canonicalExt}`;
 
             const inputDir = path.resolve(runtime.processManager.activeInputDir);
-            await mkdir(inputDir, { recursive: true });
+            const trustedSharedRoot = path.dirname(inputDir);
             const destPath = path.join(inputDir, safeFilename);
-            if (!isPathInsideRoot(inputDir, destPath)) {
-              sendJson(res, 403, { ok: false, error: 'Input path boundary violation' });
-              return;
-            }
-            await writeFile(destPath, rawBytes);
+            await writeFileAtomicallyWithinRealRoot({
+              rootDir: trustedSharedRoot,
+              targetPath: destPath,
+              data: rawBytes,
+            });
 
             const measured = await measureInputImageFileInInputDir(
               inputDir,
@@ -3249,13 +3296,20 @@ export function apply(
             let requestedName = urlObj.searchParams.get('filename') ?? 'imported-workflow.json';
             let applyToWorkspace = urlObj.searchParams.get('apply') === 'true';
 
-            const nodeStatuses = await runtime.customNodeManager.listNodes().catch(() => []);
-            const installedCustomNodeIds = nodeStatuses
-              .filter((n) => n.state === 'installed_enabled')
-              .map((n) => n.nodeId);
+            const installedCustomNodeIds = await runtime.customNodeManager
+              .getEnabledNodeIds()
+              .catch(() => []);
 
             const inflateZlibBytes = (compressed: Uint8Array, maxOutputBytes: number): Uint8Array =>
               inflateSync(Buffer.from(compressed), { maxOutputLength: maxOutputBytes });
+
+            // R2-17: Shared workflow payload byte ceiling across ALL HTTP formats & Agent Tool,
+            // while preserving the independent outer HTTP JSON envelope limit (30MB).
+            const workflowByteCap = Math.max(
+              1,
+              runtimeDeps?.maxWorkflowImportBytes ?? MAX_WORKFLOW_IMPORT_BYTES,
+            );
+            const inspectWorkflowFn = runtimeDeps?.inspectWorkflow ?? inspectAndSanitizeWildWorkflow;
 
             let report;
             if (contentType.includes('application/json')) {
@@ -3275,17 +3329,41 @@ export function apply(
                     : '';
 
               if (rawB64) {
-                const rawBytes = Buffer.from(rawB64, 'base64');
-                if (rawBytes.length === 0 || rawBytes.length > 25 * 1024 * 1024) {
-                  sendJson(res, 413, { ok: false, error: 'Workflow file size must be between 1B and 25MB' });
+                const compactB64 = rawB64.replace(/\s+/g, '');
+                const maxB64Chars = Math.ceil((workflowByteCap + 3) / 3) * 4 + 4;
+                if (compactB64.length > maxB64Chars) {
+                  sendJson(res, 413, {
+                    ok: false,
+                    error: `Workflow payload exceeds ${workflowByteCap} byte limit`,
+                  });
                   return;
                 }
-                report = inspectAndSanitizeWildWorkflow(
+                const rawBytes = Buffer.from(compactB64, 'base64');
+                if (rawBytes.length === 0) {
+                  sendJson(res, 400, { ok: false, error: 'Decoded workflow payload is empty' });
+                  return;
+                }
+                if (rawBytes.length > workflowByteCap) {
+                  sendJson(res, 413, {
+                    ok: false,
+                    error: `Workflow payload exceeds ${workflowByteCap} byte limit (${rawBytes.length} bytes)`,
+                  });
+                  return;
+                }
+                report = inspectWorkflowFn(
                   { kind: 'bytes', bytes: rawBytes, filename: requestedName },
                   { installedCustomNodeIds, inflateZlibBytes },
                 );
               } else if (typeof body.jsonText === 'string' && body.jsonText.trim()) {
-                report = inspectAndSanitizeWildWorkflow(
+                const utf8Bytes = Buffer.byteLength(body.jsonText, 'utf8');
+                if (utf8Bytes > workflowByteCap) {
+                  sendJson(res, 413, {
+                    ok: false,
+                    error: `Workflow jsonText exceeds ${workflowByteCap} byte limit (${utf8Bytes} UTF-8 bytes)`,
+                  });
+                  return;
+                }
+                report = inspectWorkflowFn(
                   { kind: 'json_text', jsonText: body.jsonText, filename: requestedName },
                   { installedCustomNodeIds, inflateZlibBytes },
                 );
@@ -3294,7 +3372,18 @@ export function apply(
                 typeof body.workflowJson === 'object' &&
                 !Array.isArray(body.workflowJson)
               ) {
-                report = inspectAndSanitizeWildWorkflow(
+                const serializedUtf8Bytes = Buffer.byteLength(
+                  JSON.stringify(body.workflowJson),
+                  'utf8',
+                );
+                if (serializedUtf8Bytes > workflowByteCap) {
+                  sendJson(res, 413, {
+                    ok: false,
+                    error: `Workflow workflowJson exceeds ${workflowByteCap} byte limit (${serializedUtf8Bytes} UTF-8 bytes)`,
+                  });
+                  return;
+                }
+                report = inspectWorkflowFn(
                   {
                     kind: 'json_object',
                     data: body.workflowJson as Record<string, unknown>,
@@ -3315,14 +3404,21 @@ export function apply(
               for await (const chunk of req) {
                 const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
                 total += buf.length;
-                if (total > 25 * 1024 * 1024) {
-                  sendJson(res, 413, { ok: false, error: 'Workflow payload exceeds 25MB limit' });
+                if (total > workflowByteCap) {
+                  sendJson(res, 413, {
+                    ok: false,
+                    error: `Workflow payload exceeds ${workflowByteCap} byte limit`,
+                  });
                   return;
                 }
                 chunks.push(buf);
               }
               const rawBytes = Buffer.concat(chunks);
-              report = inspectAndSanitizeWildWorkflow(
+              if (rawBytes.length === 0) {
+                sendJson(res, 400, { ok: false, error: 'Workflow binary payload is empty' });
+                return;
+              }
+              report = inspectWorkflowFn(
                 { kind: 'bytes', bytes: rawBytes, filename: requestedName },
                 { installedCustomNodeIds, inflateZlibBytes },
               );
@@ -3331,12 +3427,28 @@ export function apply(
             let compiled = null;
             if (applyToWorkspace) {
               const effShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
-              activeWorkspace = hydrateWorkspaceForInstalledKreaWeights(
+              const candidateWorkspace = hydrateWorkspaceForInstalledKreaWeights(
                 { ...report.sanitizedWorkspace, gateMode: 'review_first' },
                 effShared,
                 settings.simulatorMode,
               );
-              compiled = compileWorkspaceAst(activeWorkspace, { installedCustomNodeIds });
+              const candidateCompiled = compileWorkspaceAst(candidateWorkspace, {
+                installedCustomNodeIds,
+              });
+              const applyDecision = canApplySanitizedWorkflow(report, candidateCompiled);
+              if (!applyDecision.allowed) {
+                sendJson(res, 422, {
+                  ok: false,
+                  code: 'E_WORKFLOW_SANITIZE_INCOMPLETE',
+                  error: applyDecision.reasonZh,
+                  appliedToWorkspace: false,
+                  report,
+                  compiled: candidateCompiled,
+                });
+                return;
+              }
+              activeWorkspace = candidateWorkspace;
+              compiled = candidateCompiled;
               broadcastSse('workspace_updated', {
                 workspace: activeWorkspace,
                 compiled,
@@ -3371,12 +3483,13 @@ export function apply(
             let resolvedSubfolder: string | null = null;
             for (const sub of candidates) {
               const candidatePath = path.join(modelsRoot, sub, safeName);
-              if (!isPathInsideRoot(modelsRoot, candidatePath)) {
+              if (!isPathInsideRoot(sharedRoot, candidatePath)) {
                 sendJson(res, 403, { ok: false, error: 'GGUF path boundary violation' });
                 return;
               }
-              if (existsSync(candidatePath)) {
-                verifiedMeta = await verifyGgufFile(candidatePath);
+              const meta = await verifyGgufFileWithinRealRoot(sharedRoot, candidatePath);
+              if (meta) {
+                verifiedMeta = meta;
                 resolvedSubfolder = sub;
                 break;
               }
@@ -3433,6 +3546,14 @@ export function apply(
 
           sendJson(res, 404, { ok: false, error: `Route not found: ${method} ${pathname}` });
         } catch (err) {
+          if (err instanceof PathBoundaryViolationError) {
+            sendJson(res, 403, {
+              ok: false,
+              code: err.code,
+              error: err.message,
+            });
+            return;
+          }
           if (err instanceof SameSeedForbiddenError) {
             sendJson(res, 409, {
               ok: false,

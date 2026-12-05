@@ -4,6 +4,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import {
   applyHardwareTierToWorkspace,
   buildPresetWorkspaceAst,
+  canApplySanitizedWorkflow,
   compileWorkspaceAst,
   HARDWARE_TIER_PRESETS,
   inspectAndSanitizeWildWorkflow,
@@ -57,7 +58,14 @@ import {
   evaluateLocalHardwareRiskPrecheck,
   type TrainerHub,
 } from './trainer-hub.js';
-import { PathBoundaryViolationError, readFileWithinRealRoot } from './network-security.js';
+import {
+  ALLOWED_WORKFLOW_FILE_EXTENSIONS,
+  FileExtensionNotAllowedError,
+  FileSizeLimitExceededError,
+  MAX_WORKFLOW_IMPORT_BYTES,
+  PathBoundaryViolationError,
+  readFileWithinRealRoot,
+} from './network-security.js';
 
 export interface HostToolsSettingsView {
   readonly comfySharedDir: string;
@@ -83,6 +91,10 @@ export interface HostToolsController {
     readonly import('../shared/index.js').DiscoveredDistroCandidate[]
   >;
   readonly resolveSharedDir?: () => Promise<string> | string;
+  /** R2-17: Optional override for shared workflow file size ceiling (defaults to MAX_WORKFLOW_IMPORT_BYTES). */
+  readonly maxWorkflowImportBytes?: number;
+  /** R2-17: Optional injectable workflow parser for deterministic pre-parse rejection testing. */
+  readonly inspectWorkflow?: typeof inspectAndSanitizeWildWorkflow;
   getWorkspace(): ScratchWorkspaceAst;
   setWorkspace(
     nextWorkspace: ScratchWorkspaceAst,
@@ -3032,6 +3044,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           const customNodes = controller.customNodeManager
             ? await controller.customNodeManager.listNodes()
             : [];
+          throwIfAborted(exec.signal);
           return {
             ok: true,
             action,
@@ -3069,8 +3082,12 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           const preparedNodes = await controller.customNodeManager.prepareInstall({
             selectedNodes: rawNodes,
             origin: 'agent_tool',
+            signal: exec.signal,
           });
+          throwIfAborted(exec.signal);
           const safeNodeJob = controller.customNodeManager.sanitizeJobForAgent(preparedNodes);
+          const customNodes = await controller.customNodeManager.listNodes();
+          throwIfAborted(exec.signal);
           return {
             ok: true,
             action,
@@ -3081,7 +3098,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
             discoveredDistros: [],
             recommendedPacks: [],
             pendingBootstrapJob: null,
-            customNodes: await controller.customNodeManager.listNodes(),
+            customNodes,
             pendingCustomNodeJob: safeNodeJob,
           };
         }
@@ -3092,6 +3109,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           const distros = controller.scanLocalDistros
             ? await controller.scanLocalDistros(customScanDir)
             : [];
+          throwIfAborted(exec.signal);
           return {
             ok: true,
             action,
@@ -3123,11 +3141,15 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
             };
           }
 
-          const { gpu, packs } = await controller.bootstrapProvisioner.getHydratedCatalog();
+          const { gpu, packs } = await controller.bootstrapProvisioner.getHydratedCatalog({
+            signal: exec.signal,
+          });
+          throwIfAborted(exec.signal);
           let chosenPacks: import('../shared/index.js').BootstrapModelPackId[] = [];
 
           if (Array.isArray(args.selectedPacks) && args.selectedPacks.length > 0) {
             const { isBootstrapModelPackId } = await import('../shared/index.js');
+            throwIfAborted(exec.signal);
             chosenPacks = args.selectedPacks.filter(isBootstrapModelPackId);
           } else {
             const pref = typeof args.stylePreference === 'string' ? args.stylePreference : 'recommended';
@@ -3147,6 +3169,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
                   : ['krea2_turbo_fp8', 'qwen_image_fp8', 'essential_upscale_vae_kit'];
             } else {
               const { getRecommendedInitialPacksForGpu } = await import('../shared/index.js');
+              throwIfAborted(exec.signal);
               chosenPacks = [...getRecommendedInitialPacksForGpu(gpu)];
             }
           }
@@ -3158,12 +3181,15 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
               ? args.targetRootDir.trim()
               : undefined;
 
+          throwIfAborted(exec.signal);
           const prepared = await controller.bootstrapProvisioner.preparePlan({
             mode,
             ...(targetRootDir ? { targetRootDir } : {}),
             selectedPacks: chosenPacks,
             origin: 'agent_tool',
+            signal: exec.signal,
           });
+          throwIfAborted(exec.signal);
 
           const safeJob = controller.bootstrapProvisioner.sanitizeJobForAgent(prepared);
           return {
@@ -3181,8 +3207,9 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
 
         // Default: `inspect`
         const catalogInfo = controller.bootstrapProvisioner
-          ? await controller.bootstrapProvisioner.getHydratedCatalog()
+          ? await controller.bootstrapProvisioner.getHydratedCatalog({ signal: exec.signal })
           : null;
+        throwIfAborted(exec.signal);
         return {
           ok: true,
           action: 'inspect',
@@ -3207,6 +3234,10 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
             : null,
         };
       } catch (err) {
+        // R2-22: Never swallow AbortSignal cancellation into a normal tool return object
+        if (exec.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          throw err;
+        }
         return {
           ok: false,
           action,
@@ -3306,50 +3337,82 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
       throwIfAborted(runCtx.signal);
       const args = asRecord(rawArgs);
       const action = args.action === 'apply_sanitized' ? 'apply_sanitized' : 'inspect';
-      const workflowJson = typeof args.workflowJson === 'string' ? args.workflowJson.trim() : '';
+      const rawWorkflowJson = typeof args.workflowJson === 'string' ? args.workflowJson : '';
+      const workflowJson = rawWorkflowJson.trim();
       const rawFilePath = typeof args.filePath === 'string' ? args.filePath.trim() : '';
       const explicitName = typeof args.filename === 'string' ? args.filename.trim() : '';
 
       try {
-        const nodeList = controller.customNodeManager
-          ? await controller.customNodeManager.listNodes().catch(() => [])
+        const installedCustomNodeIds = controller.customNodeManager
+          ? await controller.customNodeManager.getEnabledNodeIds().catch(() => [])
           : [];
-        const installedCustomNodeIds = nodeList
-          .filter((n) => n.state === 'installed_enabled')
-          .map((n) => n.nodeId);
         const inflateZlibBytes = (compressed: Uint8Array, maxOutputBytes: number): Uint8Array =>
           inflateSync(Buffer.from(compressed), { maxOutputLength: maxOutputBytes });
+        const inspectWorkflowFn = controller.inspectWorkflow ?? inspectAndSanitizeWildWorkflow;
 
+        const maxWorkflowBytes = Math.max(
+          1,
+          controller.maxWorkflowImportBytes ?? MAX_WORKFLOW_IMPORT_BYTES,
+        );
         let report;
         if (workflowJson) {
-          report = inspectAndSanitizeWildWorkflow(
+          const utf8Bytes = Buffer.byteLength(rawWorkflowJson, 'utf8');
+          if (utf8Bytes > maxWorkflowBytes) {
+            return {
+              ok: false,
+              action,
+              appliedToCanvas: false,
+              autoRunExemptBlocked: true,
+              summaryZh: `安全拦截：工作流 JSON 文本大小（${utf8Bytes} UTF-8 bytes）超过上限（${maxWorkflowBytes} bytes），已拒绝解析。`,
+              report: null,
+            };
+          }
+          report = inspectWorkflowFn(
             {
               kind: 'json_text',
-              jsonText: workflowJson,
+              jsonText: rawWorkflowJson,
               filename: explicitName || 'agent-workflow.json',
             },
             { installedCustomNodeIds, inflateZlibBytes },
           );
         } else if (rawFilePath) {
+          // R2-17: Validate allowed extension (.png/.json) BEFORE opening or reading any file on disk!
+          const candidateExt = path.extname(rawFilePath).toLowerCase();
+          if (
+            !(ALLOWED_WORKFLOW_FILE_EXTENSIONS as readonly string[]).includes(candidateExt)
+          ) {
+            return {
+              ok: false,
+              action,
+              appliedToCanvas: false,
+              autoRunExemptBlocked: true,
+              summaryZh: `格式校验拦截：工作流体检仅允许读取 .png / .json 文件，已拒绝「${path.basename(rawFilePath)}」（不支持格式 ${candidateExt || '无后缀'}）。`,
+              report: null,
+            };
+          }
+
           const sharedDir = path.resolve(
             controller.resolveSharedDir
               ? await controller.resolveSharedDir()
               : controller.settings.comfySharedDir,
           );
-          const candidateRoots = [
-            path.join(sharedDir, 'input'),
-            path.join(sharedDir, 'output'),
-            path.join(sharedDir, 'workflows'),
-            sharedDir,
-          ];
+          const candidatePaths = path.isAbsolute(rawFilePath)
+            ? [path.resolve(rawFilePath)]
+            : [
+                path.resolve(sharedDir, 'input', rawFilePath),
+                path.resolve(sharedDir, 'output', rawFilePath),
+                path.resolve(sharedDir, 'workflows', rawFilePath),
+                path.resolve(sharedDir, rawFilePath),
+              ];
           let loadedBytes: Buffer | null = null;
           let resolvedName = explicitName || path.basename(rawFilePath);
-          for (const root of candidateRoots) {
-            const candidate = path.isAbsolute(rawFilePath)
-              ? path.resolve(rawFilePath)
-              : path.resolve(root, rawFilePath);
+          for (const candidate of candidatePaths) {
             try {
-              const found = await readFileWithinRealRoot(root, candidate);
+              // R2-07 & R2-17: Validate against single trusted sharedDir with extension + bounded size check on handle!
+              const found = await readFileWithinRealRoot(sharedDir, candidate, {
+                maxBytes: maxWorkflowBytes,
+                allowedExtensions: ALLOWED_WORKFLOW_FILE_EXTENSIONS,
+              });
               if (found) {
                 loadedBytes = found.bytes;
                 resolvedName = explicitName || path.basename(found.realPath);
@@ -3358,6 +3421,19 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
             } catch (err) {
               if (err instanceof PathBoundaryViolationError) {
                 continue;
+              }
+              if (
+                err instanceof FileSizeLimitExceededError ||
+                err instanceof FileExtensionNotAllowedError
+              ) {
+                return {
+                  ok: false,
+                  action,
+                  appliedToCanvas: false,
+                  autoRunExemptBlocked: true,
+                  summaryZh: `安全拦截（大小/格式超限）：${err.message}`,
+                  report: null,
+                };
               }
               throw err;
             }
@@ -3372,7 +3448,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
               report: null,
             };
           }
-          report = inspectAndSanitizeWildWorkflow(
+          report = inspectWorkflowFn(
             { kind: 'bytes', bytes: loadedBytes, filename: resolvedName },
             { installedCustomNodeIds, inflateZlibBytes },
           );
@@ -3388,23 +3464,44 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         }
 
         throwIfAborted(runCtx.signal);
-        controller.broadcastSse('workflow_inspected', {
-          report,
-          origin: 'agent_tool',
-          appliedToCanvas: action === 'apply_sanitized',
-        });
 
         let appliedToCanvas = false;
         if (action === 'apply_sanitized') {
-          controller.setWorkspace(
-            { ...report.sanitizedWorkspace, gateMode: 'review_first' },
-            {
-              source: 'agent_tool',
-              actionSummaryZh: report.headlineZh,
-              awaitingUserApproval: true,
-            },
-          );
+          const candidateWs = { ...report.sanitizedWorkspace, gateMode: 'review_first' as const };
+          const candidateCompiled = compileWorkspaceAst(candidateWs, { installedCustomNodeIds });
+          const applyDecision = canApplySanitizedWorkflow(report, candidateCompiled);
+          if (!applyDecision.allowed) {
+            controller.broadcastSse('workflow_inspected', {
+              report,
+              origin: 'agent_tool',
+              appliedToCanvas: false,
+            });
+            return {
+              ok: false,
+              action,
+              appliedToCanvas: false,
+              autoRunExemptBlocked: true,
+              summaryZh: applyDecision.reasonZh,
+              report,
+            };
+          }
+          controller.broadcastSse('workflow_inspected', {
+            report,
+            origin: 'agent_tool',
+            appliedToCanvas: true,
+          });
+          controller.setWorkspace(candidateWs, {
+            source: 'agent_tool',
+            actionSummaryZh: report.headlineZh,
+            awaitingUserApproval: true,
+          });
           appliedToCanvas = true;
+        } else {
+          controller.broadcastSse('workflow_inspected', {
+            report,
+            origin: 'agent_tool',
+            appliedToCanvas: false,
+          });
         }
 
         return {
@@ -3418,6 +3515,9 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           report,
         };
       } catch (err) {
+        if (runCtx.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          throw err;
+        }
         return {
           ok: false,
           action,

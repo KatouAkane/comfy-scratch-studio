@@ -161,6 +161,8 @@ export interface MeasuredInpaintMaskInfo {
   readonly frozenMaskAbsPath?: string;
   /** Absolute path to the isolated read-only frozen reference image snapshot on host disk. */
   readonly frozenImageAbsPath?: string;
+  /** R2-15: SHA-256 fingerprint of the separate frozen reference image snapshot (e.g. `sha256:...`). */
+  readonly imageFingerprint?: string;
 }
 
 export interface MeasuredInputImageInfo {
@@ -831,6 +833,8 @@ export interface CuratedModelArtifactFile {
   readonly filename: string;
   readonly sizeBytes: number;
   readonly sha256?: string;
+  readonly architecture?: string;
+  readonly quantization?: string;
   readonly domesticUrl: string;
   readonly fallbackUrl: string;
   readonly sharedAcrossPacks?: boolean;
@@ -846,6 +850,10 @@ export interface CuratedModelPackSpec {
   readonly minVramGbRecommended: number;
   readonly requiresBlackwellNvfp4?: boolean;
   readonly requiresCustomNodeId?: CuratedCustomNodeId;
+  /** R2-12: Tracks whether upstream weights/architecture/quantization/SHA-256 have been verified. */
+  readonly sourceVerificationStatus?: 'verified' | 'unverified_paused';
+  /** R2-12: When true, entry is paused from all automatic GPU recommendations until upstream is confirmed. */
+  readonly recommendationPaused?: boolean;
   readonly files: readonly CuratedModelArtifactFile[];
   readonly nominalTotalBytes: number;
   readonly canvasBinding?: {
@@ -1017,6 +1025,9 @@ export interface CuratedCustomNodePackSpec {
   readonly subtitleZh: string;
   readonly licenseSpdx: string;
   readonly pinnedTag: string;
+  readonly pinnedCommit: string;
+  /** R2-08: Verified SHA-256 hex digest of the pinned upstream archive (null disables real unverified install). */
+  readonly trustedArchiveSha256: string | null;
   readonly repoUrl: string;
   readonly domesticZipUrl: string;
   readonly fallbackZipUrl: string;
@@ -1024,6 +1035,13 @@ export interface CuratedCustomNodePackSpec {
   readonly heavyDepsWarningZh?: string;
   readonly verifyNodeClasses: readonly string[];
   readonly unlocksSummaryZh: string;
+}
+
+export interface CustomNodePinnedArchiveBinding {
+  readonly nodeId: CuratedCustomNodeId;
+  readonly pinnedTag: string;
+  readonly pinnedCommit: string;
+  readonly archiveSha256: string;
 }
 
 export interface InstalledCustomNodeStatus extends CuratedCustomNodePackSpec {
@@ -1040,6 +1058,8 @@ export interface CustomNodeInstallTicket {
   readonly detectedTorchVersion: string | null;
   readonly torchPinProtected: boolean;
   readonly selectedNodes: readonly CuratedCustomNodeId[];
+  /** R2-08: Per-node immutable version + trusted SHA-256 digest bound into the approval ticket. */
+  readonly pinnedArchives: Readonly<Partial<Record<CuratedCustomNodeId, CustomNodePinnedArchiveBinding>>>;
   readonly estimatedTotalBytes: number;
   readonly confirmationRequired: true;
   readonly confirmationToken?: string;

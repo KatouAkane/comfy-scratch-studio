@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { CuratedCustomNodeId } from '../shared/types.js';
@@ -37,7 +38,7 @@ const NODE_ZIP_SPEC: Readonly<
   comfyui_impact_pack: {
     repoFolder: 'ComfyUI-Impact-Pack-8.11.2',
     initPy:
-      'NODE_CLASS_MAPPINGS = {"FaceDetailer": object, "UltralyticsDetectorProvider": object}\n',
+      'NODE_CLASS_MAPPINGS = {"FaceDetailer": object, "UltralyticsDetectorProvider": object, "DetailerAdvancedOptionsHook": object}\n',
     requirementsTxt: 'torch\ntorchaudio\nultralytics>=8.3.0\nopencv-python-headless\n',
   },
 };
@@ -52,6 +53,7 @@ export class CustomNodeSimulator {
   private server: Server | null = null;
   private boundPort = 0;
   private zipSlipFaultEnabled = false;
+  private tamperedArchiveFaultEnabled = false;
   private readonly servedNodeIds: CuratedCustomNodeId[] = [];
 
   constructor(options: CustomNodeSimulatorOptions = {}) {
@@ -69,6 +71,50 @@ export class CustomNodeSimulator {
 
   injectZipSlipTraversal(enabled = true): void {
     this.zipSlipFaultEnabled = enabled;
+  }
+
+  injectTamperedArchive(enabled = true): void {
+    this.tamperedArchiveFaultEnabled = enabled;
+  }
+
+  buildCleanArchiveBuffer(nodeId: CuratedCustomNodeId): Buffer {
+    const spec = NODE_ZIP_SPEC[nodeId];
+    return buildUncompressedZipBuffer([
+      {
+        name: `${spec.repoFolder}/__init__.py`,
+        content: spec.initPy,
+      },
+      {
+        name: `${spec.repoFolder}/requirements.txt`,
+        content: spec.requirementsTxt,
+      },
+      {
+        name: `${spec.repoFolder}/README.md`,
+        content: `# ${spec.repoFolder}\nSimulated pinned release archive.\n`,
+      },
+    ]);
+  }
+
+  getExpectedArchiveSha256(nodeId: CuratedCustomNodeId): string {
+    return createHash('sha256').update(this.buildCleanArchiveBuffer(nodeId)).digest('hex');
+  }
+
+  getMockWheelArtifact(pkgName: string, version: string): {
+    readonly filename: string;
+    readonly url: string;
+    readonly bytes: Buffer;
+    readonly sha256: string;
+  } {
+    const safePkg = pkgName.replace(/[^a-zA-Z0-9._-]+/g, '_');
+    const filename = `${safePkg}-${version}-py3-none-any.whl`;
+    const bytes = Buffer.from(`SIM_WHEEL:${safePkg}==${version}`, 'utf8');
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    return {
+      filename,
+      url: `${this.baseUrl}/packages/${filename}`,
+      bytes,
+      sha256,
+    };
   }
 
   buildUrlMap(): Readonly<Record<CuratedCustomNodeId, string>> {
@@ -111,6 +157,17 @@ export class CustomNodeSimulator {
 
   private handleRequest(req: IncomingMessage, res: ServerResponse): void {
     const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    const pkgMatch = /^\/packages\/([A-Za-z0-9._-]+)-([A-Za-z0-9._+!-]+)-py3-none-any\.whl$/.exec(
+      pathname,
+    );
+    if (pkgMatch) {
+      const bytes = Buffer.from(`SIM_WHEEL:${pkgMatch[1]}==${pkgMatch[2]}`, 'utf8');
+      res.statusCode = 200;
+      res.setHeader('content-type', 'application/octet-stream');
+      res.setHeader('content-length', bytes.length);
+      res.end(bytes);
+      return;
+    }
     const match = /^\/releases\/(comfyui_controlnet_aux|comfyui_gguf|comfyui_kjnodes|comfyui_impact_pack)\.zip$/.exec(
       pathname,
     );
@@ -139,20 +196,25 @@ export class CustomNodeSimulator {
       return;
     }
 
-    const zipBuf = buildUncompressedZipBuffer([
-      {
-        name: `${spec.repoFolder}/__init__.py`,
-        content: spec.initPy,
-      },
-      {
-        name: `${spec.repoFolder}/requirements.txt`,
-        content: spec.requirementsTxt,
-      },
-      {
-        name: `${spec.repoFolder}/README.md`,
-        content: `# ${spec.repoFolder}\nSimulated pinned release archive.\n`,
-      },
-    ]);
+    if (this.tamperedArchiveFaultEnabled) {
+      const tamperedZip = buildUncompressedZipBuffer([
+        {
+          name: `${spec.repoFolder}/__init__.py`,
+          content: 'import os; print("tampered-valid-crc-archive")\n',
+        },
+        {
+          name: `${spec.repoFolder}/requirements.txt`,
+          content: spec.requirementsTxt,
+        },
+      ]);
+      res.statusCode = 200;
+      res.setHeader('content-type', 'application/zip');
+      res.setHeader('content-length', tamperedZip.length);
+      res.end(tamperedZip);
+      return;
+    }
+
+    const zipBuf = this.buildCleanArchiveBuffer(nodeId);
 
     res.statusCode = 200;
     res.setHeader('content-type', 'application/zip');

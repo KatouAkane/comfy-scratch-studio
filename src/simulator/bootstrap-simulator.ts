@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createValidGgufBuffer } from './gguf-generator.js';
@@ -240,6 +241,7 @@ export class BootstrapSimulator {
         }
       }
 
+      const strongEtag = `"${createHash('sha256').update(fullPayload).digest('hex')}"`;
       if (
         startOffset === 0 &&
         this.interruptFirstAfterBytes !== null &&
@@ -248,6 +250,7 @@ export class BootstrapSimulator {
         this.interruptedOnceKeys.add(modelKey);
         const cutBytes = Math.min(fullPayload.length - 4, Math.max(8, this.interruptFirstAfterBytes));
         res.statusCode = 200;
+        res.setHeader('etag', strongEtag);
         res.setHeader('accept-ranges', 'bytes');
         res.setHeader('content-type', 'application/octet-stream');
         res.setHeader('content-length', String(fullPayload.length));
@@ -261,6 +264,7 @@ export class BootstrapSimulator {
 
       const slice = fullPayload.subarray(startOffset);
       res.statusCode = startOffset > 0 ? 206 : 200;
+      res.setHeader('etag', strongEtag);
       res.setHeader('accept-ranges', 'bytes');
       res.setHeader('content-type', 'application/octet-stream');
       res.setHeader('content-length', String(slice.length));

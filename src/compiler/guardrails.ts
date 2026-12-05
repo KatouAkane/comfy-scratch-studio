@@ -497,6 +497,17 @@ export function validateAstGuardrails(
       const rawVae = String(
         loader.params.vaeName ?? BLOCK_CATALOG.model_krea2_loader.defaultParams.vaeName,
       ).trim();
+      for (const rawName of [loader.params.unetName, loader.params.clipName]) {
+        if (typeof rawName === 'string' && rawName.trim().toLowerCase().endsWith('.gguf') && rawName !== rawName.trim()) {
+          diagnostics.push({
+            code: 'E_SLOT_TYPE_MISMATCH',
+            severity: 'BLOCK',
+            blockId: loader.id,
+            messageZh: 'GGUF 模型名不能包含首尾空白，必须与磁盘原名完全一致。',
+            remediationZh: '重新选择原名无首尾空白的 GGUF 文件。',
+          });
+        }
+      }
       const lowerUnet = rawUnet.toLowerCase();
       const lowerClip = rawClip.toLowerCase();
       const lowerVae = rawVae.toLowerCase();
@@ -1326,6 +1337,7 @@ export function validateComfyPromptGuardrails(
   }
 
   const samplerEntries: Array<[string, ComfyNodeSpec]> = [];
+  const faceDetailerEntries: Array<[string, ComfyNodeSpec]> = [];
   const tiledVaeEntries: Array<[string, ComfyNodeSpec]> = [];
   const untiledVaeEntries: Array<[string, ComfyNodeSpec]> = [];
   const latentUpscaleEntries: Array<[string, ComfyNodeSpec]> = [];
@@ -1334,6 +1346,9 @@ export function validateComfyPromptGuardrails(
   for (const [nodeId, node] of entries) {
     if (isSamplerNodeClass(node.class_type)) {
       samplerEntries.push([nodeId, node]);
+      if (node.class_type === 'FaceDetailer') {
+        faceDetailerEntries.push([nodeId, node]);
+      }
     } else if (node.class_type === 'VAEDecodeTiled') {
       tiledVaeEntries.push([nodeId, node]);
     } else if (node.class_type === 'VAEDecode') {
@@ -1549,6 +1564,51 @@ export function validateComfyPromptGuardrails(
         blockId: nodeId,
         messageZh: `ComfyUI 后置红线 1 阻断：VAEDecodeTiled 节点 #${nodeId} 参数违法（tile_size=${String(tileSize)}, overlap=${String(overlap)}），不等于锁死值 512/64。`,
         remediationZh: '必须硬锁 tile_size = 512, overlap = 64, temporal_size = 64, temporal_overlap = 8。',
+      });
+    }
+  }
+
+  // R2-25: Enforce explicit 512/64 internal VAE decode contract on FaceDetailer nodes
+  for (const [nodeId, node] of faceDetailerEntries) {
+    if (
+      context.installedCustomNodeIds !== undefined &&
+      !context.installedCustomNodeIds.includes('comfyui_impact_pack')
+    ) {
+      diagnostics.push({
+        code: 'E_SLOT_TYPE_MISMATCH',
+        severity: 'BLOCK',
+        blockId: nodeId,
+        messageZh: `ComfyUI 后置校验阻断：FaceDetailer 节点 #${nodeId} 需要固定版本 ComfyUI-Impact-Pack（含 DetailerAdvancedOptionsHook）支持。`,
+        remediationZh: '请安装并启用锁定版本的 ComfyUI-Impact-Pack，或改用零采样超分/原生 512 局部精修。',
+      });
+    }
+
+    const tiledDecodeOk = node.inputs.tiled_decode === true;
+    const tiledEncodeOk = node.inputs.tiled_encode === true;
+    const hookRef = node.inputs.detailer_hook;
+    const hookNodeId =
+      Array.isArray(hookRef) &&
+      hookRef.length === 2 &&
+      typeof hookRef[0] === 'string' &&
+      hookRef[1] === 0
+        ? hookRef[0]
+        : null;
+    const hookNode = hookNodeId ? prompt[hookNodeId] : undefined;
+    const hookValid =
+      hookNode?.class_type === 'DetailerAdvancedOptionsHook' &&
+      hookNode.inputs.vae_decode_mode === 'tiled' &&
+      hookNode.inputs.vae_encode_mode === 'tiled' &&
+      hookNode.inputs.vae_tile_size === RX9070XT_LOCKED_VAE_TILE_SIZE &&
+      hookNode.inputs.vae_tile_overlap === RX9070XT_LOCKED_VAE_OVERLAP;
+
+    if (!tiledDecodeOk || !tiledEncodeOk || !hookValid) {
+      diagnostics.push({
+        code: 'E_RX9070_VAE_TILE_UNSAFE',
+        severity: 'BLOCK',
+        blockId: nodeId,
+        messageZh: `ComfyUI 后置红线 1 阻断：FaceDetailer 节点 #${nodeId} 缺少显式 512/64 内部 VAE 分块解码契约（tiled_decode=${String(node.inputs.tiled_decode)}, tiled_encode=${String(node.inputs.tiled_encode)}, detailer_hook=${hookNode?.class_type ?? 'missing'}）。`,
+        remediationZh:
+          '必须启用 tiled_decode=true、tiled_encode=true 并绑定 DetailerAdvancedOptionsHook（vae_decode_mode="tiled", vae_encode_mode="tiled", vae_tile_size=512, vae_tile_overlap=64），或切换为受控原生 512 节点组合。',
       });
     }
   }

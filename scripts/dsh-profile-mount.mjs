@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import {
   copyFile,
+  lstat,
   mkdir,
   readdir,
   readFile,
@@ -49,16 +50,20 @@ async function pathExists(targetPath) {
   }
 }
 
-async function writeTextAtomic(filePath, content) {
+async function writeBytesAtomic(filePath, content) {
   await mkdir(path.dirname(filePath), { recursive: true });
   const tempPath = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
   try {
-    await writeFile(tempPath, content, 'utf8');
+    await writeFile(tempPath, content);
     await rename(tempPath, filePath);
   } catch (err) {
     await rm(tempPath, { force: true }).catch(() => {});
     throw err;
   }
+}
+
+async function writeTextAtomic(filePath, content) {
+  await writeBytesAtomic(filePath, Buffer.from(content, 'utf8'));
 }
 
 /**
@@ -479,13 +484,26 @@ export async function inspectDshProfile(options = {}) {
   };
 }
 
+export const TRACKED_PROFILE_FILES = Object.freeze([
+  'package.json',
+  'pnpm-lock.yaml',
+  'cordis.patch.yml',
+]);
+const TRACKED_PROFILE_FILE_SET = new Set(TRACKED_PROFILE_FILES);
+
+function isStrictChildPath(rootDir, candidatePath) {
+  const rel = path.relative(rootDir, candidatePath);
+  if (!rel || rel === '.' || rel === '..') return false;
+  if (rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+  return true;
+}
+
 async function createProfileBackupSnapshot(profileDir, snapshotName) {
   const snapshotDir = path.join(profileDir, '.comfy-scratch-backups', snapshotName);
   await mkdir(snapshotDir, { recursive: true });
-  const trackedFiles = ['package.json', 'pnpm-lock.yaml', 'cordis.patch.yml'];
   const manifestFiles = {};
 
-  for (const rel of trackedFiles) {
+  for (const rel of TRACKED_PROFILE_FILES) {
     const src = path.join(profileDir, rel);
     if (await pathExists(src)) {
       const dst = path.join(snapshotDir, rel);
@@ -515,29 +533,208 @@ async function createProfileBackupSnapshot(profileDir, snapshotName) {
   return { snapshotDir, manifest };
 }
 
-async function restoreProfileSnapshotFiles(profileDir, snapshotDir) {
-  const manifestPath = path.join(snapshotDir, 'backup-manifest.json');
-  if (!(await pathExists(manifestPath))) {
-    throw new Error(`Backup manifest not found: ${manifestPath}`);
+async function prepareProfileSnapshotRestore(profileDir, snapshotDir) {
+  const resolvedProfile = path.resolve(profileDir);
+  const resolvedSnapshot = path.resolve(snapshotDir);
+  const profileLstat = await lstat(resolvedProfile);
+  if (profileLstat.isSymbolicLink() || !profileLstat.isDirectory()) {
+    throw new Error(`Profile directory is a symlink/junction or not a directory: ${resolvedProfile}`);
   }
-  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
-  for (const [rel, meta] of Object.entries(manifest.files ?? {})) {
-    const targetPath = path.join(profileDir, rel);
-    if (meta?.present) {
-      const backupFile = path.join(snapshotDir, rel);
-      const actualHash = await sha256File(backupFile);
-      if (meta.sha256 && actualHash !== meta.sha256) {
-        throw new Error(
-          `Backup integrity check failed for ${backupFile} (expected ${meta.sha256}, got ${actualHash})`,
-        );
+  const realProfileDir = await realpath(resolvedProfile);
+
+  // R2-10: If snapshotDir lies under profileDir, verify every intermediate segment (e.g. `.comfy-scratch-backups`)
+  // has NO symlinks/junctions before reading the manifest!
+  if (isStrictChildPath(resolvedProfile, resolvedSnapshot)) {
+    const relSegs = path
+      .relative(resolvedProfile, resolvedSnapshot)
+      .split(path.sep)
+      .filter((s) => s.length > 0);
+    let walk = resolvedProfile;
+    for (const seg of relSegs) {
+      walk = path.join(walk, seg);
+      const segStat = await lstat(walk);
+      if (segStat.isSymbolicLink() || !segStat.isDirectory()) {
+        throw new Error(`Snapshot ancestor is a symlink/junction or not a directory: ${walk}`);
       }
-      const text = await readFile(backupFile, 'utf8');
-      await writeTextAtomic(targetPath, text);
-    } else {
-      await rm(targetPath, { force: true });
+    }
+  } else {
+    const snapshotLstat = await lstat(resolvedSnapshot);
+    if (snapshotLstat.isSymbolicLink() || !snapshotLstat.isDirectory()) {
+      throw new Error(`Snapshot directory is a symlink/junction or not a directory: ${resolvedSnapshot}`);
     }
   }
+  const realSnapshotDir = await realpath(resolvedSnapshot);
+  if (
+    isStrictChildPath(resolvedProfile, resolvedSnapshot) &&
+    !isStrictChildPath(realProfileDir, realSnapshotDir)
+  ) {
+    throw new Error(`Snapshot directory escapes profile boundary: ${resolvedSnapshot}`);
+  }
+
+  const manifestPath = path.join(realSnapshotDir, 'backup-manifest.json');
+  let manifestLstat;
+  try {
+    manifestLstat = await lstat(manifestPath);
+  } catch {
+    throw new Error(`Backup manifest not found: ${manifestPath}`);
+  }
+  if (manifestLstat.isSymbolicLink() || !manifestLstat.isFile()) {
+    throw new Error(`Backup manifest must be a regular file (not symlink): ${manifestPath}`);
+  }
+
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new Error('Backup manifest is malformed: expected JSON object');
+  }
+  const rawFiles = manifest.files;
+  if (!rawFiles || typeof rawFiles !== 'object' || Array.isArray(rawFiles)) {
+    throw new Error('Backup manifest is malformed: missing files map');
+  }
+
+  // R2-10: Strictly validate the exact fixed tracked file set & every target boundary BEFORE ANY mutation!
+  const manifestKeys = Object.keys(rawFiles);
+  for (const key of manifestKeys) {
+    if (
+      !TRACKED_PROFILE_FILE_SET.has(key) ||
+      key.includes('/') ||
+      key.includes('\\') ||
+      key.includes('\0') ||
+      path.basename(key) !== key
+    ) {
+      throw new Error(`Backup manifest contains illegal or unknown file entry: ${key}`);
+    }
+  }
+  for (const requiredKey of TRACKED_PROFILE_FILES) {
+    if (!Object.prototype.hasOwnProperty.call(rawFiles, requiredKey)) {
+      throw new Error(`Backup manifest is missing required tracked file entry: ${requiredKey}`);
+    }
+  }
+
+  // R2-10 & R2-23: Pre-verify ALL files, mandatory SHA-256 digests, and read verified buffers + live rollback state
+  // purely read-only BEFORE creating pre-unmount backup OR mutating profileDir!
+  const validatedEntries = [];
+  for (const rel of TRACKED_PROFILE_FILES) {
+    const meta = rawFiles[rel];
+    if (!meta || typeof meta !== 'object' || typeof meta.present !== 'boolean') {
+      throw new Error(`Backup manifest entry for ${rel} is invalid`);
+    }
+    const targetPath = path.resolve(realProfileDir, rel);
+    if (!isStrictChildPath(realProfileDir, targetPath)) {
+      throw new Error(`Backup restore target escapes profile boundary: ${rel}`);
+    }
+    let liveExisted = false;
+    let liveBytes = null;
+    try {
+      const targetSt = await lstat(targetPath);
+      if (targetSt.isSymbolicLink() || !targetSt.isFile()) {
+        throw new Error(`Backup restore target is a symlink/reparse point or non-file: ${targetPath}`);
+      }
+      liveExisted = true;
+      liveBytes = await readFile(targetPath);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+
+    if (meta.present) {
+      const expectedHash =
+        typeof meta.sha256 === 'string' ? meta.sha256.trim().toLowerCase() : '';
+      if (!/^[a-f0-9]{64}$/.test(expectedHash)) {
+        throw new Error(
+          `Backup manifest missing required valid sha256 digest for present file ${rel}`,
+        );
+      }
+      const backupFile = path.resolve(realSnapshotDir, rel);
+      if (!isStrictChildPath(realSnapshotDir, backupFile)) {
+        throw new Error(`Backup source file escapes snapshot boundary: ${rel}`);
+      }
+      const backupSt = await lstat(backupFile);
+      if (backupSt.isSymbolicLink() || !backupSt.isFile()) {
+        throw new Error(`Backup source file is a symlink/reparse point or non-file: ${backupFile}`);
+      }
+      const backupBytes = await readFile(backupFile);
+      const actualHash = createHash('sha256').update(backupBytes).digest('hex');
+      if (actualHash !== expectedHash) {
+        throw new Error(
+          `Backup integrity check failed for ${backupFile} (expected ${expectedHash}, got ${actualHash})`,
+        );
+      }
+      validatedEntries.push({
+        rel,
+        meta,
+        targetPath,
+        backupFile,
+        backupBytes,
+        liveExisted,
+        liveBytes,
+      });
+    } else {
+      if (meta.sha256 !== null && meta.sha256 !== undefined) {
+        throw new Error(`Backup manifest entry for absent file ${rel} must have null sha256`);
+      }
+      validatedEntries.push({
+        rel,
+        meta,
+        targetPath,
+        backupFile: null,
+        backupBytes: null,
+        liveExisted,
+        liveBytes,
+      });
+    }
+  }
+
+  return {
+    manifest,
+    validatedEntries,
+    realProfileDir,
+    realSnapshotDir,
+  };
+}
+
+async function applyPreparedProfileSnapshotRestore(plan) {
+  const { manifest, validatedEntries } = plan;
+  const appliedEntries = [];
+  try {
+    for (const item of validatedEntries) {
+      try {
+        const curSt = await lstat(item.targetPath);
+        if (curSt.isSymbolicLink() || !curSt.isFile()) {
+          throw new Error(
+            `Backup restore target became symlink/reparse point or non-file before apply: ${item.targetPath}`,
+          );
+        }
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err;
+      }
+
+      if (item.meta.present) {
+        await writeBytesAtomic(item.targetPath, item.backupBytes);
+      } else {
+        await rm(item.targetPath, { force: true });
+      }
+      appliedEntries.push(item);
+    }
+  } catch (applyErr) {
+    for (let i = appliedEntries.length - 1; i >= 0; i -= 1) {
+      const prev = appliedEntries[i];
+      try {
+        if (prev.liveExisted && prev.liveBytes !== null) {
+          await writeBytesAtomic(prev.targetPath, prev.liveBytes);
+        } else {
+          await rm(prev.targetPath, { force: true });
+        }
+      } catch {
+        // best-effort rollback
+      }
+    }
+    throw applyErr;
+  }
   return manifest;
+}
+
+async function restoreProfileSnapshotFiles(profileDir, snapshotDir) {
+  const plan = await prepareProfileSnapshotRestore(profileDir, snapshotDir);
+  return await applyPreparedProfileSnapshotRestore(plan);
 }
 
 /**
@@ -661,10 +858,25 @@ export async function mountPluginToDshProfile(options = {}) {
   }
 }
 
-/**
- * Cleanly unmounts `dsh-plugin-comfy-scratch` from the target DSH profile
- * (or restores the exact SHA-256 verified `baseline-pre-mount` snapshot when `restoreBaselineBackup: true`).
- */
+async function assertProfileCleanupDirectory(profileDir, directory) {
+  const relative = path.relative(profileDir, directory);
+  if (!isStrictChildPath(profileDir, directory)) throw new Error('Cleanup directory escapes Profile');
+  let current = profileDir;
+  for (const segment of ['', ...relative.split(path.sep)]) {
+    current = path.join(current, segment);
+    try {
+      const st = await lstat(current);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`Profile cleanup requires an ordinary directory: ${current}`);
+      }
+    } catch (err) {
+      if (err?.code === 'ENOENT') return;
+      throw err;
+    }
+  }
+}
+
+/** Unmount the plugin, optionally restoring the verified pre-mount Profile snapshot. */
 export async function unmountPluginFromDshProfile(options = {}) {
   const statusBefore = await inspectDshProfile(options);
   const { toolchain } = statusBefore;
@@ -687,9 +899,6 @@ export async function unmountPluginFromDshProfile(options = {}) {
     );
   }
 
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  await createProfileBackupSnapshot(toolchain.profileDir, `pre-unmount-${stamp}`);
-
   const baselineDir = path.join(
     toolchain.profileDir,
     '.comfy-scratch-backups',
@@ -697,11 +906,23 @@ export async function unmountPluginFromDshProfile(options = {}) {
   );
   const targetModuleDir = path.join(toolchain.profileDir, 'node_modules', PLUGIN_NAME);
 
+  const localBundlesDir = path.join(toolchain.profileDir, '.local-bundles');
+  await assertProfileCleanupDirectory(toolchain.profileDir, targetModuleDir);
+  await assertProfileCleanupDirectory(toolchain.profileDir, localBundlesDir);
+
   if (options.restoreBaselineBackup) {
     if (!(await pathExists(path.join(baselineDir, 'backup-manifest.json')))) {
       throw new Error(`未找到首次挂载前基线备份：${baselineDir}`);
     }
-    const manifest = await restoreProfileSnapshotFiles(toolchain.profileDir, baselineDir);
+    // R2-10: Purely read-only pre-verification of manifest, fixed file set, target boundaries,
+    // and ALL SHA-256 digests BEFORE creating `pre-unmount-*` backup or writing anything!
+    const restorePlan = await prepareProfileSnapshotRestore(toolchain.profileDir, baselineDir);
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    await createProfileBackupSnapshot(toolchain.profileDir, `pre-unmount-${stamp}`);
+
+    const manifest = await applyPreparedProfileSnapshotRestore(restorePlan);
+    await assertProfileCleanupDirectory(toolchain.profileDir, targetModuleDir);
     await rm(targetModuleDir, { recursive: true, force: true });
     if (options.pnpmRunner) {
       const hadLock = Boolean(manifest.files?.['pnpm-lock.yaml']?.present);
@@ -712,6 +933,9 @@ export async function unmountPluginFromDshProfile(options = {}) {
       );
     }
   } else {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    await createProfileBackupSnapshot(toolchain.profileDir, `pre-unmount-${stamp}`);
+
     // 1. Remove from `dsh.profile.bundles` and `dependencies` in `package.json`
     const pkgPath = path.join(toolchain.profileDir, 'package.json');
     const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
@@ -733,6 +957,7 @@ export async function unmountPluginFromDshProfile(options = {}) {
     }
 
     // 3. Remove self-contained module directory (or invoke custom pnpmRunner when injected)
+    await assertProfileCleanupDirectory(toolchain.profileDir, targetModuleDir);
     if (hadDep && options.pnpmRunner) {
       await options.pnpmRunner(toolchain, toolchain.profileDir, ['remove', PLUGIN_NAME]);
     } else {
@@ -741,7 +966,7 @@ export async function unmountPluginFromDshProfile(options = {}) {
   }
 
   // Clean local packed tarball cache
-  const localBundlesDir = path.join(toolchain.profileDir, '.local-bundles');
+  await assertProfileCleanupDirectory(toolchain.profileDir, localBundlesDir);
   if (await pathExists(localBundlesDir)) {
     const files = await readdir(localBundlesDir);
     for (const f of files) {
@@ -815,10 +1040,26 @@ function parseCliArgs(argv) {
   return { command, opts };
 }
 
+const FAST_SYNC_REQUIRED_FILES = [
+  'dist/host/index.js',
+  'dist/client.js',
+  'locale/zh.json',
+  'locale/en.json',
+  'cordis.patch.yml',
+  'README.md',
+  'package.json',
+];
+
+const FAST_SYNC_OPTIONAL_FILES = [
+  'dist/host/index.d.ts',
+  'dist/client/index.d.ts',
+];
+
 /**
- * Ultra-fast (<80ms) in-place artifact sync when `dsh-plugin-comfy-scratch` is already mounted.
- * Copies only the single-file runtime bundles + manifest into `node_modules/dsh-plugin-comfy-scratch`
- * without touching `package.json` or `cordis.patch.yml` mtime (preventing slow profile graph rebuilds).
+ * Ultra-fast in-place artifact sync when `dsh-plugin-comfy-scratch` is already mounted.
+ * R2-24: Stages and verifies the complete runtime bundle on the same volume BEFORE swapping
+ * `node_modules/dsh-plugin-comfy-scratch`, preserving the old working package on any missing
+ * file, copy error, or rename failure.
  */
 export async function fastSyncPluginToDshProfile(options = {}) {
   const statusBefore = await inspectDshProfile(options);
@@ -845,28 +1086,104 @@ export async function fastSyncPluginToDshProfile(options = {}) {
     };
   }
 
-  const targetModuleDir = path.join(toolchain.profileDir, 'node_modules', PLUGIN_NAME);
-  await rm(targetModuleDir, { recursive: true, force: true });
-  const syncRelFiles = [
-    'dist/host/index.js',
-    'dist/host/index.d.ts',
-    'dist/client.js',
-    'dist/client/index.d.ts',
-    'locale/zh.json',
-    'locale/en.json',
-    'cordis.patch.yml',
-    'README.md',
-    'package.json',
-  ];
-  let syncedFiles = 0;
-  for (const rel of syncRelFiles) {
+  const copyFileFn = options.copyFileImpl ?? copyFile;
+  const renameFn = options.renameImpl ?? rename;
+
+  // 1. Pre-verify every required source artifact exists and is a regular non-empty file
+  const sourceManifest = [];
+  for (const rel of FAST_SYNC_REQUIRED_FILES) {
     const src = path.join(pluginRoot, rel);
-    if (await pathExists(src)) {
-      const dst = path.join(targetModuleDir, rel);
+    let st;
+    try {
+      st = await lstat(src);
+    } catch {
+      throw new Error(`fast-sync 拦截：源目录缺少必需运行时文件 ${rel}（拒绝破坏当前已安装版本）。`);
+    }
+    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) {
+      throw new Error(`fast-sync 拦截：源运行时文件 ${rel} 非有效普通文件或为空。`);
+    }
+    sourceManifest.push({ rel, src, expectedSize: st.size, required: true });
+  }
+  for (const rel of FAST_SYNC_OPTIONAL_FILES) {
+    const src = path.join(pluginRoot, rel);
+    try {
+      const st = await lstat(src);
+      if (!st.isSymbolicLink() && st.isFile()) {
+        sourceManifest.push({ rel, src, expectedSize: st.size, required: false });
+      }
+    } catch {
+      // optional declaration file omitted
+    }
+  }
+
+  // Validate source package.json before staging
+  const srcPkgRaw = await readFile(path.join(pluginRoot, 'package.json'), 'utf8');
+  let srcPkg;
+  try {
+    srcPkg = JSON.parse(srcPkgRaw);
+  } catch (err) {
+    throw new Error(`fast-sync 拦截：源 package.json 无法解析（${err instanceof Error ? err.message : String(err)}）。`);
+  }
+  if (!srcPkg || srcPkg.name !== PLUGIN_NAME) {
+    throw new Error(`fast-sync 拦截：源 package.json 名称不匹配（期望 ${PLUGIN_NAME}）。`);
+  }
+
+  const nodeModulesDir = path.join(toolchain.profileDir, 'node_modules');
+  await mkdir(nodeModulesDir, { recursive: true });
+  const targetModuleDir = path.join(nodeModulesDir, PLUGIN_NAME);
+  const nonce = `${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`;
+  const stageDir = path.join(nodeModulesDir, `.${PLUGIN_NAME}.fast-sync-stage-${nonce}`);
+  const backupDir = path.join(nodeModulesDir, `.${PLUGIN_NAME}.fast-sync-prev-${nonce}`);
+
+  let syncedFiles = 0;
+  try {
+    // 2. Stage complete new bundle on the same volume (leaving targetModuleDir completely untouched!)
+    await mkdir(stageDir, { recursive: true });
+    for (const entry of sourceManifest) {
+      const dst = path.join(stageDir, entry.rel);
       await mkdir(path.dirname(dst), { recursive: true });
-      await copyFile(src, dst);
+      await copyFileFn(entry.src, dst);
       syncedFiles += 1;
     }
+
+    // 3. Verify staged bundle completeness & integrity before switching
+    for (const entry of sourceManifest) {
+      if (!entry.required) continue;
+      const stagedFile = path.join(stageDir, entry.rel);
+      const st = await lstat(stagedFile);
+      if (st.isSymbolicLink() || !st.isFile() || st.size !== entry.expectedSize) {
+        throw new Error(
+          `fast-sync 校验失败：暂存文件 ${entry.rel} 缺失或大小不一致（期望 ${entry.expectedSize}B，实际 ${st.size}B）。`,
+        );
+      }
+    }
+    const stagedPkg = JSON.parse(await readFile(path.join(stageDir, 'package.json'), 'utf8'));
+    if (!stagedPkg || stagedPkg.name !== PLUGIN_NAME) {
+      throw new Error('fast-sync 校验失败：暂存包 package.json 无效。');
+    }
+
+    // 4. Atomic-style directory swap with rollback to previous working bundle on failure
+    const hadExistingTarget = await pathExists(targetModuleDir);
+    let movedTargetToBackup = false;
+    try {
+      if (hadExistingTarget) {
+        await renameFn(targetModuleDir, backupDir);
+        movedTargetToBackup = true;
+      }
+      await renameFn(stageDir, targetModuleDir);
+    } catch (swapErr) {
+      if (movedTargetToBackup && !(await pathExists(targetModuleDir))) {
+        await renameFn(backupDir, targetModuleDir).catch(() => {});
+      }
+      throw swapErr;
+    }
+
+    if (movedTargetToBackup) {
+      await rm(backupDir, { recursive: true, force: true }).catch(() => {});
+    }
+  } catch (err) {
+    await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
   }
 
   const statusAfter = await inspectDshProfile(options);

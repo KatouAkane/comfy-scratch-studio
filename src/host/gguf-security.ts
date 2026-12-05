@@ -1,6 +1,8 @@
-import { open, stat } from 'node:fs/promises';
+import { constants as fsConstants, type BigIntStats, type Stats } from 'node:fs';
+import { lstat, open, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { GgufHeaderMetadataSummary } from '../shared/index.js';
+import { isPathInsideRoot, PathBoundaryViolationError } from './network-security.js';
 
 export const ALLOWED_GGUF_EXTENSION = '.gguf';
 
@@ -19,6 +21,7 @@ export type GgufSecurityErrorCode =
   | 'E_GGUF_DISGUISED_FORMAT'
   | 'E_GGUF_INVALID_MAGIC'
   | 'E_GGUF_UNSUPPORTED_VERSION'
+  | 'E_GGUF_UNSUPPORTED_TENSOR_TYPE'
   | 'E_GGUF_CORRUPT_HEADER'
   | 'E_GGUF_TENSOR_OUT_OF_BOUNDS';
 
@@ -107,47 +110,64 @@ export function mapGgufFileTypeToQuantLabel(
   return 'GGUF';
 }
 
+const STRICT_SAFE_GGUF_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,122}\.gguf$/;
+const WINDOWS_RESERVED_STEM_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+/**
+ * R2-13: Strictly validates a GGUF filename WITHOUT rewriting, mutating, collapsing, or truncating it.
+ * The verified filename MUST be byte-for-byte identical to the submitted filename (`returned === rawName`);
+ * any filename containing unsupported characters, spaces, leading dots, path separators, uppercase suffix,
+ * or excessive length is rejected outright rather than silently mapped onto a sibling file!
+ */
 export function assertSafeGgufFilename(rawName: string, label = '文件名'): string {
-  const trimmed = rawName.trim();
-  if (!trimmed) {
+  if (typeof rawName !== 'string' || rawName.length === 0 || rawName.trim().length === 0) {
     throw new GgufSecurityError(
       'E_GGUF_EXTENSION_FORBIDDEN',
       422,
       `${label}为空，GGUF 量化加载器仅允许 .gguf 格式文件。`,
     );
   }
+  if (rawName !== rawName.trim()) {
+    throw new GgufSecurityError(
+      'E_GGUF_EXTENSION_FORBIDDEN',
+      422,
+      `安全白名单拦截：${label}包含首尾空白字符（${JSON.stringify(rawName)}），禁止改写文件名，已拒绝加载。`,
+    );
+  }
   if (
-    trimmed.includes('..') ||
-    trimmed.includes('/') ||
-    trimmed.includes('\\') ||
-    trimmed.includes('\0')
+    rawName.includes('..') ||
+    rawName.includes('/') ||
+    rawName.includes('\\') ||
+    rawName.includes('\0') ||
+    /[\x00-\x1f\x7f]/.test(rawName)
   ) {
     throw new GgufSecurityError(
       'E_GGUF_PATH_TRAVERSAL',
       403,
-      `检测到非法路径字符（${trimmed}），已拦截越界访问尝试。`,
+      `检测到非法路径字符（${rawName}），已拦截越界访问尝试。`,
     );
   }
-  const lower = trimmed.toLowerCase();
-  if (!lower.endsWith(ALLOWED_GGUF_EXTENSION)) {
-    const ext = path.extname(lower) || '(无扩展名)';
+  if (!rawName.endsWith(ALLOWED_GGUF_EXTENSION)) {
+    const ext = path.extname(rawName) || '(无扩展名)';
     throw new GgufSecurityError(
       'E_GGUF_EXTENSION_FORBIDDEN',
       422,
-      `安全白名单拦截：禁止将 ${ext} 格式（${trimmed}）作为 .gguf 量化模型加载。`,
+      `安全白名单拦截：禁止将 ${ext} 格式（${rawName}）作为 .gguf 量化模型加载（仅支持小写 .gguf 原名）。`,
     );
   }
-  const stem = trimmed
-    .slice(0, -ALLOWED_GGUF_EXTENSION.length)
-    .replace(/[^a-zA-Z0-9._-]+/g, '_')
-    .replace(/^\.+/, '')
-    .replace(/_+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 96);
-  if (!stem) {
-    throw new GgufSecurityError('E_GGUF_EXTENSION_FORBIDDEN', 422, `无效的 .gguf 文件名：${trimmed}`);
+  const stem = rawName.slice(0, -ALLOWED_GGUF_EXTENSION.length);
+  if (
+    !STRICT_SAFE_GGUF_FILENAME_RE.test(rawName) ||
+    stem.length === 0 ||
+    WINDOWS_RESERVED_STEM_RE.test(stem)
+  ) {
+    throw new GgufSecurityError(
+      'E_GGUF_EXTENSION_FORBIDDEN',
+      422,
+      `安全白名单拦截：GGUF 文件名「${rawName}」包含无法原样支持的字符或长度超限（仅允许 [A-Za-z0-9._-] 且以字母/数字开头、<=128 字符），拒绝清洗改写以免校验与提交对象不一致。`,
+    );
   }
-  return `${stem}${ALLOWED_GGUF_EXTENSION}`;
+  return rawName;
 }
 
 function alignOffset(offset: number, alignment: number): number {
@@ -480,6 +500,7 @@ export function inspectGgufHeaderBuffer(
 
     ensureAvail(nDims * 8 + 4 + 8, `tensor[${name}].dimsAndOffset`);
     let elementCount = 1n;
+    let firstDim = 0n;
     for (let d = 0; d < nDims; d += 1) {
       const dim = buf.readBigUInt64LE(cursor);
       cursor += 8;
@@ -490,29 +511,34 @@ export function inspectGgufHeaderBuffer(
           `GGUF 张量「${name}」第 ${d} 维尺寸非法（${dim.toString()}）。`,
         );
       }
+      if (d === 0) firstDim = dim;
       elementCount *= dim;
     }
 
     const ggmlType = buf.readUInt32LE(cursor);
     cursor += 4;
-    if (ggmlType > MAX_GGML_TYPE_ENUM) {
+    if (ggmlType > MAX_GGML_TYPE_ENUM || !Object.prototype.hasOwnProperty.call(GGML_BLOCK_SPECS, ggmlType)) {
       throw new GgufSecurityError(
-        'E_GGUF_CORRUPT_HEADER',
+        'E_GGUF_UNSUPPORTED_TENSOR_TYPE',
         422,
-        `GGUF 张量「${name}」量化枚举类型未知（ggml_type=${ggmlType}）。`,
+        `GGUF 张量「${name}」使用未受支持的量化类型（ggml_type=${ggmlType}，缺少明确块布局定义，已拒绝）。`,
       );
     }
 
     const relOffset = buf.readBigUInt64LE(cursor);
     cursor += 8;
 
-    const spec = GGML_BLOCK_SPECS[ggmlType];
-    let minBytes = 1n;
-    if (spec) {
-      const [blockElems, blockBytes] = spec;
-      const blocks = (elementCount + BigInt(blockElems) - 1n) / BigInt(blockElems);
-      minBytes = blocks * BigInt(blockBytes);
+    const [blockElems, blockBytes] = GGML_BLOCK_SPECS[ggmlType]!;
+    const blockElemsBig = BigInt(blockElems);
+    if (blockElems > 1 && firstDim % blockElemsBig !== 0n) {
+      throw new GgufSecurityError(
+        'E_GGUF_CORRUPT_HEADER',
+        422,
+        `GGUF 量化张量「${name}」内层维度（${firstDim.toString()}）未按块大小（${blockElems}）对齐。`,
+      );
     }
+    const blocks = elementCount / blockElemsBig;
+    const minBytes = blocks * BigInt(blockBytes);
     tensorSpans.push({ name, offset: relOffset, minBytes });
   }
 
@@ -574,5 +600,120 @@ export async function verifyGgufFile(filePath: string): Promise<GgufHeaderMetada
     );
   } finally {
     await fh.close();
+  }
+}
+
+/**
+ * R2-13: Verifies a `.gguf` file strictly within a trusted `rootDir` using non-following `lstat`
+ * chain validation + `O_NOFOLLOW` single-handle open + `(dev, ino)` handle verification, reading
+ * ONLY the bounded GGUF header prefix (<= 8 MiB) from the already-opened handle.
+ *
+ * Returns `null` if the path does not exist inside `rootDir`; throws `PathBoundaryViolationError`
+ * when any intermediate directory (e.g. `models/unet` or `models/clip`) or leaf is a symlink/junction.
+ */
+export async function verifyGgufFileWithinRealRoot(
+  rootDir: string,
+  candidatePath: string,
+): Promise<GgufHeaderMetadataSummary | null> {
+  if (rootDir.includes('\0') || candidatePath.includes('\0')) {
+    throw new PathBoundaryViolationError('GGUF 路径包含非法空字节，已拒绝访问。');
+  }
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedCandidate = path.resolve(candidatePath);
+  if (!isPathInsideRoot(resolvedRoot, resolvedCandidate, { allowEqual: false })) {
+    throw new PathBoundaryViolationError('GGUF 路径超出可信共享根目录边界，已拒绝访问。');
+  }
+
+  let realRoot: string;
+  try {
+    const rootLstat = await lstat(resolvedRoot);
+    if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+      throw new PathBoundaryViolationError('受控共享根目录为符号链接或目录联接，已拒绝访问。');
+    }
+    realRoot = await realpath(resolvedRoot);
+  } catch (err) {
+    if (err instanceof PathBoundaryViolationError) throw err;
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    throw err;
+  }
+
+  const relSegments = path
+    .relative(resolvedRoot, resolvedCandidate)
+    .split(path.sep)
+    .filter((s) => s.length > 0);
+  if (relSegments.length === 0 || relSegments.some((s) => s === '.' || s === '..')) {
+    throw new PathBoundaryViolationError('GGUF 相对路径非法，已拒绝访问。');
+  }
+
+  let walk = realRoot;
+  for (let i = 0; i < relSegments.length; i += 1) {
+    walk = path.join(walk, relSegments[i]!);
+    let st: Stats;
+    try {
+      st = await lstat(walk);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new PathBoundaryViolationError(
+        '检测到 GGUF 模型目录或文件包含符号链接/目录联接（Junction），已拒绝访问。',
+      );
+    }
+    if (i < relSegments.length - 1 && !st.isDirectory()) return null;
+    if (i === relSegments.length - 1 && !st.isFile()) {
+      throw new PathBoundaryViolationError('GGUF 目标路径不是普通文件，已拒绝访问。');
+    }
+  }
+
+  const canonicalTarget = walk;
+  if (!isPathInsideRoot(realRoot, canonicalTarget, { allowEqual: false })) {
+    throw new PathBoundaryViolationError('GGUF 规范路径超出可信共享根目录边界，已拒绝访问。');
+  }
+
+  const openFlags =
+    fsConstants.O_RDONLY |
+    (typeof (fsConstants as Record<string, number>).O_NOFOLLOW === 'number'
+      ? (fsConstants as Record<string, number>).O_NOFOLLOW!
+      : 0);
+
+  let fh: Awaited<ReturnType<typeof open>>;
+  try {
+    fh = await open(canonicalTarget, openFlags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    if (code === 'ELOOP' || code === 'EMLINK') {
+      throw new PathBoundaryViolationError('检测到 GGUF 符号链接打开拦截（O_NOFOLLOW），已拒绝访问。');
+    }
+    throw err;
+  }
+
+  try {
+    const handleStat = await fh.stat({ bigint: true });
+    if (!handleStat.isFile()) {
+      throw new PathBoundaryViolationError('GGUF 句柄不是普通文件，已拒绝访问。');
+    }
+    const postLeaf: BigIntStats = await lstat(canonicalTarget, { bigint: true });
+    if (
+      postLeaf.isSymbolicLink() ||
+      postLeaf.dev !== handleStat.dev ||
+      postLeaf.ino !== handleStat.ino
+    ) {
+      throw new PathBoundaryViolationError('GGUF 打开核验期间目标文件发生并发替换，已拒绝访问。');
+    }
+    const sizeBytes = Number(handleStat.size);
+    const readLen = Math.min(sizeBytes, MAX_GGUF_HEADER_SCAN_BYTES);
+    const buf = Buffer.alloc(readLen);
+    const { bytesRead } = await fh.read(buf, 0, readLen, 0);
+    return inspectGgufHeaderBuffer(
+      bytesRead === readLen ? buf : buf.subarray(0, bytesRead),
+      sizeBytes,
+      path.basename(canonicalTarget),
+    );
+  } finally {
+    await fh.close().catch(() => {});
   }
 }

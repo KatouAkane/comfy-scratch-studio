@@ -1,6 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
+import {
+  isPathInsideRoot,
+  PathBoundaryViolationError,
+  readFileWithinRealRoot,
+  writeFileAtomicallyWithinRealRoot,
+  type WriteFileWithinRealRootParams,
+} from './network-security.js';
 import {
   applyHardwareTierToWorkspace,
   compileWorkspaceAst,
@@ -35,7 +42,8 @@ export class PresetLibraryError extends Error {
     | 'E_PRESET_INVALID_INPUT'
     | 'E_PRESET_BUILTIN_PROTECTED'
     | 'E_PRESET_NOT_FOUND'
-    | 'E_PRESET_LIMIT_EXCEEDED';
+    | 'E_PRESET_LIMIT_EXCEEDED'
+    | 'E_PRESET_PATH_BOUNDARY';
   readonly status: number;
 
   constructor(
@@ -127,26 +135,76 @@ function buildAutoSummaryZh(
 export interface PresetLibraryOptions {
   readonly resolveSharedDir: () => Promise<string> | string;
   readonly now?: () => number;
+  /** Optional atomic write hook for deterministic failure-injection testing (R2-18). */
+  readonly persistFileAtomically?: (
+    params: WriteFileWithinRealRootParams,
+  ) => Promise<{ readonly canonicalPath: string; readonly realRoot: string }>;
+}
+
+interface StorageIdentitySnapshot {
+  readonly filePath: string;
+  readonly sharedDirRealPath: string | null;
+  readonly sharedDirDev: bigint | null;
+  readonly sharedDirIno: bigint | null;
+  readonly templatesDirRealPath: string | null;
+  readonly templatesDirDev: bigint | null;
+  readonly templatesDirIno: bigint | null;
+  readonly fileDev: bigint | null;
+  readonly fileIno: bigint | null;
+  readonly fileMtimeNs: bigint | null;
+  readonly fileSize: bigint | null;
+}
+
+function sameStorageIdentity(
+  a: StorageIdentitySnapshot | null,
+  b: StorageIdentitySnapshot,
+): boolean {
+  if (!a) return false;
+  return (
+    a.filePath === b.filePath &&
+    a.sharedDirRealPath === b.sharedDirRealPath &&
+    a.sharedDirDev === b.sharedDirDev &&
+    a.sharedDirIno === b.sharedDirIno &&
+    a.templatesDirRealPath === b.templatesDirRealPath &&
+    a.templatesDirDev === b.templatesDirDev &&
+    a.templatesDirIno === b.templatesDirIno &&
+    a.fileDev === b.fileDev &&
+    a.fileIno === b.fileIno &&
+    a.fileMtimeNs === b.fileMtimeNs &&
+    a.fileSize === b.fileSize
+  );
 }
 
 export class PresetLibrary {
   private readonly resolveSharedDirFn: () => Promise<string> | string;
   private readonly now: () => number;
-  private loadedFromPath: string | null = null;
+  private readonly persistFileAtomicallyFn: (
+    params: WriteFileWithinRealRootParams,
+  ) => Promise<{ readonly canonicalPath: string; readonly realRoot: string }>;
+  private loadedIdentity: StorageIdentitySnapshot | null = null;
   private presets: CustomStylePresetRecord[] = [];
   private mutexChain: Promise<void> = Promise.resolve();
 
   constructor(options: PresetLibraryOptions) {
     this.resolveSharedDirFn = options.resolveSharedDir;
     this.now = options.now ?? (() => Date.now());
+    this.persistFileAtomicallyFn =
+      options.persistFileAtomically ?? writeFileAtomicallyWithinRealRoot;
   }
 
-  private async getStorageFilePath(): Promise<string> {
-    const sharedDir = (await this.resolveSharedDirFn()).trim();
-    if (!sharedDir) {
+  private async getStorageLocation(): Promise<{
+    readonly sharedDir: string;
+    readonly filePath: string;
+  }> {
+    const sharedDirRaw = (await this.resolveSharedDirFn()).trim();
+    if (!sharedDirRaw) {
       throw new PresetLibraryError('E_PRESET_INVALID_INPUT', '未配置有效的 ComfyUI-Shared 目录，无法读写自定义模板。');
     }
-    return path.join(path.resolve(sharedDir), 'templates', CUSTOM_PRESETS_FILENAME);
+    const sharedDir = path.resolve(sharedDirRaw);
+    return {
+      sharedDir,
+      filePath: path.join(sharedDir, 'templates', CUSTOM_PRESETS_FILENAME),
+    };
   }
 
   private async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
@@ -164,52 +222,217 @@ export class PresetLibrary {
     }
   }
 
-  private async ensureLoadedUnlocked(): Promise<string> {
-    const filePath = await this.getStorageFilePath();
-    if (this.loadedFromPath === filePath) {
-      return filePath;
-    }
+  /**
+   * R2-09: Re-verifies shared root, `templates` directory, and target file identity (rejecting any
+   * symlink / Windows directory junction or boundary escape) BEFORE any cache hit or write!
+   */
+  private async inspectAndVerifyStorageIdentity(location: {
+    readonly sharedDir: string;
+    readonly filePath: string;
+  }): Promise<StorageIdentitySnapshot> {
+    const { sharedDir, filePath } = location;
+    const templatesDir = path.join(sharedDir, 'templates');
+
+    let sharedStat;
     try {
-      const raw = await readFile(filePath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<StoredPresetsFileV1>;
-      if (Array.isArray(parsed.presets)) {
-        this.presets = parsed.presets.filter(
-          (item): item is CustomStylePresetRecord =>
-            Boolean(
-              item &&
-                typeof item === 'object' &&
-                typeof item.presetId === 'string' &&
-                item.presetId.startsWith('custom_') &&
-                typeof item.labelZh === 'string' &&
-                (item.arch === 'krea2' || item.arch === 'illustrious') &&
-                item.workspace &&
-                typeof item.workspace === 'object',
-            ),
-        );
-      } else {
-        this.presets = [];
+      sharedStat = await lstat(sharedDir, { bigint: true });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return {
+          filePath,
+          sharedDirRealPath: null,
+          sharedDirDev: null,
+          sharedDirIno: null,
+          templatesDirRealPath: null,
+          templatesDirDev: null,
+          templatesDirIno: null,
+          fileDev: null,
+          fileIno: null,
+          fileMtimeNs: null,
+          fileSize: null,
+        };
       }
-    } catch {
-      this.presets = [];
+      throw err;
     }
-    this.loadedFromPath = filePath;
-    return filePath;
+
+    if (sharedStat.isSymbolicLink() || !sharedStat.isDirectory()) {
+      this.loadedIdentity = null;
+      throw new PresetLibraryError(
+        'E_PRESET_PATH_BOUNDARY',
+        '检测到 ComfyUI-Shared 根目录为符号链接、目录联接（Junction）或非目录，已拒绝访问预设存储。',
+        403,
+      );
+    }
+    const sharedDirRealPath = await realpath(sharedDir);
+
+    let templatesStat;
+    try {
+      templatesStat = await lstat(templatesDir, { bigint: true });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return {
+          filePath,
+          sharedDirRealPath,
+          sharedDirDev: sharedStat.dev,
+          sharedDirIno: sharedStat.ino,
+          templatesDirRealPath: null,
+          templatesDirDev: null,
+          templatesDirIno: null,
+          fileDev: null,
+          fileIno: null,
+          fileMtimeNs: null,
+          fileSize: null,
+        };
+      }
+      throw err;
+    }
+
+    if (templatesStat.isSymbolicLink() || !templatesStat.isDirectory()) {
+      this.loadedIdentity = null;
+      throw new PresetLibraryError(
+        'E_PRESET_PATH_BOUNDARY',
+        '检测到 templates 目录为符号链接、目录联接（Junction）或非目录，已拒绝访问预设存储。',
+        403,
+      );
+    }
+    const templatesDirRealPath = await realpath(templatesDir);
+    if (!isPathInsideRoot(sharedDirRealPath, templatesDirRealPath, { allowEqual: false })) {
+      this.loadedIdentity = null;
+      throw new PresetLibraryError(
+        'E_PRESET_PATH_BOUNDARY',
+        '检测到 templates 目录规范路径越出 ComfyUI-Shared 受控根目录边界，已拒绝访问预设存储。',
+        403,
+      );
+    }
+
+    let fileStat;
+    try {
+      fileStat = await lstat(filePath, { bigint: true });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return {
+          filePath,
+          sharedDirRealPath,
+          sharedDirDev: sharedStat.dev,
+          sharedDirIno: sharedStat.ino,
+          templatesDirRealPath,
+          templatesDirDev: templatesStat.dev,
+          templatesDirIno: templatesStat.ino,
+          fileDev: null,
+          fileIno: null,
+          fileMtimeNs: null,
+          fileSize: null,
+        };
+      }
+      throw err;
+    }
+
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+      this.loadedIdentity = null;
+      throw new PresetLibraryError(
+        'E_PRESET_PATH_BOUNDARY',
+        '检测到 custom-presets.json 为符号链接或非常规文件，已拒绝访问预设存储。',
+        403,
+      );
+    }
+    const fileRealPath = await realpath(filePath);
+    if (!isPathInsideRoot(sharedDirRealPath, fileRealPath, { allowEqual: false })) {
+      this.loadedIdentity = null;
+      throw new PresetLibraryError(
+        'E_PRESET_PATH_BOUNDARY',
+        '检测到 custom-presets.json 规范路径越出 ComfyUI-Shared 受控根目录边界，已拒绝访问预设存储。',
+        403,
+      );
+    }
+
+    return {
+      filePath,
+      sharedDirRealPath,
+      sharedDirDev: sharedStat.dev,
+      sharedDirIno: sharedStat.ino,
+      templatesDirRealPath,
+      templatesDirDev: templatesStat.dev,
+      templatesDirIno: templatesStat.ino,
+      fileDev: fileStat.dev,
+      fileIno: fileStat.ino,
+      fileMtimeNs: fileStat.mtimeNs,
+      fileSize: fileStat.size,
+    };
   }
 
-  private async persistUnlocked(filePath: string): Promise<void> {
-    const dir = path.dirname(filePath);
-    await mkdir(dir, { recursive: true });
-    const tempPath = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
+  private async ensureLoadedUnlocked(): Promise<{
+    readonly sharedDir: string;
+    readonly filePath: string;
+  }> {
+    const location = await this.getStorageLocation();
+    const { sharedDir, filePath } = location;
+
+    // R2-09: ALWAYS verify shared root & templates directory identity BEFORE hitting cache!
+    const currentIdentity = await this.inspectAndVerifyStorageIdentity(location);
+    if (sameStorageIdentity(this.loadedIdentity, currentIdentity)) {
+      return location;
+    }
+    try {
+      const read = await readFileWithinRealRoot(sharedDir, filePath);
+      if (!read) {
+        this.presets = [];
+      } else {
+        const parsed = JSON.parse(read.bytes.toString('utf8')) as Partial<StoredPresetsFileV1>;
+        if (Array.isArray(parsed.presets)) {
+          this.presets = parsed.presets.filter(
+            (item): item is CustomStylePresetRecord =>
+              Boolean(
+                item &&
+                  typeof item === 'object' &&
+                  typeof item.presetId === 'string' &&
+                  item.presetId.startsWith('custom_') &&
+                  typeof item.labelZh === 'string' &&
+                  (item.arch === 'krea2' || item.arch === 'illustrious') &&
+                  item.workspace &&
+                  typeof item.workspace === 'object',
+              ),
+          );
+        } else {
+          this.presets = [];
+        }
+      }
+    } catch (err) {
+      if (err instanceof PathBoundaryViolationError) {
+        this.loadedIdentity = null;
+        throw new PresetLibraryError('E_PRESET_PATH_BOUNDARY', err.message, 403);
+      }
+      this.presets = [];
+    }
+    this.loadedIdentity = await this.inspectAndVerifyStorageIdentity(location);
+    return location;
+  }
+
+  private async persistUnlocked(
+    location: {
+      readonly sharedDir: string;
+      readonly filePath: string;
+    },
+    candidatePresets: readonly CustomStylePresetRecord[],
+  ): Promise<void> {
     const payload: StoredPresetsFileV1 = {
       schemaVersion: 1,
       updatedAt: new Date(this.now()).toISOString(),
-      presets: this.presets,
+      presets: candidatePresets,
     };
     try {
-      await writeFile(tempPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-      await rename(tempPath, filePath);
+      await this.persistFileAtomicallyFn({
+        rootDir: location.sharedDir,
+        targetPath: location.filePath,
+        data: `${JSON.stringify(payload, null, 2)}\n`,
+        encoding: 'utf8',
+      });
     } catch (err) {
-      await rm(tempPath, { force: true }).catch(() => {});
+      if (err instanceof PathBoundaryViolationError) {
+        throw new PresetLibraryError('E_PRESET_PATH_BOUNDARY', err.message, 403);
+      }
       throw err;
     }
   }
@@ -280,7 +503,7 @@ export class PresetLibrary {
       .filter(Boolean);
 
     return await this.runExclusive(async () => {
-      const filePath = await this.ensureLoadedUnlocked();
+      const location = await this.ensureLoadedUnlocked();
       const nowIso = new Date(this.now()).toISOString();
 
       const explicitId = params.presetId?.trim() ? slugifyPresetId(params.presetId) : '';
@@ -327,14 +550,18 @@ export class PresetLibrary {
         workspace: sanitizedWorkspace,
       };
 
+      // R2-18: Build candidate array and publish to `this.presets` ONLY AFTER atomic disk commit succeeds!
       const created = existingIdx < 0;
+      const candidatePresets = [...this.presets];
       if (existingIdx >= 0) {
-        this.presets[existingIdx] = record;
+        candidatePresets[existingIdx] = record;
       } else {
-        this.presets.push(record);
+        candidatePresets.push(record);
       }
 
-      await this.persistUnlocked(filePath);
+      await this.persistUnlocked(location, candidatePresets);
+      this.presets = candidatePresets;
+      this.loadedIdentity = await this.inspectAndVerifyStorageIdentity(location);
       return {
         preset: record,
         created,
@@ -362,7 +589,7 @@ export class PresetLibrary {
     }
 
     return await this.runExclusive(async () => {
-      const filePath = await this.ensureLoadedUnlocked();
+      const location = await this.ensureLoadedUnlocked();
       const lower = target.toLowerCase();
       const idx = this.presets.findIndex(
         (p) => p.presetId === target || p.labelZh.trim().toLowerCase() === lower,
@@ -374,8 +601,11 @@ export class PresetLibrary {
           404,
         );
       }
-      const [removed] = this.presets.splice(idx, 1);
-      await this.persistUnlocked(filePath);
+      const candidatePresets = [...this.presets];
+      const [removed] = candidatePresets.splice(idx, 1);
+      await this.persistUnlocked(location, candidatePresets);
+      this.presets = candidatePresets;
+      this.loadedIdentity = await this.inspectAndVerifyStorageIdentity(location);
       return {
         deleted: removed!,
         allPresets: [...this.presets],

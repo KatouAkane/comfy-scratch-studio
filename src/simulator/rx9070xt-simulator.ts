@@ -188,6 +188,13 @@ export class Rx9070XtSimulator {
   private interruptCallCount = 0;
   private restartCount = 0;
   private readonly executedSeeds: number[] = [];
+  private readonly tiledVaeDecodeInvocations: Array<{
+    readonly promptId: string;
+    readonly nodeId: string;
+    readonly nodeClass: 'VAEDecodeTiled' | 'FaceDetailer';
+    readonly tileSize: number;
+    readonly overlap: number;
+  }> = [];
 
   private silentDeadlockFault: SilentDeadlockFault | null = null;
   private hipTileCrashEnabled = true;
@@ -270,6 +277,16 @@ export class Rx9070XtSimulator {
     this.server = server;
     this.boundPort = address.port;
     return { baseUrl: this.baseUrl, wsUrl: this.wsUrl, port: this.boundPort };
+  }
+
+  getTiledVaeDecodeInvocations(): ReadonlyArray<{
+    readonly promptId: string;
+    readonly nodeId: string;
+    readonly nodeClass: 'VAEDecodeTiled' | 'FaceDetailer';
+    readonly tileSize: number;
+    readonly overlap: number;
+  }> {
+    return [...this.tiledVaeDecodeInvocations];
   }
 
   async stop(): Promise<void> {
@@ -818,8 +835,30 @@ export class Rx9070XtSimulator {
       baseNodes.FaceDetailer = {
         name: 'FaceDetailer',
         category: 'ImpactPack/Detailer',
-        input: { required: { image: ['IMAGE'], model: ['MODEL'] } },
+        input: {
+          required: { image: ['IMAGE'], model: ['MODEL'] },
+          optional: {
+            detailer_hook: ['DETAILER_HOOK'],
+            tiled_encode: ['BOOLEAN'],
+            tiled_decode: ['BOOLEAN'],
+          },
+        },
         output: ['IMAGE'],
+      };
+      baseNodes.DetailerAdvancedOptionsHook = {
+        name: 'DetailerAdvancedOptionsHook',
+        category: 'ImpactPack/Detailer',
+        input: {
+          required: {
+            return_by_cycle_step: ['BOOLEAN'],
+            vae_encode_mode: [['inherit', 'disabled', 'tiled']],
+            vae_decode_mode: [['inherit', 'disabled', 'tiled']],
+            vae_tile_size: ['INT'],
+            vae_tile_overlap: ['INT'],
+            return_upscaled_crops: ['BOOLEAN'],
+          },
+        },
+        output: ['DETAILER_HOOK'],
       };
     }
 
@@ -1112,6 +1151,13 @@ export class Rx9070XtSimulator {
         if (node.class_type === 'VAEDecodeTiled') {
           const tileSize = Number(node.inputs.tile_size ?? 0);
           const overlap = Number(node.inputs.overlap ?? 0);
+          this.tiledVaeDecodeInvocations.push({
+            promptId: entry.promptId,
+            nodeId,
+            nodeClass: 'VAEDecodeTiled',
+            tileSize,
+            overlap,
+          });
           if (tileSize < 512 || overlap < 64) {
             this.enterSilentDeadlock(
               nodeId,
@@ -1119,6 +1165,34 @@ export class Rx9070XtSimulator {
             );
             return;
           }
+        }
+        if (node.class_type === 'FaceDetailer') {
+          const hookRef = node.inputs.detailer_hook;
+          const hookNode =
+            Array.isArray(hookRef) && typeof hookRef[0] === 'string'
+              ? entry.prompt[hookRef[0]]
+              : undefined;
+          const tileSize = Number(hookNode?.inputs.vae_tile_size ?? 0);
+          const overlap = Number(hookNode?.inputs.vae_tile_overlap ?? 0);
+          const hookLocked =
+            hookNode?.class_type === 'DetailerAdvancedOptionsHook' &&
+            hookNode.inputs.vae_decode_mode === 'tiled' &&
+            tileSize === 512 &&
+            overlap === 64;
+          if (node.inputs.tiled_decode !== true || !hookLocked) {
+            this.enterSilentDeadlock(
+              nodeId,
+              'ROCm HIP silent deadlock: FaceDetailer lacks explicit 512/64 tiled VAE decode contract',
+            );
+            return;
+          }
+          this.tiledVaeDecodeInvocations.push({
+            promptId: entry.promptId,
+            nodeId,
+            nodeClass: 'FaceDetailer',
+            tileSize,
+            overlap,
+          });
         }
       }
 

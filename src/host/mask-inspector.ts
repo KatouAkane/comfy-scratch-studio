@@ -466,6 +466,7 @@ function inspectMaskBuffer(
   bytes: Buffer,
   frozenMask?: PersistedSnapshotLocation,
   frozenImage?: PersistedSnapshotLocation,
+  imageFingerprint?: string,
 ): MeasuredInpaintMaskInfo {
   const sha256Hex = createHash('sha256').update(bytes).digest('hex');
   const fingerprint = `sha256:${sha256Hex}`;
@@ -485,7 +486,11 @@ function inspectMaskBuffer(
     maskAreaRatio: analyzed.maskAreaRatio,
     ...(frozenMask ? { frozenRelPath: frozenMask.relPath, frozenMaskAbsPath: frozenMask.absPath } : {}),
     ...(frozenImage
-      ? { frozenImageRelPath: frozenImage.relPath, frozenImageAbsPath: frozenImage.absPath }
+      ? {
+          frozenImageRelPath: frozenImage.relPath,
+          frozenImageAbsPath: frozenImage.absPath,
+          ...(imageFingerprint ? { imageFingerprint } : {}),
+        }
       : {}),
   };
 }
@@ -534,6 +539,7 @@ export async function measureMaskFileInInputDir(
     // R1-07 P0: NEVER swallow errors when reading, validating, or freezing `separateImageRelPath`!
     // Every required input MUST be frozen into the isolated snapshot directory before submission!
     let frozenImage: PersistedSnapshotLocation | undefined;
+    let frozenImageFingerprint: string | undefined;
     const cleanedImg = separateImageRelPath?.trim() ?? '';
     if (cleanedImg && cleanedImg !== cleaned) {
       const imgCandidate = path.resolve(inputDir, cleanedImg);
@@ -574,6 +580,7 @@ export async function measureMaskFileInInputDir(
         };
       }
       const imgSha = createHash('sha256').update(imgRead.bytes).digest('hex');
+      frozenImageFingerprint = `sha256:${imgSha}`;
       frozenImage = await persistImmutableInputSnapshot(
         isolatedStagingRoot,
         imgRead.bytes,
@@ -582,7 +589,7 @@ export async function measureMaskFileInInputDir(
       );
     }
 
-    return inspectMaskBuffer(cleaned, read.bytes, frozenMask, frozenImage);
+    return inspectMaskBuffer(cleaned, read.bytes, frozenMask, frozenImage, frozenImageFingerprint);
   } catch (err) {
     if (err instanceof PathBoundaryViolationError) {
       return {
@@ -725,6 +732,7 @@ export function measureMaskFileInInputDirSync(
         imgSha,
         sanitizeSnapshotExt(cleanedImg, '.png'),
       );
+      return inspectMaskBuffer(cleaned, bytes, frozenMask, frozenImage, `sha256:${imgSha}`);
     }
 
     return inspectMaskBuffer(cleaned, bytes, frozenMask, frozenImage);

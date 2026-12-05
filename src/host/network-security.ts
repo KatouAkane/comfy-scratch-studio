@@ -14,6 +14,8 @@ import tls from 'node:tls';
 import { inflateSync } from 'node:zlib';
 
 export const DEFAULT_MAX_MODEL_DOWNLOAD_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB
+export const MAX_WORKFLOW_IMPORT_BYTES = 25 * 1024 * 1024; // 25 MiB shared HTTP & Tool ceiling (R2-17)
+export const ALLOWED_WORKFLOW_FILE_EXTENSIONS = ['.png', '.json'] as const;
 export const DEFAULT_DOWNLOAD_IDLE_READ_TIMEOUT_MS = 30_000;
 export const DEFAULT_MAX_REDIRECTS = 5;
 export const MAX_RASTER_DIMENSION = 16_384;
@@ -2485,6 +2487,33 @@ async function captureNonFollowingChainStamps(
  * stability sandwich pinned to `(handleStat.dev, handleStat.ino)` while the handle remains open
  * (defeating both leaf swaps AND parent-directory junction flip-flop races on Windows/POSIX).
  */
+export class FileSizeLimitExceededError extends Error {
+  readonly code = 'E_FILE_SIZE_LIMIT_EXCEEDED' as const;
+  readonly status = 413;
+  readonly maxBytes: number;
+  readonly actualBytes: number;
+
+  constructor(maxBytes: number, actualBytes: number, message?: string) {
+    super(
+      message ??
+        `文件大小（${actualBytes} bytes）超出允许读取上限（${maxBytes} bytes），已拒绝读入内存。`,
+    );
+    this.name = 'FileSizeLimitExceededError';
+    this.maxBytes = maxBytes;
+    this.actualBytes = actualBytes;
+  }
+}
+
+export class FileExtensionNotAllowedError extends Error {
+  readonly code = 'E_FILE_EXTENSION_NOT_ALLOWED' as const;
+  readonly status = 415;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'FileExtensionNotAllowedError';
+  }
+}
+
 export async function readFileWithinRealRoot(
   rootDir: string,
   candidatePath: string,
@@ -2493,10 +2522,24 @@ export async function readFileWithinRealRoot(
     readonly onAfterOpen?: () => Promise<void>;
     /** Optional deterministic test hook invoked between Pass A and Pass B of non-following chain verification. */
     readonly onBetweenVerifyPasses?: () => Promise<void>;
+    /** R2-17: Optional hard byte ceiling enforced on open handle stat AND bounded chunked read before full buffering. */
+    readonly maxBytes?: number;
+    /** R2-17: Optional allowlist of lowercase file extensions (e.g. `['.png', '.json']`) checked BEFORE opening handle. */
+    readonly allowedExtensions?: readonly string[];
   },
 ): Promise<{ readonly bytes: Buffer; readonly realPath: string } | null> {
   if (candidatePath.includes('\0') || rootDir.includes('\0')) {
     throw new PathBoundaryViolationError('路径包含非法空字节，已拒绝访问。');
+  }
+
+  if (options?.allowedExtensions && options.allowedExtensions.length > 0) {
+    const ext = path.extname(candidatePath).toLowerCase();
+    const allowedSet = new Set(options.allowedExtensions.map((e) => e.toLowerCase()));
+    if (!allowedSet.has(ext)) {
+      throw new FileExtensionNotAllowedError(
+        `不支持的文件格式「${ext || '(无后缀)'}」，仅允许 ${options.allowedExtensions.join(' / ')} 文件。`,
+      );
+    }
   }
 
   const resolvedRoot = path.resolve(rootDir);
@@ -2581,6 +2624,9 @@ export async function readFileWithinRealRoot(
     if (!handleStat.isFile()) {
       throw new PathBoundaryViolationError('目标不是普通文件，已拒绝读取。');
     }
+    if (options?.maxBytes !== undefined && handleStat.size > BigInt(options.maxBytes)) {
+      throw new FileSizeLimitExceededError(options.maxBytes, Number(handleStat.size));
+    }
 
     // 1. Direct kernel fd-to-realpath check where `/proc/self/fd/<fd>` exists (Linux)
     if (process.platform === 'linux') {
@@ -2643,10 +2689,179 @@ export async function readFileWithinRealRoot(
       }
     }
 
-    const bytes = await handle.readFile();
+    let bytes: Buffer;
+    if (options?.maxBytes !== undefined) {
+      const cap = Math.max(0, Math.trunc(options.maxBytes));
+      const chunks: Buffer[] = [];
+      let totalRead = 0;
+      const chunkBuf = Buffer.alloc(Math.min(64 * 1024, Math.max(1, cap + 1)));
+      while (true) {
+        const remainingPlusOne = cap - totalRead + 1;
+        const toRead = Math.min(chunkBuf.length, remainingPlusOne);
+        const { bytesRead } = await handle.read(chunkBuf, 0, toRead, totalRead);
+        if (bytesRead <= 0) break;
+        totalRead += bytesRead;
+        if (totalRead > cap) {
+          throw new FileSizeLimitExceededError(cap, totalRead);
+        }
+        chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+      }
+      bytes = Buffer.concat(chunks);
+    } else {
+      bytes = await handle.readFile();
+    }
     return { bytes, realPath: expectedCanonicalTarget };
   } finally {
     await handle.close().catch(() => {});
+  }
+}
+
+export interface WriteFileWithinRealRootParams {
+  readonly rootDir: string;
+  readonly targetPath: string;
+  readonly data: Buffer | string;
+  readonly encoding?: BufferEncoding;
+  readonly createMissingDirs?: boolean;
+}
+
+/**
+ * R2-02 & R2-09: Verifies `rootDir`, every intermediate parent directory segment, and the leaf
+ * target against symlinks / Windows directory junctions BEFORE any write, stages bytes into an
+ * exclusive (`O_CREAT | O_EXCL`) same-directory temporary file, re-verifies the non-following
+ * parent chain and leaf target, and atomically replaces the destination.
+ */
+export async function writeFileAtomicallyWithinRealRoot(
+  params: WriteFileWithinRealRootParams,
+): Promise<{ readonly canonicalPath: string; readonly realRoot: string }> {
+  const { rootDir, targetPath, data, encoding, createMissingDirs = true } = params;
+  if (rootDir.includes('\0') || targetPath.includes('\0')) {
+    throw new PathBoundaryViolationError('路径包含非法空字节，已拒绝写入。');
+  }
+
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(targetPath);
+  if (!isPathInsideRoot(resolvedRoot, resolvedTarget, { allowEqual: false })) {
+    throw new PathBoundaryViolationError('目标写入路径超出可信根目录边界，已拒绝写入。');
+  }
+
+  const relFromRoot = path.relative(resolvedRoot, resolvedTarget);
+  const relSegments = relFromRoot.split(path.sep).filter((seg) => seg.length > 0);
+  if (relSegments.length === 0 || relSegments.some((seg) => seg === '.' || seg === '..')) {
+    throw new PathBoundaryViolationError('目标相对路径非法，已拒绝写入。');
+  }
+
+  // Ensure rootDir exists and is NOT itself a symlink/junction
+  let rootLstat: Stats | null = null;
+  try {
+    rootLstat = await lstat(resolvedRoot);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'ENOENT') throw err;
+  }
+  if (!rootLstat) {
+    if (!createMissingDirs) {
+      throw new PathBoundaryViolationError('可信根目录不存在，已拒绝写入。');
+    }
+    await mkdir(resolvedRoot, { recursive: true });
+    rootLstat = await lstat(resolvedRoot);
+  }
+  if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+    throw new PathBoundaryViolationError(
+      '检测到受控根目录自身为符号链接或目录联接（Junction），已拒绝写入。',
+    );
+  }
+  const realRoot = await realpath(resolvedRoot);
+
+  const verifyOrCreateDirChain = async (allowCreate: boolean): Promise<string> => {
+    let cur = realRoot;
+    for (let i = 0; i < relSegments.length - 1; i += 1) {
+      cur = path.join(cur, relSegments[i]!);
+      let st: Stats | null = null;
+      try {
+        st = await lstat(cur);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== 'ENOENT') throw err;
+      }
+      if (!st) {
+        if (!allowCreate) {
+          throw new PathBoundaryViolationError('写入核验期间父级目录被移除，已拒绝写入。');
+        }
+        await mkdir(cur);
+        st = await lstat(cur);
+      }
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new PathBoundaryViolationError(
+          '检测到写入父路径包含符号链接或目录联接（Junction），已拒绝写入。',
+        );
+      }
+      const realCur = await realpath(cur);
+      if (!isPathInsideRoot(realRoot, realCur, { allowEqual: true })) {
+        throw new PathBoundaryViolationError('父级目录规范路径超出受控根目录边界，已拒绝写入。');
+      }
+    }
+    return cur;
+  };
+
+  const assertLeafNotSymlink = async (destPath: string): Promise<void> => {
+    try {
+      const destStat = await lstat(destPath);
+      if (destStat.isSymbolicLink() || !destStat.isFile()) {
+        throw new PathBoundaryViolationError(
+          '目标文件为符号链接、重解析点或非常规文件，已拒绝写入。',
+        );
+      }
+    } catch (err) {
+      if (err instanceof PathBoundaryViolationError) throw err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT') throw err;
+    }
+  };
+
+  const canonicalParentDir = await verifyOrCreateDirChain(createMissingDirs);
+  const leafName = relSegments[relSegments.length - 1]!;
+  const canonicalDest = path.join(canonicalParentDir, leafName);
+  if (!isPathInsideRoot(realRoot, canonicalDest, { allowEqual: false })) {
+    throw new PathBoundaryViolationError('目标文件规范路径超出受控根目录边界，已拒绝写入。');
+  }
+  await assertLeafNotSymlink(canonicalDest);
+
+  const payloadBuf = Buffer.isBuffer(data) ? data : Buffer.from(data, encoding ?? 'utf8');
+  const tempPath = path.join(
+    canonicalParentDir,
+    `.${leafName}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`,
+  );
+  const exclFlags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_EXCL |
+    (typeof (fsConstants as Record<string, number>).O_NOFOLLOW === 'number'
+      ? (fsConstants as Record<string, number>).O_NOFOLLOW!
+      : 0);
+
+  let tempCreated = false;
+  try {
+    const fh = await open(tempPath, exclFlags, 0o600);
+    tempCreated = true;
+    try {
+      await fh.writeFile(payloadBuf);
+      await fh.sync().catch(() => {});
+    } finally {
+      await fh.close();
+    }
+
+    // Re-verify parent chain and destination leaf right before atomic replacement
+    const recheckedParent = await verifyOrCreateDirChain(false);
+    const recheckedDest = path.join(recheckedParent, leafName);
+    await assertLeafNotSymlink(recheckedDest);
+    await rename(tempPath, recheckedDest);
+    tempCreated = false;
+    return { canonicalPath: recheckedDest, realRoot };
+  } catch (err) {
+    if (tempCreated) {
+      await rm(tempPath, { force: true }).catch(() => {});
+    }
+    throw err;
   }
 }
 

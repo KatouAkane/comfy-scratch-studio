@@ -63,11 +63,14 @@ export const SHARED_QWEN3VL_CLIP_ARTIFACT: CuratedModelArtifactFile = {
   artifactKey: 'clip/qwen3vl_4b_fp8_scaled.safetensors',
   subfolder: 'clip',
   filename: 'qwen3vl_4b_fp8_scaled.safetensors',
-  sizeBytes: Math.round(4.9 * GB),
+  sizeBytes: 5_242_467_968,
+  sha256: '54bd5144df0bbc25dd6ccadfcb826b521445a1b06ae5a42570bdd2974ca87094',
+  architecture: 'qwen3vl_4b',
+  quantization: 'fp8_scaled',
   domesticUrl:
-    'https://hf-mirror.com/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors',
+    'https://hf-mirror.com/Comfy-Org/Krea-2/resolve/main/text_encoders/qwen3vl_4b_fp8_scaled.safetensors',
   fallbackUrl:
-    'https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors',
+    'https://huggingface.co/Comfy-Org/Krea-2/resolve/main/text_encoders/qwen3vl_4b_fp8_scaled.safetensors',
   sharedAcrossPacks: true,
 };
 
@@ -75,11 +78,14 @@ export const SHARED_QWEN_IMAGE_VAE_ARTIFACT: CuratedModelArtifactFile = {
   artifactKey: 'vae/qwen_image_vae.safetensors',
   subfolder: 'vae',
   filename: 'qwen_image_vae.safetensors',
-  sizeBytes: 241 * MB,
+  sizeBytes: 253_806_246,
+  sha256: 'a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f',
+  architecture: 'qwen_image_vae',
+  quantization: 'bf16',
   domesticUrl:
-    'https://hf-mirror.com/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/vae/qwen_image_vae.safetensors',
+    'https://hf-mirror.com/Comfy-Org/Krea-2/resolve/main/vae/qwen_image_vae.safetensors',
   fallbackUrl:
-    'https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/vae/qwen_image_vae.safetensors',
+    'https://huggingface.co/Comfy-Org/Krea-2/resolve/main/vae/qwen_image_vae.safetensors',
   sharedAcrossPacks: true,
 };
 
@@ -351,16 +357,20 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
     arch: 'krea2',
     minVramGbRecommended: 8,
     requiresBlackwellNvfp4: true,
+    sourceVerificationStatus: 'verified',
     files: [
       {
         artifactKey: 'unet/krea2_turbo_nvfp4.safetensors',
         subfolder: 'unet',
         filename: 'krea2_turbo_nvfp4.safetensors',
-        sizeBytes: Math.round(8.64 * GB),
+        sizeBytes: 7_673_668_448,
+        sha256: '61527003b2d537055494d01bc8efe51d6e86e64192ba23e3721a5647231fe394',
+        architecture: 'krea2',
+        quantization: 'nvfp4',
         domesticUrl:
-          'https://hf-mirror.com/black-forest-labs/FLUX.1-Krea-dev/resolve/main/flux1-krea-dev.safetensors',
+          'https://hf-mirror.com/Comfy-Org/Krea-2/resolve/main/diffusion_models/krea2_turbo_nvfp4.safetensors',
         fallbackUrl:
-          'https://huggingface.co/black-forest-labs/FLUX.1-Krea-dev/resolve/main/flux1-krea-dev.safetensors',
+          'https://huggingface.co/Comfy-Org/Krea-2/resolve/main/diffusion_models/krea2_turbo_nvfp4.safetensors',
       },
       SHARED_QWEN3VL_CLIP_ARTIFACT,
       SHARED_QWEN_IMAGE_VAE_ARTIFACT,
@@ -387,16 +397,20 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
     arch: 'krea2',
     minVramGbRecommended: 6,
     requiresCustomNodeId: 'comfyui_gguf',
+    sourceVerificationStatus: 'verified',
     files: [
       {
         artifactKey: 'unet/krea2_turbo_q4_k_m.gguf',
         subfolder: 'unet',
         filename: 'krea2_turbo_q4_k_m.gguf',
-        sizeBytes: Math.round(6.85 * GB),
+        sizeBytes: 7_486_289_184,
+        sha256: 'bc12f539de7a7a6ddf9bac17ec6e5bfecd42c3517190f491131d8464a1034b40',
+        architecture: 'krea2',
+        quantization: 'gguf_q4_k_m',
         domesticUrl:
-          'https://hf-mirror.com/city96/FLUX.1-dev-gguf/resolve/main/flux1-dev-Q4_K_M.gguf',
+          'https://hf-mirror.com/vantagewithai/Krea-2-Turbo-GGUF/resolve/main/krea2_turbo-Q4_K_M.gguf',
         fallbackUrl:
-          'https://huggingface.co/city96/FLUX.1-dev-gguf/resolve/main/flux1-dev-Q4_K_M.gguf',
+          'https://huggingface.co/vantagewithai/Krea-2-Turbo-GGUF/resolve/main/krea2_turbo-Q4_K_M.gguf',
       },
       SHARED_QWEN3VL_CLIP_ARTIFACT,
       SHARED_QWEN_IMAGE_VAE_ARTIFACT,
@@ -421,16 +435,20 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
     styleTagsZh: ['16G满血旗舰', '电影级光影', '黑鹤同款体系'],
     arch: 'krea2',
     minVramGbRecommended: 12,
+    sourceVerificationStatus: 'verified',
     files: [
       {
         artifactKey: 'unet/krea2_turbo_fp8_scaled.safetensors',
         subfolder: 'unet',
         filename: 'krea2_turbo_fp8_scaled.safetensors',
-        sizeBytes: Math.round(12.53 * GB),
+        sizeBytes: 13_141_730_784,
+        sha256: 'eb4dd8c612cfd10f64f25b057e6e6bbcb5737c94a7372177e456dbf7579502f1',
+        architecture: 'krea2',
+        quantization: 'fp8_scaled',
         domesticUrl:
-          'https://hf-mirror.com/Comfy-Org/FLUX.1-Krea-dev_ComfyUI/resolve/main/split_files/diffusion_models/flux1-krea-dev_fp8_scaled.safetensors',
+          'https://hf-mirror.com/Comfy-Org/Krea-2/resolve/main/diffusion_models/krea2_turbo_fp8_scaled.safetensors',
         fallbackUrl:
-          'https://huggingface.co/Comfy-Org/FLUX.1-Krea-dev_ComfyUI/resolve/main/split_files/diffusion_models/flux1-krea-dev_fp8_scaled.safetensors',
+          'https://huggingface.co/Comfy-Org/Krea-2/resolve/main/diffusion_models/krea2_turbo_fp8_scaled.safetensors',
       },
       SHARED_QWEN3VL_CLIP_ARTIFACT,
       SHARED_QWEN_IMAGE_VAE_ARTIFACT,
@@ -438,7 +456,7 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
     canvasBinding: {
       arch: 'krea2',
       unetName: 'krea2_turbo_fp8_scaled.safetensors',
-      weightDtype: 'fp8_e4m3fn',
+      weightDtype: 'default',
       clipName: 'qwen3vl_4b_fp8_scaled.safetensors',
       vaeName: 'qwen_image_vae.safetensors',
       recommendedSteps: 12,
@@ -460,7 +478,10 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
         artifactKey: 'unet/qwen_image_fp8_e4m3fn.safetensors',
         subfolder: 'unet',
         filename: 'qwen_image_fp8_e4m3fn.safetensors',
-        sizeBytes: Math.round(11.8 * GB),
+        sizeBytes: 20_430_635_136,
+        sha256: '98763a127701eb6fb59096f7742cb3aa7d64ed510b9f4e882d8351f8176e3ce3',
+        architecture: 'qwen_image',
+        quantization: 'fp8_e4m3fn',
         domesticUrl:
           'https://hf-mirror.com/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_fp8_e4m3fn.safetensors',
         fallbackUrl:
@@ -505,11 +526,13 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
   {
     packId: 'controlnet_union_krea_flux_fp8',
     category: 'controlnet_models',
-    titleZh: 'Union ControlNet Pro FP8 (多模态架构一合一控图)',
-    subtitleZh: 'FP8 轻量量化版多模态控图模型，适配 Krea 2 / Flux 系列构图边缘与空间深度精准引导',
-    styleTagsZh: ['FP8省显存', '多模态控图', '构图与景深锁定'],
+    titleZh: 'Union ControlNet Pro FP8（Krea 2 上游待确认·暂缓推荐）',
+    subtitleZh: '当前上游仓库仅提供 FLUX.1-dev 架构权重，尚未确认官方 Krea 2 专属 ControlNet 实体与摘要，已暂缓自动推荐',
+    styleTagsZh: ['暂缓推荐', '上游待确认'],
     arch: 'krea2',
     minVramGbRecommended: 12,
+    sourceVerificationStatus: 'unverified_paused',
+    recommendationPaused: true,
     files: [
       {
         artifactKey: 'controlnet/flux-krea-union-controlnet-fp8.safetensors',
@@ -594,6 +617,13 @@ export function evaluatePackGpuFit(
   readonly fitBadgeZh: string;
   readonly defaultRecommended: boolean;
 } {
+  if (pack.recommendationPaused || pack.sourceVerificationStatus === 'unverified_paused') {
+    return {
+      fitBadgeKind: 'swap_warning',
+      fitBadgeZh: '⏸ 暂缓推荐（上游架构与摘要待核验）',
+      defaultRecommended: false,
+    };
+  }
   const vramGb = gpu.vramTotalBytes > 0 ? gpu.vramTotalBytes / GB : 8;
 
   if (pack.packId === 'essential_upscale_vae_kit') {
@@ -883,13 +913,16 @@ export function getRecommendedInitialPacksForGpu(
   if (!gpu.canBootstrapLocal) {
     return [];
   }
-  if (gpu.vendor === 'nvidia' && gpu.isBlackwellSm120) {
-    return ['illustrious_xl_v20', 'krea2_turbo_nvfp4', 'essential_upscale_vae_kit'];
-  }
-  if (gpu.vramTotalBytes >= 11.5 * GB) {
-    return ['illustrious_xl_v20', 'krea2_turbo_fp8', 'essential_upscale_vae_kit'];
-  }
-  return ['illustrious_xl_v20', 'juggernaut_xl_v11', 'essential_upscale_vae_kit'];
+  const raw: BootstrapModelPackId[] =
+    gpu.vendor === 'nvidia' && gpu.isBlackwellSm120
+      ? ['illustrious_xl_v20', 'krea2_turbo_nvfp4', 'essential_upscale_vae_kit']
+      : gpu.vramTotalBytes >= 11.5 * GB
+        ? ['illustrious_xl_v20', 'krea2_turbo_fp8', 'essential_upscale_vae_kit']
+        : ['illustrious_xl_v20', 'juggernaut_xl_v11', 'essential_upscale_vae_kit'];
+  return raw.filter((id) => {
+    const spec = CURATED_BASE_MODEL_PACK_MAP[id];
+    return !spec.recommendationPaused && spec.sourceVerificationStatus !== 'unverified_paused';
+  });
 }
 
 export const CURATED_CUSTOM_NODE_PACKS: readonly CuratedCustomNodePackSpec[] = [
@@ -900,13 +933,15 @@ export const CURATED_CUSTOM_NODE_PACKS: readonly CuratedCustomNodePackSpec[] = [
     subtitleZh:
       '解锁全身+手部骨骼姿态 (DW OpenPose)、空间景深 (Depth Anything V2) 与二次元动漫精细线稿提取',
     licenseSpdx: 'Apache-2.0',
-    pinnedTag: '1.0.9',
+    pinnedTag: 'commit-c2655d29',
+    pinnedCommit: 'c2655d2970d810d8a3d71deed204cdf416b66132',
+    trustedArchiveSha256: '1afd3b708bce982edca19a4a142289eea2e325af45f3839645541afdca1fb2df',
     repoUrl: 'https://github.com/Fannovel16/comfyui_controlnet_aux',
     domesticZipUrl:
-      'https://ghfast.top/https://github.com/Fannovel16/comfyui_controlnet_aux/archive/refs/tags/1.0.9.zip',
+      'https://ghfast.top/https://github.com/Fannovel16/comfyui_controlnet_aux/archive/c2655d2970d810d8a3d71deed204cdf416b66132.zip',
     fallbackZipUrl:
-      'https://github.com/Fannovel16/comfyui_controlnet_aux/archive/refs/tags/1.0.9.zip',
-    estimatedSizeBytes: 18 * MB,
+      'https://github.com/Fannovel16/comfyui_controlnet_aux/archive/c2655d2970d810d8a3d71deed204cdf416b66132.zip',
+    estimatedSizeBytes: 39_937_261,
     verifyNodeClasses: [
       'DWPreprocessor',
       'DepthAnythingV2Preprocessor',
@@ -920,12 +955,15 @@ export const CURATED_CUSTOM_NODE_PACKS: readonly CuratedCustomNodePackSpec[] = [
     titleZh: 'GGUF 低显存量化模型加载器 (ComfyUI-GGUF)',
     subtitleZh: '极轻量量化推理算子，支持 6G/8G 显卡流畅运行 Q4/Q5/Q8 大参数多模态底座',
     licenseSpdx: 'Apache-2.0',
-    pinnedTag: 'v1.1.4',
+    pinnedTag: 'commit-6ea2651e',
+    pinnedCommit: '6ea2651e7df66d7585f6ffee804b20e92fb38b8a',
+    trustedArchiveSha256: 'aad273a0b774684285b4496f6edff7e2293bd29d71ef89926d6861bfdf4947ac',
     repoUrl: 'https://github.com/city96/ComfyUI-GGUF',
     domesticZipUrl:
-      'https://ghfast.top/https://github.com/city96/ComfyUI-GGUF/archive/refs/tags/v1.1.4.zip',
-    fallbackZipUrl: 'https://github.com/city96/ComfyUI-GGUF/archive/refs/tags/v1.1.4.zip',
-    estimatedSizeBytes: 2 * MB,
+      'https://ghfast.top/https://github.com/city96/ComfyUI-GGUF/archive/6ea2651e7df66d7585f6ffee804b20e92fb38b8a.zip',
+    fallbackZipUrl:
+      'https://github.com/city96/ComfyUI-GGUF/archive/6ea2651e7df66d7585f6ffee804b20e92fb38b8a.zip',
+    estimatedSizeBytes: 38_051,
     verifyNodeClasses: ['UnetLoaderGGUF', 'CLIPLoaderGGUF'],
     unlocksSummaryZh: '解锁 GGUF 低显存量化加载生态',
   },
@@ -936,12 +974,15 @@ export const CURATED_CUSTOM_NODE_PACKS: readonly CuratedCustomNodePackSpec[] = [
     subtitleZh:
       '社区高频图像变换、色彩匹配、遮罩羽化与显存优化算子合集（外部独立下载，不随插件本体分发）',
     licenseSpdx: 'GPL-3.0-only (External)',
-    pinnedTag: '1.2.6',
+    pinnedTag: 'commit-e44b59ea',
+    pinnedCommit: 'e44b59eac99910372ccc14d55f8ac377a254c5c7',
+    trustedArchiveSha256: 'ba8b4024fd4803ea96407b0bbd0da1d6e1ca745fd9d121c042cdb3ed63e79ab5',
     repoUrl: 'https://github.com/kijai/ComfyUI-KJNodes',
     domesticZipUrl:
-      'https://ghfast.top/https://github.com/kijai/ComfyUI-KJNodes/archive/refs/tags/1.2.6.zip',
-    fallbackZipUrl: 'https://github.com/kijai/ComfyUI-KJNodes/archive/refs/tags/1.2.6.zip',
-    estimatedSizeBytes: 6 * MB,
+      'https://ghfast.top/https://github.com/kijai/ComfyUI-KJNodes/archive/e44b59eac99910372ccc14d55f8ac377a254c5c7.zip',
+    fallbackZipUrl:
+      'https://github.com/kijai/ComfyUI-KJNodes/archive/e44b59eac99910372ccc14d55f8ac377a254c5c7.zip',
+    estimatedSizeBytes: 1_221_644,
     verifyNodeClasses: ['ImageResizeKJv2', 'ColorMatch'],
     unlocksSummaryZh: '增强社区工作流色彩匹配与画幅处理算子兼容性',
   },
@@ -952,16 +993,22 @@ export const CURATED_CUSTOM_NODE_PACKS: readonly CuratedCustomNodePackSpec[] = [
     subtitleZh:
       '面向多人合照场景的自动检测框精修节点包（单人修脸推荐优先使用本插件免安装的原生精修模式）',
     licenseSpdx: 'GPL-3.0-only (External)',
-    pinnedTag: '8.11.2',
+    pinnedTag: 'commit-7185cc86',
+    pinnedCommit: '7185cc86a2552fbc2b50f5d1161c8396055474e6',
+    trustedArchiveSha256: 'caf61c0635f2a3e70ce8fc9db84eb4ed4d53e101a3f33fb77986f1e54158b668',
     repoUrl: 'https://github.com/ltdrdata/ComfyUI-Impact-Pack',
     domesticZipUrl:
-      'https://ghfast.top/https://github.com/ltdrdata/ComfyUI-Impact-Pack/archive/refs/tags/8.11.2.zip',
+      'https://ghfast.top/https://github.com/ltdrdata/ComfyUI-Impact-Pack/archive/7185cc86a2552fbc2b50f5d1161c8396055474e6.zip',
     fallbackZipUrl:
-      'https://github.com/ltdrdata/ComfyUI-Impact-Pack/archive/refs/tags/8.11.2.zip',
-    estimatedSizeBytes: 15 * MB,
+      'https://github.com/ltdrdata/ComfyUI-Impact-Pack/archive/7185cc86a2552fbc2b50f5d1161c8396055474e6.zip',
+    estimatedSizeBytes: 3_095_897,
     heavyDepsWarningZh:
       '包含 ultralytics / opencv 等较重 Python 依赖；已自动开启 PyTorch 版本防覆盖保护锁',
-    verifyNodeClasses: ['FaceDetailer', 'UltralyticsDetectorProvider'],
+    verifyNodeClasses: [
+      'FaceDetailer',
+      'UltralyticsDetectorProvider',
+      'DetailerAdvancedOptionsHook',
+    ],
     unlocksSummaryZh: '解锁面部精修积木的 Impact-Pack 多人脸检测模式',
   },
 ] as const;
