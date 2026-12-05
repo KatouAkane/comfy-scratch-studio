@@ -499,3 +499,44 @@ export interface CompileOutput {
    - ComfyUI `LoadImage` + `VAEEncodeForInpaint` 的真实语义为 `mask = 1 - alpha / 255`（见 `src/host/mask-inspector.ts:105, 237`）：**被涂抹待重绘像素 `Alpha = 0`，保留不改像素 `Alpha = 255`**；
    - **严禁在底图 Canvas 上直接使用 `globalCompositeOperation = 'destination-out'`**（浏览器预乘 Alpha 缓冲区会将透明像素的 `(R, G, B)` 一并清零为纯黑 `(0,0,0)`，导致 `denoise < 1.0` 局部微调时潜空间编码出现黑斑）！必须维护独立的「原始 RGB 像素层」与「遮罩笔画层」，导出时通过 `ImageData` 逐像素合成：**100% 原样保留底图 `(R, G, B)` 字节，仅将涂抹处 `A` 置 `0`、未涂抹处 `A` 置 `255`**，导出标准非隔行 8-bit RGBA PNG；
    - `POST /comfy-scratch/api/media/upload-input` 对上传的 `.png` 同步执行 `analyzePngMaskAreaRatio(rawBytes)` 并在响应 JSON 返回 `{ maskAreaKnown, maskAreaRatio }`，客户端直接写入积木参数并与运行前 `_frozen_masks` 二次校验无缝闭环。
+
+---
+
+## 12. 串行安全 Seed N 连抽与 X/Y 参数对比网格工坊契约（`T016` 冻结）
+
+针对 RX 9070 XT 16G（8.7GB 页文件）及 8G 显存设备调大 ComfyUI 内部 `batch_size > 1` 或并发堆叠 `/prompt` 必爆显存/诱发 HIP 静默死锁的物理限制，`T016` 在 `QueueScheduler` 之上冻结基于 **`concurrency = 1` 严格逐张串行调度** 的批量抽卡与控制变量调参工坊契约：
+
+### 12.1 零爆显存串行批次引擎与红线/死锁协同（`src/host/batch-sweep-manager.ts` + `QueueScheduler`）
+
+1. **逐格单张串行铁律（`batch_size = 1, concurrency = 1`）**：
+   - 单批最大格数硬上限 `MAX_BATCH_CELLS = 16`（Seed 连抽支持 `2..8` 张；X/Y 网格支持 X 轴 `2..4` 档 × 可选 Y 轴 `1..4` 档）；
+   - 展开后的每一格 `BatchSweepCellSpec` 始终以单张潜空间（`batch_size = 1`）交由 `QueueScheduler.submitWorkspace` 串行执行，仅当前一格进入 `succeeded` 后才提交下一格，支持 `targetQueue: 'normal' | 'idle'`（立即执行或投入「离开电脑 · 闲时队列」错峰后台执行）。
+2. **同底座温热续跑与尾单 Auto-Purge 闭环（继承 `R2-16` 锁语义）**：
+   - `SubmitWorkspaceParams` 新增可选 `deferAutoPurge?: boolean`（默认 `false`）：同一批次内非末格（`cellIndex < totalCells - 1`）且底座架构不变时传 `deferAutoPurge: true`，避免格间重复卸载/冷加载大模型；
+   - 当**最后一格完成**、**用户中途取消批次**、**闲时队列因用户回电脑暂停**或**任一格失败/死锁终止**时，必须确保触发 `QueueScheduler` 共享幂等 `POST /free` Auto-Purge，严守 `R2-16` 互斥锁与 `modelsPotentiallyLoaded` 状态真实性。
+3. **全格前置静态红线预检与静默死锁安全断路（继承 `R1-08`～`R1-10`）**：
+   - 批次开跑前必须先对展开后的**全部 `1..N` 格 AST** 逐格执行 `compileWorkspaceOnHost` 预检（含掩码实测、三条 RX 9070 XT 崩溃红线、GGUF 校验与 `forbiddenSeeds` 核查）。**任一格存在 `BLOCK` 诊断（如 Krea 2 挂 `>= 25%` 大遮罩时 X 轴扫描 `CFG > 1.0`），整批必须以 `0` 入队副作用前置拒绝并指明违规格**；
+   - 运行途中若第 `k` 格触发 Watchdog 静默死锁（`deadlocked_terminated`），8s 重启并拉黑该 `forbiddenSeed` 后，`BatchSweepManager` 立即将批次置为 `partial_stopped`，**严禁重跑同 Seed 且自动停止后续未跑格子**（前 `k-1` 格已出成图完整保留）；
+   - 中途取消（`POST /api/sweep/cancel`）立即将未提交格子标为 `skipped_cancelled`，并对在跑单格复用 `QueueScheduler.cancelJob` 等待 `/interrupt` 栅栏收口。
+
+### 12.2 受控调参维度与零外部依赖 PNG 总览海报合成（`src/compiler/sweep-expander.ts` + `src/host/xy-grid-compositor.ts`）
+
+1. **双模式与受控维度（`src/shared/types.ts`）**：
+   - `mode: 'seed_draw'`：基于当前画布配方派生 `count`（`2 | 4 | 8`）个互不重复且避开 `forbiddenSeeds` 的随机正整数 Seed；
+   - `mode: 'xy_grid'`：默认锁定同一基准 Seed 控制变量，支持 `SweepAxisKind`：
+     - `'seed'`（多指定/随机种子）、`'steps'`（采样步数 `4..60`）、`'cfg'`（引导系数 `1.0..15.0`，Krea 2 解锁 `> 1.0` 时显式置 `cfgExpertUnlocked: true` 交由红线 3 裁决）、`'denoise'`（`0.10..1.00`，校验主链含启用态 `Img2Img`/`Inpaint`）、`'lora_strength'`（`0.0..1.5`，同步更新主链目标 LoRA 的 `strengthModel`/`strengthClip`）、`'controlnet_strength'`（`0.0..1.5`，更新主链 `controlnet_guidance`）、`'prompt_variant'`（正向提示词变体后缀或片段替换）、`'tier'`（三档安全画幅对照）。
+2. **纯 Node 内置 `zlib` 非隔行 PNG 表头拼图器（`xy-grid-compositor.ts`）**：
+   - **零 C++ 原生依赖**（严禁引入 `sharp` / `canvas` 等二进制包，保障 `T017` 免环境即装即用）：解码已完成格的 8-bit PNG 位图，按等比信箱缩放（不拉伸变形）拼合为 `N × M` 网格，顶部与左侧渲染清晰的参数表头栏（内置无乱码点阵字形渲染 ASCII 参数名/数值/Seed，中文长变体映射为 `V1..V4` 索引并在画廊记录元数据完整保留中文原文）；
+   - 输出标准非隔行 8-bit PNG 并经 `GalleryLibrary.recordCompletedJob` 自动固化入 `<ComfyUI-Shared>/gallery/assets/`（携带基准配方快照），重启 `DSH NEXT` 永不丢失。
+
+### 12.3 Host API、SSE 推送、第 11 工具 `comfy_batch_sweep` 与前端工坊 UI
+
+1. **Host API 与 SSE**：
+   - 路由：`GET /api/sweep/status`、`POST /api/sweep/preview`（0 副作用全格静态预检）、`POST /api/sweep/start`、`POST /api/sweep/cancel`、`POST /api/sweep/apply-cell`（将选定单元格完整参数与锁定 Seed 剥离瞬态字段后回写主画布，**强制 `review_first` 绝不静默出图**）；
+   - SSE：新增 `'sweep_updated'`（及 `snapshot.activeSweep`），实时同步每格状态、缩略图 URL 与合成总览海报 URL。
+2. **第 11 个 Agent Tool `comfy_batch_sweep`**：
+   - 在 `COMFY_AGENT_TOOL_NAMES`、`src/host/tools.ts`、`COMFY_TOOLVIEW_KEYS` 与 `ComfyToolViewCard.tsx` 全链路注册（`action: 'status' | 'plan_seed_draw' | 'plan_xy_grid' | 'cancel' | 'apply_cell'`，遵守 `exec.signal` 取消）；
+   - **严守非静默出图门禁**：`review_first` 模式下 `plan_seed_draw` / `plan_xy_grid` 仅创建通过静态预检的 `draft_awaiting_approval` 批次草案并唤起前端确认（`queueDepth === 0`），必须经人工确认后才启动串行队列。
+3. **前端交互（顶栏分裂菜单 + `BatchSweepDrawer.tsx` + 预览舞台进度胶囊）**：
+   - 顶栏「生成 ▾」分裂菜单整合 **「🎲 2 连抽 / 4 连抽 / 8 连抽（串行安全）」** 与 **「📊 X/Y 参数对比网格…」**，顶栏及舞台在批次运行中实时展示 `批次 k / N` 进度与「停止剩余格」按钮；
+   - `BatchSweepDrawer` 提供连抽/网格双页签、常用调参快捷模板、全格红线预检提示、交互式结果矩阵（支持单格放大、钉为舞台对比基准 A、一键采纳该格参数与 Seed 回画布）及总览对比海报预览下载，完美适配 `body[data-ds-dark-theme]`、`460px` 右栏窄态、`corner-shape: round` 与分层 `Esc` 关闭。
