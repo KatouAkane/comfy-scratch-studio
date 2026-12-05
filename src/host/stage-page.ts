@@ -217,6 +217,89 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
       max-width: none;
       max-height: none;
     }
+    .pop-split-stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      display: none;
+      user-select: none;
+      touch-action: none;
+    }
+    .pop-split-stage.active { display: block; }
+    .pop-split-img {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      pointer-events: none;
+      border-radius: 6px;
+    }
+    .pop-split-img--a { z-index: 2; }
+    .pop-split-img--b { z-index: 1; }
+    .pop-split-divider {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      background: #ffffff;
+      box-shadow: 0 0 0 1px rgba(15, 17, 21, 0.35);
+      transform: translateX(-1px);
+      z-index: 4;
+      pointer-events: none;
+    }
+    .pop-split-handle {
+      position: absolute;
+      top: 50%;
+      width: 30px;
+      height: 30px;
+      transform: translate(-50%, -50%);
+      border-radius: 50%;
+      corner-shape: round;
+      border: 1.5px solid rgba(255, 255, 255, 0.9);
+      background: rgba(15, 17, 21, 0.78);
+      color: #ffffff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11px;
+      cursor: ew-resize;
+      z-index: 5;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.32);
+    }
+    .pop-split-badge {
+      position: absolute;
+      top: 10px;
+      z-index: 4;
+      padding: 3px 10px;
+      border-radius: 999px;
+      corner-shape: round;
+      background: var(--cs-glass-bg);
+      border: 1px solid var(--cs-glass-border);
+      backdrop-filter: blur(10px);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--cs-text-primary);
+      pointer-events: none;
+    }
+    .pop-split-badge--a { left: 10px; }
+    .pop-split-badge--b { right: 10px; }
+    .pop-thumb-pin {
+      margin-left: 4px;
+      padding: 2px 6px;
+      border-radius: 999px;
+      corner-shape: round;
+      border: 1px solid var(--cs-border-subtle);
+      background: transparent;
+      color: var(--cs-text-secondary);
+      font-size: 10px;
+      cursor: pointer;
+    }
+    .pop-thumb-pin.pinned {
+      background: var(--cs-accent-primary);
+      border-color: var(--cs-accent-primary);
+      color: #ffffff;
+    }
     .pop-empty {
       text-align: center;
       padding: 24px;
@@ -311,6 +394,7 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
         <span class="pop-badge" id="sseBadge"><span class="pop-dot" id="sseDot"></span><span id="sseLabel">连接中…</span></span>
       </div>
       <div class="pop-actions">
+        <button type="button" class="pop-btn" id="btnCompare" style="display:none;">对比原图</button>
         <button type="button" class="pop-btn" id="btnZoom">缩放：适应</button>
         <button type="button" class="pop-btn" id="btnPurge">
           <svg class="pop-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2.5L13.5 6.5M5.2 6.8l4 4L5.6 14H2.4v-3.2l2.8-4Z"/><path d="M8.8 5.2l2-2"/></svg>
@@ -342,6 +426,14 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
     <main class="pop-viewport" id="viewport">
       <div class="pop-progress-track" id="progressTrack"><div class="pop-progress-fill" id="progressFill"></div></div>
       <img class="pop-image" id="stageImage" alt="ComfyUI 实时去噪预览" />
+      <div class="pop-split-stage" id="splitStage" data-split-compare="true">
+        <img class="pop-split-img pop-split-img--b" id="splitImgB" alt="对比图 B" />
+        <img class="pop-split-img pop-split-img--a" id="splitImgA" alt="对比图 A" />
+        <span class="pop-split-badge pop-split-badge--a" id="splitLabelA">A · 基准</span>
+        <span class="pop-split-badge pop-split-badge--b" id="splitLabelB">B · 当前</span>
+        <div class="pop-split-divider" id="splitDivider" style="left:50%;"></div>
+        <div class="pop-split-handle" id="splitHandle" role="slider" tabindex="0" aria-label="调整 A/B 对比卷帘位置" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" style="left:50%;">⇄</div>
+      </div>
       <div class="pop-empty" id="emptyHint">
         <strong id="emptyHintTitle">独立预览舞台已连接</strong>
         <p style="margin:6px 0 0;">等待主工作台提交任务，运行期间将实时接收去噪预览帧与成图。</p>
@@ -360,11 +452,15 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
       const CHANNEL_NAME = ${JSON.stringify(STAGE_BROADCAST_CHANNEL)};
       const state = {
         jobs: [],
+        galleryEntries: [],
         recoveryOffers: [],
         selectedJobId: null,
         livePreviewByJob: new Map(),
         actualZoom: false,
         gpuLabel: '',
+        compareBeforeAfter: false,
+        pinnedAnchorA: null,
+        splitPct: 50,
       };
 
       const params = new URLSearchParams(window.location.search);
@@ -378,6 +474,14 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
       const $sseLabel = document.getElementById('sseLabel');
       const $viewport = document.getElementById('viewport');
       const $stageImage = document.getElementById('stageImage');
+      const $splitStage = document.getElementById('splitStage');
+      const $splitImgA = document.getElementById('splitImgA');
+      const $splitImgB = document.getElementById('splitImgB');
+      const $splitLabelA = document.getElementById('splitLabelA');
+      const $splitLabelB = document.getElementById('splitLabelB');
+      const $splitDivider = document.getElementById('splitDivider');
+      const $splitHandle = document.getElementById('splitHandle');
+      const $btnCompare = document.getElementById('btnCompare');
       const $emptyHint = document.getElementById('emptyHint');
       const $emptyHintTitle = document.getElementById('emptyHintTitle');
       const $progressTrack = document.getElementById('progressTrack');
@@ -393,6 +497,14 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
       const $btnTheme = document.getElementById('btnTheme');
       const $btnRetryDowngrade = document.getElementById('btnRetryDowngrade');
       const $btnRetrySameTier = document.getElementById('btnRetrySameTier');
+
+      function applySplitPct(next) {
+        state.splitPct = Math.max(0, Math.min(100, Math.round(next * 10) / 10));
+        $splitImgA.style.clipPath = 'inset(0 ' + (100 - state.splitPct) + '% 0 0)';
+        $splitDivider.style.left = state.splitPct + '%';
+        $splitHandle.style.left = state.splitPct + '%';
+        $splitHandle.setAttribute('aria-valuenow', String(Math.round(state.splitPct)));
+      }
 
       function toStageRelativeUrl(url) {
         if (typeof url !== 'string' || !url) return '';
@@ -444,21 +556,66 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
         }
 
         const job = pickActiveJob();
+        const linkedGallery = job
+          ? state.galleryEntries.find((g) => g.jobId === job.jobId) || null
+          : null;
         let src = '';
         if (job) {
-          if (job.outputImageUrls && job.outputImageUrls.length > 0) {
+          if (linkedGallery && linkedGallery.imageUrls && linkedGallery.imageUrls.length > 0) {
+            src = toStageRelativeUrl(linkedGallery.imageUrls[0]);
+          } else if (job.outputImageUrls && job.outputImageUrls.length > 0) {
             src = toStageRelativeUrl(job.outputImageUrls[0]);
           } else {
             src = state.livePreviewByJob.get(job.jobId) || job.previewDataUrl || '';
           }
         }
+        const beforeUrl = toStageRelativeUrl(
+          (linkedGallery && linkedGallery.beforeReferenceImageUrl) ||
+            (job && job.beforeReferenceImageUrl) ||
+            '',
+        );
 
-        if (src) {
+        let compareAUrl = '';
+        let compareALabel = 'A · 基准';
+        let compareBLabel = 'B · 当前';
+        if (state.pinnedAnchorA && src && state.pinnedAnchorA.url !== src) {
+          compareAUrl = state.pinnedAnchorA.url;
+          compareALabel = 'A · ' + state.pinnedAnchorA.label;
+          compareBLabel = job ? 'B · #' + job.seed : 'B · 当前';
+        } else if (state.compareBeforeAfter && beforeUrl && src) {
+          compareAUrl = beforeUrl;
+          compareALabel = 'A · 原图';
+          compareBLabel = 'B · 成图';
+        }
+
+        if (state.pinnedAnchorA) {
+          $btnCompare.style.display = 'inline-flex';
+          $btnCompare.textContent = '退出 A/B 对比';
+        } else if (beforeUrl && src) {
+          $btnCompare.style.display = 'inline-flex';
+          $btnCompare.textContent = state.compareBeforeAfter ? '退出原图对比' : '对比原图';
+        } else {
+          $btnCompare.style.display = 'none';
+        }
+
+        if (src && compareAUrl && !state.actualZoom) {
+          $stageImage.style.display = 'none';
+          $splitImgA.src = compareAUrl;
+          $splitImgB.src = src;
+          $splitLabelA.textContent = compareALabel;
+          $splitLabelB.textContent = compareBLabel;
+          applySplitPct(state.splitPct);
+          $splitStage.classList.add('active');
+          $emptyHint.style.display = 'none';
+          $btnDownload.disabled = false;
+        } else if (src) {
+          $splitStage.classList.remove('active');
           $stageImage.src = src;
           $stageImage.style.display = 'block';
           $emptyHint.style.display = 'none';
           $btnDownload.disabled = false;
         } else {
+          $splitStage.classList.remove('active');
           $stageImage.style.display = 'none';
           $emptyHint.style.display = 'block';
           $btnDownload.disabled = true;
@@ -509,6 +666,20 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
             const meta = document.createElement('span');
             meta.textContent = '#' + item.seed + ' · ' + item.progressStep + '/' + (item.totalSteps || 12);
             btn.appendChild(meta);
+            if (thumbSrc) {
+              const pin = document.createElement('span');
+              const isPinned = state.pinnedAnchorA && state.pinnedAnchorA.jobId === item.jobId;
+              pin.className = 'pop-thumb-pin' + (isPinned ? ' pinned' : '');
+              pin.textContent = isPinned ? '基准A' : '钉A';
+              pin.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                state.pinnedAnchorA = isPinned
+                  ? null
+                  : { jobId: item.jobId, url: thumbSrc, label: '#' + item.seed };
+                render();
+              });
+              btn.appendChild(pin);
+            }
             btn.addEventListener('click', () => {
               state.selectedJobId = item.jobId;
               render();
@@ -537,7 +708,13 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
         if (envelope.type === 'snapshot') {
           if (p.health && typeof p.health.gpuLabel === 'string') state.gpuLabel = p.health.gpuLabel;
           if (Array.isArray(p.jobs)) state.jobs = p.jobs;
+          if (Array.isArray(p.galleryEntries)) state.galleryEntries = p.galleryEntries;
           if (Array.isArray(p.recoveryOffers)) state.recoveryOffers = p.recoveryOffers;
+          render();
+          return;
+        }
+        if (envelope.type === 'gallery_updated') {
+          if (Array.isArray(p.entries)) state.galleryEntries = p.entries;
           render();
           return;
         }
@@ -597,15 +774,50 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
       $btnPurge.addEventListener('click', () => {
         void fetch('./api/queue/free', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
       });
+      $btnCompare.addEventListener('click', () => {
+        if (state.pinnedAnchorA) {
+          state.pinnedAnchorA = null;
+        } else {
+          state.compareBeforeAfter = !state.compareBeforeAfter;
+        }
+        render();
+      });
+      let draggingSplit = false;
+      function updateSplitFromClientX(clientX) {
+        const rect = $splitStage.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        applySplitPct(((clientX - rect.left) / rect.width) * 100);
+      }
+      $splitStage.addEventListener('pointerdown', (e) => {
+        draggingSplit = true;
+        try { $splitStage.setPointerCapture(e.pointerId); } catch {}
+        updateSplitFromClientX(e.clientX);
+      });
+      $splitStage.addEventListener('pointermove', (e) => {
+        if (!draggingSplit) return;
+        updateSplitFromClientX(e.clientX);
+      });
+      $splitStage.addEventListener('pointerup', () => { draggingSplit = false; });
+      $splitStage.addEventListener('pointercancel', () => { draggingSplit = false; });
+      $splitHandle.addEventListener('keydown', (e) => {
+        const delta = e.shiftKey ? 10 : 2;
+        if (e.key === 'ArrowLeft') { e.preventDefault(); applySplitPct(state.splitPct - delta); }
+        else if (e.key === 'ArrowRight') { e.preventDefault(); applySplitPct(state.splitPct + delta); }
+        else if (e.key === 'Home') { e.preventDefault(); applySplitPct(0); }
+        else if (e.key === 'End') { e.preventDefault(); applySplitPct(100); }
+      });
+
       $btnZoom.addEventListener('click', () => {
         state.actualZoom = !state.actualZoom;
         $viewport.classList.toggle('zoom-actual', state.actualZoom);
         $btnZoom.textContent = state.actualZoom ? '缩放：1:1 原图' : '缩放：适应';
+        render();
       });
       $btnDownload.addEventListener('click', () => {
-        if (!$stageImage.src) return;
+        const dlSrc = $splitStage.classList.contains('active') ? $splitImgB.src : $stageImage.src;
+        if (!dlSrc) return;
         const a = document.createElement('a');
-        a.href = $stageImage.src;
+        a.href = dlSrc;
         a.download = 'comfy-scratch-stage.png';
         a.click();
       });
@@ -633,7 +845,7 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
       });
 
       const es = new EventSource('./api/events');
-      const types = ['snapshot', 'job_progress', 'preview_frame', 'watchdog_deadlock', 'vram_purged'];
+      const types = ['snapshot', 'job_progress', 'preview_frame', 'watchdog_deadlock', 'vram_purged', 'gallery_updated'];
       const onEvt = (raw) => {
         try {
           handleEnvelope(JSON.parse(raw.data));

@@ -3,11 +3,13 @@ import {
   HARDWARE_TIER_PRESETS,
   RX9070XT_LOCKED_VAE_OVERLAP,
   RX9070XT_LOCKED_VAE_TILE_SIZE,
+  type GalleryArtworkRecord,
   type QueueJobRecord,
 } from '../../shared/index.js';
 import type { StudioStore, StudioStoreSnapshot } from '../store/index.js';
 import { UiIcon } from '../scratch/UiIcons.js';
 import { DeadlockRecoveryBanner } from './DeadlockRecoveryBanner.js';
+import { SplitCurtainCompare } from './SplitCurtainCompare.js';
 
 export interface PreviewStagePanelProps {
   readonly variant: 'dock' | 'wide' | 'pip';
@@ -78,37 +80,181 @@ export function PreviewStagePanel({
 
   const activeJob = useMemo(() => pickDisplayedStageJob(snapshot), [snapshot]);
 
+  const activeGalleryEntry = useMemo<GalleryArtworkRecord | null>(() => {
+    if (snapshot.selectedGalleryEntryId) {
+      const explicit = snapshot.gallery.entries.find(
+        (e) => e.entryId === snapshot.selectedGalleryEntryId,
+      );
+      if (explicit) return explicit;
+    }
+    if (activeJob) {
+      const byJob = snapshot.gallery.entries.find((e) => e.jobId === activeJob.jobId);
+      if (byJob) return byJob;
+    }
+    if (!activeJob && snapshot.gallery.entries.length > 0) {
+      return snapshot.gallery.entries[0] ?? null;
+    }
+    return null;
+  }, [snapshot.selectedGalleryEntryId, snapshot.gallery.entries, activeJob]);
+
   const displayedImageUrl = useMemo(() => {
-    if (!activeJob) {
-      return snapshot.livePreview?.previewDataUrl ?? null;
+    if (snapshot.selectedGalleryEntryId && activeGalleryEntry && activeGalleryEntry.imageUrls.length > 0) {
+      const idx = Math.min(snapshot.selectedImageIndex, activeGalleryEntry.imageUrls.length - 1);
+      return activeGalleryEntry.imageUrls[Math.max(0, idx)] ?? activeGalleryEntry.imageUrls[0] ?? null;
     }
-    if (activeJob.outputImageUrls.length > 0) {
-      const idx = Math.min(snapshot.selectedImageIndex, activeJob.outputImageUrls.length - 1);
-      return activeJob.outputImageUrls[Math.max(0, idx)] ?? activeJob.outputImageUrls[0] ?? null;
+    if (activeJob) {
+      if (activeJob.outputImageUrls.length > 0) {
+        const idx = Math.min(snapshot.selectedImageIndex, activeJob.outputImageUrls.length - 1);
+        return (
+          activeGalleryEntry?.imageUrls[Math.max(0, idx)] ??
+          activeJob.outputImageUrls[Math.max(0, idx)] ??
+          activeJob.outputImageUrls[0] ??
+          null
+        );
+      }
+      if (snapshot.livePreview?.jobId === activeJob.jobId) {
+        return snapshot.livePreview.previewDataUrl;
+      }
+      return activeJob.previewDataUrl ?? null;
     }
-    if (snapshot.livePreview?.jobId === activeJob.jobId) {
-      return snapshot.livePreview.previewDataUrl;
+    if (activeGalleryEntry && activeGalleryEntry.imageUrls.length > 0) {
+      const idx = Math.min(snapshot.selectedImageIndex, activeGalleryEntry.imageUrls.length - 1);
+      return activeGalleryEntry.imageUrls[Math.max(0, idx)] ?? activeGalleryEntry.imageUrls[0] ?? null;
     }
-    return activeJob.previewDataUrl ?? null;
-  }, [activeJob, snapshot.livePreview, snapshot.selectedImageIndex]);
+    return snapshot.livePreview?.previewDataUrl ?? null;
+  }, [
+    snapshot.selectedGalleryEntryId,
+    activeGalleryEntry,
+    activeJob,
+    snapshot.livePreview,
+    snapshot.selectedImageIndex,
+  ]);
+
+  const beforeReferenceImageUrl =
+    activeGalleryEntry?.beforeReferenceImageUrl ?? activeJob?.beforeReferenceImageUrl ?? null;
 
   const isLiveRunning =
-    activeJob?.status === 'running' || activeJob?.status === 'submitting';
+    !snapshot.selectedGalleryEntryId &&
+    (activeJob?.status === 'running' || activeJob?.status === 'submitting');
   const currentStep =
     activeJob && snapshot.livePreview?.jobId === activeJob.jobId && snapshot.livePreview.step > 0
       ? Math.max(activeJob.progressStep, snapshot.livePreview.step)
-      : activeJob?.progressStep ?? 0;
+      : activeJob?.progressStep ?? activeGalleryEntry?.totalSteps ?? 0;
   const totalSteps =
     activeJob?.totalSteps ||
+    activeGalleryEntry?.totalSteps ||
     (snapshot.livePreview && snapshot.livePreview.jobId === activeJob?.jobId
       ? snapshot.livePreview.totalSteps
       : 0) ||
     (snapshot.compiled.arch === 'illustrious' ? 24 : 12);
   const progressPercent = isLiveRunning
     ? Math.min(100, Math.max(6, Math.round((currentStep / Math.max(1, totalSteps)) * 100)))
-    : activeJob?.status === 'succeeded'
+    : activeJob?.status === 'succeeded' || activeGalleryEntry
       ? 100
       : 0;
+
+  const activeSeed = activeGalleryEntry?.seed ?? activeJob?.seed ?? snapshot.compiled.seed;
+  const activeArch = activeGalleryEntry?.arch ?? activeJob?.arch ?? snapshot.compiled.arch;
+
+  const activeComparePair = useMemo<{
+    readonly imageAUrl: string;
+    readonly imageBUrl: string;
+    readonly labelA: string;
+    readonly labelB: string;
+  } | null>(() => {
+    if (!displayedImageUrl || isLiveRunning || actualZoom) return null;
+    const pinned = snapshot.stageCompare.pinnedAnchorA;
+    if (pinned && pinned.imageUrl && pinned.imageUrl !== displayedImageUrl) {
+      return {
+        imageAUrl: pinned.imageUrl,
+        imageBUrl: displayedImageUrl,
+        labelA: pinned.labelZh,
+        labelB: `B · #${activeSeed}`,
+      };
+    }
+    if (snapshot.stageCompare.compareBeforeAfter && beforeReferenceImageUrl) {
+      return {
+        imageAUrl: beforeReferenceImageUrl,
+        imageBUrl: displayedImageUrl,
+        labelA: 'A · 原图',
+        labelB: 'B · 成图',
+      };
+    }
+    return null;
+  }, [
+    displayedImageUrl,
+    isLiveRunning,
+    actualZoom,
+    snapshot.stageCompare.pinnedAnchorA,
+    snapshot.stageCompare.compareBeforeAfter,
+    beforeReferenceImageUrl,
+    activeSeed,
+  ]);
+
+  const filmstripItems = useMemo(() => {
+    const items: Array<{
+      readonly key: string;
+      readonly kind: 'job' | 'gallery';
+      readonly sourceId: string;
+      readonly seed: number;
+      readonly status: QueueJobRecord['status'];
+      readonly stepLabel: string;
+      readonly thumbUrl: string | null;
+      readonly isSelected: boolean;
+      readonly starred?: boolean;
+    }> = [];
+    const seenJobIds = new Set<string>();
+
+    for (const job of snapshot.jobs.slice(0, 12)) {
+      seenJobIds.add(job.jobId);
+      const linked = snapshot.gallery.entries.find((e) => e.jobId === job.jobId);
+      const thumbUrl = linked?.imageUrls[0] ?? job.outputImageUrls[0] ?? job.previewDataUrl ?? null;
+      const isSelected =
+        snapshot.selectedGalleryEntryId !== null
+          ? linked?.entryId === snapshot.selectedGalleryEntryId
+          : activeJob?.jobId === job.jobId;
+      items.push({
+        key: `job_${job.jobId}`,
+        kind: 'job',
+        sourceId: job.jobId,
+        seed: job.seed,
+        status: job.status,
+        stepLabel:
+          job.status === 'succeeded'
+            ? '成图'
+            : job.status === 'deadlocked_terminated'
+              ? '已重启'
+              : `${job.progressStep}/${job.totalSteps}`,
+        thumbUrl,
+        isSelected,
+        ...(linked?.starred ? { starred: true } : {}),
+      });
+    }
+
+    for (const entry of snapshot.gallery.entries.slice(0, 12)) {
+      if (seenJobIds.has(entry.jobId)) continue;
+      items.push({
+        key: `gal_${entry.entryId}`,
+        kind: 'gallery',
+        sourceId: entry.entryId,
+        seed: entry.seed,
+        status: 'succeeded',
+        stepLabel: entry.starred ? '星标' : '画廊',
+        thumbUrl: entry.imageUrls[0] ?? null,
+        isSelected: activeGalleryEntry?.entryId === entry.entryId && !activeJob,
+        starred: entry.starred,
+      });
+      if (items.length >= 16) break;
+    }
+
+    return items;
+  }, [
+    snapshot.jobs,
+    snapshot.gallery.entries,
+    snapshot.selectedGalleryEntryId,
+    activeJob,
+    activeGalleryEntry,
+  ]);
 
   const handleSelectJob = (jobId: string): void => {
     store.selectStageJob(jobId, 0);
@@ -119,10 +265,17 @@ export function PreviewStagePanel({
     if (!displayedImageUrl || typeof document === 'undefined') return;
     const anchor = document.createElement('a');
     anchor.href = displayedImageUrl;
-    anchor.download = activeJob
-      ? `comfy-scratch-${activeJob.arch}-seed-${activeJob.seed}.png`
-      : 'comfy-scratch-output.png';
+    anchor.download = `comfy-scratch-${activeArch}-seed-${activeSeed}.png`;
     anchor.click();
+  };
+
+  const handleOpenStageInpaint = (): void => {
+    if (!displayedImageUrl) return;
+    store.openInpaintMaskModal({
+      sourceImageUrl: displayedImageUrl,
+      sourceFilename: `${activeArch}_seed_${activeSeed}.png`,
+      ...(activeGalleryEntry ? { sourceEntryId: activeGalleryEntry.entryId } : {}),
+    });
   };
 
   return (
@@ -154,27 +307,17 @@ export function PreviewStagePanel({
         </div>
 
         <div className="cs-stage-header-actions">
-          {displayedImageUrl && !collapsed && (
-            <>
-              <button
-                type="button"
-                className={`cs-stage-mini-btn cs-stage-mini-btn--text ${actualZoom ? 'cs-stage-mini-btn--active' : ''}`}
-                title={actualZoom ? '切换为适应窗口' : '切换为 1:1 原始尺寸'}
-                aria-pressed={actualZoom}
-                onClick={() => setActualZoom((v) => !v)}
-              >
-                {actualZoom ? '1:1' : '适应'}
-              </button>
-              <button
-                type="button"
-                className="cs-stage-mini-btn"
-                title="下载 PNG"
-                aria-label="下载当前成图"
-                onClick={handleDownload}
-              >
-                <UiIcon name="download" size={13} />
-              </button>
-            </>
+          {variant !== 'pip' && (
+            <button
+              type="button"
+              className="cs-stage-mini-btn"
+              data-stage-action="open-gallery"
+              title={`打开持久化作品画廊（${snapshot.gallery.entries.length} 件）`}
+              aria-label="打开作品画廊"
+              onClick={() => store.openGalleryDrawer()}
+            >
+              <UiIcon name="gallery" size={13} />
+            </button>
           )}
           {variant !== 'pip' && onFloatWindow && (
             <button
@@ -227,6 +370,73 @@ export function PreviewStagePanel({
           )}
         </div>
       </div>
+
+      {/* Dedicated Image Action Sub-Bar (Zero overlap with Stage Header Status Pill) */}
+      {displayedImageUrl && !collapsed && (
+        <div className="cs-stage-image-bar" data-stage-image-bar="true">
+          <div className="cs-stage-image-bar-group">
+            {snapshot.stageCompare.pinnedAnchorA && (
+              <button
+                type="button"
+                className="cs-stage-mini-btn cs-stage-mini-btn--text cs-stage-mini-btn--active"
+                data-stage-action="clear-compare-a"
+                title="退出 A/B 对比并清除已钉选基准 A"
+                onClick={() => store.clearCompareAnchorA()}
+              >
+                <UiIcon name="split" size={12} />
+                <span>退出对比</span>
+              </button>
+            )}
+            {!snapshot.stageCompare.pinnedAnchorA && beforeReferenceImageUrl && !isLiveRunning && (
+              <button
+                type="button"
+                className={`cs-stage-mini-btn cs-stage-mini-btn--text ${
+                  snapshot.stageCompare.compareBeforeAfter ? 'cs-stage-mini-btn--active' : ''
+                }`}
+                data-stage-action="toggle-before-after"
+                aria-pressed={snapshot.stageCompare.compareBeforeAfter}
+                title="一键拉杆对比原参考图与当前成图"
+                onClick={() => store.toggleBeforeAfterCompare()}
+              >
+                <UiIcon name="split" size={12} />
+                <span>对比原图</span>
+              </button>
+            )}
+            {!isLiveRunning && (
+              <button
+                type="button"
+                className="cs-stage-mini-btn cs-stage-mini-btn--text"
+                data-stage-action="open-inpaint-painter"
+                title="载入手绘涂抹板进行非破坏性局部重绘"
+                onClick={handleOpenStageInpaint}
+              >
+                <UiIcon name="brush" size={12} />
+                <span>涂抹重绘</span>
+              </button>
+            )}
+          </div>
+          <div className="cs-stage-image-bar-group">
+            <button
+              type="button"
+              className={`cs-stage-mini-btn cs-stage-mini-btn--text ${actualZoom ? 'cs-stage-mini-btn--active' : ''}`}
+              title={actualZoom ? '切换为适应窗口' : '切换为 1:1 原始尺寸'}
+              aria-pressed={actualZoom}
+              onClick={() => setActualZoom((v) => !v)}
+            >
+              {actualZoom ? '1:1' : '适应'}
+            </button>
+            <button
+              type="button"
+              className="cs-stage-mini-btn"
+              title="下载 PNG"
+              aria-label="下载当前成图"
+              onClick={handleDownload}
+            >
+              <UiIcon name="download" size={13} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Non-intrusive Option B Desktop Pop-out Guide Line */}
       {snapshot.popoutGuideNoticeZh && !collapsed && (
@@ -308,13 +518,22 @@ export function PreviewStagePanel({
             </div>
           )}
 
-          {displayedImageUrl ? (
+          {activeComparePair ? (
+            <SplitCurtainCompare
+              imageAUrl={activeComparePair.imageAUrl}
+              imageBUrl={activeComparePair.imageBUrl}
+              labelA={activeComparePair.labelA}
+              labelB={activeComparePair.labelB}
+              splitPct={snapshot.stageCompare.splitPct}
+              onChangeSplitPct={(pct) => store.setCompareSplitPct(pct)}
+            />
+          ) : displayedImageUrl ? (
             <img
               className={`cs-stage-img ${isLiveRunning ? 'cs-stage-img--denoising' : ''}`}
               src={displayedImageUrl}
               alt={
-                activeJob
-                  ? `${activeJob.arch} Seed ${activeJob.seed} 去噪预览`
+                activeJob || activeGalleryEntry
+                  ? `${activeArch} Seed ${activeSeed} 去噪预览`
                   : 'ComfyUI 实时去噪预览'
               }
             />
@@ -425,51 +644,76 @@ export function PreviewStagePanel({
         </div>
       )}
 
-      {/* History Filmstrip Rail */}
+      {/* History Filmstrip Rail (Session Jobs + Persisted Gallery Artworks + Pin-A Compare) */}
       {!collapsed && (
         <div className="cs-stage-filmstrip" aria-label="历史出图胶片条" data-stage-filmstrip="true">
-          {snapshot.jobs.length === 0 ? (
+          {filmstripItems.length === 0 ? (
             <span className="cs-stage-filmstrip-empty">
-              生成记录会出现在这里，自动保留 Seed 与档位，方便回看和复现
+              生成记录会自动固化至作品画廊并保留 Seed 与配方，支持一键对比与局部重绘
             </span>
           ) : (
-            snapshot.jobs.slice(0, 12).map((job) => {
-              const thumbUrl = job.outputImageUrls[0] ?? job.previewDataUrl ?? null;
-              const isSelected = activeJob?.jobId === job.jobId;
+            filmstripItems.map((item) => {
+              const isPinnedA = snapshot.stageCompare.pinnedAnchorA?.sourceId === item.sourceId;
               return (
-                <button
-                  key={job.jobId}
-                  type="button"
-                  data-filmstrip-job={job.jobId}
-                  className={`cs-filmstrip-item ${isSelected ? 'cs-filmstrip-item--active' : ''} cs-filmstrip-item--${job.status}`}
-                  onClick={() => handleSelectJob(job.jobId)}
+                <div
+                  key={item.key}
+                  className={`cs-filmstrip-item-wrap ${isPinnedA ? 'cs-filmstrip-item-wrap--pinned' : ''}`}
                 >
-                  <div className="cs-filmstrip-thumb-box">
-                    {thumbUrl ? (
-                      <img src={thumbUrl} alt={`Seed ${job.seed}`} className="cs-filmstrip-thumb" />
-                    ) : (
-                      <span className="cs-filmstrip-placeholder">
-                        {job.status === 'deadlocked_terminated' ? (
-                          <UiIcon name="alert" size={14} />
-                        ) : job.status === 'running' ? (
-                          '⋯'
-                        ) : (
-                          <UiIcon name="image" size={14} />
-                        )}
-                      </span>
-                    )}
-                  </div>
-                  <div className="cs-filmstrip-meta">
-                    <span className="cs-mono cs-filmstrip-seed">#{job.seed}</span>
-                    <span className="cs-filmstrip-step">
-                      {job.status === 'succeeded'
-                        ? '成图'
-                        : job.status === 'deadlocked_terminated'
-                          ? '已重启'
-                          : `${job.progressStep}/${job.totalSteps}`}
-                    </span>
-                  </div>
-                </button>
+                  <button
+                    type="button"
+                    data-filmstrip-job={item.sourceId}
+                    className={`cs-filmstrip-item ${item.isSelected ? 'cs-filmstrip-item--active' : ''} cs-filmstrip-item--${item.status}`}
+                    onClick={() => {
+                      if (item.kind === 'job') handleSelectJob(item.sourceId);
+                      else store.selectGalleryArtworkOnStage(item.sourceId, 0);
+                    }}
+                  >
+                    <div className="cs-filmstrip-thumb-box">
+                      {item.thumbUrl ? (
+                        <img src={item.thumbUrl} alt={`Seed ${item.seed}`} className="cs-filmstrip-thumb" />
+                      ) : (
+                        <span className="cs-filmstrip-placeholder">
+                          {item.status === 'deadlocked_terminated' ? (
+                            <UiIcon name="alert" size={14} />
+                          ) : item.status === 'running' ? (
+                            '⋯'
+                          ) : (
+                            <UiIcon name="image" size={14} />
+                          )}
+                        </span>
+                      )}
+                    </div>
+                    <div className="cs-filmstrip-meta">
+                      <span className="cs-mono cs-filmstrip-seed">#{item.seed}</span>
+                      <span className="cs-filmstrip-step">{item.stepLabel}</span>
+                    </div>
+                  </button>
+
+                  {item.thumbUrl && (
+                    <button
+                      type="button"
+                      className={`cs-filmstrip-pin ${isPinnedA ? 'cs-filmstrip-pin--active' : ''}`}
+                      data-filmstrip-pin-a={item.sourceId}
+                      title={isPinnedA ? '取消基准 A' : '钉为对比基准 A'}
+                      aria-label={isPinnedA ? '取消对比基准 A' : `将 #${item.seed} 钉为对比基准 A`}
+                      aria-pressed={isPinnedA}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (isPinnedA) {
+                          store.clearCompareAnchorA();
+                        } else {
+                          store.pinCompareAnchorA({
+                            sourceId: item.sourceId,
+                            labelZh: `A · #${item.seed}`,
+                            imageUrl: item.thumbUrl!,
+                          });
+                        }
+                      }}
+                    >
+                      {isPinnedA ? 'A' : '钉A'}
+                    </button>
+                  )}
+                </div>
               );
             })
           )}

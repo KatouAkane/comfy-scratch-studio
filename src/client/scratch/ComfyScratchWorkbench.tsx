@@ -12,10 +12,12 @@ import {
 } from '../../shared/index.js';
 import {
   EnvironmentSetupDrawer,
+  GalleryDrawer,
   LoraSearchDrawer,
   TrainingStudioDrawer,
   WorkflowDoctorDrawer,
 } from '../drawers/index.js';
+import { InpaintMaskModal } from '../inpaint/index.js';
 import {
   createStageBroadcastBridge,
   detectCurrentDarkTheme,
@@ -117,7 +119,9 @@ export function ComfyScratchWorkbench({
     snapshot.lora.open ||
     snapshot.training.open ||
     snapshot.env.open ||
-    snapshot.workflowDoctor.open;
+    snapshot.workflowDoctor.open ||
+    snapshot.gallery.open ||
+    snapshot.inpaintModal.open;
 
   useEffect(() => {
     if (!computeMenuOpen) return undefined;
@@ -470,6 +474,21 @@ export function ComfyScratchWorkbench({
               <span className="cs-env-pill-sub cs-pill-label">环境/底座</span>
               {snapshot.env.unreadAgentPlanCount > 0 && (
                 <span className="cs-lora-unread-badge">{snapshot.env.unreadAgentPlanCount}</span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              className={`cs-pill cs-pill--action cs-pill--gallery ${snapshot.gallery.open ? 'cs-pill--lora-open' : ''}`}
+              data-action="open-gallery-drawer"
+              title={`持久化作品画廊（共 ${snapshot.gallery.entries.length} 件，重启不丢失，支持 A/B 卷帘对比与一键再创作）`}
+              aria-label="作品画廊"
+              onClick={() => store.openGalleryDrawer()}
+            >
+              <UiIcon name="gallery" size={13} />
+              <span className="cs-pill-label">画廊</span>
+              {snapshot.gallery.entries.length > 0 && (
+                <span className="cs-compute-count">{snapshot.gallery.entries.length}</span>
               )}
             </button>
 
@@ -1006,6 +1025,12 @@ export function ComfyScratchWorkbench({
 
       {/* T013: Wild .png / .json Workflow Doctor & Redline Sanitizer Drawer */}
       <WorkflowDoctorDrawer store={store} snapshot={snapshot} />
+
+      {/* T015: Persistent Artwork Gallery Drawer */}
+      <GalleryDrawer store={store} snapshot={snapshot} />
+
+      {/* T015: Non-Destructive RGBA Canvas Inpaint Mask Painter Modal */}
+      <InpaintMaskModal store={store} snapshot={snapshot} />
     </div>
   );
 }

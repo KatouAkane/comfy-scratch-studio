@@ -45,7 +45,17 @@ export type UiIconName =
   | 'globe'
   | 'refresh'
   | 'copy'
-  | 'layers';
+  | 'layers'
+  | 'gallery'
+  | 'star'
+  | 'star-filled'
+  | 'split'
+  | 'brush'
+  | 'eraser'
+  | 'invert'
+  | 'trash'
+  | 'pin'
+  | 'restore';
 
 export interface UiIconProps {
   readonly name: UiIconName;
@@ -423,6 +433,90 @@ export function UiIcon({ name, size = 14, className }: UiIconProps): React.React
         <svg {...common}>
           <path d="M8 2.2l5.8 3L8 8.2l-5.8-3L8 2.2Z" />
           <path d="M2.2 8.2L8 11.2l5.8-3M2.2 11.2L8 14.2l5.8-3" />
+        </svg>
+      );
+
+    case 'gallery':
+      return (
+        <svg {...common}>
+          <rect x="2" y="2.5" width="5.2" height="5.2" rx="1.2" />
+          <rect x="8.8" y="2.5" width="5.2" height="5.2" rx="1.2" />
+          <rect x="2" y="8.8" width="5.2" height="4.8" rx="1.2" />
+          <rect x="8.8" y="8.8" width="5.2" height="4.8" rx="1.2" />
+        </svg>
+      );
+
+    case 'star':
+      return (
+        <svg {...common}>
+          <path d="M8 2.2l1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3l-3.6 1.9.7-4-2.9-2.8 4-.6L8 2.2Z" />
+        </svg>
+      );
+
+    case 'star-filled':
+      return (
+        <svg {...common}>
+          <path
+            d="M8 2.2l1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3l-3.6 1.9.7-4-2.9-2.8 4-.6L8 2.2Z"
+            fill="currentColor"
+          />
+        </svg>
+      );
+
+    case 'split':
+      return (
+        <svg {...common}>
+          <path d="M8 2.2v11.6" />
+          <path d="M5.2 5.4L2.6 8l2.6 2.6" />
+          <path d="M10.8 5.4L13.4 8l-2.6 2.6" />
+        </svg>
+      );
+
+    case 'brush':
+      return (
+        <svg {...common}>
+          <path d="M11.6 2.6l1.8 1.8-5.4 5.4-2.2.4.4-2.2 5.4-5.4Z" />
+          <path d="M5.8 10.2c-1.4.2-2.2 1.2-2.6 2.6 1.6.2 3-.3 3.6-1.6" />
+        </svg>
+      );
+
+    case 'eraser':
+      return (
+        <svg {...common}>
+          <path d="M6.4 13.2H13.6" />
+          <path d="M9.6 3.2l3.4 3.4-5.4 5.4H4.2L2.6 10.4l7-7.2Z" />
+        </svg>
+      );
+
+    case 'invert':
+      return (
+        <svg {...common}>
+          <circle cx="8" cy="8" r="5.6" />
+          <path d="M8 2.4a5.6 5.6 0 0 1 0 11.2V2.4Z" fill="currentColor" stroke="none" />
+        </svg>
+      );
+
+    case 'trash':
+      return (
+        <svg {...common}>
+          <path d="M3 4.4h10M6.2 4.4V3.1a.9.9 0 0 1 .9-.9h1.8a.9.9 0 0 1 .9.9v1.3" />
+          <path d="M4.4 4.4l.6 8.4a1.1 1.1 0 0 0 1.1 1h3.8a1.1 1.1 0 0 0 1.1-1l.6-8.4" />
+        </svg>
+      );
+
+    case 'pin':
+      return (
+        <svg {...common}>
+          <path d="M9.8 2.6l3.6 3.6-2.2 2.2.4 2.4-2.4-2.4-3.8 3.8-1-1 3.8-3.8-2.4-2.4 2.4.4 1.6-2.8Z" />
+        </svg>
+      );
+
+    case 'restore':
+      return (
+        <svg {...common}>
+          <path d="M3.2 4.6v3.2h3.2" />
+          <path d="M3.5 7.8a5 5 0 1 1 1.2 4" />
+          <path d="M8 5.2v3l2 1.2" />
         </svg>
       );
   }

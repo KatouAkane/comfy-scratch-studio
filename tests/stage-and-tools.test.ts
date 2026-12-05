@@ -259,7 +259,7 @@ describe('T005: Preview Stage, Option B Pop-out, Deadlock Recovery & DeepSeek Ag
     const harness = createHostTestHarness();
     activeDisposers.push(() => harness.dispose());
 
-    expect(COMFY_AGENT_TOOL_NAMES).toHaveLength(9);
+    expect(COMFY_AGENT_TOOL_NAMES).toHaveLength(10);
     expect([...harness.toolsByName.keys()].sort()).toEqual([...COMFY_AGENT_TOOL_NAMES].sort());
 
     for (const def of harness.toolsByName.values()) {
@@ -275,6 +275,8 @@ describe('T005: Preview Stage, Option B Pop-out, Deadlock Recovery & DeepSeek Ag
     expect(harness.toolsByName.get('comfy_env_setup')?.isConcurrencySafe?.({ action: 'prepare_bootstrap' })).toBe(false);
     expect(harness.toolsByName.get('comfy_workflow_import')?.isConcurrencySafe?.({ action: 'inspect' })).toBe(true);
     expect(harness.toolsByName.get('comfy_workflow_import')?.isConcurrencySafe?.({ action: 'apply_sanitized' })).toBe(false);
+    expect(harness.toolsByName.get('comfy_gallery_manage')?.isConcurrencySafe?.({ action: 'list' })).toBe(true);
+    expect(harness.toolsByName.get('comfy_gallery_manage')?.isConcurrencySafe?.({ action: 'restore' })).toBe(false);
     expect(harness.toolsByName.get('comfy_workspace_patch')?.isConcurrencySafe?.({})).toBe(false);
     expect(harness.toolsByName.get('comfy_generate_submit')?.isConcurrencySafe?.({})).toBe(false);
 

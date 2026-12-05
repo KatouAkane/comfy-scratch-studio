@@ -80,6 +80,11 @@ export interface ScratchBlockCardProps {
     blockId: string,
     file: { readonly name: string; readonly dataBase64: string },
   ) => Promise<boolean> | void;
+  readonly onOpenInpaintMaskModal?: (
+    blockId: string,
+    sourceImageUrl?: string | null,
+    sourceFilename?: string,
+  ) => void;
 }
 
 const SAMPLE_LORA_SUGGESTIONS: Readonly<Record<ModelArch, readonly string[]>> = {
@@ -156,6 +161,7 @@ export function ScratchBlockCard({
   onOpenEnvModelsDrawer,
   onOpenCustomNodesDrawer,
   onUploadReferenceImage,
+  onOpenInpaintMaskModal,
 }: ScratchBlockCardProps): React.ReactElement {
   const spec = BLOCK_CATALOG[block.kind];
   const variant = getBlockShapeVariant(block.kind);
@@ -520,6 +526,7 @@ export function ScratchBlockCard({
               ...(onOpenEnvModelsDrawer ? { onOpenEnvModelsDrawer } : {}),
               ...(onOpenCustomNodesDrawer ? { onOpenCustomNodesDrawer } : {}),
               ...(onUploadReferenceImage ? { onUploadReferenceImage } : {}),
+              ...(onOpenInpaintMaskModal ? { onOpenInpaintMaskModal } : {}),
             })}
 
             {/* Typed Output Port Pills */}
@@ -600,6 +607,11 @@ interface RenderControlsArgs {
     blockId: string,
     file: { readonly name: string; readonly dataBase64: string },
   ) => Promise<boolean> | void;
+  readonly onOpenInpaintMaskModal?: (
+    blockId: string,
+    sourceImageUrl?: string | null,
+    sourceFilename?: string,
+  ) => void;
 }
 
 function readLocalFileAsBase64(file: File): Promise<string> {
@@ -632,6 +644,7 @@ function renderBlockControls({
   onOpenEnvModelsDrawer,
   onOpenCustomNodesDrawer,
   onUploadReferenceImage,
+  onOpenInpaintMaskModal,
 }: RenderControlsArgs): React.ReactElement | null {
   switch (block.kind) {
     case 'hat_workflow_entry': {
@@ -1204,6 +1217,11 @@ function renderBlockControls({
       const maskPath = String(block.params.maskPath ?? '');
       const imagePath = String(block.params.imagePath ?? '');
       const fingerprint = String(block.params.maskFingerprint ?? '');
+      const sourceForPaint = (imagePath || maskPath).trim();
+      const hasSafeExt = /\.(png|jpe?g|webp|gif|avif)$/i.test(sourceForPaint);
+      const sourceViewUrl = hasSafeExt
+        ? `comfy-scratch/api/media/view?type=input&filename=${encodeURIComponent(sourceForPaint)}`
+        : null;
       return (
         <div className="cs-ctrl-stack">
           <div className="cs-ctrl-row cs-ctrl-row--wrap">
@@ -1240,15 +1258,51 @@ function renderBlockControls({
               />
             </label>
           </div>
+          <div className="cs-ctrl-row cs-ctrl-row--wrap">
+            {onOpenInpaintMaskModal && (
+              <button
+                type="button"
+                className="cs-well-btn cs-well-btn--paint"
+                data-action="open-inpaint-modal"
+                onClick={() =>
+                  onOpenInpaintMaskModal(
+                    block.id,
+                    sourceViewUrl,
+                    sourceForPaint || 'inpaint_mask.png',
+                  )
+                }
+              >
+                <UiIcon name="brush" size={13} />
+                <span>手绘涂抹重绘区域</span>
+              </button>
+            )}
+            <label className="cs-well-btn cs-upload-trigger">
+              <UiIcon name="upload" size={13} />
+              <span>上传参考图 / 遮罩</span>
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+                hidden
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.currentTarget.value = '';
+                  if (!f || !onUploadReferenceImage) return;
+                  void readLocalFileAsBase64(f).then((dataBase64) => {
+                    void onUploadReferenceImage(block.id, { name: f.name, dataBase64 });
+                  });
+                }}
+              />
+            </label>
+          </div>
           <div
             className="cs-inline-note"
             title={fingerprint ? `遮罩校验指纹：${fingerprint}` : undefined}
           >
             {maskKnown
               ? ratio >= 0.25
-                ? `⚠ 大范围遮罩 (${pct}%) · Krea 2 下请保持 CFG = 1.0`
-                : `✓ 小范围遮罩 (${pct}%) · 可安全局部重绘`
-              : '提交生成时将自动校验遮罩面积与安全参数'}
+                ? `大范围遮罩 (${pct}%) · Krea 2 下将锁定 CFG = 1.0 保障不爆显存`
+                : `小范围遮罩 (${pct}%) · 可安全局部重绘`
+              : '点击「手绘涂抹重绘区域」或提交生成时自动校验遮罩面积与安全参数'}
           </div>
         </div>
       );

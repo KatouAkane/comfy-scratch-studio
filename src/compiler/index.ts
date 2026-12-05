@@ -2,3 +2,4 @@ export * from './presets.js';
 export * from './guardrails.js';
 export * from './compile.js';
 export * from './workflow-inspector.js';
+export * from './workspace-mutations.js';

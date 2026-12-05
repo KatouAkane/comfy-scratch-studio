@@ -85,13 +85,20 @@ import {
   verifyGgufFileWithinRealRoot,
 } from './gguf-security.js';
 import {
+  extractWorkspaceReferenceInputPath,
+  GalleryLibrary,
+  GalleryLibraryError,
+} from './gallery-library.js';
+import {
   LoraHub,
   LoraHubError,
   mountLoraIntoWorkspace,
   type LoraSourceEndpoints,
 } from './lora-hub.js';
 import {
+  analyzePngMaskAreaRatio,
   measureInputImageFileInInputDir,
+  measureMaskFileInInputDir,
   measureWorkspaceInpaintMasks,
   measureWorkspaceInputImages,
 } from './mask-inspector.js';
@@ -135,6 +142,7 @@ import { SilentDeadlockWatchdog } from './watchdog.js';
 export * from './comfy-client.js';
 export * from './distro-detector.js';
 export * from './gguf-security.js';
+export * from './gallery-library.js';
 export * from './bootstrap-provisioner.js';
 export * from './custom-node-manager.js';
 export * from './lora-hub.js';
@@ -295,6 +303,7 @@ export interface HostRuntimeDeps {
   readonly dshHome?: string;
   readonly maxWorkflowImportBytes?: number;
   readonly inspectWorkflow?: typeof inspectAndSanitizeWildWorkflow;
+  readonly galleryLibrary?: GalleryLibrary;
 }
 
 export interface HostRuntimeInstance {
@@ -306,8 +315,10 @@ export interface HostRuntimeInstance {
   readonly loraHub: LoraHub;
   readonly trainerHub: TrainerHub;
   readonly presetLibrary: PresetLibrary;
+  readonly galleryLibrary: GalleryLibrary;
   readonly bootstrapProvisioner: BootstrapProvisioner;
   readonly customNodeManager: CustomNodeManager;
+  waitForGalleryArchiveIdle(): Promise<void>;
   getTwinProfiles(): {
     readonly activeProfileId: TwinGpuProfileId;
     readonly profiles: readonly TwinGpuProfileSpec[];
@@ -559,6 +570,100 @@ export function createHostRuntime(
     }
   };
 
+  const galleryLibrary =
+    deps.galleryLibrary ??
+    new GalleryLibrary({
+      resolveSharedDir: resolveEffectiveSharedDir,
+      ...(deps.now ? { now: deps.now } : {}),
+    });
+  const pendingGalleryArchiveTasks = new Set<Promise<void>>();
+  const waitForGalleryArchiveIdle = async (): Promise<void> => {
+    while (pendingGalleryArchiveTasks.size > 0) {
+      await Promise.allSettled([...pendingGalleryArchiveTasks]);
+    }
+  };
+
+  const archiveSucceededJobToGallery = async (info: {
+    readonly job: import('../shared/index.js').QueueJobRecord;
+    readonly workspaceSnapshot: ScratchWorkspaceAst;
+    readonly outputImages: readonly import('./comfy-client.js').ComfyOutputImageRef[];
+  }): Promise<void> => {
+    const effectiveShared = path.resolve(resolveEffectiveSharedDir());
+    const twinFallbackRoot = deps.runtimeTempDir
+      ? path.resolve(deps.runtimeTempDir, 'ComfyUI-Shared-Twin')
+      : path.resolve(os.tmpdir(), 'dsh-comfy-scratch-shared-twin');
+    // Never silently mkdir an explicitly configured non-existent ComfyUI-Shared path on disk;
+    // only auto-create the managed temp twin fallback root when needed.
+    if (effectiveShared !== twinFallbackRoot && !existsSync(effectiveShared)) {
+      return;
+    }
+
+    const outBuffers: { readonly bytes: Buffer }[] = [];
+    const outputDir = path.resolve(processManager.activeOutputDir);
+    for (const img of info.outputImages) {
+      if (!img.filename || img.filename.includes('..') || img.filename.includes('\0')) continue;
+      let loadedBytes: Buffer | null = null;
+      try {
+        const localRead = await readFileWithinRealRoot(
+          outputDir,
+          path.resolve(outputDir, img.subfolder ?? '', img.filename),
+        );
+        if (localRead) loadedBytes = localRead.bytes;
+      } catch {
+        // Fallback to ComfyUI HTTP view endpoint below
+      }
+      if (!loadedBytes) {
+        try {
+          const fetched = await comfyClient.fetchOutputImage({
+            filename: img.filename,
+            ...(img.subfolder ? { subfolder: img.subfolder } : {}),
+            type: img.type ?? 'output',
+          });
+          loadedBytes = fetched.bytes;
+        } catch {
+          // ignore unreadable image
+        }
+      }
+      if (loadedBytes && loadedBytes.length > 0) {
+        outBuffers.push({ bytes: loadedBytes });
+      }
+    }
+    if (outBuffers.length === 0) return;
+
+    // Persist before-reference input image alongside output when Img2Img / Inpaint / ControlNet / FaceDetailer used
+    let beforeReferenceImage: { readonly bytes: Buffer } | null = null;
+    const refInputPath = extractWorkspaceReferenceInputPath(info.workspaceSnapshot);
+    if (refInputPath) {
+      const inputDir = path.resolve(processManager.activeInputDir);
+      try {
+        const refRead = await readFileWithinRealRoot(
+          inputDir,
+          path.resolve(inputDir, refInputPath),
+        );
+        if (refRead) {
+          beforeReferenceImage = { bytes: refRead.bytes };
+        }
+      } catch {
+        // Fallback to URL reference if unreadable from inputDir
+      }
+    }
+
+    const archived = await galleryLibrary.recordCompletedJob({
+      job: info.job,
+      workspaceSnapshot: info.workspaceSnapshot,
+      outputImages: outBuffers,
+      beforeReferenceImage,
+      ...(info.job.beforeReferenceImageUrl
+        ? { fallbackBeforeReferenceImageUrl: info.job.beforeReferenceImageUrl }
+        : {}),
+    });
+
+    callbacks?.onSseBroadcast?.('gallery_updated', {
+      entries: archived.allEntries,
+      latestEntry: archived.entry,
+    });
+  };
+
   const queueScheduler = new QueueScheduler({
     settings,
     comfyClient,
@@ -590,6 +695,15 @@ export function createHostRuntime(
         queueDepth: queueScheduler.getQueueDepth(),
         idleQueueDepth: queueScheduler.getIdleQueueDepth(),
       });
+    },
+    onJobSucceeded: (info) => {
+      const task = archiveSucceededJobToGallery(info)
+        .catch(() => {})
+        .finally(() => {
+          pendingGalleryArchiveTasks.delete(task);
+        });
+      pendingGalleryArchiveTasks.add(task);
+      return task;
     },
     onPreviewFrame: (frame) => {
       callbacks?.onSseBroadcast?.('preview_frame', frame);
@@ -1277,8 +1391,10 @@ export function createHostRuntime(
     loraHub,
     trainerHub,
     presetLibrary,
+    galleryLibrary,
     bootstrapProvisioner,
     customNodeManager,
+    waitForGalleryArchiveIdle,
     getTwinProfiles: getTwinProfilesLive,
     selectTwinProfile,
     saveCustomTwinProfile,
@@ -1306,6 +1422,7 @@ export function createHostRuntime(
       }
     },
     async dispose(): Promise<void> {
+      await waitForGalleryArchiveIdle().catch(() => {});
       await bootstrapProvisioner.cancelActiveBootstrap().catch(() => null);
       await customNodeManager.waitForIdle().catch(() => null);
       trainerHub.dispose();
@@ -1334,8 +1451,8 @@ export function createHostRuntime(
 }
 
 const WRITE_METHODS = new Set(['POST', 'PUT', 'DELETE']);
-const ALLOWED_MEDIA_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
-const ALLOWED_MEDIA_TYPES = new Set(['output', 'temp', 'input']);
+const ALLOWED_MEDIA_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif']);
+const ALLOWED_MEDIA_TYPES = new Set(['output', 'temp', 'input', 'gallery']);
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 const SSE_REPLAY_BUFFER_LIMIT = 64;
 const REPLAYABLE_ALERT_EVENTS = new Set<SseEventType>(['watchdog_deadlock', 'vram_purged']);
@@ -1911,7 +2028,7 @@ export function apply(
     };
   };
 
-  // Pre-warm custom presets asynchronously on startup so SSE snapshot has them ready immediately
+  // Pre-warm custom presets & persistent gallery asynchronously on startup so SSE snapshot has them ready immediately
   void runtime.presetLibrary
     .listPresets()
     .then((loaded) => {
@@ -1921,10 +2038,20 @@ export function apply(
     })
     .catch(() => {});
 
+  void runtime.galleryLibrary
+    .listEntries()
+    .then((loaded) => {
+      if (loaded.length > 0 && sseClients.size > 0) {
+        broadcastSse('gallery_updated', { entries: loaded, latestEntry: loaded[0] ?? null });
+      }
+    })
+    .catch(() => {});
+
   const buildSnapshotPayload = (): Record<string, unknown> => ({
     health: buildHealthSnapshot(),
     workspace: activeWorkspace,
     customPresets: runtime.presetLibrary.getCachedList(),
+    galleryEntries: runtime.galleryLibrary.getCachedList(),
     jobs: runtime.queueScheduler.getJobsSnapshot(),
     idleState: runtime.queueScheduler.getIdlePolicyState(),
     recoveryOffers: runtime.queueScheduler.getRecoveryOffersSnapshot(),
@@ -1949,6 +2076,7 @@ export function apply(
     loraHub: runtime.loraHub,
     trainerHub: runtime.trainerHub,
     presetLibrary: runtime.presetLibrary,
+    galleryLibrary: runtime.galleryLibrary,
     bootstrapProvisioner: runtime.bootstrapProvisioner,
     customNodeManager: runtime.customNodeManager,
     inspectEnvironment: () => runtime.inspectEnvironment(),
@@ -2226,6 +2354,153 @@ export function apply(
               ok: true,
               deletedPresetId: removed.deleted.presetId,
               customPresets: removed.allPresets,
+            });
+            return;
+          }
+
+          /* ---------------- T015: Persistent Artwork Gallery APIs ---------------- */
+
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/gallery/list`) {
+            const q = urlObj.searchParams.get('q') ?? undefined;
+            const archRaw = (urlObj.searchParams.get('arch') ?? 'all').trim();
+            const arch =
+              archRaw === 'krea2' || archRaw === 'illustrious' ? archRaw : 'all';
+            const starredParam = (urlObj.searchParams.get('starredOnly') ?? '').trim().toLowerCase();
+            const starredOnly = starredParam === 'true' || starredParam === '1';
+            const entries = await runtime.galleryLibrary.listEntries({
+              ...(q ? { q } : {}),
+              arch,
+              starredOnly,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              entries,
+              total: entries.length,
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/gallery/star`) {
+            const body = await readJsonBody(req);
+            const entryId = typeof body.entryId === 'string' ? body.entryId : '';
+            const starred = body.starred !== false;
+            const updated = await runtime.galleryLibrary.setStarred(entryId, starred);
+            broadcastSse('gallery_updated', {
+              entries: updated.allEntries,
+              latestEntry: updated.entry,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              entry: updated.entry,
+              entries: updated.allEntries,
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/gallery/delete`) {
+            const body = await readJsonBody(req);
+            const entryId = typeof body.entryId === 'string' ? body.entryId : '';
+            const removed = await runtime.galleryLibrary.deleteEntry(entryId);
+            broadcastSse('gallery_updated', {
+              entries: removed.allEntries,
+              latestEntry: removed.allEntries[0] ?? null,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              deletedEntryId: removed.deleted.entryId,
+              removedAssetFiles: removed.removedAssetFiles,
+              entries: removed.allEntries,
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/gallery/restore`) {
+            const body = await readJsonBody(req);
+            const entryId = typeof body.entryId === 'string' ? body.entryId : '';
+            const lockSeed = body.lockSeed === true;
+            const entry = await runtime.galleryLibrary.findEntry(entryId);
+            if (!entry) {
+              sendJson(res, 404, {
+                ok: false,
+                code: 'E_GALLERY_NOT_FOUND',
+                error: `未找到画廊作品「${entryId}」。`,
+              });
+              return;
+            }
+            // NEVER trigger generation on restore; load cleanly in review_first / current non-running state
+            const restoredAst = runtime.galleryLibrary.instantiateRestoredWorkspace(entry, {
+              lockSeed,
+              forceReviewFirst: true,
+            });
+            const hostCompiled = await compileWorkspaceOnHost(restoredAst);
+            activeWorkspace = hostCompiled.workspace;
+            broadcastSse('workspace_updated', {
+              workspace: activeWorkspace,
+              compiled: hostCompiled.compiled,
+              source: 'http_api',
+              actionSummaryZh: lockSeed
+                ? `已从画廊恢复「${entry.titleZh}」并锁定 Seed #${entry.seed}（未自动出图）`
+                : `已从画廊恢复「${entry.titleZh}」积木配方（未自动出图）`,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              entry,
+              lockSeed,
+              workspace: activeWorkspace,
+              compiled: hostCompiled.compiled,
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/gallery/send-to-input`) {
+            const body = await readJsonBody(req);
+            const entryId = typeof body.entryId === 'string' ? body.entryId : '';
+            const rawTarget = typeof body.target === 'string' ? body.target.trim() : '';
+            if (rawTarget !== 'img2img' && rawTarget !== 'controlnet' && rawTarget !== 'inpaint') {
+              sendJson(res, 400, {
+                ok: false,
+                code: 'E_GALLERY_INVALID_INPUT',
+                error: 'target 必须为 img2img、controlnet 或 inpaint。',
+              });
+              return;
+            }
+            const imageIndex =
+              typeof body.imageIndex === 'number' && Number.isFinite(body.imageIndex)
+                ? body.imageIndex
+                : 0;
+            const baseWorkspace = isScratchWorkspaceCandidate(body.workspace)
+              ? body.workspace
+              : activeWorkspace;
+            const sent = await runtime.galleryLibrary.sendEntryToWorkspaceInput({
+              entryId,
+              imageIndex,
+              target: rawTarget,
+              currentWorkspace: baseWorkspace,
+              inputDir: runtime.processManager.activeInputDir,
+              frozenInputDir: runtime.processManager.activeFrozenInputDir,
+            });
+            const hostCompiled = await compileWorkspaceOnHost(sent.workspace);
+            activeWorkspace = hostCompiled.workspace;
+            broadcastSse('workspace_updated', {
+              workspace: activeWorkspace,
+              compiled: hostCompiled.compiled,
+              source: 'http_api',
+              changedBlockIds: [sent.mountedBlockId],
+              actionSummaryZh: `已将画廊作品「${sent.entry.titleZh}」送入 ${rawTarget} 积木（未自动出图）`,
+            });
+            sendJson(res, 200, {
+              ok: true,
+              entryId: sent.entry.entryId,
+              target: rawTarget,
+              relativePath: sent.relativePath,
+              viewUrl: sent.viewUrl,
+              frozenRelPath: sent.frozenRelPath,
+              maskAreaKnown: sent.maskAreaKnown,
+              maskAreaRatio: sent.maskAreaRatio,
+              mountedBlockId: sent.mountedBlockId,
+              removedBlockIds: sent.removedBlockIds,
+              workspace: activeWorkspace,
+              compiled: hostCompiled.compiled,
             });
             return;
           }
@@ -3187,6 +3462,27 @@ export function apply(
               return;
             }
 
+            if (type === 'gallery') {
+              if (subfolder.trim().length > 0) {
+                sendJson(res, 400, { ok: false, error: 'Gallery media does not accept subfolder paths' });
+                return;
+              }
+              const galleryMedia = await runtime.galleryLibrary.readGalleryAsset(filename);
+              if (!galleryMedia) {
+                sendJson(res, 404, { ok: false, error: 'Gallery image not found' });
+                return;
+              }
+              res.statusCode = 200;
+              res.setHeader('content-type', galleryMedia.mime);
+              res.setHeader('content-length', String(galleryMedia.bytes.length));
+              res.setHeader('cache-control', 'no-store');
+              for (const [k, v] of Object.entries(SAFE_IMAGE_RESPONSE_HEADERS)) {
+                res.setHeader(k, v);
+              }
+              res.end(galleryMedia.bytes);
+              return;
+            }
+
             const baseDir =
               type === 'input'
                 ? path.resolve(runtime.processManager.activeInputDir)
@@ -3345,6 +3641,22 @@ export function apply(
               runtime.processManager.activeFrozenInputDir,
             );
 
+            // T015 §11.3: Synchronously inspect PNG alpha mask area ratio & bind frozen mask snapshot
+            const pngMaskAnalysis =
+              sniffed.mime === 'image/png' ? analyzePngMaskAreaRatio(rawBytes) : null;
+            let maskFrozenPath: string | null = null;
+            let maskFingerprint: string | null = null;
+            if (pngMaskAnalysis?.maskAreaKnown && typeof pngMaskAnalysis.maskAreaRatio === 'number') {
+              const measuredMask = await measureMaskFileInInputDir(
+                inputDir,
+                safeFilename,
+                safeFilename,
+                runtime.processManager.activeFrozenInputDir,
+              );
+              maskFrozenPath = measuredMask.frozenRelPath ?? null;
+              maskFingerprint = measuredMask.fingerprint || null;
+            }
+
             sendJson(res, 200, {
               ok: true,
               filename: safeFilename,
@@ -3355,6 +3667,13 @@ export function apply(
               sizeBytes: rawBytes.length,
               viewUrl: `comfy-scratch/api/media/view?type=input&filename=${encodeURIComponent(safeFilename)}`,
               frozenRelPath: measured.frozenRelPath ?? null,
+              maskAreaKnown: pngMaskAnalysis?.maskAreaKnown ?? false,
+              maskAreaRatio:
+                pngMaskAnalysis?.maskAreaKnown && typeof pngMaskAnalysis.maskAreaRatio === 'number'
+                  ? pngMaskAnalysis.maskAreaRatio
+                  : null,
+              maskFrozenPath,
+              maskFingerprint,
             });
             return;
           }
@@ -3640,6 +3959,14 @@ export function apply(
             return;
           }
           if (err instanceof PresetLibraryError) {
+            sendJson(res, err.status, {
+              ok: false,
+              code: err.code,
+              error: err.message,
+            });
+            return;
+          }
+          if (err instanceof GalleryLibraryError) {
             sendJson(res, err.status, {
               ok: false,
               code: err.code,

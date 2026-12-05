@@ -271,6 +271,8 @@ export interface QueueJobRecord {
   readonly secPerIter?: number;
   readonly previewDataUrl?: string;
   readonly outputImageUrls: readonly string[];
+  /** T015: Optional persisted/input reference image URL for one-click Before/After split compare. */
+  readonly beforeReferenceImageUrl?: string;
   readonly deadlockNodeId?: string;
   readonly retryForbiddenSameSeed: boolean;
   readonly createdAt: string;
@@ -650,7 +652,8 @@ export type SseEventType =
   | 'bootstrap_progress'
   | 'custom_nodes_progress'
   | 'env_updated'
-  | 'workflow_inspected';
+  | 'workflow_inspected'
+  | 'gallery_updated';
 
 export interface SseEventEnvelope<TPayload = unknown> {
   readonly seq: number;
@@ -689,7 +692,8 @@ export type ComfyAgentToolName =
   | 'comfy_lora_search'
   | 'comfy_train_prepare'
   | 'comfy_env_setup'
-  | 'comfy_workflow_import';
+  | 'comfy_workflow_import'
+  | 'comfy_gallery_manage';
 
 export type StagePopoutChannelMode = 'same_origin' | 'browser_auth' | 'native_float_only';
 
@@ -1235,4 +1239,53 @@ export interface WorkflowInspectionReport {
   readonly sanitizedWorkspace: ScratchWorkspaceAst;
   readonly compileVerifiedOk: boolean;
   readonly compileDiagnostics: readonly CompileDiagnostic[];
+}
+
+/* -------------------------------------------------------------------------- */
+/* T015: Persistent Artwork Gallery, A/B Compare & RGBA Inpaint Mask Painter  */
+/* -------------------------------------------------------------------------- */
+
+export type GallerySendToInputTarget = 'img2img' | 'controlnet' | 'inpaint';
+
+export interface GalleryArtworkRecord {
+  readonly entryId: string;
+  readonly jobId: string;
+  readonly createdAt: string;
+  readonly starred: boolean;
+  readonly titleZh: string;
+  readonly arch: Exclude<ModelArch, 'universal'>;
+  readonly tier: HardwareTierId;
+  readonly seed: number;
+  readonly totalSteps: number;
+  readonly secPerIter?: number;
+  readonly positivePromptPreview: string;
+  readonly baseModelName: string;
+  readonly loraNames: readonly string[];
+  readonly imageUrls: readonly string[];
+  readonly beforeReferenceImageUrl?: string;
+  readonly workspaceSnapshot: ScratchWorkspaceAst;
+}
+
+export interface GalleryFilterQuery {
+  readonly q?: string;
+  readonly arch?: 'all' | Exclude<ModelArch, 'universal'>;
+  readonly starredOnly?: boolean;
+}
+
+export interface GalleryUpdatedEventPayload {
+  readonly entries: readonly GalleryArtworkRecord[];
+  readonly latestEntry?: GalleryArtworkRecord | null;
+}
+
+export interface GallerySendToInputResultPayload {
+  readonly ok: true;
+  readonly entryId: string;
+  readonly target: GallerySendToInputTarget;
+  readonly relativePath: string;
+  readonly viewUrl: string;
+  readonly frozenRelPath: string | null;
+  readonly mountedBlockId: string;
+  readonly removedBlockIds: readonly string[];
+  readonly workspace: ScratchWorkspaceAst;
+  readonly compiled: CompileOutput;
 }

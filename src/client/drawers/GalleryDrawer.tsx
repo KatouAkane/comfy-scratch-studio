@@ -1,0 +1,399 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { HARDWARE_TIER_PRESETS, type GalleryArtworkRecord } from '../../shared/index.js';
+import type { StudioStore, StudioStoreSnapshot } from '../store/index.js';
+import { UiIcon } from '../scratch/UiIcons.js';
+
+export interface GalleryDrawerProps {
+  readonly store: StudioStore;
+  readonly snapshot: StudioStoreSnapshot;
+}
+
+function formatShortTime(iso: string): string {
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    return `${mm}-${dd} ${hh}:${mi}`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * T015 §11.1: Persistent Artwork Gallery Drawer (`<ComfyUI-Shared>/gallery/`).
+ *
+ * - Survives sandbox restarts and DSH restarts.
+ * - Supports search, architecture filter, starred-only filter, star/unstar (exempt from 200 cap),
+ *   one-click recipe restore (with optional Seed lock, never auto-running), pin as A/B anchor A,
+ *   send to Img2Img / ControlNet / Inpaint Mask Painter, and asset-reclaiming deletion.
+ */
+export function GalleryDrawer({
+  store,
+  snapshot,
+}: GalleryDrawerProps): React.ReactElement | null {
+  const gallery = snapshot.gallery;
+  const [lockSeedOnRestore, setLockSeedOnRestore] = useState(true);
+
+  useEffect(() => {
+    if (!gallery.open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !snapshot.inpaintModal.open) {
+        e.preventDefault();
+        e.stopPropagation();
+        store.closeGalleryDrawer();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [gallery.open, snapshot.inpaintModal.open, store]);
+
+  const filteredEntries = useMemo(() => {
+    const q = gallery.query.trim().toLowerCase();
+    return gallery.entries.filter((entry) => {
+      if (gallery.starredOnly && !entry.starred) return false;
+      if (gallery.archFilter !== 'all' && entry.arch !== gallery.archFilter) return false;
+      if (q) {
+        const hay = [
+          entry.entryId,
+          entry.jobId,
+          entry.titleZh,
+          entry.positivePromptPreview,
+          entry.baseModelName,
+          String(entry.seed),
+          ...entry.loraNames,
+        ]
+          .join('\n')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [gallery.entries, gallery.query, gallery.archFilter, gallery.starredOnly]);
+
+  if (!gallery.open) return null;
+
+  const starredCount = gallery.entries.filter((e) => e.starred).length;
+
+  const handlePreviewOnStage = (entry: GalleryArtworkRecord): void => {
+    store.selectGalleryArtworkOnStage(entry.entryId);
+    store.closeGalleryDrawer();
+  };
+
+  const handlePinAnchorA = (entry: GalleryArtworkRecord): void => {
+    const imgUrl = entry.imageUrls[0];
+    if (!imgUrl) return;
+    const isAlreadyPinned = snapshot.stageCompare.pinnedAnchorA?.sourceId === entry.entryId;
+    if (isAlreadyPinned) {
+      store.clearCompareAnchorA();
+    } else {
+      store.pinCompareAnchorA({
+        sourceId: entry.entryId,
+        labelZh: `A · #${entry.seed}`,
+        imageUrl: imgUrl,
+      });
+    }
+  };
+
+  const handleOpenInpaint = (entry: GalleryArtworkRecord): void => {
+    const imgUrl = entry.imageUrls[0];
+    if (!imgUrl) return;
+    store.closeGalleryDrawer();
+    store.openInpaintMaskModal({
+      sourceImageUrl: imgUrl,
+      sourceFilename: `${entry.entryId}.png`,
+      sourceEntryId: entry.entryId,
+    });
+  };
+
+  return (
+    <div
+      className="cs-drawer-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="持久化作品画廊"
+      data-gallery-drawer="true"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) {
+          store.closeGalleryDrawer();
+        }
+      }}
+    >
+      <aside className="cs-drawer-panel cs-gallery-drawer">
+        <header className="cs-drawer-header">
+          <div className="cs-drawer-title-group">
+            <span className="cs-drawer-icon cs-drawer-icon--gallery" aria-hidden="true">
+              <UiIcon name="gallery" size={16} />
+            </span>
+            <div>
+              <h3>作品画廊</h3>
+              <p className="cs-drawer-sub">
+                持久化保存于 ComfyUI-Shared/gallery · 共 {gallery.entries.length} 件（星标 {starredCount} 件永久免淘汰）
+              </p>
+            </div>
+          </div>
+          <div className="cs-gallery-head-actions">
+            <button
+              type="button"
+              className="cs-drawer-mini-btn"
+              title="刷新画廊列表"
+              disabled={gallery.isLoading}
+              onClick={() => void store.refreshGallery()}
+            >
+              <UiIcon name="refresh" size={13} />
+            </button>
+            <button
+              type="button"
+              className="cs-drawer-close"
+              aria-label="关闭作品画廊"
+              onClick={() => store.closeGalleryDrawer()}
+            >
+              <UiIcon name="close" size={14} />
+            </button>
+          </div>
+        </header>
+
+        {/* Filter & Search Bar */}
+        <div className="cs-gallery-controls">
+          <div className="cs-gallery-search-wrap">
+            <UiIcon name="search" size={13} className="cs-gallery-search-icon" />
+            <input
+              type="search"
+              className="cs-gallery-search-input"
+              placeholder="搜索标题、提示词、模型名、LoRA 或 Seed…"
+              value={gallery.query}
+              data-gallery-search="true"
+              onChange={(e) => store.setGalleryFilter({ query: e.target.value })}
+            />
+          </div>
+
+          <div className="cs-gallery-filter-row">
+            <div className="cs-gallery-arch-pills" role="group" aria-label="架构筛选">
+              {(['all', 'krea2', 'illustrious'] as const).map((arch) => (
+                <button
+                  key={arch}
+                  type="button"
+                  data-gallery-arch-filter={arch}
+                  aria-pressed={gallery.archFilter === arch}
+                  className={`cs-gallery-chip ${
+                    gallery.archFilter === arch ? 'cs-gallery-chip--active' : ''
+                  }`}
+                  onClick={() => store.setGalleryFilter({ archFilter: arch })}
+                >
+                  {arch === 'all' ? '全部' : arch === 'krea2' ? 'Krea 2' : 'Illustrious'}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              data-gallery-starred-filter="true"
+              aria-pressed={gallery.starredOnly}
+              className={`cs-gallery-chip cs-gallery-chip--star ${
+                gallery.starredOnly ? 'cs-gallery-chip--active' : ''
+              }`}
+              onClick={() => store.setGalleryFilter({ starredOnly: !gallery.starredOnly })}
+            >
+              <UiIcon name={gallery.starredOnly ? 'star-filled' : 'star'} size={12} />
+              <span>仅看星标</span>
+            </button>
+
+            <label className="cs-gallery-lock-seed" title="恢复配方时将采样器锁定为原图 Seed（不自动触发出图）">
+              <input
+                type="checkbox"
+                checked={lockSeedOnRestore}
+                onChange={(e) => setLockSeedOnRestore(e.target.checked)}
+              />
+              <span>恢复时锁定 Seed</span>
+            </label>
+          </div>
+        </div>
+
+        {gallery.lastErrorZh && (
+          <div className="cs-gallery-error" role="alert">
+            <UiIcon name="alert" size={13} />
+            <span>{gallery.lastErrorZh}</span>
+          </div>
+        )}
+
+        {/* Artwork Grid */}
+        <div className="cs-drawer-body cs-gallery-body">
+          {filteredEntries.length === 0 ? (
+            <div className="cs-gallery-empty">
+              <UiIcon name="gallery" size={26} />
+              <strong>{gallery.entries.length === 0 ? '画廊还没有持久化作品' : '没有符合筛选条件的作品'}</strong>
+              <p>
+                {gallery.entries.length === 0
+                  ? '每次出图完成后将自动固化副本与完整积木配方，重启软件或清空仿真器后也不会丢失。'
+                  : '可尝试清空搜索词或切换架构 / 星标筛选条件。'}
+              </p>
+            </div>
+          ) : (
+            <div className="cs-gallery-grid" data-gallery-grid="true">
+              {filteredEntries.map((entry) => {
+                const thumbUrl = entry.imageUrls[0] ?? '';
+                const isPinnedA = snapshot.stageCompare.pinnedAnchorA?.sourceId === entry.entryId;
+                const tierInfo = HARDWARE_TIER_PRESETS[entry.tier];
+                return (
+                  <article
+                    key={entry.entryId}
+                    className={`cs-gallery-card ${entry.starred ? 'cs-gallery-card--starred' : ''}`}
+                    data-gallery-entry={entry.entryId}
+                  >
+                    <div className="cs-gallery-thumb-wrap">
+                      <button
+                        type="button"
+                        className="cs-gallery-thumb-btn"
+                        title="在预览舞台查看大图"
+                        onClick={() => handlePreviewOnStage(entry)}
+                      >
+                        {thumbUrl ? (
+                          <img src={thumbUrl} alt={entry.titleZh} className="cs-gallery-thumb" loading="lazy" />
+                        ) : (
+                          <span className="cs-gallery-thumb-empty">
+                            <UiIcon name="image" size={20} />
+                          </span>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        className={`cs-gallery-star-btn ${entry.starred ? 'cs-gallery-star-btn--on' : ''}`}
+                        data-gallery-action="star"
+                        aria-label={entry.starred ? '取消星标收藏' : '设为星标收藏'}
+                        aria-pressed={entry.starred}
+                        title={entry.starred ? '取消星标' : '星标收藏（免淘汰）'}
+                        onClick={() => void store.toggleGalleryStar(entry.entryId, !entry.starred)}
+                      >
+                        <UiIcon name={entry.starred ? 'star-filled' : 'star'} size={13} />
+                      </button>
+
+                      <div className="cs-gallery-thumb-badges">
+                        <span className={`cs-gallery-arch-badge cs-gallery-arch-badge--${entry.arch}`}>
+                          {entry.arch === 'krea2' ? 'KREA 2' : 'ILLUSTRIOUS'}
+                        </span>
+                        {entry.beforeReferenceImageUrl && (
+                          <span className="cs-gallery-ref-badge" title="带原参考图，可一键原图/成图卷帘对比">
+                            <UiIcon name="split" size={10} />
+                            可对比原图
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="cs-gallery-card-body">
+                      <div className="cs-gallery-card-title-row">
+                        <strong className="cs-gallery-card-title" title={entry.titleZh}>
+                          {entry.titleZh}
+                        </strong>
+                        <span className="cs-gallery-card-time cs-mono">
+                          {formatShortTime(entry.createdAt)}
+                        </span>
+                      </div>
+
+                      <div className="cs-gallery-meta-row cs-mono">
+                        <span>#{entry.seed}</span>
+                        <span>·</span>
+                        <span>{tierInfo?.labelZh ?? entry.tier}</span>
+                        <span>·</span>
+                        <span>{entry.totalSteps} 步</span>
+                      </div>
+
+                      {entry.positivePromptPreview && (
+                        <p className="cs-gallery-prompt" title={entry.positivePromptPreview}>
+                          {entry.positivePromptPreview}
+                        </p>
+                      )}
+
+                      <div className="cs-gallery-actions">
+                        <button
+                          type="button"
+                          className={`cs-gallery-act-btn ${isPinnedA ? 'cs-gallery-act-btn--active' : ''}`}
+                          data-gallery-action="pin-a"
+                          title="钉选为舞台 A/B 卷帘对比基准 A"
+                          onClick={() => handlePinAnchorA(entry)}
+                        >
+                          <UiIcon name="pin" size={11} />
+                          <span>{isPinnedA ? '已钉为 A' : '钉为基准 A'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          className="cs-gallery-act-btn"
+                          data-gallery-action="restore"
+                          title="恢复原积木配方到画布（严禁静默出图）"
+                          onClick={() => {
+                            void store.restoreGalleryEntry(entry.entryId, lockSeedOnRestore).then((ok) => {
+                              if (ok) store.closeGalleryDrawer();
+                            });
+                          }}
+                        >
+                          <UiIcon name="restore" size={11} />
+                          <span>恢复配方</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          className="cs-gallery-act-btn"
+                          data-gallery-action="send-img2img"
+                          title="送入图生图参考底图（自动解除互斥冲突）"
+                          onClick={() => {
+                            void store.sendGalleryEntryToInput(entry.entryId, 'img2img').then((ok) => {
+                              if (ok) store.closeGalleryDrawer();
+                            });
+                          }}
+                        >
+                          <UiIcon name="image" size={11} />
+                          <span>垫图</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          className="cs-gallery-act-btn"
+                          data-gallery-action="send-controlnet"
+                          title="送入 ControlNet 精准控图"
+                          onClick={() => {
+                            void store.sendGalleryEntryToInput(entry.entryId, 'controlnet').then((ok) => {
+                              if (ok) store.closeGalleryDrawer();
+                            });
+                          }}
+                        >
+                          <UiIcon name="layers" size={11} />
+                          <span>控图</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          className="cs-gallery-act-btn cs-gallery-act-btn--accent"
+                          data-gallery-action="open-inpaint"
+                          title="载入手绘涂抹板进行局部重绘"
+                          onClick={() => handleOpenInpaint(entry)}
+                        >
+                          <UiIcon name="brush" size={11} />
+                          <span>局部重绘</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          className="cs-gallery-act-btn cs-gallery-act-btn--danger"
+                          data-gallery-action="delete"
+                          aria-label="删除作品"
+                          title="删除画廊记录并清理无引用资产"
+                          onClick={() => void store.deleteGalleryEntry(entry.entryId)}
+                        >
+                          <UiIcon name="trash" size={11} />
+                        </button>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </aside>
+    </div>
+  );
+}

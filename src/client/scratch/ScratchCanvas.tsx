@@ -471,6 +471,13 @@ export function ScratchCanvas({
                     onUploadReferenceImage={(id, file) =>
                       store.uploadReferenceImageForBlock(id, file)
                     }
+                    onOpenInpaintMaskModal={(id, sourceImageUrl, sourceFilename) =>
+                      store.openInpaintMaskModal({
+                        targetBlockId: id,
+                        sourceImageUrl: sourceImageUrl ?? null,
+                        ...(sourceFilename ? { sourceFilename } : {}),
+                      })
+                    }
                   />
 
                   {/* Magnetic Stack Drop Zone below each block */}
@@ -568,6 +575,13 @@ export function ScratchCanvas({
                       onOpenCustomNodesDrawer={() => store.openEnvDrawer({ tab: 'nodes' })}
                       onUploadReferenceImage={(id, file) =>
                         store.uploadReferenceImageForBlock(id, file)
+                      }
+                      onOpenInpaintMaskModal={(id, sourceImageUrl, sourceFilename) =>
+                        store.openInpaintMaskModal({
+                          targetBlockId: id,
+                          sourceImageUrl: sourceImageUrl ?? null,
+                          ...(sourceFilename ? { sourceFilename } : {}),
+                        })
                       }
                     />
                   );

@@ -12,6 +12,7 @@ export * from './store/index.js';
 export * from './scratch/index.js';
 export * from './stage/index.js';
 export * from './drawers/index.js';
+export * from './inpaint/index.js';
 
 export const name = 'dsh-plugin-comfy-scratch';
 
@@ -32,6 +33,7 @@ export const COMFY_TOOLVIEW_KEYS: readonly ComfyAgentToolName[] = [
   'comfy_train_prepare',
   'comfy_env_setup',
   'comfy_workflow_import',
+  'comfy_gallery_manage',
 ];
 
 const CLIENT_DICT_ZH: Record<string, string> = {
@@ -183,6 +185,10 @@ export function apply(ctx: Context): void {
       onOpenWorkflowDoctorDrawer={() => {
         openWorkbenchPanel();
         getSharedStudioStore().openWorkflowDoctorDrawer();
+      }}
+      onOpenGalleryDrawer={() => {
+        openWorkbenchPanel();
+        getSharedStudioStore().openGalleryDrawer();
       }}
     />
   );

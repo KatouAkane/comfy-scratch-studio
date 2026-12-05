@@ -7,6 +7,7 @@ import path from 'node:path';
 import {
   applyHardwareTierToWorkspace,
   compileWorkspaceAst,
+  extractWorkspaceReferenceInputPath,
   resolveArchSamplingDefaults,
   validateComfyPromptGuardrails,
 } from '../compiler/index.js';
@@ -201,6 +202,11 @@ export interface QueueSchedulerOptions {
   readonly cancelPollIntervalMs?: number;
   readonly now?: () => number;
   readonly onJobUpdated?: (job: QueueJobRecord) => void;
+  readonly onJobSucceeded?: (info: {
+    readonly job: QueueJobRecord;
+    readonly workspaceSnapshot: ScratchWorkspaceAst;
+    readonly outputImages: readonly ComfyOutputImageRef[];
+  }) => void | Promise<void>;
   readonly onPreviewFrame?: (frame: PreviewFrameEventPayload) => void;
   readonly onDeadlockTerminated?: (event: WatchdogDeadlockEventPayload) => void;
   readonly onVramPurged?: (event: VramPurgedEventPayload) => void;
@@ -238,6 +244,7 @@ interface ActiveRunControl {
   readonly entry: InternalJobEntry;
   readonly clientId: string;
   readonly promptId: string;
+  readonly collectedImages: ComfyOutputImageRef[];
   readonly donePromise: Promise<void>;
   wsSession: ComfyWsSession | null;
   wsClosedBeforeSubmit: boolean;
@@ -562,6 +569,11 @@ export class QueueScheduler {
   private readonly cancelPollIntervalMs: number;
   private readonly now: () => number;
   private readonly onJobUpdated?: (job: QueueJobRecord) => void;
+  private readonly onJobSucceeded?: (info: {
+    readonly job: QueueJobRecord;
+    readonly workspaceSnapshot: ScratchWorkspaceAst;
+    readonly outputImages: readonly ComfyOutputImageRef[];
+  }) => void | Promise<void>;
   private readonly onPreviewFrame?: (frame: PreviewFrameEventPayload) => void;
   private readonly onDeadlockTerminated?: (event: WatchdogDeadlockEventPayload) => void;
   private readonly onVramPurged?: (event: VramPurgedEventPayload) => void;
@@ -642,6 +654,7 @@ export class QueueScheduler {
     this.cancelPollIntervalMs = Math.max(10, options.cancelPollIntervalMs ?? 40);
     this.now = options.now ?? (() => Date.now());
     this.onJobUpdated = options.onJobUpdated;
+    if (options.onJobSucceeded) this.onJobSucceeded = options.onJobSucceeded;
     this.onPreviewFrame = options.onPreviewFrame;
     this.onDeadlockTerminated = options.onDeadlockTerminated;
     this.onVramPurged = options.onVramPurged;
@@ -702,6 +715,10 @@ export class QueueScheduler {
 
   getJob(jobId: string): QueueJobRecord | undefined {
     return this.jobsById.get(jobId)?.record;
+  }
+
+  getJobWorkspaceSnapshot(jobId: string): ScratchWorkspaceAst | undefined {
+    return this.jobsById.get(jobId)?.workspaceSnapshot;
   }
 
   getRecoveryOffersSnapshot(): DeadlockRecoveryOffer[] {
@@ -1600,6 +1617,10 @@ export class QueueScheduler {
       compiled.arch,
       compiled.tier,
     );
+    const refInputPath = extractWorkspaceReferenceInputPath(maskCheck.workspace);
+    const beforeReferenceImageUrl = refInputPath
+      ? `comfy-scratch/api/media/view?type=input&filename=${encodeURIComponent(refInputPath)}`
+      : undefined;
     const jobRecord: QueueJobRecord = {
       jobId: `job_${randomUUID()}`,
       workspaceId: maskCheck.workspace.workspaceId,
@@ -1610,6 +1631,7 @@ export class QueueScheduler {
       progressStep: 0,
       totalSteps,
       outputImageUrls: [],
+      ...(beforeReferenceImageUrl ? { beforeReferenceImageUrl } : {}),
       retryForbiddenSameSeed: false,
       createdAt: nowIso,
     };
@@ -1826,6 +1848,9 @@ export class QueueScheduler {
       for (const outVal of Object.values(history.outputs)) {
         for (const img of outVal.images ?? []) {
           urls.push(this.mediaUrlBuilder(img));
+          if (!targetRun.collectedImages.some((existing) => existing.filename === img.filename)) {
+            targetRun.collectedImages.push(img);
+          }
         }
       }
       if (urls.length > 0) {
@@ -2486,6 +2511,7 @@ export class QueueScheduler {
       entry,
       clientId,
       promptId,
+      collectedImages,
       donePromise,
       wsSession: null,
       wsClosedBeforeSubmit: false,
@@ -2513,12 +2539,37 @@ export class QueueScheduler {
         const finishedAt = new Date(this.now()).toISOString();
         if (outcome === 'succeeded') {
           const urls = collectedImages.map((img) => this.mediaUrlBuilder(img));
-          this.updateJobRecord(entry, {
+          const succeededPatch: Partial<QueueJobRecord> = {
             status: 'succeeded',
             progressStep: entry.record.totalSteps,
             outputImageUrls: urls.length > 0 ? urls : entry.record.outputImageUrls,
             finishedAt,
-          });
+          };
+          const finalizeSucceeded = () => {
+            this.updateJobRecord(entry, succeededPatch);
+            if (this.activeRun === runControl) {
+              this.activeRun = null;
+            }
+            resolveDone();
+          };
+          if (this.onJobSucceeded) {
+            const finalizedRecord: QueueJobRecord = {
+              ...entry.record,
+              ...succeededPatch,
+            };
+            void Promise.resolve(
+              this.onJobSucceeded({
+                job: finalizedRecord,
+                workspaceSnapshot: entry.workspaceSnapshot,
+                outputImages: [...collectedImages],
+              }),
+            )
+              .catch(() => {})
+              .finally(finalizeSucceeded);
+            return;
+          }
+          finalizeSucceeded();
+          return;
         } else if (outcome === 'failed') {
           this.updateJobRecord(entry, {
             status: 'failed',

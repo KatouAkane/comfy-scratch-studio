@@ -11,3 +11,7 @@ export {
   WorkflowDoctorDrawer,
   type WorkflowDoctorDrawerProps,
 } from './WorkflowDoctorDrawer.js';
+export {
+  GalleryDrawer,
+  type GalleryDrawerProps,
+} from './GalleryDrawer.js';

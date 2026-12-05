@@ -1,0 +1,1139 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, realpath, unlink } from 'node:fs/promises';
+import path from 'node:path';
+import {
+  applyLockedSeedToWorkspace,
+  compileWorkspaceAst,
+  extractWorkspaceReferenceInputPath,
+  mountInputImageIntoWorkspace,
+  resolveHardwareTierId,
+  stripTransientWorkspaceFields,
+  walkActiveStackIds,
+} from '../compiler/index.js';
+import {
+  inferWorkspaceChainArch,
+  type ExecutionGateMode,
+  type GalleryArtworkRecord,
+  type GalleryFilterQuery,
+  type GallerySendToInputTarget,
+  type HardwareTierId,
+  type ModelArch,
+  type QueueJobRecord,
+  type ScratchWorkspaceAst,
+} from '../shared/index.js';
+import {
+  analyzePngMaskAreaRatio,
+  measureInputImageFileInInputDir,
+  measureMaskFileInInputDir,
+} from './mask-inspector.js';
+import {
+  isPathInsideRoot,
+  PathBoundaryViolationError,
+  readFileWithinRealRoot,
+  sniffSafeRasterImage,
+  writeFileAtomicallyWithinRealRoot,
+  type WriteFileWithinRealRootParams,
+} from './network-security.js';
+
+export const MAX_GALLERY_ENTRIES = 200;
+export const GALLERY_DIRNAME = 'gallery';
+export const GALLERY_ASSETS_DIRNAME = 'assets';
+export const GALLERY_INDEX_FILENAME = 'gallery-index.json';
+
+const SAFE_GALLERY_ASSET_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.avif',
+]);
+
+const MIME_TO_CANONICAL_EXT: Readonly<Record<string, string>> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'image/avif': '.avif',
+};
+
+interface StoredGalleryIndexFileV1 {
+  readonly schemaVersion: 1;
+  readonly updatedAt: string;
+  readonly entries: readonly GalleryArtworkRecord[];
+}
+
+export class GalleryLibraryError extends Error {
+  readonly code:
+    | 'E_GALLERY_INVALID_INPUT'
+    | 'E_GALLERY_NOT_FOUND'
+    | 'E_GALLERY_PATH_BOUNDARY'
+    | 'E_GALLERY_INVALID_IMAGE';
+  readonly status: number;
+
+  constructor(code: GalleryLibraryError['code'], message: string, status = 400) {
+    super(message);
+    this.name = 'GalleryLibraryError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export interface GalleryLibraryOptions {
+  readonly resolveSharedDir: () => Promise<string> | string;
+  readonly maxEntries?: number;
+  readonly now?: () => number;
+  /** Optional atomic write hook for deterministic failure-injection testing (R2-18). */
+  readonly persistFileAtomically?: (
+    params: WriteFileWithinRealRootParams,
+  ) => Promise<{ readonly canonicalPath: string; readonly realRoot: string }>;
+}
+
+interface GalleryStorageIdentitySnapshot {
+  readonly indexPath: string;
+  readonly sharedDirRealPath: string | null;
+  readonly sharedDirDev: bigint | null;
+  readonly sharedDirIno: bigint | null;
+  readonly galleryDirRealPath: string | null;
+  readonly galleryDirDev: bigint | null;
+  readonly galleryDirIno: bigint | null;
+  readonly assetsDirRealPath: string | null;
+  readonly assetsDirDev: bigint | null;
+  readonly assetsDirIno: bigint | null;
+  readonly fileDev: bigint | null;
+  readonly fileIno: bigint | null;
+  readonly fileMtimeNs: bigint | null;
+  readonly fileSize: bigint | null;
+}
+
+function sameGalleryStorageIdentity(
+  a: GalleryStorageIdentitySnapshot | null,
+  b: GalleryStorageIdentitySnapshot,
+): boolean {
+  if (!a) return false;
+  return (
+    a.indexPath === b.indexPath &&
+    a.sharedDirRealPath === b.sharedDirRealPath &&
+    a.sharedDirDev === b.sharedDirDev &&
+    a.sharedDirIno === b.sharedDirIno &&
+    a.galleryDirRealPath === b.galleryDirRealPath &&
+    a.galleryDirDev === b.galleryDirDev &&
+    a.galleryDirIno === b.galleryDirIno &&
+    a.assetsDirRealPath === b.assetsDirRealPath &&
+    a.assetsDirDev === b.assetsDirDev &&
+    a.assetsDirIno === b.assetsDirIno &&
+    a.fileDev === b.fileDev &&
+    a.fileIno === b.fileIno &&
+    a.fileMtimeNs === b.fileMtimeNs &&
+    a.fileSize === b.fileSize
+  );
+}
+
+export function buildGalleryAssetViewUrl(filename: string): string {
+  return `comfy-scratch/api/media/view?type=gallery&filename=${encodeURIComponent(filename)}`;
+}
+
+export function extractGalleryAssetFilenameFromUrl(url: string | undefined): string | null {
+  if (typeof url !== 'string' || !url.trim()) return null;
+  try {
+    const parsed = new URL(url, 'http://localhost/');
+    if ((parsed.searchParams.get('type') ?? '').trim().toLowerCase() !== 'gallery') {
+      return null;
+    }
+    const rawName = (parsed.searchParams.get('filename') ?? '').trim();
+    if (!isSafeSingleAssetFilename(rawName)) return null;
+    return rawName;
+  } catch {
+    return null;
+  }
+}
+
+export function isSafeSingleAssetFilename(filename: string): boolean {
+  const trimmed = filename.trim();
+  if (!trimmed || trimmed.length > 160) return false;
+  if (
+    trimmed.includes('..') ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('\0')
+  ) {
+    return false;
+  }
+  const ext = path.extname(trimmed).toLowerCase();
+  return SAFE_GALLERY_ASSET_EXTENSIONS.has(ext);
+}
+
+function extractArtworkMetadataFromWorkspace(
+  ast: ScratchWorkspaceAst,
+  job: Pick<QueueJobRecord, 'arch' | 'tier' | 'seed'>,
+): {
+  readonly arch: Exclude<ModelArch, 'universal'>;
+  readonly tier: HardwareTierId;
+  readonly positivePromptPreview: string;
+  readonly baseModelName: string;
+  readonly loraNames: readonly string[];
+  readonly titleZh: string;
+} {
+  const activeIds = walkActiveStackIds(ast);
+  const activeBlocks = activeIds
+    .map((id) => ast.blocks[id])
+    .filter((b): b is NonNullable<typeof b> => Boolean(b && !b.disabled));
+
+  const inferred = inferWorkspaceChainArch(ast);
+  const arch: Exclude<ModelArch, 'universal'> =
+    job.arch === 'illustrious' || inferred === 'illustrious' ? 'illustrious' : 'krea2';
+  const tier = resolveHardwareTierId(
+    job.tier ?? ast.blocks[ast.rootHatId]?.params.tier,
+    'balanced_864p',
+  );
+
+  const posBlock = activeBlocks.find((b) => b.kind === 'prompt_positive');
+  const rawPromptText =
+    typeof posBlock?.params.text === 'string' && posBlock.params.text.trim().length > 0
+      ? posBlock.params.text.trim()
+      : Array.isArray(posBlock?.params.tags)
+        ? posBlock.params.tags
+            .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+            .join(', ')
+        : '';
+  const compactPrompt = rawPromptText.replace(/\s+/g, ' ').trim();
+  const positivePromptPreview =
+    compactPrompt.length > 160 ? `${compactPrompt.slice(0, 159)}…` : compactPrompt;
+
+  const kreaLoader = activeBlocks.find((b) => b.kind === 'model_krea2_loader');
+  const illuLoader = activeBlocks.find((b) => b.kind === 'model_illustrious_loader');
+  const baseModelName =
+    arch === 'illustrious'
+      ? String(illuLoader?.params.ckptName ?? 'illustrious_xl_v20.safetensors').trim()
+      : String(kreaLoader?.params.unetName ?? 'krea2_turbo_fp8_scaled.safetensors').trim();
+
+  const loraNames = activeBlocks
+    .filter((b) => b.kind === 'lora_stack_item')
+    .map((b) => String(b.params.loraName ?? '').trim())
+    .filter(Boolean);
+
+  const cleanTitleCandidate =
+    positivePromptPreview
+      .replace(/^[\s,，。.:：;；-]+/, '')
+      .slice(0, 28)
+      .trim() ||
+    ast.title?.trim().slice(0, 28) ||
+    `${arch === 'krea2' ? 'Krea 2' : 'Illustrious'} #${job.seed}`;
+
+  return {
+    arch,
+    tier,
+    positivePromptPreview,
+    baseModelName,
+    loraNames,
+    titleZh: cleanTitleCandidate,
+  };
+}
+
+function collectReferencedAssetFilenames(entries: readonly GalleryArtworkRecord[]): Set<string> {
+  const refs = new Set<string>();
+  for (const entry of entries) {
+    for (const url of entry.imageUrls) {
+      const name = extractGalleryAssetFilenameFromUrl(url);
+      if (name) refs.add(name);
+    }
+    const beforeName = extractGalleryAssetFilenameFromUrl(entry.beforeReferenceImageUrl);
+    if (beforeName) refs.add(beforeName);
+  }
+  return refs;
+}
+
+function isValidGalleryRecord(raw: unknown): raw is GalleryArtworkRecord {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const r = raw as Record<string, unknown>;
+  return (
+    typeof r.entryId === 'string' &&
+    r.entryId.length > 0 &&
+    typeof r.jobId === 'string' &&
+    typeof r.createdAt === 'string' &&
+    typeof r.starred === 'boolean' &&
+    typeof r.titleZh === 'string' &&
+    (r.arch === 'krea2' || r.arch === 'illustrious') &&
+    typeof r.tier === 'string' &&
+    typeof r.seed === 'number' &&
+    Array.isArray(r.imageUrls) &&
+    r.imageUrls.length > 0 &&
+    r.workspaceSnapshot !== null &&
+    typeof r.workspaceSnapshot === 'object'
+  );
+}
+
+/**
+ * T015 Persistent Artwork Gallery with R2-09 (non-following directory identity verification)
+ * and R2-18 (atomic disk commit prior to in-memory cache mutation) security invariants.
+ *
+ * Stores:
+ * - Index:  `<ComfyUI-Shared>/gallery/gallery-index.json`
+ * - Assets: `<ComfyUI-Shared>/gallery/assets/<entryId>_<idx>.<ext>` (+ optional `_before.<ext>`)
+ */
+export class GalleryLibrary {
+  private readonly resolveSharedDirFn: () => Promise<string> | string;
+  private readonly maxEntries: number;
+  private readonly now: () => number;
+  private readonly persistFileAtomicallyFn: (
+    params: WriteFileWithinRealRootParams,
+  ) => Promise<{ readonly canonicalPath: string; readonly realRoot: string }>;
+  private loadedIdentity: GalleryStorageIdentitySnapshot | null = null;
+  private entries: GalleryArtworkRecord[] = [];
+  private mutexChain: Promise<void> = Promise.resolve();
+
+  constructor(options: GalleryLibraryOptions) {
+    this.resolveSharedDirFn = options.resolveSharedDir;
+    this.maxEntries = Math.max(1, Math.min(1000, Math.trunc(options.maxEntries ?? MAX_GALLERY_ENTRIES)));
+    this.now = options.now ?? (() => Date.now());
+    this.persistFileAtomicallyFn =
+      options.persistFileAtomically ?? writeFileAtomicallyWithinRealRoot;
+  }
+
+  private async getStorageLocation(): Promise<{
+    readonly sharedDir: string;
+    readonly galleryDir: string;
+    readonly assetsDir: string;
+    readonly indexPath: string;
+  }> {
+    const sharedDirRaw = (await this.resolveSharedDirFn()).trim();
+    if (!sharedDirRaw) {
+      throw new GalleryLibraryError(
+        'E_GALLERY_INVALID_INPUT',
+        '未配置有效的 ComfyUI-Shared 目录，无法读写持久化作品画廊。',
+      );
+    }
+    const sharedDir = path.resolve(sharedDirRaw);
+    const galleryDir = path.join(sharedDir, GALLERY_DIRNAME);
+    const assetsDir = path.join(galleryDir, GALLERY_ASSETS_DIRNAME);
+    const indexPath = path.join(galleryDir, GALLERY_INDEX_FILENAME);
+    return { sharedDir, galleryDir, assetsDir, indexPath };
+  }
+
+  private async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const prev = this.mutexChain;
+    this.mutexChain = prev.then(() => next, () => next);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * R2-09: Re-verifies `sharedDir`, `gallery`, `gallery/assets`, and `gallery-index.json`
+   * via non-following `lstat` + `realpath` + `(dev, ino)` BEFORE any cache hit, read, or write.
+   * Rejects any symlink or Windows directory junction immediately.
+   */
+  private async inspectAndVerifyStorageIdentity(location: {
+    readonly sharedDir: string;
+    readonly galleryDir: string;
+    readonly assetsDir: string;
+    readonly indexPath: string;
+  }): Promise<GalleryStorageIdentitySnapshot> {
+    const { sharedDir, galleryDir, assetsDir, indexPath } = location;
+
+    let sharedStat;
+    try {
+      sharedStat = await lstat(sharedDir, { bigint: true });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return {
+          indexPath,
+          sharedDirRealPath: null,
+          sharedDirDev: null,
+          sharedDirIno: null,
+          galleryDirRealPath: null,
+          galleryDirDev: null,
+          galleryDirIno: null,
+          assetsDirRealPath: null,
+          assetsDirDev: null,
+          assetsDirIno: null,
+          fileDev: null,
+          fileIno: null,
+          fileMtimeNs: null,
+          fileSize: null,
+        };
+      }
+      throw err;
+    }
+
+    if (sharedStat.isSymbolicLink() || !sharedStat.isDirectory()) {
+      this.loadedIdentity = null;
+      throw new GalleryLibraryError(
+        'E_GALLERY_PATH_BOUNDARY',
+        '检测到 ComfyUI-Shared 根目录为符号链接、目录联接（Junction）或非目录，已拒绝访问作品画廊。',
+        403,
+      );
+    }
+    const sharedDirRealPath = await realpath(sharedDir);
+
+    let galleryStat;
+    try {
+      galleryStat = await lstat(galleryDir, { bigint: true });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return {
+          indexPath,
+          sharedDirRealPath,
+          sharedDirDev: sharedStat.dev,
+          sharedDirIno: sharedStat.ino,
+          galleryDirRealPath: null,
+          galleryDirDev: null,
+          galleryDirIno: null,
+          assetsDirRealPath: null,
+          assetsDirDev: null,
+          assetsDirIno: null,
+          fileDev: null,
+          fileIno: null,
+          fileMtimeNs: null,
+          fileSize: null,
+        };
+      }
+      throw err;
+    }
+
+    if (galleryStat.isSymbolicLink() || !galleryStat.isDirectory()) {
+      this.loadedIdentity = null;
+      throw new GalleryLibraryError(
+        'E_GALLERY_PATH_BOUNDARY',
+        '检测到 gallery 目录为符号链接、目录联接（Junction）或非目录，已拒绝访问作品画廊。',
+        403,
+      );
+    }
+    const galleryDirRealPath = await realpath(galleryDir);
+    if (!isPathInsideRoot(sharedDirRealPath, galleryDirRealPath, { allowEqual: false })) {
+      this.loadedIdentity = null;
+      throw new GalleryLibraryError(
+        'E_GALLERY_PATH_BOUNDARY',
+        '检测到 gallery 目录规范路径越出 ComfyUI-Shared 受控根目录边界，已拒绝访问作品画廊。',
+        403,
+      );
+    }
+
+    let assetsDirRealPath: string | null = null;
+    let assetsDirDev: bigint | null = null;
+    let assetsDirIno: bigint | null = null;
+    try {
+      const assetsStat = await lstat(assetsDir, { bigint: true });
+      if (assetsStat.isSymbolicLink() || !assetsStat.isDirectory()) {
+        this.loadedIdentity = null;
+        throw new GalleryLibraryError(
+          'E_GALLERY_PATH_BOUNDARY',
+          '检测到 gallery/assets 目录为符号链接、目录联接（Junction）或非目录，已拒绝访问作品画廊。',
+          403,
+        );
+      }
+      const realAssets = await realpath(assetsDir);
+      if (!isPathInsideRoot(galleryDirRealPath, realAssets, { allowEqual: false })) {
+        this.loadedIdentity = null;
+        throw new GalleryLibraryError(
+          'E_GALLERY_PATH_BOUNDARY',
+          '检测到 gallery/assets 目录规范路径越出受控目录边界，已拒绝访问作品画廊。',
+          403,
+        );
+      }
+      assetsDirRealPath = realAssets;
+      assetsDirDev = assetsStat.dev;
+      assetsDirIno = assetsStat.ino;
+    } catch (err) {
+      if (err instanceof GalleryLibraryError) throw err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw err;
+      }
+    }
+
+    let fileStat;
+    try {
+      fileStat = await lstat(indexPath, { bigint: true });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return {
+          indexPath,
+          sharedDirRealPath,
+          sharedDirDev: sharedStat.dev,
+          sharedDirIno: sharedStat.ino,
+          galleryDirRealPath,
+          galleryDirDev: galleryStat.dev,
+          galleryDirIno: galleryStat.ino,
+          assetsDirRealPath,
+          assetsDirDev,
+          assetsDirIno,
+          fileDev: null,
+          fileIno: null,
+          fileMtimeNs: null,
+          fileSize: null,
+        };
+      }
+      throw err;
+    }
+
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+      this.loadedIdentity = null;
+      throw new GalleryLibraryError(
+        'E_GALLERY_PATH_BOUNDARY',
+        '检测到 gallery-index.json 为符号链接或非常规文件，已拒绝访问作品画廊。',
+        403,
+      );
+    }
+    const fileRealPath = await realpath(indexPath);
+    if (!isPathInsideRoot(galleryDirRealPath, fileRealPath, { allowEqual: false })) {
+      this.loadedIdentity = null;
+      throw new GalleryLibraryError(
+        'E_GALLERY_PATH_BOUNDARY',
+        '检测到 gallery-index.json 规范路径越出 ComfyUI-Shared/gallery 受控根目录边界，已拒绝访问作品画廊。',
+        403,
+      );
+    }
+
+    return {
+      indexPath,
+      sharedDirRealPath,
+      sharedDirDev: sharedStat.dev,
+      sharedDirIno: sharedStat.ino,
+      galleryDirRealPath,
+      galleryDirDev: galleryStat.dev,
+      galleryDirIno: galleryStat.ino,
+      assetsDirRealPath,
+      assetsDirDev,
+      assetsDirIno,
+      fileDev: fileStat.dev,
+      fileIno: fileStat.ino,
+      fileMtimeNs: fileStat.mtimeNs,
+      fileSize: fileStat.size,
+    };
+  }
+
+  private async ensureLoadedUnlocked(): Promise<{
+    readonly sharedDir: string;
+    readonly galleryDir: string;
+    readonly assetsDir: string;
+    readonly indexPath: string;
+  }> {
+    const location = await this.getStorageLocation();
+    const currentIdentity = await this.inspectAndVerifyStorageIdentity(location);
+    if (sameGalleryStorageIdentity(this.loadedIdentity, currentIdentity)) {
+      return location;
+    }
+
+    try {
+      const read = await readFileWithinRealRoot(location.sharedDir, location.indexPath);
+      if (!read) {
+        this.entries = [];
+      } else {
+        const parsed = JSON.parse(read.bytes.toString('utf8')) as Partial<StoredGalleryIndexFileV1>;
+        if (Array.isArray(parsed.entries)) {
+          this.entries = parsed.entries.filter(isValidGalleryRecord);
+        } else {
+          this.entries = [];
+        }
+      }
+    } catch (err) {
+      if (err instanceof PathBoundaryViolationError) {
+        this.loadedIdentity = null;
+        throw new GalleryLibraryError('E_GALLERY_PATH_BOUNDARY', err.message, 403);
+      }
+      this.entries = [];
+    }
+
+    this.loadedIdentity = await this.inspectAndVerifyStorageIdentity(location);
+    return location;
+  }
+
+  private async persistIndexUnlocked(
+    location: {
+      readonly sharedDir: string;
+      readonly galleryDir: string;
+      readonly assetsDir: string;
+      readonly indexPath: string;
+    },
+    candidateEntries: readonly GalleryArtworkRecord[],
+  ): Promise<void> {
+    const payload: StoredGalleryIndexFileV1 = {
+      schemaVersion: 1,
+      updatedAt: new Date(this.now()).toISOString(),
+      entries: candidateEntries,
+    };
+    try {
+      await this.persistFileAtomicallyFn({
+        rootDir: location.sharedDir,
+        targetPath: location.indexPath,
+        data: `${JSON.stringify(payload, null, 2)}\n`,
+        encoding: 'utf8',
+      });
+    } catch (err) {
+      if (err instanceof PathBoundaryViolationError) {
+        throw new GalleryLibraryError('E_GALLERY_PATH_BOUNDARY', err.message, 403);
+      }
+      throw err;
+    }
+  }
+
+  private async safeUnlinkAssetsUnlocked(
+    location: {
+      readonly sharedDir: string;
+      readonly galleryDir: string;
+      readonly assetsDir: string;
+      readonly indexPath: string;
+    },
+    filenames: readonly string[],
+  ): Promise<void> {
+    if (filenames.length === 0) return;
+    let identity: GalleryStorageIdentitySnapshot;
+    try {
+      identity = await this.inspectAndVerifyStorageIdentity(location);
+    } catch {
+      return;
+    }
+    if (!identity.assetsDirRealPath) return;
+
+    for (const filename of filenames) {
+      if (!isSafeSingleAssetFilename(filename)) continue;
+      const targetPath = path.join(identity.assetsDirRealPath, filename);
+      try {
+        const st = await lstat(targetPath);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        const realTarget = await realpath(targetPath);
+        if (!isPathInsideRoot(identity.assetsDirRealPath, realTarget, { allowEqual: false })) {
+          continue;
+        }
+        await unlink(realTarget);
+      } catch {
+        // Ignore ENOENT or transient removal errors during best-effort cleanup
+      }
+    }
+  }
+
+  getCachedList(): readonly GalleryArtworkRecord[] {
+    return [...this.entries];
+  }
+
+  async listEntries(filter?: GalleryFilterQuery): Promise<readonly GalleryArtworkRecord[]> {
+    return await this.runExclusive(async () => {
+      await this.ensureLoadedUnlocked();
+      return this.applyFilter(this.entries, filter);
+    });
+  }
+
+  private applyFilter(
+    list: readonly GalleryArtworkRecord[],
+    filter?: GalleryFilterQuery,
+  ): readonly GalleryArtworkRecord[] {
+    if (!filter) return [...list];
+    const q = (filter.q ?? '').trim().toLowerCase();
+    const arch = filter.arch && filter.arch !== 'all' ? filter.arch : null;
+    const starredOnly = filter.starredOnly === true;
+
+    return list.filter((entry) => {
+      if (starredOnly && !entry.starred) return false;
+      if (arch && entry.arch !== arch) return false;
+      if (q) {
+        const haystack = [
+          entry.entryId,
+          entry.jobId,
+          entry.titleZh,
+          entry.positivePromptPreview,
+          entry.baseModelName,
+          String(entry.seed),
+          ...entry.loraNames,
+        ]
+          .join('\n')
+          .toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  async findEntry(entryIdOrJobId: string): Promise<GalleryArtworkRecord | null> {
+    const query = entryIdOrJobId.trim();
+    if (!query) return null;
+    const list = await this.listEntries();
+    return list.find((e) => e.entryId === query || e.jobId === query) ?? null;
+  }
+
+  /**
+   * Persists all validated raster output images (and optional before-reference image) of a
+   * succeeded generation job into `<ComfyUI-Shared>/gallery/assets/` and updates `gallery-index.json`
+   * atomically. Starred entries are exempt from `MAX_GALLERY_ENTRIES` eviction.
+   */
+  async recordCompletedJob(params: {
+    readonly job: QueueJobRecord;
+    readonly workspaceSnapshot: ScratchWorkspaceAst;
+    readonly outputImages: readonly { readonly bytes: Buffer }[];
+    readonly beforeReferenceImage?: { readonly bytes: Buffer } | null;
+    readonly fallbackBeforeReferenceImageUrl?: string;
+    readonly titleZh?: string;
+  }): Promise<{
+    readonly entry: GalleryArtworkRecord;
+    readonly allEntries: readonly GalleryArtworkRecord[];
+  }> {
+    if (!params.outputImages || params.outputImages.length === 0) {
+      throw new GalleryLibraryError('E_GALLERY_INVALID_INPUT', '没有可归档的有效成图数据。');
+    }
+
+    const validatedOutputs: { readonly bytes: Buffer; readonly ext: string }[] = [];
+    for (const img of params.outputImages) {
+      const sniffed = sniffSafeRasterImage(img.bytes);
+      if (!sniffed) {
+        throw new GalleryLibraryError(
+          'E_GALLERY_INVALID_IMAGE',
+          '安全拦截：成图文件未通过安全位图魔数校验，已拒绝写入画廊。',
+          415,
+        );
+      }
+      validatedOutputs.push({
+        bytes: img.bytes,
+        ext: MIME_TO_CANONICAL_EXT[sniffed.mime] ?? '.png',
+      });
+    }
+
+    let validatedBefore: { readonly bytes: Buffer; readonly ext: string } | null = null;
+    if (params.beforeReferenceImage?.bytes && params.beforeReferenceImage.bytes.length > 0) {
+      const sniffedBefore = sniffSafeRasterImage(params.beforeReferenceImage.bytes);
+      if (sniffedBefore) {
+        validatedBefore = {
+          bytes: params.beforeReferenceImage.bytes,
+          ext: MIME_TO_CANONICAL_EXT[sniffedBefore.mime] ?? '.png',
+        };
+      }
+    }
+
+    return await this.runExclusive(async () => {
+      const location = await this.ensureLoadedUnlocked();
+      const nowMs = this.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const entryId = `gal_${nowMs.toString(36)}_${randomUUID().replace(/-/g, '').slice(0, 8)}`;
+
+      const writtenAssetNames: string[] = [];
+      const imageUrls: string[] = [];
+      let beforeReferenceImageUrl: string | undefined = params.fallbackBeforeReferenceImageUrl;
+
+      try {
+        for (let idx = 0; idx < validatedOutputs.length; idx += 1) {
+          const item = validatedOutputs[idx]!;
+          const filename = `${entryId}_${idx}${item.ext}`;
+          await this.persistFileAtomicallyFn({
+            rootDir: location.sharedDir,
+            targetPath: path.join(location.assetsDir, filename),
+            data: item.bytes,
+          });
+          writtenAssetNames.push(filename);
+          imageUrls.push(buildGalleryAssetViewUrl(filename));
+        }
+
+        if (validatedBefore) {
+          const beforeName = `${entryId}_before${validatedBefore.ext}`;
+          await this.persistFileAtomicallyFn({
+            rootDir: location.sharedDir,
+            targetPath: path.join(location.assetsDir, beforeName),
+            data: validatedBefore.bytes,
+          });
+          writtenAssetNames.push(beforeName);
+          beforeReferenceImageUrl = buildGalleryAssetViewUrl(beforeName);
+        }
+      } catch (err) {
+        await this.safeUnlinkAssetsUnlocked(location, writtenAssetNames);
+        if (err instanceof PathBoundaryViolationError) {
+          throw new GalleryLibraryError('E_GALLERY_PATH_BOUNDARY', err.message, 403);
+        }
+        throw err;
+      }
+
+      const meta = extractArtworkMetadataFromWorkspace(params.workspaceSnapshot, params.job);
+      const sanitizedWorkspace = stripTransientWorkspaceFields(params.workspaceSnapshot, {
+        forceReviewFirst: true,
+        updatedAt: nowIso,
+      });
+
+      const record: GalleryArtworkRecord = {
+        entryId,
+        jobId: params.job.jobId,
+        createdAt: params.job.finishedAt ?? nowIso,
+        starred: false,
+        titleZh: params.titleZh?.trim().slice(0, 48) || meta.titleZh,
+        arch: meta.arch,
+        tier: meta.tier,
+        seed: Math.trunc(params.job.seed),
+        totalSteps: params.job.totalSteps,
+        ...(typeof params.job.secPerIter === 'number' ? { secPerIter: params.job.secPerIter } : {}),
+        positivePromptPreview: meta.positivePromptPreview,
+        baseModelName: meta.baseModelName,
+        loraNames: meta.loraNames,
+        imageUrls,
+        ...(beforeReferenceImageUrl ? { beforeReferenceImageUrl } : {}),
+        workspaceSnapshot: sanitizedWorkspace,
+      };
+
+      // Deduplicate same jobId if re-recorded, newest first
+      const candidate: GalleryArtworkRecord[] = [
+        record,
+        ...this.entries.filter((e) => e.jobId !== params.job.jobId),
+      ];
+
+      // Auto-evict oldest UNSTARRED entries beyond maxEntries; starred entries are ALWAYS exempt
+      const evicted: GalleryArtworkRecord[] = [];
+      while (candidate.length > this.maxEntries) {
+        let evictIdx = -1;
+        for (let i = candidate.length - 1; i >= 0; i -= 1) {
+          if (!candidate[i]!.starred) {
+            evictIdx = i;
+            break;
+          }
+        }
+        if (evictIdx < 0) {
+          break; // Every remaining artwork is starred — honor exemption
+        }
+        const [removed] = candidate.splice(evictIdx, 1);
+        if (removed) evicted.push(removed);
+      }
+
+      // R2-18: Commit atomic index write FIRST before updating in-memory cache
+      try {
+        await this.persistIndexUnlocked(location, candidate);
+      } catch (err) {
+        await this.safeUnlinkAssetsUnlocked(location, writtenAssetNames);
+        throw err;
+      }
+
+      this.entries = candidate;
+      this.loadedIdentity = await this.inspectAndVerifyStorageIdentity(location);
+
+      if (evicted.length > 0) {
+        const stillReferenced = collectReferencedAssetFilenames(this.entries);
+        const orphanNames: string[] = [];
+        for (const old of evicted) {
+          for (const url of old.imageUrls) {
+            const name = extractGalleryAssetFilenameFromUrl(url);
+            if (name && !stillReferenced.has(name)) orphanNames.push(name);
+          }
+          const beforeName = extractGalleryAssetFilenameFromUrl(old.beforeReferenceImageUrl);
+          if (beforeName && !stillReferenced.has(beforeName)) orphanNames.push(beforeName);
+        }
+        await this.safeUnlinkAssetsUnlocked(location, orphanNames);
+      }
+
+      return {
+        entry: record,
+        allEntries: [...this.entries],
+      };
+    });
+  }
+
+  async setStarred(
+    entryId: string,
+    starred: boolean,
+  ): Promise<{
+    readonly entry: GalleryArtworkRecord;
+    readonly allEntries: readonly GalleryArtworkRecord[];
+  }> {
+    const targetId = entryId.trim();
+    if (!targetId) {
+      throw new GalleryLibraryError('E_GALLERY_INVALID_INPUT', '作品 entryId 不能为空。');
+    }
+    return await this.runExclusive(async () => {
+      const location = await this.ensureLoadedUnlocked();
+      const idx = this.entries.findIndex((e) => e.entryId === targetId || e.jobId === targetId);
+      if (idx < 0) {
+        throw new GalleryLibraryError('E_GALLERY_NOT_FOUND', `未找到画廊作品「${targetId}」。`, 404);
+      }
+      const updated: GalleryArtworkRecord = {
+        ...this.entries[idx]!,
+        starred,
+      };
+      const candidate = [...this.entries];
+      candidate[idx] = updated;
+
+      // R2-18: Only update memory cache AFTER atomic index commit succeeds
+      await this.persistIndexUnlocked(location, candidate);
+      this.entries = candidate;
+      this.loadedIdentity = await this.inspectAndVerifyStorageIdentity(location);
+      return {
+        entry: updated,
+        allEntries: [...this.entries],
+      };
+    });
+  }
+
+  async deleteEntry(entryId: string): Promise<{
+    readonly deleted: GalleryArtworkRecord;
+    readonly removedAssetFiles: readonly string[];
+    readonly allEntries: readonly GalleryArtworkRecord[];
+  }> {
+    const targetId = entryId.trim();
+    if (!targetId) {
+      throw new GalleryLibraryError('E_GALLERY_INVALID_INPUT', '请指定要删除的画廊作品 entryId。');
+    }
+    return await this.runExclusive(async () => {
+      const location = await this.ensureLoadedUnlocked();
+      const idx = this.entries.findIndex((e) => e.entryId === targetId || e.jobId === targetId);
+      if (idx < 0) {
+        throw new GalleryLibraryError('E_GALLERY_NOT_FOUND', `未找到画廊作品「${targetId}」。`, 404);
+      }
+      const candidate = [...this.entries];
+      const [removed] = candidate.splice(idx, 1);
+
+      // R2-18: Commit index removal first, then clean unreferenced asset files
+      await this.persistIndexUnlocked(location, candidate);
+      this.entries = candidate;
+      this.loadedIdentity = await this.inspectAndVerifyStorageIdentity(location);
+
+      const stillReferenced = collectReferencedAssetFilenames(this.entries);
+      const toRemove: string[] = [];
+      for (const url of removed!.imageUrls) {
+        const name = extractGalleryAssetFilenameFromUrl(url);
+        if (name && !stillReferenced.has(name)) toRemove.push(name);
+      }
+      const beforeName = extractGalleryAssetFilenameFromUrl(removed!.beforeReferenceImageUrl);
+      if (beforeName && !stillReferenced.has(beforeName)) toRemove.push(beforeName);
+
+      await this.safeUnlinkAssetsUnlocked(location, toRemove);
+
+      return {
+        deleted: removed!,
+        removedAssetFiles: toRemove,
+        allEntries: [...this.entries],
+      };
+    });
+  }
+
+  /**
+   * Securely reads a persisted gallery asset file for `GET /api/media/view?type=gallery&filename=...`
+   * or internal input-copy operations. Rejects symlinks, directory junctions, path traversal, and
+   * non-raster magic bytes.
+   */
+  async readGalleryAsset(filename: string): Promise<{
+    readonly bytes: Buffer;
+    readonly mime: string;
+    readonly width: number;
+    readonly height: number;
+    readonly realPath: string;
+  } | null> {
+    const trimmed = filename.trim();
+    if (!isSafeSingleAssetFilename(trimmed)) {
+      throw new GalleryLibraryError(
+        'E_GALLERY_INVALID_INPUT',
+        '非法画廊图像文件名或不受支持的扩展名。',
+        400,
+      );
+    }
+
+    const location = await this.getStorageLocation();
+    const identity = await this.inspectAndVerifyStorageIdentity(location);
+    if (!identity.assetsDirRealPath) {
+      return null;
+    }
+
+    const targetPath = path.join(identity.assetsDirRealPath, trimmed);
+    let read: { readonly bytes: Buffer; readonly realPath: string } | null;
+    try {
+      read = await readFileWithinRealRoot(identity.assetsDirRealPath, targetPath);
+    } catch (err) {
+      if (err instanceof PathBoundaryViolationError) {
+        throw new GalleryLibraryError('E_GALLERY_PATH_BOUNDARY', err.message, 403);
+      }
+      throw err;
+    }
+    if (!read) return null;
+
+    const sniffed = sniffSafeRasterImage(read.bytes);
+    if (!sniffed) {
+      throw new GalleryLibraryError(
+        'E_GALLERY_INVALID_IMAGE',
+        '画廊图像文件未通过安全位图魔数校验。',
+        415,
+      );
+    }
+
+    return {
+      bytes: read.bytes,
+      mime: sniffed.mime,
+      width: sniffed.width ?? 0,
+      height: sniffed.height ?? 0,
+      realPath: read.realPath,
+    };
+  }
+
+  /**
+   * Builds a clean restored workspace AST from a gallery record.
+   * NEVER triggers generation; optionally locks active sampler seed to `entry.seed`.
+   */
+  instantiateRestoredWorkspace(
+    entry: GalleryArtworkRecord,
+    options?: {
+      readonly lockSeed?: boolean;
+      readonly currentGateMode?: ExecutionGateMode;
+      readonly forceReviewFirst?: boolean;
+    },
+  ): ScratchWorkspaceAst {
+    const nowIso = new Date(this.now()).toISOString();
+    let restored = stripTransientWorkspaceFields(entry.workspaceSnapshot, {
+      forceReviewFirst: options?.forceReviewFirst !== false,
+      updatedAt: nowIso,
+    });
+    if (options?.forceReviewFirst === false && options.currentGateMode) {
+      const rootBlock = restored.blocks[restored.rootHatId];
+      restored = {
+        ...restored,
+        gateMode: options.currentGateMode,
+        blocks: rootBlock
+          ? {
+              ...restored.blocks,
+              [restored.rootHatId]: {
+                ...rootBlock,
+                params: {
+                  ...rootBlock.params,
+                  gateMode: options.currentGateMode,
+                },
+              },
+            }
+          : restored.blocks,
+      };
+    }
+    if (options?.lockSeed) {
+      restored = applyLockedSeedToWorkspace(restored, entry.seed, nowIso);
+    }
+    return restored;
+  }
+
+  /**
+   * Copies a persisted gallery image atomically into `<ComfyUI-Shared>/input/` and mounts/updates
+   * the requested `img2img` / `controlnet` / `inpaint` block on `currentWorkspace`, automatically
+   * clearing mutually exclusive Img2Img <-> Inpaint conflicts.
+   */
+  async sendEntryToWorkspaceInput(params: {
+    readonly entryId: string;
+    readonly imageIndex?: number;
+    readonly target: GallerySendToInputTarget;
+    readonly currentWorkspace: ScratchWorkspaceAst;
+    readonly inputDir: string;
+    readonly frozenInputDir?: string;
+  }): Promise<{
+    readonly entry: GalleryArtworkRecord;
+    readonly relativePath: string;
+    readonly viewUrl: string;
+    readonly frozenRelPath: string | null;
+    readonly maskAreaKnown: boolean;
+    readonly maskAreaRatio: number | null;
+    readonly mountedBlockId: string;
+    readonly removedBlockIds: readonly string[];
+    readonly workspace: ScratchWorkspaceAst;
+    readonly compiled: ReturnType<typeof compileWorkspaceAst>;
+  }> {
+    const entry = await this.findEntry(params.entryId);
+    if (!entry) {
+      throw new GalleryLibraryError(
+        'E_GALLERY_NOT_FOUND',
+        `未找到画廊作品「${params.entryId}」。`,
+        404,
+      );
+    }
+
+    const idx = Math.max(0, Math.min(entry.imageUrls.length - 1, Math.trunc(params.imageIndex ?? 0)));
+    const selectedUrl = entry.imageUrls[idx] ?? entry.imageUrls[0];
+    const assetFilename = extractGalleryAssetFilenameFromUrl(selectedUrl);
+    if (!assetFilename) {
+      throw new GalleryLibraryError('E_GALLERY_INVALID_INPUT', '画廊作品缺少有效的图像资源路径。');
+    }
+
+    const asset = await this.readGalleryAsset(assetFilename);
+    if (!asset) {
+      throw new GalleryLibraryError(
+        'E_GALLERY_NOT_FOUND',
+        `画廊图像文件「${assetFilename}」已不存在，无法送入参考图目录。`,
+        404,
+      );
+    }
+
+    const canonicalExt = MIME_TO_CANONICAL_EXT[asset.mime] ?? '.png';
+    const sha10 = createHash('sha256').update(asset.bytes).digest('hex').slice(0, 10);
+    const safeStem = entry.entryId.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 32);
+    const destFilename = `${safeStem}_img${idx}_${sha10}${canonicalExt}`;
+
+    const resolvedInputDir = path.resolve(params.inputDir);
+    const trustedRoot = path.dirname(resolvedInputDir);
+    const destPath = path.join(resolvedInputDir, destFilename);
+
+    try {
+      await this.persistFileAtomicallyFn({
+        rootDir: trustedRoot,
+        targetPath: destPath,
+        data: asset.bytes,
+      });
+    } catch (err) {
+      if (err instanceof PathBoundaryViolationError) {
+        throw new GalleryLibraryError('E_GALLERY_PATH_BOUNDARY', err.message, 403);
+      }
+      throw err;
+    }
+
+    const measuredRef = await measureInputImageFileInInputDir(
+      resolvedInputDir,
+      destFilename,
+      params.frozenInputDir,
+    );
+
+    const pngMaskAnalysis =
+      asset.mime === 'image/png' ? analyzePngMaskAreaRatio(asset.bytes) : null;
+    const hasPaintedAlphaMask =
+      pngMaskAnalysis?.maskAreaKnown === true &&
+      typeof pngMaskAnalysis.maskAreaRatio === 'number' &&
+      pngMaskAnalysis.maskAreaRatio > 0;
+    let maskFrozenPath = '';
+    let maskFingerprint = '';
+    if (params.target === 'inpaint' && hasPaintedAlphaMask) {
+      const measuredMask = await measureMaskFileInInputDir(
+        resolvedInputDir,
+        destFilename,
+        destFilename,
+        params.frozenInputDir,
+      );
+      maskFrozenPath = measuredMask.frozenRelPath ?? '';
+      maskFingerprint = measuredMask.fingerprint;
+    }
+
+    const mounted = mountInputImageIntoWorkspace(params.currentWorkspace, {
+      target: params.target,
+      relativePath: destFilename,
+      frozenRelPath: measuredRef.frozenRelPath ?? null,
+      ...(params.target === 'inpaint' && hasPaintedAlphaMask
+        ? {
+            maskPath: destFilename,
+            maskAreaKnown: true,
+            maskAreaRatio: pngMaskAnalysis!.maskAreaRatio ?? 0,
+            maskFingerprint,
+            maskFrozenPath,
+          }
+        : {}),
+      nowIso: new Date(this.now()).toISOString(),
+    });
+
+    const compiled = compileWorkspaceAst(mounted.workspace);
+    return {
+      entry,
+      relativePath: destFilename,
+      viewUrl: `comfy-scratch/api/media/view?type=input&filename=${encodeURIComponent(destFilename)}`,
+      frozenRelPath: measuredRef.frozenRelPath ?? null,
+      maskAreaKnown: pngMaskAnalysis?.maskAreaKnown ?? false,
+      maskAreaRatio:
+        pngMaskAnalysis?.maskAreaKnown && typeof pngMaskAnalysis.maskAreaRatio === 'number'
+          ? pngMaskAnalysis.maskAreaRatio
+          : null,
+      mountedBlockId: mounted.mountedBlockId,
+      removedBlockIds: mounted.removedBlockIds,
+      workspace: mounted.workspace,
+      compiled,
+    };
+  }
+}
+
+export { extractWorkspaceReferenceInputPath, mountInputImageIntoWorkspace };

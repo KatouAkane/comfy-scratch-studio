@@ -30,8 +30,9 @@
 - [x] **T013** `.gguf` 二进制魔数安全校验与低显存量化加载 + 外部野生 `.png`/`.json` 工作流体检与红线自动清洗（新增 `src/host/gguf-security.ts` GGUF v2/v3 魔数/KV/张量边界校验、`krea2_turbo_gguf_q4km` 6G/8G 量化底座、`UnetLoaderGGUF`/`CLIPLoaderGGUF` 编译路由与运行前磁盘体检、`src/compiler/workflow-inspector.ts` PNG `tEXt/zTXt/iTXt` 与 API/LiteGraph 双格式体检及三条红线/`.ckpt` 自动清洗、`comfy_workflow_import` 第 9 工具与 `WorkflowDoctorDrawer` 拖放导入；`npm run check` 18 套件 96 测试全绿 + 浏览器亮/暗色与 460px 视觉轨验收通过 + `dsh:fast-sync`）
 - [x] **R2（R2-V1～R2-V3）** 二轮全仓异构红队盲审与终态返修收官（基线 `a462def`，闭环 `R2-01`～`R2-26` 共 10 P0 + 15 P1 + 1 P2：SSE 凭证隔离、实根非跟随原子写入、PNG/ZIP 解压预算、外部 LoRA 实体摘要证明、Preset/Profile 只读预验、断点强 ETag/最终源绑定、GGUF 原名零改写、Auto-Purge 同步共享 Promise、全入口 UTF-8 字节预算、离线 wheel 锁与固定 Impact-Pack 132 文件代码树 + `512/64` 解码边界核验；冷态 `npm run check` 20 套件 125 测试通过）
 - [x] **T014** 全谱系 Windows 显卡仿真矩阵、32 款型号快选库与物理级显存/页文件水位及步速联动（`GpuArchitectureFamily` 9 代际枚举 + 10 档内置阶梯画像向后兼容旧 5 ID + 32 款 `WINDOWS_GPU_SKU_CATALOG` + 旧持久化画像无损推导 + 代际感知 `evaluatePackGpuFit` 与动态 `TrainerHub` 风险预检 + `estimatePromptMemoryFootprint` 物理显存/页文件换出与相对步速联动 + 冷态切画像首单同步修复 + 抽屉阵营筛选与快选表单；冷态 `npm run check` 21 套件 129 测试全绿 + 亮/暗色与 460px 浏览器视觉验收零报错 + `dsh:fast-sync`）
+- [x] **T015** 持久化作品画廊 + 第 10 工具 `comfy_gallery_manage` + 舞台 A/B 卷帘拉杆对比 + 内置非破坏性 RGBA Canvas 手绘局部重绘涂抹板（`src/host/gallery-library.ts` 严格继承 R2-09 非跟随目录身份与 R2-18 原子提交后更新缓存、`MAX_GALLERY_ENTRIES=200` 星标免淘汰、`/api/media/view?type=gallery` & `/api/gallery/*` & SSE `gallery_updated` & `upload-input` 同步 `analyzePngMaskAreaRatio`、`SplitCurtainCompare` 零形变 `clip-path` + `role="slider"` 及独立预览窗同步、`InpaintMaskModal` 独立 RGB/遮罩分离直出非隔行 8-bit RGBA PNG + Krea 2 25% 红线 3 实时联动；无 `dist` 冷态 `npm run check` 22 套件 135 通过 + 亮/暗色与 460px 浏览器视觉复验零报错 + `dsh:fast-sync`）
 
 ## 当前指针
 
-- **最新完成**：`T014`（全谱系显卡仿真矩阵、32 型号快选库、物理水位与 `hostPhysicalGpu` 镜像闭环，冷态 21 套件 131 测试全绿）+ `T015` 契约已冻结于 `docs/ARCHITECTURE.md §11`
-- **后续路线**：**`T015`**（持久化画廊 + A/B 卷帘对比 + 内置手绘遮罩板，切纯 `Neon High/XHigh` 施工）→ **`T016`**（串行连抽 + X/Y 参数网格）→ **`T017`**（GitHub 免环境双击安装包发布 `v1.0.0`）
+- **最新完成**：`T015`（持久化作品画廊 + `comfy_gallery_manage` 第 10 工具 + 舞台 A/B 卷帘对比 + 非破坏性 RGBA 手绘涂抹板，无 `dist` 冷态 `npm run check` 22 套件 135 通过 + 亮/暗色与 460px 浏览器双轨验收零报错 + `dsh:fast-sync`）
+- **后续路线**：**`T016`**（串行连抽 + X/Y 参数网格）→ **`T017`**（GitHub 免环境双击安装包发布 `v1.0.0`）

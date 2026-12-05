@@ -1,6 +1,7 @@
 import {
   compileWorkspaceAst,
   inspectAndSanitizeWildWorkflow,
+  mountInputImageIntoWorkspace,
   resolveHardwareTierId,
 } from '../../compiler/index.js';
 import {
@@ -29,6 +30,9 @@ import {
   type DiscoveredDistroCandidate,
   type EnvironmentDiagnosticReport,
   type ExecutionGateMode,
+  type GalleryArtworkRecord,
+  type GalleryFilterQuery,
+  type GallerySendToInputTarget,
   type HardwareProfileSetting,
   type HardwareTierId,
   type HealthSnapshotPayload,
@@ -209,6 +213,36 @@ export interface WorkflowDoctorDrawerState {
   readonly unreadAgentReportCount: number;
 }
 
+export interface GalleryDrawerState {
+  readonly open: boolean;
+  readonly isLoading: boolean;
+  readonly entries: readonly GalleryArtworkRecord[];
+  readonly query: string;
+  readonly archFilter: 'all' | 'krea2' | 'illustrious';
+  readonly starredOnly: boolean;
+  readonly lastErrorZh: string | null;
+}
+
+export interface StageCompareAnchor {
+  readonly sourceId: string;
+  readonly labelZh: string;
+  readonly imageUrl: string;
+}
+
+export interface StageCompareState {
+  readonly compareBeforeAfter: boolean;
+  readonly pinnedAnchorA: StageCompareAnchor | null;
+  readonly splitPct: number;
+}
+
+export interface InpaintMaskModalState {
+  readonly open: boolean;
+  readonly targetBlockId: string | null;
+  readonly sourceImageUrl: string | null;
+  readonly sourceFilename: string;
+  readonly sourceEntryId: string | null;
+}
+
 export interface StudioStoreSnapshot {
   readonly workspace: ScratchWorkspaceAst;
   readonly compiled: CompileOutput;
@@ -234,6 +268,7 @@ export interface StudioStoreSnapshot {
   readonly activePresetId: string | null;
   readonly customPresets: readonly CustomStylePresetRecord[];
   readonly selectedStageJobId: string | null;
+  readonly selectedGalleryEntryId: string | null;
   readonly selectedImageIndex: number;
   readonly livePreview: LivePreviewFrame | null;
   readonly pipStageOpen: boolean;
@@ -243,6 +278,9 @@ export interface StudioStoreSnapshot {
   readonly training: TrainingDrawerState;
   readonly env: EnvDrawerState;
   readonly workflowDoctor: WorkflowDoctorDrawerState;
+  readonly gallery: GalleryDrawerState;
+  readonly stageCompare: StageCompareState;
+  readonly inpaintModal: InpaintMaskModalState;
 }
 
 export interface StudioTransport {
@@ -491,6 +529,10 @@ export interface StudioTransport {
     readonly relativePath?: string;
     readonly viewUrl?: string;
     readonly frozenRelPath?: string | null;
+    readonly maskAreaKnown?: boolean;
+    readonly maskAreaRatio?: number | null;
+    readonly maskFrozenPath?: string | null;
+    readonly maskFingerprint?: string | null;
     readonly error?: string;
   }>;
   readonly prepareCustomNodes?: (selectedNodes: readonly CuratedCustomNodeId[]) => Promise<{
@@ -561,6 +603,50 @@ export interface StudioTransport {
   }) => Promise<{
     readonly ok: boolean;
     readonly report?: WorkflowInspectionReport;
+    readonly workspace?: ScratchWorkspaceAst;
+    readonly compiled?: CompileOutput;
+    readonly error?: string;
+  }>;
+  readonly fetchGallery?: (filter?: GalleryFilterQuery) => Promise<{
+    readonly ok: boolean;
+    readonly entries?: readonly GalleryArtworkRecord[];
+    readonly error?: string;
+  }>;
+  readonly starGalleryEntry?: (params: {
+    readonly entryId: string;
+    readonly starred: boolean;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly entry?: GalleryArtworkRecord;
+    readonly entries?: readonly GalleryArtworkRecord[];
+    readonly error?: string;
+  }>;
+  readonly deleteGalleryEntry?: (entryId: string) => Promise<{
+    readonly ok: boolean;
+    readonly deletedEntryId?: string;
+    readonly entries?: readonly GalleryArtworkRecord[];
+    readonly error?: string;
+  }>;
+  readonly restoreGalleryEntry?: (params: {
+    readonly entryId: string;
+    readonly lockSeed?: boolean;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly entry?: GalleryArtworkRecord;
+    readonly workspace?: ScratchWorkspaceAst;
+    readonly compiled?: CompileOutput;
+    readonly error?: string;
+  }>;
+  readonly sendGalleryToInput?: (params: {
+    readonly entryId: string;
+    readonly target: GallerySendToInputTarget;
+    readonly imageIndex?: number;
+    readonly workspace?: ScratchWorkspaceAst;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly relativePath?: string;
+    readonly viewUrl?: string;
+    readonly mountedBlockId?: string;
     readonly workspace?: ScratchWorkspaceAst;
     readonly compiled?: CompileOutput;
     readonly error?: string;
@@ -688,6 +774,30 @@ const DEFAULT_WORKFLOW_DOCTOR_STATE: WorkflowDoctorDrawerState = {
   report: null,
   lastErrorZh: null,
   unreadAgentReportCount: 0,
+};
+
+const DEFAULT_GALLERY_STATE: GalleryDrawerState = {
+  open: false,
+  isLoading: false,
+  entries: [],
+  query: '',
+  archFilter: 'all',
+  starredOnly: false,
+  lastErrorZh: null,
+};
+
+const DEFAULT_STAGE_COMPARE_STATE: StageCompareState = {
+  compareBeforeAfter: false,
+  pinnedAnchorA: null,
+  splitPct: 50,
+};
+
+const DEFAULT_INPAINT_MODAL_STATE: InpaintMaskModalState = {
+  open: false,
+  targetBlockId: null,
+  sourceImageUrl: null,
+  sourceFilename: 'inpaint_mask.png',
+  sourceEntryId: null,
 };
 
 const DEFAULT_ENV_STATE: EnvDrawerState = {
@@ -1119,6 +1229,10 @@ export function createRelativeHostTransport(): StudioTransport {
         readonly relativePath?: string;
         readonly viewUrl?: string;
         readonly frozenRelPath?: string | null;
+        readonly maskAreaKnown?: boolean;
+        readonly maskAreaRatio?: number | null;
+        readonly maskFrozenPath?: string | null;
+        readonly maskFingerprint?: string | null;
         readonly error?: string;
       };
     },
@@ -1245,6 +1359,80 @@ export function createRelativeHostTransport(): StudioTransport {
         readonly error?: string;
       };
     },
+    async fetchGallery(filter) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持查询作品画廊' };
+      const qs = new URLSearchParams();
+      if (filter?.q) qs.set('q', filter.q);
+      if (filter?.arch && filter.arch !== 'all') qs.set('arch', filter.arch);
+      if (filter?.starredOnly) qs.set('starredOnly', 'true');
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      const resp = await fetch(`comfy-scratch/api/gallery/list${suffix}`);
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly entries?: readonly GalleryArtworkRecord[];
+        readonly error?: string;
+      };
+    },
+    async starGalleryEntry(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持星标操作' };
+      const resp = await fetch('comfy-scratch/api/gallery/star', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly entry?: GalleryArtworkRecord;
+        readonly entries?: readonly GalleryArtworkRecord[];
+        readonly error?: string;
+      };
+    },
+    async deleteGalleryEntry(entryId) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持删除作品' };
+      const resp = await fetch('comfy-scratch/api/gallery/delete', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ entryId }),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly deletedEntryId?: string;
+        readonly entries?: readonly GalleryArtworkRecord[];
+        readonly error?: string;
+      };
+    },
+    async restoreGalleryEntry(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持恢复配方' };
+      const resp = await fetch('comfy-scratch/api/gallery/restore', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly entry?: GalleryArtworkRecord;
+        readonly workspace?: ScratchWorkspaceAst;
+        readonly compiled?: CompileOutput;
+        readonly error?: string;
+      };
+    },
+    async sendGalleryToInput(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持送入参考图' };
+      const resp = await fetch('comfy-scratch/api/gallery/send-to-input', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      return (await resp.json()) as {
+        readonly ok: boolean;
+        readonly relativePath?: string;
+        readonly viewUrl?: string;
+        readonly mountedBlockId?: string;
+        readonly workspace?: ScratchWorkspaceAst;
+        readonly compiled?: CompileOutput;
+        readonly error?: string;
+      };
+    },
     openEventStream(onEvent, onStatus) {
       if (typeof EventSource !== 'function') {
         onStatus('offline');
@@ -1267,6 +1455,7 @@ export function createRelativeHostTransport(): StudioTransport {
         'custom_nodes_progress',
         'env_updated',
         'workflow_inspected',
+        'gallery_updated',
       ];
       const handleMessage = (raw: Event) => {
         const msg = raw as MessageEvent<string>;
@@ -1325,6 +1514,7 @@ export class StudioStore {
   private dirtyFromPreset = false;
   private customPresets: readonly CustomStylePresetRecord[] = [];
   private selectedStageJobId: string | null = null;
+  private selectedGalleryEntryId: string | null = null;
   private selectedImageIndex = 0;
   private livePreview: LivePreviewFrame | null = null;
   private pipStageOpen = false;
@@ -1334,6 +1524,9 @@ export class StudioStore {
   private training: TrainingDrawerState = DEFAULT_TRAINING_STATE;
   private env: EnvDrawerState = DEFAULT_ENV_STATE;
   private workflowDoctor: WorkflowDoctorDrawerState = DEFAULT_WORKFLOW_DOCTOR_STATE;
+  private gallery: GalleryDrawerState = DEFAULT_GALLERY_STATE;
+  private stageCompare: StageCompareState = DEFAULT_STAGE_COMPARE_STATE;
+  private inpaintModal: InpaintMaskModalState = DEFAULT_INPAINT_MODAL_STATE;
 
   private noticeSeq = 0;
   private rejectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1403,6 +1596,7 @@ export class StudioStore {
       activePresetId: inferActivePresetId(this.workspace, this.customPresets),
       customPresets: this.customPresets,
       selectedStageJobId: this.selectedStageJobId,
+      selectedGalleryEntryId: this.selectedGalleryEntryId,
       selectedImageIndex: this.selectedImageIndex,
       livePreview: this.livePreview,
       pipStageOpen: this.pipStageOpen,
@@ -1412,6 +1606,9 @@ export class StudioStore {
       training: this.training,
       env: this.env,
       workflowDoctor: this.workflowDoctor,
+      gallery: this.gallery,
+      stageCompare: this.stageCompare,
+      inpaintModal: this.inpaintModal,
     };
   }
 
@@ -1981,8 +2178,27 @@ export class StudioStore {
   }
 
   selectStageJob(jobId: string | null, imageIndex = 0): void {
-    if (this.selectedStageJobId === jobId && this.selectedImageIndex === imageIndex) return;
+    if (
+      this.selectedStageJobId === jobId &&
+      this.selectedGalleryEntryId === null &&
+      this.selectedImageIndex === imageIndex
+    ) {
+      return;
+    }
     this.selectedStageJobId = jobId;
+    this.selectedGalleryEntryId = null;
+    this.selectedImageIndex = Math.max(0, imageIndex);
+    this.emit();
+  }
+
+  selectGalleryArtworkOnStage(entryId: string | null, imageIndex = 0): void {
+    this.selectedGalleryEntryId = entryId;
+    if (entryId) {
+      const matched = this.gallery.entries.find((e) => e.entryId === entryId);
+      if (matched) {
+        this.selectedStageJobId = matched.jobId;
+      }
+    }
     this.selectedImageIndex = Math.max(0, imageIndex);
     this.emit();
   }
@@ -2966,7 +3182,22 @@ export class StudioStore {
         this.updateBlockParam(blockId, 'imageFrozenPath', res.frozenRelPath);
         this.updateBlockParam(blockId, 'imageMeasuredSource', res.relativePath);
       }
-      this.flashStatus(`✓ 参考图已通过位图魔数校验并导入：${res.relativePath}`);
+      const targetBlock = this.workspace.blocks[blockId];
+      if (targetBlock?.kind === 'image_load_inpaint_mask' && res.maskAreaKnown === true) {
+        this.updateBlockParam(blockId, 'maskPath', res.relativePath);
+        this.updateBlockParam(blockId, 'maskAreaKnown', true);
+        if (typeof res.maskAreaRatio === 'number') {
+          this.updateBlockParam(blockId, 'maskAreaRatio', res.maskAreaRatio);
+        }
+        this.updateBlockParam(blockId, 'maskMeasuredSource', res.relativePath);
+        if (res.maskFrozenPath) {
+          this.updateBlockParam(blockId, 'maskFrozenPath', res.maskFrozenPath);
+        }
+        if (res.maskFingerprint) {
+          this.updateBlockParam(blockId, 'maskFingerprint', res.maskFingerprint);
+        }
+      }
+      this.flashStatus(`参考图已通过安全校验并导入：${res.relativePath}`);
       return true;
     } catch (err) {
       this.flashStatus(err instanceof Error ? err.message : '上传参考图异常');
@@ -3372,6 +3603,357 @@ export class StudioStore {
     this.flashStatus(`已切换当前画布底座并应用推荐采样参数`);
     this.emit();
     return true;
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* T015: Persistent Artwork Gallery, A/B Split Compare & RGBA Inpaint Modal */
+  /* ------------------------------------------------------------------------ */
+
+  openGalleryDrawer(): void {
+    this.gallery = {
+      ...this.gallery,
+      open: true,
+      lastErrorZh: null,
+    };
+    this.emit();
+    void this.refreshGallery();
+  }
+
+  closeGalleryDrawer(): void {
+    if (!this.gallery.open) return;
+    this.gallery = {
+      ...this.gallery,
+      open: false,
+      lastErrorZh: null,
+    };
+    this.emit();
+  }
+
+  setGalleryFilter(patch: {
+    readonly query?: string;
+    readonly archFilter?: 'all' | 'krea2' | 'illustrious';
+    readonly starredOnly?: boolean;
+  }): void {
+    this.gallery = {
+      ...this.gallery,
+      ...(patch.query !== undefined ? { query: patch.query } : {}),
+      ...(patch.archFilter !== undefined ? { archFilter: patch.archFilter } : {}),
+      ...(patch.starredOnly !== undefined ? { starredOnly: patch.starredOnly } : {}),
+    };
+    this.emit();
+  }
+
+  async refreshGallery(): Promise<void> {
+    if (!this.transport.fetchGallery) return;
+    this.gallery = { ...this.gallery, isLoading: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const res = await this.transport.fetchGallery();
+      if (res.ok && Array.isArray(res.entries)) {
+        this.gallery = {
+          ...this.gallery,
+          isLoading: false,
+          entries: res.entries,
+          lastErrorZh: null,
+        };
+      } else {
+        this.gallery = {
+          ...this.gallery,
+          isLoading: false,
+          lastErrorZh: res.error ?? '读取作品画廊失败',
+        };
+      }
+    } catch (err) {
+      this.gallery = {
+        ...this.gallery,
+        isLoading: false,
+        lastErrorZh: err instanceof Error ? err.message : '读取作品画廊异常',
+      };
+    }
+    this.emit();
+  }
+
+  async toggleGalleryStar(entryId: string, starred: boolean): Promise<boolean> {
+    if (!this.transport.starGalleryEntry) {
+      this.gallery = {
+        ...this.gallery,
+        entries: this.gallery.entries.map((e) =>
+          e.entryId === entryId ? { ...e, starred } : e,
+        ),
+      };
+      this.emit();
+      return true;
+    }
+    try {
+      const res = await this.transport.starGalleryEntry({ entryId, starred });
+      if (!res.ok) {
+        this.gallery = { ...this.gallery, lastErrorZh: res.error ?? '更新星标失败' };
+        this.emit();
+        return false;
+      }
+      if (Array.isArray(res.entries)) {
+        this.gallery = { ...this.gallery, entries: res.entries, lastErrorZh: null };
+      } else if (res.entry) {
+        this.gallery = {
+          ...this.gallery,
+          entries: this.gallery.entries.map((e) => (e.entryId === entryId ? res.entry! : e)),
+          lastErrorZh: null,
+        };
+      }
+      this.flashStatus(starred ? '已星标收藏该作品（永久豁免自动淘汰）' : '已取消星标收藏');
+      this.emit();
+      return true;
+    } catch (err) {
+      this.gallery = {
+        ...this.gallery,
+        lastErrorZh: err instanceof Error ? err.message : '更新星标异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async deleteGalleryEntry(entryId: string): Promise<boolean> {
+    if (!this.transport.deleteGalleryEntry) {
+      this.gallery = {
+        ...this.gallery,
+        entries: this.gallery.entries.filter((e) => e.entryId !== entryId),
+      };
+      if (this.selectedGalleryEntryId === entryId) this.selectedGalleryEntryId = null;
+      if (this.stageCompare.pinnedAnchorA?.sourceId === entryId) {
+        this.stageCompare = { ...this.stageCompare, pinnedAnchorA: null };
+      }
+      this.emit();
+      return true;
+    }
+    try {
+      const res = await this.transport.deleteGalleryEntry(entryId);
+      if (!res.ok) {
+        this.gallery = { ...this.gallery, lastErrorZh: res.error ?? '删除画廊作品失败' };
+        this.emit();
+        return false;
+      }
+      if (Array.isArray(res.entries)) {
+        this.gallery = { ...this.gallery, entries: res.entries, lastErrorZh: null };
+      } else {
+        this.gallery = {
+          ...this.gallery,
+          entries: this.gallery.entries.filter((e) => e.entryId !== entryId),
+          lastErrorZh: null,
+        };
+      }
+      if (this.selectedGalleryEntryId === entryId) this.selectedGalleryEntryId = null;
+      if (this.stageCompare.pinnedAnchorA?.sourceId === entryId) {
+        this.stageCompare = { ...this.stageCompare, pinnedAnchorA: null };
+      }
+      this.flashStatus('已删除画廊作品并清理无引用资产文件');
+      this.emit();
+      return true;
+    } catch (err) {
+      this.gallery = {
+        ...this.gallery,
+        lastErrorZh: err instanceof Error ? err.message : '删除画廊作品异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  async restoreGalleryEntry(entryId: string, lockSeed = true): Promise<boolean> {
+    if (this.transport.restoreGalleryEntry) {
+      try {
+        const res = await this.transport.restoreGalleryEntry({ entryId, lockSeed });
+        if (!res.ok || !res.workspace) {
+          this.gallery = { ...this.gallery, lastErrorZh: res.error ?? '恢复配方失败' };
+          this.emit();
+          return false;
+        }
+        this.commitWorkspace(
+          res.workspace,
+          lockSeed ? '从画廊恢复配方并锁定 Seed' : '从画廊恢复配方',
+          { syncHost: false, markDirty: true },
+        );
+        this.flashStatus(
+          lockSeed
+            ? `已恢复配方并锁定 Seed #${res.entry?.seed ?? ''}（未自动出图）`
+            : '已恢复原作品积木配方（未自动出图）',
+        );
+        return true;
+      } catch (err) {
+        this.gallery = {
+          ...this.gallery,
+          lastErrorZh: err instanceof Error ? err.message : '恢复配方异常',
+        };
+        this.emit();
+        return false;
+      }
+    }
+    const localEntry = this.gallery.entries.find((e) => e.entryId === entryId);
+    if (!localEntry) return false;
+    this.commitWorkspace(localEntry.workspaceSnapshot, '从画廊恢复配方', { markDirty: true });
+    return true;
+  }
+
+  async sendGalleryEntryToInput(
+    entryId: string,
+    target: GallerySendToInputTarget,
+    imageIndex = 0,
+  ): Promise<boolean> {
+    if (!this.transport.sendGalleryToInput) return false;
+    try {
+      const res = await this.transport.sendGalleryToInput({
+        entryId,
+        target,
+        imageIndex,
+        workspace: this.workspace,
+      });
+      if (!res.ok || !res.workspace) {
+        this.gallery = { ...this.gallery, lastErrorZh: res.error ?? '送入画布积木失败' };
+        this.emit();
+        return false;
+      }
+      this.commitWorkspace(res.workspace, `画廊作品送入 ${target}`, {
+        syncHost: false,
+        markDirty: true,
+        ...(res.mountedBlockId ? { highlightBlockIds: [res.mountedBlockId] } : {}),
+      });
+      if (res.mountedBlockId) {
+        this.selectedBlockId = res.mountedBlockId;
+      }
+      const labelZh =
+        target === 'img2img'
+          ? '图生图参考底图'
+          : target === 'controlnet'
+            ? 'ControlNet 精准控图'
+            : '局部重绘遮罩';
+      this.flashStatus(`已将作品送入「${labelZh}」积木（自动解除互斥冲突，未自动出图）`);
+      this.emit();
+      return true;
+    } catch (err) {
+      this.gallery = {
+        ...this.gallery,
+        lastErrorZh: err instanceof Error ? err.message : '送入参考图异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  toggleBeforeAfterCompare(): void {
+    this.stageCompare = {
+      ...this.stageCompare,
+      pinnedAnchorA: null,
+      compareBeforeAfter: !this.stageCompare.compareBeforeAfter,
+    };
+    this.emit();
+  }
+
+  pinCompareAnchorA(anchor: StageCompareAnchor): void {
+    this.stageCompare = {
+      ...this.stageCompare,
+      compareBeforeAfter: false,
+      pinnedAnchorA: anchor,
+    };
+    this.flashStatus(`已钉选 ${anchor.labelZh} 为对比基准 A，点选另一张作品即可卷帘对比`);
+    this.emit();
+  }
+
+  clearCompareAnchorA(): void {
+    if (!this.stageCompare.pinnedAnchorA && !this.stageCompare.compareBeforeAfter) return;
+    this.stageCompare = {
+      ...this.stageCompare,
+      pinnedAnchorA: null,
+      compareBeforeAfter: false,
+    };
+    this.emit();
+  }
+
+  setCompareSplitPct(pct: number): void {
+    const clamped = Math.max(0, Math.min(100, Number.isFinite(pct) ? pct : 50));
+    if (this.stageCompare.splitPct === clamped) return;
+    this.stageCompare = {
+      ...this.stageCompare,
+      splitPct: clamped,
+    };
+    this.emit();
+  }
+
+  openInpaintMaskModal(options?: {
+    readonly targetBlockId?: string | null;
+    readonly sourceImageUrl?: string | null;
+    readonly sourceFilename?: string;
+    readonly sourceEntryId?: string | null;
+  }): void {
+    this.inpaintModal = {
+      open: true,
+      targetBlockId: options?.targetBlockId ?? null,
+      sourceImageUrl: options?.sourceImageUrl ?? null,
+      sourceFilename: options?.sourceFilename?.trim() || 'inpaint_mask.png',
+      sourceEntryId: options?.sourceEntryId ?? null,
+    };
+    this.emit();
+  }
+
+  closeInpaintMaskModal(): void {
+    if (!this.inpaintModal.open) return;
+    this.inpaintModal = {
+      ...DEFAULT_INPAINT_MODAL_STATE,
+    };
+    this.emit();
+  }
+
+  async commitInpaintMaskPng(params: {
+    readonly filename: string;
+    readonly dataBase64: string;
+    readonly clientMaskAreaRatio: number;
+  }): Promise<boolean> {
+    if (!this.transport.uploadInputImage) {
+      this.flashStatus('当前环境不支持上传手绘遮罩 PNG');
+      return false;
+    }
+    try {
+      const res = await this.transport.uploadInputImage({
+        filename: params.filename,
+        dataBase64: params.dataBase64,
+      });
+      if (!res.ok || !res.relativePath) {
+        this.flashStatus(res.error ?? '手绘遮罩 PNG 安全校验未通过');
+        return false;
+      }
+
+      const authoritativeRatio =
+        res.maskAreaKnown === true && typeof res.maskAreaRatio === 'number'
+          ? res.maskAreaRatio
+          : params.clientMaskAreaRatio;
+      const maskKnown = res.maskAreaKnown === true || Number.isFinite(authoritativeRatio);
+
+      const mounted = mountInputImageIntoWorkspace(this.workspace, {
+        target: 'inpaint',
+        relativePath: res.relativePath,
+        frozenRelPath: res.frozenRelPath ?? null,
+        maskPath: res.relativePath,
+        maskAreaKnown: maskKnown,
+        maskAreaRatio: authoritativeRatio,
+        ...(res.maskFingerprint ? { maskFingerprint: res.maskFingerprint } : {}),
+        ...(res.maskFrozenPath ? { maskFrozenPath: res.maskFrozenPath } : {}),
+      });
+
+      this.commitWorkspace(mounted.workspace, '应用手绘局部重绘遮罩', {
+        markDirty: true,
+        highlightBlockIds: [mounted.mountedBlockId],
+      });
+      this.selectedBlockId = mounted.mountedBlockId;
+      this.inpaintModal = { ...DEFAULT_INPAINT_MODAL_STATE };
+      const pct = Math.round(authoritativeRatio * 100);
+      this.flashStatus(
+        `手绘 RGBA 遮罩已无损导入（涂抹占比 ${pct}%），已自动挂载至局部重绘积木`,
+      );
+      this.emit();
+      return true;
+    } catch (err) {
+      this.flashStatus(err instanceof Error ? err.message : '上传手绘遮罩异常');
+      return false;
+    }
   }
 
   /* ------------------------------------------------------------------------ */
@@ -4001,6 +4583,12 @@ export class StudioStore {
       if (Array.isArray(payload.customPresets)) {
         this.customPresets = payload.customPresets as CustomStylePresetRecord[];
       }
+      if (Array.isArray(payload.galleryEntries)) {
+        this.gallery = {
+          ...this.gallery,
+          entries: payload.galleryEntries as GalleryArtworkRecord[],
+        };
+      }
       if (
         payload.workspace &&
         typeof payload.workspace === 'object' &&
@@ -4405,6 +4993,20 @@ export class StudioStore {
         }
         this.emit();
       }
+      return;
+    }
+
+    if (envelope.type === 'gallery_updated') {
+      const rawObj = payload as {
+        readonly entries?: readonly GalleryArtworkRecord[];
+      };
+      if (Array.isArray(rawObj?.entries)) {
+        this.gallery = {
+          ...this.gallery,
+          entries: rawObj.entries,
+        };
+        this.emit();
+      }
     }
   }
 
@@ -4453,6 +5055,20 @@ export class StudioStore {
           .then((data) => {
             if (data.ok && Array.isArray(data.customPresets)) {
               this.customPresets = data.customPresets;
+              this.emit();
+            }
+          })
+          .catch(() => {});
+      }
+      if (this.transport.fetchGallery) {
+        void this.transport
+          .fetchGallery()
+          .then((data) => {
+            if (data.ok && Array.isArray(data.entries)) {
+              this.gallery = {
+                ...this.gallery,
+                entries: data.entries,
+              };
               this.emit();
             }
           })

@@ -9,6 +9,7 @@ export type ComfyToolViewCardProps = ToolCallViewProps & {
   readonly onOpenTrainingDrawer?: () => void;
   readonly onOpenEnvDrawer?: () => void;
   readonly onOpenWorkflowDoctorDrawer?: () => void;
+  readonly onOpenGalleryDrawer?: () => void;
 };
 
 interface ParsedToolCardState {
@@ -73,6 +74,11 @@ const TOOL_TITLES: Record<string, { titleZh: string; icon: UiIconName; accentCla
     titleZh: '工作流体检与红线清洗',
     icon: 'shield',
     accentClass: 'cs-tv--vae',
+  },
+  comfy_gallery_manage: {
+    titleZh: '作品画廊管理',
+    icon: 'gallery',
+    accentClass: 'cs-tv--image',
   },
 };
 
@@ -404,6 +410,22 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
             >
               <UiIcon name="shield" size={13} />
               打开工作流体检面板查看清洗明细
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* T015: Persistent Artwork Gallery CTA (NEVER silent generate) */}
+      {props.toolName === 'comfy_gallery_manage' && props.phase === 'result' && (
+        <div className="cs-tv-train-grid">
+          {(props.onOpenGalleryDrawer || props.onOpenWorkbench) && (
+            <button
+              type="button"
+              className="cs-tv-cta-btn"
+              onClick={props.onOpenGalleryDrawer ?? props.onOpenWorkbench}
+            >
+              <UiIcon name="gallery" size={13} />
+              打开作品画廊查看历史成图与对比
             </button>
           )}
         </div>
