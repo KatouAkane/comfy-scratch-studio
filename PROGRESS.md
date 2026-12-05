@@ -29,8 +29,9 @@
 - [x] **UI-R2** 商业级深度 UI/交互与微文案精修及盲审收口（`UiIcons` 扩至 45 枚并全量替换主工作台/抽屉/独立预览窗 `/stage` 的系统 emoji、`display-copy.ts` 展示层清洗、宽屏 grid `minmax(0,1fr)` 防裁切、460px 顶栏 2 行 + 窄态限定预设芯片 + 右栏全屏容器自适应 + 积木箱左侧滑出面板与分层 `Esc` 守卫、算力气泡窄栏锚定、三大抽屉与 Store 提示去工程化文案；`npm run check` 16 套件 91 测试全绿 + 浏览器视觉验收零报错 + `dsh:fast-sync`）
 - [x] **T013** `.gguf` 二进制魔数安全校验与低显存量化加载 + 外部野生 `.png`/`.json` 工作流体检与红线自动清洗（新增 `src/host/gguf-security.ts` GGUF v2/v3 魔数/KV/张量边界校验、`krea2_turbo_gguf_q4km` 6G/8G 量化底座、`UnetLoaderGGUF`/`CLIPLoaderGGUF` 编译路由与运行前磁盘体检、`src/compiler/workflow-inspector.ts` PNG `tEXt/zTXt/iTXt` 与 API/LiteGraph 双格式体检及三条红线/`.ckpt` 自动清洗、`comfy_workflow_import` 第 9 工具与 `WorkflowDoctorDrawer` 拖放导入；`npm run check` 18 套件 96 测试全绿 + 浏览器亮/暗色与 460px 视觉轨验收通过 + `dsh:fast-sync`）
 - [x] **R2（R2-V1～R2-V3）** 二轮全仓异构红队盲审与终态返修收官（基线 `a462def`，闭环 `R2-01`～`R2-26` 共 10 P0 + 15 P1 + 1 P2：SSE 凭证隔离、实根非跟随原子写入、PNG/ZIP 解压预算、外部 LoRA 实体摘要证明、Preset/Profile 只读预验、断点强 ETag/最终源绑定、GGUF 原名零改写、Auto-Purge 同步共享 Promise、全入口 UTF-8 字节预算、离线 wheel 锁与固定 Impact-Pack 132 文件代码树 + `512/64` 解码边界核验；冷态 `npm run check` 20 套件 125 测试通过）
+- [x] **T014** 全谱系 Windows 显卡仿真矩阵、32 款型号快选库与物理级显存/页文件水位及步速联动（`GpuArchitectureFamily` 9 代际枚举 + 10 档内置阶梯画像向后兼容旧 5 ID + 32 款 `WINDOWS_GPU_SKU_CATALOG` + 旧持久化画像无损推导 + 代际感知 `evaluatePackGpuFit` 与动态 `TrainerHub` 风险预检 + `estimatePromptMemoryFootprint` 物理显存/页文件换出与相对步速联动 + 冷态切画像首单同步修复 + 抽屉阵营筛选与快选表单；冷态 `npm run check` 21 套件 129 测试全绿 + 亮/暗色与 460px 浏览器视觉验收零报错 + `dsh:fast-sync`）
 
 ## 当前指针
 
-- **最新完成**：`R2（R2-V1～R2-V3）`（二轮全仓红队盲审闭环，冷态 20 套件全绿）+ `T014` 架构契约已冻结于 `docs/ARCHITECTURE.md §10`
-- **下一里程碑**：**`T014`** 全谱系 Windows 显卡仿真矩阵、24+ 型号快选库与物理级显存/步速联动（切纯 `Gemini 4 Neon High/XHigh` 施工 + 浏览器视觉验收）
+- **最新完成**：`T014`（全谱系 Windows 显卡仿真矩阵、32 型号快选库与物理级显存/页文件/步速联动闭环，冷态 21 套件全绿 + 亮/暗色与 460px 视觉验收通过 + `dsh:fast-sync`）
+- **下一里程碑**：按需开启下一阶段演进或全仓复审

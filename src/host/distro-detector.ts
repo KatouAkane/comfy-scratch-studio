@@ -4,13 +4,14 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { readdir, statfs } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type {
-  ComfyDistroKind,
-  DetectedGpuHardwareInfo,
-  DiskVolumeSpaceInfo,
-  DiscoveredDistroCandidate,
-  HardwareBackendProfile,
-  HardwareProfileSetting,
+import {
+  inferGpuArchitectureDetails,
+  type ComfyDistroKind,
+  type DetectedGpuHardwareInfo,
+  type DiskVolumeSpaceInfo,
+  type DiscoveredDistroCandidate,
+  type HardwareBackendProfile,
+  type HardwareProfileSetting,
 } from '../shared/index.js';
 import { isPathInsideRoot } from './network-security.js';
 
@@ -621,6 +622,13 @@ export function parseNvidiaSmiGpuOutput(rawStdout: string): DetectedGpuHardwareI
   const computeMajor = Number.parseInt(computeCap.split('.')[0] ?? '', 10);
   const isBlackwellSm120 =
     (Number.isFinite(computeMajor) && computeMajor >= 12) || /\bRTX\s*50\d{2}/i.test(rawName);
+  const archDetails = inferGpuArchitectureDetails({
+    vendor: 'nvidia',
+    modelName: rawName,
+    vramTotalBytes,
+    ...(computeCap ? { computeCapability: computeCap } : {}),
+    isBlackwellSm120,
+  });
 
   const canBootstrapLocal = vramTotalBytes >= 5.5 * GB;
   const recommendedKreaVariant = isBlackwellSm120
@@ -634,6 +642,9 @@ export function parseNvidiaSmiGpuOutput(rawStdout: string): DetectedGpuHardwareI
     modelName: rawName,
     vramTotalBytes,
     ...(computeCap ? { computeCapability: computeCap } : {}),
+    archFamily: archDetails.archFamily,
+    supportsNativeFp8: archDetails.supportsNativeFp8,
+    computeThroughputIndex: archDetails.computeThroughputIndex,
     isBlackwellSm120,
     isRdna3Or4: false,
     recommendedProfile: 'cuda_nvidia',
@@ -678,11 +689,20 @@ export function parseWindowsVideoControllerJson(rawJson: string): DetectedGpuHar
       const rawRam = Number(nvidiaRec.AdapterRAM ?? 0);
       const vramBytes = rawRam >= 4_000_000_000 ? 8 * GB : Math.max(0, rawRam);
       const isBlackwell = /\bRTX\s*50\d{2}/i.test(name);
+      const archDetails = inferGpuArchitectureDetails({
+        vendor: 'nvidia',
+        modelName: name,
+        vramTotalBytes: vramBytes,
+        isBlackwellSm120: isBlackwell,
+      });
       const canBootstrap = vramBytes >= 5.5 * GB;
       return {
         vendor: 'nvidia',
         modelName: name,
         vramTotalBytes: vramBytes,
+        archFamily: archDetails.archFamily,
+        supportsNativeFp8: archDetails.supportsNativeFp8,
+        computeThroughputIndex: archDetails.computeThroughputIndex,
         isBlackwellSm120: isBlackwell,
         isRdna3Or4: false,
         recommendedProfile: 'cuda_nvidia',
@@ -703,11 +723,20 @@ export function parseWindowsVideoControllerJson(rawJson: string): DetectedGpuHar
       const rawRam = Number(amdDiscrete.AdapterRAM ?? 0);
       const vramBytes = inferKnownAmdVramBytes(name, Number.isFinite(rawRam) ? rawRam : 0);
       const isRdna3Or4 = /RX\s*[79]\d{2,3}/i.test(name);
+      const archDetails = inferGpuArchitectureDetails({
+        vendor: 'amd',
+        modelName: name,
+        vramTotalBytes: vramBytes,
+        isRdna3Or4,
+      });
       const canBootstrap = vramBytes >= 7.5 * GB && isRdna3Or4;
       return {
         vendor: 'amd',
         modelName: name,
         vramTotalBytes: vramBytes,
+        archFamily: archDetails.archFamily,
+        supportsNativeFp8: archDetails.supportsNativeFp8,
+        computeThroughputIndex: archDetails.computeThroughputIndex,
         isBlackwellSm120: false,
         isRdna3Or4,
         recommendedProfile: 'rocm_rx9070xt',
@@ -723,12 +752,47 @@ export function parseWindowsVideoControllerJson(rawJson: string): DetectedGpuHar
       };
     }
 
+    const intelArcDiscrete = findDiscrete(/Intel.*Arc.*\b[AB]\d{3}\b/i);
+    if (intelArcDiscrete && typeof intelArcDiscrete.Name === 'string') {
+      const name = intelArcDiscrete.Name.trim();
+      const inferredArcVram = /\bA770\b/i.test(name)
+        ? 16 * GB
+        : /\bB580\b/i.test(name)
+          ? 12 * GB
+          : /\bB570\b/i.test(name)
+            ? 10 * GB
+            : 8 * GB;
+      const archDetails = inferGpuArchitectureDetails({
+        vendor: 'intel_or_igpu',
+        modelName: name,
+        vramTotalBytes: inferredArcVram,
+        explicitArchFamily: 'intel_arc_xpu',
+      });
+      return {
+        vendor: 'intel_or_igpu',
+        modelName: name,
+        vramTotalBytes: inferredArcVram,
+        archFamily: 'intel_arc_xpu',
+        supportsNativeFp8: false,
+        computeThroughputIndex: archDetails.computeThroughputIndex,
+        isBlackwellSm120: false,
+        isRdna3Or4: false,
+        recommendedProfile: 'cuda_nvidia',
+        recommendedKreaVariant: 'warn_low_vram',
+        canBootstrapLocal: false,
+        limitationReasonZh: `检测到 Intel Arc 独显（${name}），支持在外部 Intel XPU 整合包中运行 SDXL / GGUF Q4，或直接体验内置零显存沙盒`,
+      };
+    }
+
     const firstName =
       typeof records[0]?.Name === 'string' ? records[0].Name.trim() : 'Integrated Graphics';
     return {
       vendor: 'intel_or_igpu',
       modelName: firstName,
       vramTotalBytes: Number(records[0]?.AdapterRAM ?? 0) || 0,
+      archFamily: 'igpu_shared',
+      supportsNativeFp8: false,
+      computeThroughputIndex: 0.28,
       isBlackwellSm120: false,
       isRdna3Or4: false,
       recommendedProfile: 'rocm_rx9070xt',
@@ -756,7 +820,13 @@ export function formatShortGpuBadgeLabel(gpu: DetectedGpuHardwareInfo): string {
     .trim();
   const gb = gpu.vramTotalBytes > 0 ? Math.max(1, Math.round(gpu.vramTotalBytes / GB)) : 0;
   const backendTag =
-    gpu.vendor === 'nvidia' ? 'CUDA' : gpu.vendor === 'amd' ? 'ROCm' : 'iGPU';
+    gpu.vendor === 'nvidia'
+      ? 'CUDA'
+      : gpu.vendor === 'amd'
+        ? 'ROCm'
+        : gpu.archFamily === 'intel_arc_xpu'
+          ? 'XPU'
+          : 'iGPU';
   return gb > 0 ? `${cleanName} (${gb}G ${backendTag})` : `${cleanName} (${backendTag})`;
 }
 

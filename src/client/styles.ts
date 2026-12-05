@@ -6491,11 +6491,36 @@ body[data-ds-dark-theme] .cs-ref-preview-strip {
   white-space: nowrap;
 }
 
+.cs-twin-filter-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 8px;
+}
+
 .cs-twin-profile-grid {
   display: flex;
   flex-direction: column;
   gap: 6px;
   margin-top: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.cs-twin-empty-state {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px dashed var(--cs-border-subtle);
+  background: var(--cs-surface-elevated);
+  font-size: 11.5px;
+  color: var(--cs-text-secondary);
 }
 
 .cs-twin-profile-item {
@@ -6506,6 +6531,7 @@ body[data-ds-dark-theme] .cs-ref-preview-strip {
   border-radius: 8px;
   background: var(--cs-surface-elevated);
   transition: border-color 140ms ease, background 140ms ease;
+  min-width: 0;
 }
 
 .cs-twin-profile-item--active {
@@ -6528,21 +6554,73 @@ body[data-ds-dark-theme] .cs-twin-profile-item--active {
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
 }
 
 .cs-twin-profile-top {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
   font-size: 12px;
+  min-width: 0;
+}
+
+.cs-twin-profile-title {
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
+.cs-twin-profile-badge {
+  flex-shrink: 0;
+}
+
+.cs-twin-profile-specs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.cs-twin-spec-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 10.5px;
+  line-height: 1.45;
+  border: 1px solid var(--cs-border-subtle);
+  background: var(--cs-surface-card);
+  color: var(--cs-text-secondary);
+}
+
+body[data-ds-dark-theme] .cs-twin-spec-pill {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: var(--cs-text-secondary);
+}
+
+.cs-twin-spec-pill--warn {
+  border-color: rgba(217, 119, 6, 0.4);
+  background: rgba(217, 119, 6, 0.1);
+  color: #b45309;
+}
+
+body[data-ds-dark-theme] .cs-twin-spec-pill--warn {
+  border-color: rgba(251, 191, 36, 0.42);
+  background: rgba(251, 191, 36, 0.14);
+  color: #fbbf24;
 }
 
 .cs-twin-profile-sub {
   font-size: 11px;
   color: var(--cs-text-secondary);
   line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .cs-twin-profile-del {
@@ -6553,6 +6631,7 @@ body[data-ds-dark-theme] .cs-twin-profile-item--active {
   padding: 0 10px;
   cursor: pointer;
   font-size: 13px;
+  flex-shrink: 0;
 }
 
 .cs-twin-profile-del:hover {
@@ -6567,7 +6646,173 @@ body[data-ds-dark-theme] .cs-twin-profile-item--active {
   background: var(--cs-surface-elevated);
   display: flex;
   flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.cs-twin-custom-form .cs-ctrl-label {
+  color: var(--cs-text-secondary);
+}
+
+.cs-twin-custom-form .cs-well-input,
+.cs-twin-custom-form .cs-well-select,
+.cs-twin-custom-form .cs-env-input {
+  border: 1px solid var(--cs-border-strong);
+  background: var(--cs-surface-elevated);
+  color: var(--cs-text-primary);
+  border-radius: 7px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
+.cs-twin-custom-form .cs-well-input::placeholder,
+.cs-twin-custom-form .cs-env-input::placeholder {
+  color: var(--cs-text-tertiary);
+}
+
+.cs-twin-custom-form .cs-well-select option,
+.cs-twin-custom-form .cs-well-select optgroup {
+  background: var(--cs-surface-elevated);
+  color: var(--cs-text-primary);
+}
+
+body[data-ds-dark-theme] .cs-twin-custom-form .cs-well-input,
+body[data-ds-dark-theme] .cs-twin-custom-form .cs-well-select,
+body[data-ds-dark-theme] .cs-twin-custom-form .cs-env-input {
+  background: rgba(15, 23, 42, 0.48);
+  border-color: var(--cs-border-strong);
+  color: var(--cs-text-primary);
+}
+
+body[data-ds-dark-theme] .cs-twin-custom-form .cs-well-select option,
+body[data-ds-dark-theme] .cs-twin-custom-form .cs-well-select optgroup {
+  background: #1d2029;
+  color: #eef1f7;
+}
+
+.cs-twin-sku-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 7px;
+  border: 1px solid var(--cs-border-subtle);
+  background: var(--cs-surface-card);
+  min-width: 0;
+}
+
+body[data-ds-dark-theme] .cs-twin-sku-box {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.cs-twin-sku-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.cs-twin-sku-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--cs-text-primary);
+}
+
+.cs-twin-sku-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  gap: 6px;
+  min-width: 0;
+}
+
+.cs-twin-sku-search,
+.cs-twin-sku-select {
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.cs-twin-sku-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--cs-accent-primary);
+}
+
+.cs-twin-form-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
   gap: 8px;
+  min-width: 0;
+}
+
+.cs-twin-field-full {
+  grid-column: 1 / -1;
+}
+
+.cs-twin-form-grid .cs-ctrl-label,
+.cs-twin-metrics-grid .cs-ctrl-label {
+  min-width: 0;
+  width: 100%;
+}
+
+.cs-twin-form-grid .cs-well-select,
+.cs-twin-form-grid .cs-env-input,
+.cs-twin-metrics-grid .cs-well-input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.cs-twin-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.cs-twin-toggle-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--cs-border-subtle);
+  background: var(--cs-surface-card);
+  cursor: pointer;
+  font-size: 11.5px;
+  color: var(--cs-text-primary);
+}
+
+.cs-twin-toggle-row input[type='checkbox'] {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.cs-twin-toggle-row span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cs-twin-toggle-row small {
+  font-size: 10.5px;
+  color: var(--cs-text-secondary);
+  line-height: 1.35;
+}
+
+@container (max-width: 520px) {
+  .cs-twin-sku-controls,
+  .cs-twin-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .cs-twin-metrics-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
 }
 
 /* ---------------- UI/UX Decluttering & Typography Polish ---------------- */

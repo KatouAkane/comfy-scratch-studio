@@ -22,7 +22,9 @@ import {
   buildTwinEnvSnapshotManifest,
   findTwinGpuProfileById,
   isBootstrapModelPackId,
+  isGpuArchitectureFamily,
   mergeTwinGpuProfiles,
+  normalizeTwinGpuProfile,
   resolveTwinProfileDetectedGpu,
   SANDBOX_DISPLAY_NAME_ZH,
   type BootstrapJobSnapshot,
@@ -124,7 +126,9 @@ import {
   evaluateLocalHardwareRiskPrecheck,
   TrainerHub,
   TrainerHubError,
+  WINDOWS_PAGEFILE_BYTES,
   type LocalDroppedImageInput,
+  type TrainerHardwareBaseline,
 } from './trainer-hub.js';
 import { SilentDeadlockWatchdog } from './watchdog.js';
 
@@ -465,11 +469,17 @@ export function createHostRuntime(
     ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
   });
 
+  let prepareSimulatorHook: ((sim: Rx9070XtSimulator) => Promise<void>) | null = null;
+  let hardwareBaselineResolver: (() => TrainerHardwareBaseline | null) | null = null;
+
   const processManager = new ProcessManager({
     settings,
     probeReady: (timeoutMs) => comfyClient.probeReady(timeoutMs),
     ...(deps.simulator ? { simulator: deps.simulator } : {}),
     ...(deps.simulatorFactory ? { simulatorFactory: deps.simulatorFactory } : {}),
+    prepareSimulatorBeforeStart: async (sim) => {
+      await prepareSimulatorHook?.(sim);
+    },
     ...(deps.spawner ? { spawner: deps.spawner } : {}),
     ...(deps.processTreeKiller ? { processTreeKiller: deps.processTreeKiller } : {}),
     ...(deps.isPidAlive ? { isPidAlive: deps.isPidAlive } : {}),
@@ -690,6 +700,7 @@ export function createHostRuntime(
       comfyClient,
       isBackendWarm: () =>
         processManager.state === 'ready_idle' || processManager.state === 'executing',
+      getHardwareBaseline: () => hardwareBaselineResolver?.() ?? null,
       ...(deps.trainerCloudWorkerBaseUrl
         ? { cloudWorkerBaseUrl: deps.trainerCloudWorkerBaseUrl }
         : {}),
@@ -732,12 +743,19 @@ export function createHostRuntime(
   });
 
   let cachedGpuPromise: Promise<DetectedGpuHardwareInfo> | null = null;
+  let cachedHostGpuSync: DetectedGpuHardwareInfo | null = null;
   const detectGpuCached = (): Promise<DetectedGpuHardwareInfo> => {
     if (deps.gpuDetector) {
-      return deps.gpuDetector();
+      return deps.gpuDetector().then((gpu) => {
+        cachedHostGpuSync = gpu;
+        return gpu;
+      });
     }
     if (!cachedGpuPromise) {
-      cachedGpuPromise = detectLocalGpuHardware();
+      cachedGpuPromise = detectLocalGpuHardware().then((gpu) => {
+        cachedHostGpuSync = gpu;
+        return gpu;
+      });
     }
     return cachedGpuPromise;
   };
@@ -806,9 +824,9 @@ export function createHostRuntime(
           return await customNodeSimulatorStartPromise;
         };
 
-  const syncTwinSimulatorSnapshot = async (): Promise<void> => {
+  const syncTwinSimulatorSnapshot = async (targetSim?: Rx9070XtSimulator): Promise<void> => {
     if (settings.simulatorMode !== 'rx9070xt_twin') return;
-    const sim = processManager.activeSimulator;
+    const sim = targetSim ?? processManager.activeSimulator;
     if (!sim) return;
     const hostGpu = await detectGpuCached().catch(() => undefined);
     const activeProfile = findTwinGpuProfileById(activeTwinProfileId, customTwinProfiles);
@@ -828,6 +846,42 @@ export function createHostRuntime(
     });
     await sim.loadEnvSnapshot(nextManifest);
     sim.injectHipTileCrash(activeProfile.hipTileCrashStrict);
+  };
+
+  prepareSimulatorHook = async (sim) => {
+    await syncTwinSimulatorSnapshot(sim);
+  };
+
+  hardwareBaselineResolver = (): TrainerHardwareBaseline | null => {
+    if (settings.simulatorMode !== 'rx9070xt_twin') {
+      if (cachedHostGpuSync && cachedHostGpuSync.vramTotalBytes > 0) {
+        return {
+          gpuName: cachedHostGpuSync.modelName,
+          vramTotalBytes: cachedHostGpuSync.vramTotalBytes,
+          pagefileTotalBytes:
+            cachedHostGpuSync.pagefileTotalBytes ?? WINDOWS_PAGEFILE_BYTES,
+        };
+      }
+      return null;
+    }
+    const activeProfile = findTwinGpuProfileById(activeTwinProfileId, customTwinProfiles);
+    if (deps.simulator && activeTwinProfileId === 'mirror_host_gpu') {
+      const snap = deps.simulator.getEnvSnapshot();
+      return {
+        gpuName: snap.gpuDeviceName,
+        vramTotalBytes: snap.vramTotalBytes,
+        pagefileTotalBytes: snap.pagefileTotalBytes,
+      };
+    }
+    const effGpu = resolveTwinProfileDetectedGpu(
+      activeProfile,
+      cachedHostGpuSync ?? undefined,
+    );
+    return {
+      gpuName: effGpu.modelName,
+      vramTotalBytes: effGpu.vramTotalBytes,
+      pagefileTotalBytes: effGpu.pagefileTotalBytes ?? activeProfile.pagefileTotalBytes,
+    };
   };
 
   const customNodeManager =
@@ -1233,7 +1287,9 @@ export function createHostRuntime(
     applyEnvironmentOverrides,
     __hydrateTwinState(state) {
       if (Array.isArray(state.customProfiles)) {
-        customTwinProfiles = [...state.customProfiles];
+        customTwinProfiles = state.customProfiles
+          .filter((item) => Boolean(item && item.profileId && item.modelName))
+          .map((item) => normalizeTwinGpuProfile({ ...item, builtin: false }));
       }
       if (state.activeProfileId) {
         activeTwinProfileId = findTwinGpuProfileById(
@@ -1243,6 +1299,9 @@ export function createHostRuntime(
       }
       if (state.onPersist) {
         twinProfilesPersistCallback = state.onPersist;
+      }
+      if (processManager.activeSimulator) {
+        void syncTwinSimulatorSnapshot().catch(() => {});
       }
     },
     async dispose(): Promise<void> {
@@ -2485,6 +2544,9 @@ export function apply(
 
           if (method === 'POST' && pathname === `${API_PREFIX}/api/env/twin-profiles/save`) {
             const body = await readJsonBody(req);
+            const archFamily = isGpuArchitectureFamily(body.archFamily)
+              ? body.archFamily
+              : undefined;
             const saved = await runtime.saveCustomTwinProfile({
               ...(typeof body.profileId === 'string' ? { profileId: body.profileId } : {}),
               labelZh: typeof body.labelZh === 'string' ? body.labelZh : '',
@@ -2493,11 +2555,16 @@ export function apply(
                 body.vendor === 'amd' || body.vendor === 'intel_or_igpu'
                   ? body.vendor
                   : 'nvidia',
+              ...(archFamily ? { archFamily } : {}),
               modelName: typeof body.modelName === 'string' ? body.modelName : '',
               vramGb: Number(body.vramGb ?? 8),
               ...(body.ramGb !== undefined ? { ramGb: Number(body.ramGb) } : {}),
+              ...(body.pagefileGb !== undefined ? { pagefileGb: Number(body.pagefileGb) } : {}),
               ...(body.isBlackwellSm120 === true ? { isBlackwellSm120: true } : {}),
               ...(body.isRdna3Or4 === true ? { isRdna3Or4: true } : {}),
+              ...(typeof body.hipTileCrashStrict === 'boolean'
+                ? { hipTileCrashStrict: body.hipTileCrashStrict }
+                : {}),
             });
             detectedGpuSnapshot = saved.report.detectedGpu;
             const { packs } = await runtime.bootstrapProvisioner.getHydratedCatalog({

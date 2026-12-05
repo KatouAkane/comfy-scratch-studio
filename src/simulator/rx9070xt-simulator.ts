@@ -48,6 +48,21 @@ export interface SimulatorTelemetrySnapshot {
   readonly restartCount: number;
   readonly activePromptId: string | null;
   readonly executedSeeds: readonly number[];
+  /** T014: Estimated active memory footprint in bytes for the currently loaded prompt graph. */
+  readonly activeFootprintBytes?: number;
+  /** T014: True when the active prompt exceeded 92% of VRAM and spilled into host RAM/pagefile. */
+  readonly swappedToPagefile?: boolean;
+  /** T014: Effective per-step sleep duration (ms) applied to the most recent sampler execution. */
+  readonly effectiveStepIntervalMs?: number;
+}
+
+export interface PromptMemoryFootprint {
+  readonly arch: Exclude<ModelArch, 'universal'>;
+  readonly loaderKind: 'gguf_q4' | 'nvfp4' | 'fp8_full' | 'sdxl_ckpt';
+  readonly modelBytes: number;
+  readonly addonBytes: number;
+  readonly activationBytes: number;
+  readonly totalBytes: number;
 }
 
 interface QueuedPromptEntry {
@@ -147,6 +162,128 @@ function detectPromptArch(prompt: ComfyPromptGraph): Exclude<ModelArch, 'univers
   return 'illustrious';
 }
 
+const SIM_GB = 1024 * 1024 * 1024;
+const DEFAULT_INTERACTIVE_STEP_MS = 160;
+
+/**
+ * T014: Physics-based prompt memory footprint estimator (ARCHITECTURE.md §10.3.1).
+ * Dynamically computes active model + ControlNet/LoRA/Detailer + latent resolution activation bytes.
+ */
+export function estimatePromptMemoryFootprint(prompt: ComfyPromptGraph): PromptMemoryFootprint {
+  const arch = detectPromptArch(prompt);
+  let loaderKind: PromptMemoryFootprint['loaderKind'] | null = null;
+  let modelBytes = 0;
+  let addonBytes = 0;
+  let maxPixels = 1024 * 1024;
+
+  const nodes = Object.values(prompt);
+
+  // 1. Primary model weight footprint (GGUF Q4 / NVFP4 / Krea2 FP8 / SDXL Checkpoint)
+  for (const node of nodes) {
+    if (node.class_type === 'UnetLoaderGGUF') {
+      loaderKind = 'gguf_q4';
+      modelBytes = Math.round(7.2 * SIM_GB);
+      break;
+    }
+  }
+  if (!loaderKind) {
+    for (const node of nodes) {
+      if (node.class_type === 'UNETLoader') {
+        const unetName = String(node.inputs.unet_name ?? '').toLowerCase();
+        if (unetName.includes('nvfp4')) {
+          loaderKind = 'nvfp4';
+          modelBytes = Math.round(8.4 * SIM_GB);
+        } else {
+          loaderKind = 'fp8_full';
+          modelBytes = Math.round(17.43 * SIM_GB);
+        }
+        break;
+      }
+    }
+  }
+  if (!loaderKind) {
+    for (const node of nodes) {
+      if (node.class_type === 'CheckpointLoaderSimple') {
+        loaderKind = 'sdxl_ckpt';
+        modelBytes = Math.round(6.8 * SIM_GB);
+        break;
+      }
+    }
+  }
+  if (!loaderKind) {
+    loaderKind = arch === 'krea2' ? 'fp8_full' : 'sdxl_ckpt';
+    modelBytes = arch === 'krea2' ? Math.round(17.43 * SIM_GB) : Math.round(6.8 * SIM_GB);
+  }
+
+  // 2. Addon modules & resolution activation overhead
+  for (const node of nodes) {
+    if (node.class_type === 'ControlNetLoader') {
+      addonBytes += Math.round(2.4 * SIM_GB);
+    } else if (
+      node.class_type === 'LoraLoader' ||
+      node.class_type === 'LoraLoaderModelOnly'
+    ) {
+      addonBytes += Math.round(0.28 * SIM_GB);
+    } else if (
+      node.class_type === 'FaceDetailer' ||
+      node.class_type === 'UltralyticsDetectorProvider'
+    ) {
+      addonBytes += Math.round(0.65 * SIM_GB);
+    } else if (node.class_type === 'UpscaleModelLoader') {
+      addonBytes += Math.round(0.35 * SIM_GB);
+    }
+
+    if (
+      node.class_type === 'EmptyLatentImage' ||
+      node.class_type === 'EmptySD3LatentImage' ||
+      node.class_type === 'EmptyFlux2LatentImage'
+    ) {
+      const w = Number(node.inputs.width ?? 1024);
+      const h = Number(node.inputs.height ?? 1024);
+      const batch = Math.max(1, Math.trunc(Number(node.inputs.batch_size ?? 1)));
+      if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+        maxPixels = Math.max(maxPixels, w * h * batch);
+      }
+    }
+  }
+
+  const megapixels = Math.max(0.25, maxPixels / (1024 * 1024));
+  const activationBytes = Math.round(megapixels * 0.45 * SIM_GB);
+
+  return {
+    arch,
+    loaderKind,
+    modelBytes,
+    addonBytes,
+    activationBytes,
+    totalBytes: modelBytes + addonBytes + activationBytes,
+  };
+}
+
+/**
+ * T014: Relative step-interval pacing helper (ARCHITECTURE.md §10.3.2).
+ * - Whenever tests pass `explicitStepIntervalMs`, strictly honor it (zero test slowdown).
+ * - In interactive mode (`explicitStepIntervalMs == null`), scale by `computeThroughputIndex`
+ *   and apply a 1.8x penalty when spilling into host RAM / Windows pagefile.
+ */
+export function computeEffectiveStepIntervalMs(params: {
+  readonly explicitStepIntervalMs?: number | null;
+  readonly computeThroughputIndex?: number;
+  readonly swappedToPagefile?: boolean;
+  readonly baseInteractiveMs?: number;
+}): number {
+  if (
+    typeof params.explicitStepIntervalMs === 'number' &&
+    Number.isFinite(params.explicitStepIntervalMs)
+  ) {
+    return Math.max(1, Math.trunc(params.explicitStepIntervalMs));
+  }
+  const baseMs = Math.max(10, params.baseInteractiveMs ?? DEFAULT_INTERACTIVE_STEP_MS);
+  const throughput = Math.max(0.25, Math.min(3.2, params.computeThroughputIndex ?? 1.0));
+  const swapPenalty = params.swappedToPagefile ? 1.8 : 1.0;
+  return Math.max(16, Math.min(720, Math.round((baseMs / throughput) * swapPenalty)));
+}
+
 function extractSeedFromNode(node: ComfyNodeSpec): number | null {
   const raw = node.inputs.seed ?? node.inputs.noise_seed;
   if (typeof raw === 'number' && Number.isFinite(raw)) {
@@ -162,7 +299,7 @@ function extractSeedFromNode(node: ComfyNodeSpec): number | null {
 export class Rx9070XtSimulator {
   private readonly host: string;
   private configuredPort: number;
-  private readonly stepIntervalMs: number;
+  private readonly explicitStepIntervalMs: number | null;
   private readonly keepSandboxOnStop: boolean;
   private readonly onStdoutLine?: (line: string) => void;
 
@@ -179,6 +316,9 @@ export class Rx9070XtSimulator {
   private promptCounter = 0;
 
   private modelsLoaded: Exclude<ModelArch, 'universal'> | null = null;
+  private activeFootprintBytes = 0;
+  private activePromptSpilled = false;
+  private lastEffectiveStepIntervalMs: number;
   private deadlocked = false;
   private deadlockNodeId: string | null = null;
   private deadlockReason: string | null = null;
@@ -205,7 +345,10 @@ export class Rx9070XtSimulator {
   constructor(options: Rx9070XtSimulatorOptions = {}) {
     this.host = options.host ?? '127.0.0.1';
     this.configuredPort = options.port ?? 0;
-    this.stepIntervalMs = Math.max(1, options.stepIntervalMs ?? 12);
+    this.explicitStepIntervalMs =
+      options.stepIntervalMs !== undefined ? Math.max(1, Math.trunc(options.stepIntervalMs)) : null;
+    this.lastEffectiveStepIntervalMs =
+      this.explicitStepIntervalMs ?? DEFAULT_INTERACTIVE_STEP_MS;
     this.keepSandboxOnStop = options.keepSandboxOnStop ?? false;
     this.onStdoutLine = options.onStdoutLine;
     this.envSnapshot = options.envSnapshot ?? { ...DEFAULT_RX9070XT_ENV_SNAPSHOT };
@@ -349,6 +492,8 @@ export class Rx9070XtSimulator {
     this.deadlockNodeId = null;
     this.deadlockReason = null;
     this.modelsLoaded = null;
+    this.activeFootprintBytes = 0;
+    this.activePromptSpilled = false;
     this.interruptRequested = false;
     if (options.clearFaults ?? true) {
       this.silentDeadlockFault = null;
@@ -395,11 +540,28 @@ export class Rx9070XtSimulator {
     } else {
       this.envSnapshot = { ...filePathOrManifest };
     }
+    if (this.activeFootprintBytes > 0) {
+      const residentLimit = Math.round(this.envSnapshot.vramTotalBytes * 0.92);
+      this.activePromptSpilled = this.activeFootprintBytes > residentLimit;
+    }
     return this.envSnapshot;
   }
 
   getEnvSnapshot(): EnvSnapshotManifest {
     return this.envSnapshot;
+  }
+
+  private resolveThroughputIndex(): number {
+    const raw = this.envSnapshot.computeThroughputIndex;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      return Math.max(0.25, Math.min(3.2, raw));
+    }
+    const vramGb = this.envSnapshot.vramTotalBytes / SIM_GB;
+    if (vramGb >= 22) return 2.8;
+    if (vramGb >= 15) return 1.75;
+    if (vramGb >= 11) return 1.4;
+    if (vramGb >= 5.5) return 1.0;
+    return 0.3;
   }
 
   getTelemetrySnapshot(): SimulatorTelemetrySnapshot {
@@ -417,6 +579,9 @@ export class Rx9070XtSimulator {
       restartCount: this.restartCount,
       activePromptId: this.runningEntry?.promptId ?? null,
       executedSeeds: [...this.executedSeeds],
+      activeFootprintBytes: this.activeFootprintBytes,
+      swappedToPagefile: this.activePromptSpilled,
+      effectiveStepIntervalMs: this.lastEffectiveStepIntervalMs,
     };
   }
 
@@ -425,25 +590,49 @@ export class Rx9070XtSimulator {
     const ramTotal = this.envSnapshot.ramTotalBytes;
     const pagefileTotal = this.envSnapshot.pagefileTotalBytes;
 
-    let vramFree = Math.max(0, Math.round(vramTotal * 0.96));
+    const coldVramFree = Math.max(0, Math.round(vramTotal * 0.96));
+    const coldRamFree = Math.max(0, Math.round(ramTotal * 0.66));
+    const coldPagefileFree = Math.max(0, Math.round(pagefileTotal * 0.84));
+
+    let vramFree = coldVramFree;
     let torchVramTotal = 0;
     let torchVramFree = 0;
-    let ramFree = Math.max(0, Math.round(ramTotal * 0.66));
-    let pagefileFree = Math.max(0, Math.round(pagefileTotal * 0.84));
+    let ramFree = coldRamFree;
+    let pagefileFree = coldPagefileFree;
 
-    if (this.modelsLoaded === 'krea2') {
-      // Krea 2 Turbo 3-piece = 17.67GB > 15.92GB RX 9070 XT VRAM -> active host RAM/pagefile swap-out
-      vramFree = Math.min(vramTotal, Math.round(vramTotal * 0.07));
-      torchVramTotal = Math.round(vramTotal * 0.9);
-      torchVramFree = Math.round(vramTotal * 0.03);
-      ramFree = Math.max(0, Math.round(ramTotal * 0.44));
-      pagefileFree = Math.max(0, Math.round(pagefileTotal * 0.53));
-    } else if (this.modelsLoaded === 'illustrious') {
-      vramFree = Math.max(Math.round(vramTotal * 0.12), vramTotal - Math.min(vramTotal, 7_100_000_000));
-      torchVramTotal = Math.min(vramTotal, 7_100_000_000);
-      torchVramFree = Math.min(torchVramTotal, 840_000_000);
-      ramFree = Math.max(0, Math.round(ramTotal * 0.56));
-      pagefileFree = Math.max(0, Math.round(pagefileTotal * 0.74));
+    const loadedBytes =
+      this.activeFootprintBytes > 0
+        ? this.activeFootprintBytes
+        : this.modelsLoaded === 'krea2'
+          ? Math.round(17.43 * SIM_GB)
+          : this.modelsLoaded === 'illustrious'
+            ? Math.round(6.8 * SIM_GB)
+            : 0;
+
+    if (loadedBytes > 0) {
+      const residentLimit = Math.round(vramTotal * 0.92);
+      if (loadedBytes <= residentLimit) {
+        // Fully VRAM-resident: zero extra host RAM / pagefile spillover
+        vramFree = Math.max(Math.round(vramTotal * 0.05), coldVramFree - loadedBytes);
+        torchVramTotal = Math.min(vramTotal, loadedBytes);
+        torchVramFree = Math.min(torchVramTotal, Math.round(torchVramTotal * 0.08));
+        ramFree = coldRamFree;
+        pagefileFree = coldPagefileFree;
+      } else {
+        // Exceeds 92% VRAM threshold: VRAM saturates to 94%~96% and overflow spills into RAM & pagefile
+        const overflowBytes = loadedBytes - residentLimit;
+        const fillRatio = Math.min(
+          0.96,
+          0.94 + Math.min(0.02, (overflowBytes / Math.max(1, vramTotal)) * 0.04),
+        );
+        vramFree = Math.max(0, vramTotal - Math.round(vramTotal * fillRatio));
+        torchVramTotal = Math.round(vramTotal * 0.92);
+        torchVramFree = Math.round(vramTotal * 0.02);
+        const ramSpill = Math.round(overflowBytes * 0.7);
+        const pagefileSpill = Math.round(overflowBytes * 0.65);
+        ramFree = Math.max(Math.round(ramTotal * 0.08), coldRamFree - ramSpill);
+        pagefileFree = Math.max(Math.round(pagefileTotal * 0.08), coldPagefileFree - pagefileSpill);
+      }
     }
 
     return {
@@ -1006,6 +1195,8 @@ export class Rx9070XtSimulator {
         this.freeCallCount += 1;
         if (!this.deadlocked && (body.unload_models === true || body.free_memory === true)) {
           this.modelsLoaded = null;
+          this.activeFootprintBytes = 0;
+          this.activePromptSpilled = false;
         }
         res.statusCode = 200;
         res.end();
@@ -1113,8 +1304,19 @@ export class Rx9070XtSimulator {
   }
 
   private async executePrompt(entry: QueuedPromptEntry, generation: number): Promise<void> {
-    const arch = detectPromptArch(entry.prompt);
+    const footprint = estimatePromptMemoryFootprint(entry.prompt);
+    const arch = footprint.arch;
     this.modelsLoaded = arch;
+    this.activeFootprintBytes = footprint.totalBytes;
+    const residentLimit = Math.round(this.envSnapshot.vramTotalBytes * 0.92);
+    this.activePromptSpilled = footprint.totalBytes > residentLimit;
+    const throughputIdx = this.resolveThroughputIndex();
+    const effectiveStepMs = computeEffectiveStepIntervalMs({
+      explicitStepIntervalMs: this.explicitStepIntervalMs,
+      computeThroughputIndex: throughputIdx,
+      swappedToPagefile: this.activePromptSpilled,
+    });
+    this.lastEffectiveStepIntervalMs = effectiveStepMs;
     const orderedNodeIds = topologicalSortPrompt(entry.prompt);
     const outputs: Record<string, { readonly images: readonly HistoryImageEntry[] }> = {};
     let activeSeed = 0;
@@ -1209,7 +1411,7 @@ export class Rx9070XtSimulator {
         }
 
         for (let step = 1; step <= steps; step += 1) {
-          const keepGoing = await this.sleepStep(this.stepIntervalMs, generation);
+          const keepGoing = await this.sleepStep(effectiveStepMs, generation);
           if (!keepGoing) return;
 
           if (this.interruptRequested) {
@@ -1265,7 +1467,12 @@ export class Rx9070XtSimulator {
           this.broadcastBinaryPreview(previewPng);
 
           const pct = Math.round((step / steps) * 100);
-          const rate = arch === 'krea2' ? '1.89s/it' : '1.42s/it';
+          const baseSecPerIt = arch === 'krea2' ? 2.4 : 1.5;
+          const rateSec = Math.max(
+            0.25,
+            (baseSecPerIt / throughputIdx) * (this.activePromptSpilled ? 1.8 : 1.0),
+          );
+          const rate = `${rateSec.toFixed(2)}s/it`;
           this.onStdoutLine?.(`${String(pct).padStart(3, ' ')}%|██████████| ${step}/${steps} [00:12<00:08, ${rate}]`);
 
           if (this.silentDeadlockFault && step === this.silentDeadlockFault.afterStep) {

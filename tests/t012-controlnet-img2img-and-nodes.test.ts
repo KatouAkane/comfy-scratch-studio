@@ -494,7 +494,16 @@ describe('T012: Hybrid ControlNet + Img2Img + Safe Face Detailer, Custom Node Ma
   });
 
   it('supports extensible Twin GPU Profiles (built-in + custom RTX 5090), Agent Tools, and SSR rendering of 4-tab drawer & new blocks', async () => {
-    expect(BUILTIN_TWIN_GPU_PROFILES.length).toBe(5);
+    expect(BUILTIN_TWIN_GPU_PROFILES.length).toBe(10);
+    expect(BUILTIN_TWIN_GPU_PROFILES.map((p) => p.profileId)).toEqual(
+      expect.arrayContaining([
+        'mirror_host_gpu',
+        'rx9070xt_16g_rocm',
+        'rtx5070_8g_blackwell',
+        'rtx4060_8g_cuda',
+        'igpu_ultrabook',
+      ]),
+    );
     expect(CURATED_CUSTOM_NODE_PACKS.length).toBe(4);
     expect(CURATED_BASE_MODEL_PACKS.length).toBe(14);
 

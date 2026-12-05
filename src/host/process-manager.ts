@@ -71,6 +71,8 @@ export interface ProcessManagerOptions {
   readonly probeReady: (timeoutMs?: number) => Promise<boolean>;
   readonly simulator?: Rx9070XtSimulator;
   readonly simulatorFactory?: (hooks: { readonly onStdoutLine: (line: string) => void }) => Rx9070XtSimulator;
+  /** T014: Invoked right before cold-start or restart of simulator so switched profiles apply on Job 1. */
+  readonly prepareSimulatorBeforeStart?: (sim: Rx9070XtSimulator) => Promise<void> | void;
   readonly spawner?: ProcessSpawner;
   readonly processTreeKiller?: ProcessTreeKiller;
   readonly isPidAlive?: (pid: number) => boolean;
@@ -353,6 +355,7 @@ export class ProcessManager {
     readonly onStdoutLine: (line: string) => void;
   }) => Rx9070XtSimulator;
   private readonly spawner: ProcessSpawner;
+  private readonly prepareSimulatorBeforeStart?: (sim: Rx9070XtSimulator) => Promise<void> | void;
   private readonly usesDefaultSpawner: boolean;
   private readonly processTreeKiller: ProcessTreeKiller;
   private readonly isPidAliveFn?: (pid: number) => boolean;
@@ -393,6 +396,7 @@ export class ProcessManager {
     this.probeReadyFn = options.probeReady;
     this.injectedSimulator = options.simulator;
     this.simulatorFactory = options.simulatorFactory;
+    this.prepareSimulatorBeforeStart = options.prepareSimulatorBeforeStart;
     this.usesDefaultSpawner = !options.spawner;
     this.spawner = options.spawner ?? defaultProcessSpawner;
     this.processTreeKiller = options.processTreeKiller ?? defaultForceKillProcessTree;
@@ -676,6 +680,9 @@ export class ProcessManager {
     const runRestart = async (): Promise<ProcessRestartResult> => {
       if (this.settings.simulatorMode === 'rx9070xt_twin') {
         const sim = this.getOrCreateSimulator();
+        if (this.prepareSimulatorBeforeStart) {
+          await this.prepareSimulatorBeforeStart(sim);
+        }
         await sim.killAndRestart({ preservePort: true });
         this.resolvedBaseUrl = sim.baseUrl;
         this.currentGeneration += 1;
@@ -809,6 +816,9 @@ export class ProcessManager {
     try {
       if (this.settings.simulatorMode === 'rx9070xt_twin') {
         const sim = this.getOrCreateSimulator();
+        if (this.prepareSimulatorBeforeStart) {
+          await this.prepareSimulatorBeforeStart(sim);
+        }
         const { baseUrl } = await sim.start();
         this.resolvedBaseUrl = baseUrl;
         this.currentGeneration += 1;

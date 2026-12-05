@@ -618,6 +618,10 @@ export interface EnvSnapshotManifest {
   readonly upscaleModels: readonly string[];
   readonly controlnetModels?: readonly string[];
   readonly customNodes?: readonly string[];
+  /** T014: Optional hardware architecture family for generation-aware simulation & telemetry. */
+  readonly archFamily?: GpuArchitectureFamily;
+  /** T014: Optional relative compute throughput index (0.25~3.2, baseline 1.0 = 8G Ada). */
+  readonly computeThroughputIndex?: number;
 }
 
 export interface CustomStylePresetRecord {
@@ -701,11 +705,26 @@ export interface StagePopoutInfoPayload {
 
 export type DetectedGpuVendor = 'nvidia' | 'amd' | 'intel_or_igpu' | 'unknown';
 
+export type GpuArchitectureFamily =
+  | 'nvidia_blackwell'
+  | 'nvidia_ada'
+  | 'nvidia_ampere'
+  | 'nvidia_turing'
+  | 'amd_rdna4'
+  | 'amd_rdna3'
+  | 'amd_rdna2'
+  | 'intel_arc_xpu'
+  | 'igpu_shared';
+
 export interface DetectedGpuHardwareInfo {
   readonly vendor: DetectedGpuVendor;
   readonly modelName: string;
   readonly vramTotalBytes: number;
   readonly computeCapability?: string;
+  readonly archFamily?: GpuArchitectureFamily;
+  readonly supportsNativeFp8?: boolean;
+  readonly pagefileTotalBytes?: number;
+  readonly computeThroughputIndex?: number;
   readonly isBlackwellSm120: boolean;
   readonly isRdna3Or4: boolean;
   readonly recommendedProfile: HardwareBackendProfile;
@@ -974,9 +993,14 @@ export interface BootstrapJobSnapshot {
 
 export type BuiltinTwinGpuProfileId =
   | 'mirror_host_gpu'
-  | 'rx9070xt_16g_rocm'
-  | 'rtx5070_8g_blackwell'
+  | 'nvidia_entry_6g_ampere'
   | 'rtx4060_8g_cuda'
+  | 'rtx5070_8g_blackwell'
+  | 'nvidia_mid_12g_cuda'
+  | 'nvidia_high_16g_cuda'
+  | 'rx9070xt_16g_rocm'
+  | 'flagship_24g_plus'
+  | 'intel_arc_12g_xpu'
   | 'igpu_ultrabook';
 
 export type TwinGpuProfileId = BuiltinTwinGpuProfileId | (string & {});
@@ -988,6 +1012,9 @@ export interface TwinGpuProfileSpec {
   readonly badgeZh: string;
   readonly summaryZh: string;
   readonly vendor: DetectedGpuVendor;
+  readonly archFamily: GpuArchitectureFamily;
+  readonly supportsNativeFp8: boolean;
+  readonly computeThroughputIndex: number;
   readonly modelName: string;
   readonly vramTotalBytes: number;
   readonly ramTotalBytes: number;
@@ -1005,11 +1032,32 @@ export interface CustomTwinGpuProfileInput {
   readonly labelZh: string;
   readonly summaryZh?: string;
   readonly vendor: Exclude<DetectedGpuVendor, 'unknown'>;
+  readonly archFamily?: GpuArchitectureFamily;
   readonly modelName: string;
   readonly vramGb: number;
   readonly ramGb?: number;
+  readonly pagefileGb?: number;
   readonly isBlackwellSm120?: boolean;
   readonly isRdna3Or4?: boolean;
+  readonly hipTileCrashStrict?: boolean;
+}
+
+export interface WindowsGpuSkuPreset {
+  readonly skuId: string;
+  readonly labelZh: string;
+  readonly modelName: string;
+  readonly vendor: Exclude<DetectedGpuVendor, 'unknown'>;
+  readonly archFamily: GpuArchitectureFamily;
+  readonly vramGb: number;
+  readonly defaultRamGb: number;
+  readonly defaultPagefileGb: number;
+  readonly computeCapability?: string;
+  readonly isBlackwellSm120: boolean;
+  readonly isRdna3Or4: boolean;
+  readonly supportsNativeFp8: boolean;
+  readonly hipTileCrashStrict: boolean;
+  readonly computeThroughputIndex: number;
+  readonly tierHintZh: string;
 }
 
 export type CuratedCustomNodeId =

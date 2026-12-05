@@ -1,6 +1,11 @@
-export { Rx9070XtSimulator } from './rx9070xt-simulator.js';
+export {
+  computeEffectiveStepIntervalMs,
+  estimatePromptMemoryFootprint,
+  Rx9070XtSimulator,
+} from './rx9070xt-simulator.js';
 export type {
   HipRuntimeErrorFault,
+  PromptMemoryFootprint,
   Rx9070XtSimulatorOptions,
   SilentDeadlockFault,
   SimulatorTelemetrySnapshot,

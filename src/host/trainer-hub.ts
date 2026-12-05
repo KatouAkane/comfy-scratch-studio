@@ -105,6 +105,7 @@ export interface TrainerHubSettingsView {
   readonly cloudTrainerApiKey: string;
   /** Optional administrator-configured HTTPS cloud trainer gateway origin (R1-01). */
   readonly cloudTrainerBaseUrl?: string;
+  readonly simulatorMode?: 'rx9070xt_twin' | 'disabled';
 }
 
 export interface DatasetFsOps {
@@ -112,11 +113,19 @@ export interface DatasetFsOps {
   readonly removeFile?: (filePath: string) => Promise<void>;
 }
 
+export interface TrainerHardwareBaseline {
+  readonly gpuName?: string;
+  readonly vramTotalBytes: number;
+  readonly pagefileTotalBytes: number;
+}
+
 export interface TrainerHubOptions {
   readonly settings: TrainerHubSettingsView;
   readonly resolveSharedDir?: () => Promise<string> | string;
   readonly comfyClient?: ComfyClient;
   readonly isBackendWarm?: () => boolean;
+  /** T014: Live hardware baseline resolver (reads active twin profile in simulator mode). */
+  readonly getHardwareBaseline?: () => TrainerHardwareBaseline | null;
   /** Optional explicit cloud worker endpoint (e.g. RunPod/AutoDL/Modal gateway or simulator). */
   readonly cloudWorkerBaseUrl?: string;
   /** Optional lazy resolver for cloud worker endpoint (wired to TrainerCloudSimulator in twin mode). */
@@ -230,6 +239,7 @@ interface InternalTrainingSession {
   learningRate: number;
   datasetDirHint?: string;
   plannedImageCountHint?: number;
+  measuredGpuName?: string;
   measuredVramTotalBytes?: number;
   measuredPagefileTotalBytes?: number;
   status: TrainingJobStatus;
@@ -640,9 +650,12 @@ export function estimateCloudTrainingCost(params: {
 export function evaluateLocalHardwareRiskPrecheck(params: {
   readonly baseArch: Exclude<ModelArch, 'universal'>;
   readonly loraRank: number;
+  readonly gpuName?: string;
   readonly vramTotalBytes?: number;
   readonly pagefileTotalBytes?: number;
 }): TrainingLocalRiskPrecheck {
+  const GB = 1024 * 1024 * 1024;
+  const gpuName = params.gpuName?.trim() || 'AMD Radeon RX 9070 XT (gfx1201)';
   const vramTotalBytes = params.vramTotalBytes ?? RX9070XT_VRAM_BYTES;
   const pagefileTotalBytes = params.pagefileTotalBytes ?? WINDOWS_PAGEFILE_BYTES;
   const isKrea = params.baseArch === 'krea2';
@@ -658,34 +671,41 @@ export function evaluateLocalHardwareRiskPrecheck(params: {
     ? overflowBytes + 3_200_000_000
     : Math.max(2_400_000_000, overflowBytes + 1_800_000_000);
 
-  const highOomRisk =
-    isKrea ||
-    estimatedPagefilePressureBytes >= pagefileTotalBytes * 0.85 ||
-    params.loraRank >= 64;
+  const highOomRisk = isKrea
+    ? vramTotalBytes < 22 * GB ||
+      overflowBytes >= 4 * GB ||
+      estimatedPagefilePressureBytes >= pagefileTotalBytes * 0.85 ||
+      params.loraRank >= 64
+    : overflowBytes >= 4 * GB ||
+      estimatedPagefilePressureBytes >= pagefileTotalBytes * 0.85 ||
+      params.loraRank >= 64;
 
-  const vramGb = (vramTotalBytes / (1024 * 1024 * 1024)).toFixed(2);
-  const pagefileGb = (pagefileTotalBytes / (1024 * 1024 * 1024)).toFixed(1);
-  const peakGb = (estimatedPeakVramBytes / (1024 * 1024 * 1024)).toFixed(1);
-  const spillGb = (estimatedPagefilePressureBytes / (1024 * 1024 * 1024)).toFixed(1);
+  const vramGb = (vramTotalBytes / GB).toFixed(2);
+  const pagefileGb = (pagefileTotalBytes / GB).toFixed(1);
+  const peakGb = (estimatedPeakVramBytes / GB).toFixed(1);
+  const spillGb = (estimatedPagefilePressureBytes / GB).toFixed(1);
 
   if (isKrea) {
     return {
-      gpuName: 'AMD Radeon RX 9070 XT (gfx1201)',
+      gpuName,
       vramTotalBytes,
       pagefileTotalBytes,
       baseModelFootprintBytes,
       estimatedPeakVramBytes,
       estimatedPagefilePressureBytes,
-      riskLevel: 'critical',
-      highOomRisk: true,
-      recommendationZh: '强烈建议保持「☁ 云端 ai-toolkit 训练（默认推荐）」，避免本机显存与页文件双重打爆。',
-      warningZh:
-        `高危预警：Krea 2 三件套基座 17.43GB > RX 9070 XT ${vramGb}GB 显存，训练梯度峰值约 ${peakGb}GB，预计向 Windows 页文件溢出 ${spillGb}GB（已超出本机仅 ${pagefileGb}GB 页文件上限），本地训练极易触发页文件耗尽 OOM / 驱动重置，强烈建议保持云端 ai-toolkit 训练。`,
+      riskLevel: highOomRisk ? 'critical' : 'elevated',
+      highOomRisk,
+      recommendationZh: highOomRisk
+        ? '强烈建议保持「☁ 云端 ai-toolkit 训练（默认推荐）」，避免本机显存与页文件双重打爆。'
+        : '当前显卡显存与页文件余量较充裕，仍优先推荐云端 ai-toolkit 以保持本机零阻塞流畅体验。',
+      warningZh: highOomRisk
+        ? `高危预警：Krea 2 三件套基座 17.43GB，当前 ${gpuName} 显存 ${vramGb}GB，训练梯度峰值约 ${peakGb}GB，预计向 Windows 页文件溢出 ${spillGb}GB（当前页文件上限仅 ${pagefileGb}GB），本地训练极易触发页文件耗尽 OOM / 驱动重置，强烈建议保持云端 ai-toolkit 训练。`
+        : `风险可控：当前 ${gpuName}（${vramGb}GB 显存 / ${pagefileGb}GB 页文件）运行 Krea 2（基座 17.43GB，训练峰值约 ${peakGb}GB）页文件压力约 ${spillGb}GB，在安全阈值内；如需解放电脑仍推荐使用云端 ai-toolkit。`,
     };
   }
 
   return {
-    gpuName: 'AMD Radeon RX 9070 XT (gfx1201)',
+    gpuName,
     vramTotalBytes,
     pagefileTotalBytes,
     baseModelFootprintBytes,
@@ -695,8 +715,10 @@ export function evaluateLocalHardwareRiskPrecheck(params: {
     highOomRisk,
     recommendationZh: '推荐使用云端 ai-toolkit（24GB+ 独立显存），本机保持 0 显存占用与流畅体验。',
     warningZh: highOomRisk
-      ? `高危预警：Illustrious (Rank ${params.loraRank}) 训练峰值约 ${peakGb}GB，接近 RX 9070 XT ${vramGb}GB 显存上限且会挤压仅 ${pagefileGb}GB 的系统页文件，强烈建议改用云端 ai-toolkit。`
-      : `风险提示：Illustrious (SDXL) 本地训练峰值约 ${peakGb}GB，仍会显著占用 RX 9070 XT ${vramGb}GB 显存与 ${pagefileGb}GB 系统页文件并阻塞电脑，优先推荐云端 ai-toolkit 训练。`,
+      ? `高危预警：Illustrious (Rank ${params.loraRank}) 训练峰值约 ${peakGb}GB，超出或逼近 ${gpuName} ${vramGb}GB 显存上限且挤压仅 ${pagefileGb}GB 的系统页文件（预计占用 ${spillGb}GB），强烈建议改用云端 ai-toolkit。`
+      : vramTotalBytes >= 22 * GB
+        ? `风险可控：当前 ${gpuName}（${vramGb}GB 显存 / ${pagefileGb}GB 页文件）本地训练 Illustrious (SDXL) 峰值约 ${peakGb}GB，显存与页文件余量充裕；优先推荐云端 ai-toolkit 以避免长时间占用本机。`
+        : `风险提示：Illustrious (SDXL) 本地训练峰值约 ${peakGb}GB，仍会显著占用 ${gpuName} ${vramGb}GB 显存与 ${pagefileGb}GB 系统页文件并阻塞电脑，优先推荐云端 ai-toolkit 训练。`,
   };
 }
 
@@ -838,6 +860,7 @@ export class TrainerHub {
   private readonly resolveSharedDirFn?: () => Promise<string> | string;
   private readonly comfyClient?: ComfyClient;
   private readonly isBackendWarm?: () => boolean;
+  private readonly getHardwareBaseline?: () => TrainerHardwareBaseline | null;
   private readonly cloudWorkerBaseUrl?: string;
   private readonly resolveCloudWorkerBaseUrlFn?: () => Promise<string | null> | string | null;
   private readonly fetchImpl?: typeof fetch;
@@ -880,6 +903,7 @@ export class TrainerHub {
     if (options.resolveSharedDir) this.resolveSharedDirFn = options.resolveSharedDir;
     if (options.comfyClient) this.comfyClient = options.comfyClient;
     if (options.isBackendWarm) this.isBackendWarm = options.isBackendWarm;
+    if (options.getHardwareBaseline) this.getHardwareBaseline = options.getHardwareBaseline;
     if (options.cloudWorkerBaseUrl) {
       this.cloudWorkerBaseUrl = options.cloudWorkerBaseUrl;
       const orig = extractOriginSafe(options.cloudWorkerBaseUrl);
@@ -1086,14 +1110,22 @@ export class TrainerHub {
   }
 
   private async queryHardwareTelemetry(): Promise<{
+    readonly gpuName?: string;
     readonly vramTotalBytes: number;
     readonly pagefileTotalBytes: number;
   }> {
+    if (this.settings.simulatorMode === 'rx9070xt_twin' && this.getHardwareBaseline) {
+      const twinBaseline = this.getHardwareBaseline();
+      if (twinBaseline && twinBaseline.vramTotalBytes > 0 && twinBaseline.pagefileTotalBytes > 0) {
+        return twinBaseline;
+      }
+    }
     if (this.comfyClient && this.isBackendWarm?.()) {
       try {
         const stats = await this.comfyClient.getSystemStats(AbortSignal.timeout(1_500));
         const primaryDevice = stats.devices[0];
         return {
+          ...(primaryDevice?.name ? { gpuName: primaryDevice.name } : {}),
           vramTotalBytes:
             primaryDevice && primaryDevice.vram_total > 0
               ? primaryDevice.vram_total
@@ -1104,10 +1136,19 @@ export class TrainerHub {
               : WINDOWS_PAGEFILE_BYTES,
         };
       } catch {
-        // Fallback to verified RX 9070 XT 15.92GB + 8.7GB baseline
+        // Fallback to active baseline or verified RX 9070 XT 15.92GB + 8.7GB baseline
       }
     }
+    const fallbackBaseline = this.getHardwareBaseline?.();
+    if (
+      fallbackBaseline &&
+      fallbackBaseline.vramTotalBytes > 0 &&
+      fallbackBaseline.pagefileTotalBytes > 0
+    ) {
+      return fallbackBaseline;
+    }
     return {
+      gpuName: 'AMD Radeon RX 9070 XT (gfx1201)',
       vramTotalBytes: RX9070XT_VRAM_BYTES,
       pagefileTotalBytes: WINDOWS_PAGEFILE_BYTES,
     };
@@ -1143,14 +1184,28 @@ export class TrainerHub {
       steps: session.steps,
       loraRank: session.loraRank,
     });
+    const liveTwinBaseline =
+      this.settings.simulatorMode === 'rx9070xt_twin' ? this.getHardwareBaseline?.() : null;
+    const fallbackBaseline = liveTwinBaseline ?? this.getHardwareBaseline?.() ?? null;
+    const effectiveGpuName =
+      liveTwinBaseline?.gpuName ?? session.measuredGpuName ?? fallbackBaseline?.gpuName;
+    const effectiveVramTotalBytes =
+      liveTwinBaseline?.vramTotalBytes ??
+      session.measuredVramTotalBytes ??
+      fallbackBaseline?.vramTotalBytes;
+    const effectivePagefileTotalBytes =
+      liveTwinBaseline?.pagefileTotalBytes ??
+      session.measuredPagefileTotalBytes ??
+      fallbackBaseline?.pagefileTotalBytes;
     const localRiskPrecheck = evaluateLocalHardwareRiskPrecheck({
       baseArch: session.baseArch,
       loraRank: session.loraRank,
-      ...(session.measuredVramTotalBytes !== undefined
-        ? { vramTotalBytes: session.measuredVramTotalBytes }
+      ...(effectiveGpuName ? { gpuName: effectiveGpuName } : {}),
+      ...(effectiveVramTotalBytes !== undefined
+        ? { vramTotalBytes: effectiveVramTotalBytes }
         : {}),
-      ...(session.measuredPagefileTotalBytes !== undefined
-        ? { pagefileTotalBytes: session.measuredPagefileTotalBytes }
+      ...(effectivePagefileTotalBytes !== undefined
+        ? { pagefileTotalBytes: effectivePagefileTotalBytes }
         : {}),
     });
     const datasetDir =
@@ -2397,6 +2452,9 @@ export class TrainerHub {
       );
     }
 
+    if (hw.gpuName) {
+      session.measuredGpuName = hw.gpuName;
+    }
     session.measuredVramTotalBytes = hw.vramTotalBytes;
     session.measuredPagefileTotalBytes = hw.pagefileTotalBytes;
 
