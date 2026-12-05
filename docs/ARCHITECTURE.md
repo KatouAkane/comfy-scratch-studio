@@ -456,3 +456,46 @@ export interface CompileOutput {
 4. **前端抽屉体验（`EnvironmentSetupDrawer.tsx`）**：
    - 画像区顶部提供厂商/阵营筛选胶囊（`全部 / NVIDIA / AMD / Intel·核显 / 自定义`）；
    - 自定义面板升级为「24+ 常见显卡型号下拉快填 + 架构代际 + 显存/内存/虚拟内存(页文件) GB 调节 + ROCm 严格分块死锁模拟开关」，保持 460px 右栏与亮/暗色高对比度零溢出。
+
+
+---
+
+## 11. 持久化作品画廊、舞台 A/B 卷帘对比与内置手绘遮罩板契约（`T015` 冻结）
+
+为打通创作者「出图沉淀 → 细节对比 → 一键垫图/局部涂抹再创作」闭环，同时为后续 `T016`（串行连抽与 X/Y 矩阵）及 `T017`（GitHub 免环境一键安装包 `v1.0.0`）奠定持久化资产底座，`T015` 冻结以下四大契约：
+
+### 11.1 持久化作品画廊与 `R2` 级落盘安全（`src/host/gallery-library.ts` + `<ComfyUI-Shared>/gallery/`）
+
+1. **目录与原子索引契约（严格继承 `R2-09` & `R2-18` 不变量）**：
+   - 索引文件：`<ComfyUI-Shared>/gallery/gallery-index.json`（`schemaVersion: 1`，上限 `MAX_GALLERY_ENTRIES = 200`，`starred: true` 星标作品豁免自动淘汰）；
+   - 图像资产目录：`<ComfyUI-Shared>/gallery/assets/`。每当 `QueueScheduler` 作业进入 `succeeded`（含真机模式与 `rx9070xt_twin` 沙盒模式），自动读取成图经 `sniffSafeRasterImage` 校验后，通过 `writeFileAtomicallyWithinRealRoot` 固化副本至 `gallery/assets/<entryId>_<idx>.<ext>`，使沙盒临时目录销毁或重启 `DSH NEXT` 后历史作品与缩略图 **100% 永不丢失**；
+   - 每次命中内存缓存或写入前，必须像 `PresetLibrary` 一样通过非跟随 `lstat` + `realpath` + `(dev, ino)` 复核 `sharedDir`、`gallery` 与 `gallery/assets` 目录身份（拒绝外向 Junction / symlink），且仅在原子写盘成功后更新内存缓存；
+   - `/comfy-scratch/api/media/view` 新增 `type=gallery` 分支，使用 `readFileWithinRealRoot` + `sniffSafeRasterImage` + `SAFE_IMAGE_RESPONSE_HEADERS` 安全返回画廊图像。
+2. **`GalleryArtworkRecord` 数据结构（`src/shared/types.ts`）**：
+   - 包含 `entryId`、`jobId`、`createdAt`、`starred`、`titleZh`、`arch`（`'krea2' | 'illustrious'`）、`tier`、`seed`、`totalSteps`、`secPerIter?`、`positivePromptPreview`、`baseModelName`、`loraNames`、`imageUrls`（相对路径 `comfy-scratch/api/media/view?type=gallery&filename=...`）、可选 `beforeReferenceImageUrl?`（若该作业含 `Img2Img` / `Inpaint` / `ControlNet` / `FaceDetailer` 输入源，自动关联原参考图视图 URL 供一键 A/B 对比），以及剥离瞬态字段的完整 `workspaceSnapshot: ScratchWorkspaceAst`。
+3. **Host API、SSE 与第 10 个 Agent Tool `comfy_gallery_manage`**：
+   - 路由：`GET /api/gallery/list`（支持 `q` 关键词、`arch`、`starredOnly` 筛选）、`POST /api/gallery/star`、`POST /api/gallery/delete`（同步清理无引用的 `gallery/assets/` 文件）、`POST /api/gallery/restore`（恢复 `workspaceSnapshot` 与可选锁定 `seed`，**严禁直接静默触发出图**）、`POST /api/gallery/send-to-input`（将选定画廊成图原子复制入 `<ComfyUI-Shared>/input/`，并自动挂载/更新画布中的 `image_load_img2img` / `controlnet_guidance` / `image_load_inpaint_mask` 积木，自动解除互斥潜空间源冲突）；
+   - SSE 事件：新增 `'gallery_updated'`，新连接快照与状态变更实时推送最新画廊列表；
+   - Agent Tool：在 `ComfyAgentToolName`、`src/host/tools.ts`、`COMFY_TOOLVIEW_KEYS` 与 `ComfyToolViewCard.tsx` 注册第 10 个工具 **`comfy_gallery_manage`**（支持 `list` / `star` / `restore` / `send_to_img2img` / `send_to_controlnet` / `delete`，遵守 `exec.signal` 取消，所有画布回写动作绝不静默出图）。
+
+### 11.2 预览舞台 A/B 卷帘拉杆对比（Before / After Split Curtain）（`src/client/stage/`）
+
+1. **双触发入口**：
+   - **原图 vs 成图一键对比**：当选中作业或画廊记录带有 `beforeReferenceImageUrl`（垫图、控图、局部重绘或面部精修）时，舞台顶栏自动浮现「⇄ 对比原图」开关；
+   - **任意双图自由对比**：在胶片条或画廊抽屉任意作品上点击「钉为对比基准 A」，再点选任意另一张作品即进入 `A（左）vs B（右）` 同屏卷帘对比。
+2. **零形变同构几何与无障碍交互**：
+   - 双图层严格共享同一套等比容器尺寸（`object-fit: contain`），上层图通过 `clip-path: inset(0 ${100 - splitPct}% 0 0)` 裁切（严禁改变 `width` 导致上层图挤压变形），适配任意画幅比例、460px 右栏、宽屏及独立预览窗；
+   - 分割手柄支持指针拖拽（`PointerEvent` 捕获）与键盘方向键微调（`role="slider"`, `aria-valuemin=0`, `aria-valuemax=100`），左右四角悬浮半透明 `A · 基准` / `B · 当前` 胶囊标签（`corner-shape: round`）。
+
+### 11.3 内置零依赖 Canvas 手绘局部重绘涂抹板（`InpaintMaskModal` + `upload-input` 联动）
+
+1. **双入口唤起**：
+   - 从 `image_load_inpaint_mask` 积木卡片内点击「🖌 手绘涂抹重绘区域」直接打开；
+   - 从预览舞台成图或画廊卡片点击「🎨 局部涂抹重绘」，自动将该成图载入涂抹板并在完成后自动挂载/切换至画布 `image_load_inpaint_mask` 积木。
+2. **工具栏与实时红线 3 面积联动**：
+   - 支持 **画笔（Brush）**、**橡皮擦（Eraser）**、**笔刷粗细滑块（8px～120px）**、**撤销笔画（Undo）**、**清空重涂（Clear）** 与 **反选区域（Invert）**，按 `Esc` 安全分层关闭弹窗；
+   - 每次落笔实时计算涂抹像素占比 `maskAreaRatio = paintedPixels / totalPixels` 并显示百分比胶囊；当画布为 `krea2` 且 `maskAreaRatio >= KREA2_LARGE_MASK_RATIO_THRESHOLD`（`0.25`，即 `25%`）时，行内即时温和提示「涂抹面积已达 25%+，Krea 2 将锁定 CFG = 1.0 保障不爆显存」。
+3. **非破坏性 RGBA 合成铁律（严防预乘 Alpha 黑斑 Bug）**：
+   - ComfyUI `LoadImage` + `VAEEncodeForInpaint` 的真实语义为 `mask = 1 - alpha / 255`（见 `src/host/mask-inspector.ts:105, 237`）：**被涂抹待重绘像素 `Alpha = 0`，保留不改像素 `Alpha = 255`**；
+   - **严禁在底图 Canvas 上直接使用 `globalCompositeOperation = 'destination-out'`**（浏览器预乘 Alpha 缓冲区会将透明像素的 `(R, G, B)` 一并清零为纯黑 `(0,0,0)`，导致 `denoise < 1.0` 局部微调时潜空间编码出现黑斑）！必须维护独立的「原始 RGB 像素层」与「遮罩笔画层」，导出时通过 `ImageData` 逐像素合成：**100% 原样保留底图 `(R, G, B)` 字节，仅将涂抹处 `A` 置 `0`、未涂抹处 `A` 置 `255`**，导出标准非隔行 8-bit RGBA PNG；
+   - `POST /comfy-scratch/api/media/upload-input` 对上传的 `.png` 同步执行 `analyzePngMaskAreaRatio(rawBytes)` 并在响应 JSON 返回 `{ maskAreaKnown, maskAreaRatio }`，客户端直接写入积木参数并与运行前 `_frozen_masks` 二次校验无缝闭环。
