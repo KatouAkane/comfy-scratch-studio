@@ -13,10 +13,11 @@ import type {
   SimulatorMode,
 } from '../shared/index.js';
 import { Rx9070XtSimulator } from '../simulator/index.js';
-import { resolveDistroLayout } from './distro-detector.js';
+import { resolveDistroLayout, type ParsedExtraModelPaths } from './distro-detector.js';
 import {
   type ExecutionTrustContext,
   formatUrlOriginFromParts,
+  resolveSafeLocalRealDirSync,
   validateComfyBaseUrl,
   validateLocalFilesystemPath,
   verifyTrustedComfyLayout,
@@ -117,11 +118,46 @@ export function resolveDefaultPythonExecutable(comfyInstallDir: string): string 
   return resolveDistroLayout({ comfyInstallDir }).pythonExecPath;
 }
 
-export function formatExtraModelPathsYaml(comfySharedDir: string): string {
+function sanitizeVerifiedYamlDirs(dirs: readonly string[] | undefined): string[] {
+  if (!dirs || dirs.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of dirs) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) continue;
+    const verified = resolveSafeLocalRealDirSync(trimmed);
+    if (!verified) continue;
+    const normalized = verified.replace(/\\/g, '/');
+    const key = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+function appendYamlDirField(lines: string[], key: string, dirs: readonly string[]): void {
+  if (dirs.length === 0) return;
+  if (dirs.length === 1) {
+    lines.push(`  ${key}: ${JSON.stringify(dirs[0]!)}`);
+    return;
+  }
+  lines.push(`  ${key}: |`);
+  for (const dir of dirs) {
+    lines.push(`    ${dir}`);
+  }
+}
+
+export function formatExtraModelPathsYaml(
+  comfySharedDir: string,
+  sanitizedExtraPaths?: ParsedExtraModelPaths | null,
+): string {
   const normalizedBase = path.resolve(comfySharedDir).replace(/\\/g, '/');
-  return [
+  const lines: string[] = [
     'comfy_scratch_shared:',
-    `  base_path: "${normalizedBase}"`,
+    `  base_path: ${JSON.stringify(normalizedBase)}`,
     '  checkpoints: models/checkpoints',
     '  unet: |',
     '    models/unet',
@@ -139,8 +175,42 @@ export function formatExtraModelPathsYaml(comfySharedDir: string): string {
     '  loras: models/loras',
     '  controlnet: models/controlnet',
     '  upscale_models: models/upscale_models',
-    '',
-  ].join('\n');
+  ];
+
+  if (sanitizedExtraPaths) {
+    const checkpoints = sanitizeVerifiedYamlDirs(sanitizedExtraPaths.checkpointsDirs);
+    const unet = sanitizeVerifiedYamlDirs(sanitizedExtraPaths.unetDirs);
+    const clip = sanitizeVerifiedYamlDirs(sanitizedExtraPaths.clipDirs);
+    const vae = sanitizeVerifiedYamlDirs(sanitizedExtraPaths.vaeDirs);
+    const loras = sanitizeVerifiedYamlDirs(sanitizedExtraPaths.lorasDirs);
+    const controlnet = sanitizeVerifiedYamlDirs(sanitizedExtraPaths.controlnetDirs);
+    const upscales = sanitizeVerifiedYamlDirs(sanitizedExtraPaths.upscaleModelsDirs);
+
+    if (
+      checkpoints.length > 0 ||
+      unet.length > 0 ||
+      clip.length > 0 ||
+      vae.length > 0 ||
+      loras.length > 0 ||
+      controlnet.length > 0 ||
+      upscales.length > 0
+    ) {
+      lines.push('');
+      lines.push('comfy_scratch_verified_extra:');
+      appendYamlDirField(lines, 'checkpoints', checkpoints);
+      appendYamlDirField(lines, 'unet', unet);
+      appendYamlDirField(lines, 'diffusion_models', unet);
+      appendYamlDirField(lines, 'clip', clip);
+      appendYamlDirField(lines, 'text_encoders', clip);
+      appendYamlDirField(lines, 'vae', vae);
+      appendYamlDirField(lines, 'loras', loras);
+      appendYamlDirField(lines, 'controlnet', controlnet);
+      appendYamlDirField(lines, 'upscale_models', upscales);
+    }
+  }
+
+  lines.push('');
+  return lines.join('\n');
 }
 
 export async function prepareComfyLaunchSpec(params: {
@@ -151,6 +221,7 @@ export async function prepareComfyLaunchSpec(params: {
   readonly hardwareProfile?: HardwareBackendProfile;
   readonly pythonExecPath?: string;
   readonly dshHome?: string;
+  readonly appDataDir?: string;
   readonly trustContext?: ExecutionTrustContext;
   readonly resolvePythonExecutable?: (installDir: string) => string;
 }): Promise<ComfyLaunchSpec> {
@@ -178,6 +249,7 @@ export async function prepareComfyLaunchSpec(params: {
     comfySharedDir: params.comfySharedDir,
     ...(params.pythonExecPath ? { pythonExecPath: params.pythonExecPath } : {}),
     ...(params.dshHome ? { dshHome: params.dshHome } : {}),
+    ...(params.appDataDir !== undefined ? { appDataDir: params.appDataDir } : {}),
   });
   const effectiveCodeDir = verifiedLayout.comfyCodeDir;
   const rawAssetRoot = layout.primaryAssetRoot || params.comfySharedDir;
@@ -203,9 +275,15 @@ export async function prepareComfyLaunchSpec(params: {
   });
   const pythonCommand = verifiedPython.pythonExecPath;
 
+  // W3R-07: Materialize ONE dedicated Host-sanitized launch YAML containing ONLY verified safe
+  // directories; NEVER pass raw install-root or Desktop `extra_model_paths.yaml` directly to ComfyUI!
   await mkdir(params.runtimeTempDir, { recursive: true, mode: 0o700 });
   const extraModelPathsFile = path.join(params.runtimeTempDir, 'extra_model_paths.yaml');
-  await writeFile(extraModelPathsFile, formatExtraModelPathsYaml(effectiveAssetRoot), 'utf8');
+  await writeFile(
+    extraModelPathsFile,
+    formatExtraModelPathsYaml(effectiveAssetRoot, layout.extraModelPaths),
+    'utf8',
+  );
 
   const outputDir = path.join(effectiveAssetRoot, 'output');
   const userInputDir = path.join(effectiveAssetRoot, 'input');
@@ -220,13 +298,6 @@ export async function prepareComfyLaunchSpec(params: {
       : RX9070XT_VERIFIED_ROCM_FLAGS;
 
   const extraConfigArgs: string[] = ['--extra-model-paths-config', extraModelPathsFile];
-  if (
-    layout.extraModelPaths &&
-    existsSync(layout.extraModelPaths.configPath) &&
-    layout.extraModelPaths.configPath.toLowerCase().endsWith('.yaml')
-  ) {
-    extraConfigArgs.push('--extra-model-paths-config', layout.extraModelPaths.configPath);
-  }
 
   const args: string[] = [
     'main.py',

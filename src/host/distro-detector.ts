@@ -723,16 +723,20 @@ export function resolveDistroLayout(params: {
   }
 
   // Parse existing `extra_model_paths.yaml` (if any) + Stability Matrix shared `Models/`
-  const yamlCandidates = [
-    path.join(comfyCodeDir, 'extra_model_paths.yaml'),
-    path.join(packageRoot, 'extra_model_paths.yaml'),
+  // W3R-07: Enforce identical non-reparse/non-symlink real-file verification on install-root YAML
+  // as on Desktop instance-model-paths and runtime argv configs.
+  const yamlCandidates: ReadonlyArray<{ readonly yamlPath: string; readonly parentDir: string }> = [
+    { yamlPath: path.join(comfyCodeDir, 'extra_model_paths.yaml'), parentDir: comfyCodeDir },
+    { yamlPath: path.join(packageRoot, 'extra_model_paths.yaml'), parentDir: packageRoot },
   ];
   let extraModelPaths: ParsedExtraModelPaths | null = null;
-  for (const yamlPath of yamlCandidates) {
-    if (safeFileExists(yamlPath)) {
+  for (const { yamlPath, parentDir } of yamlCandidates) {
+    const realYaml = resolveSafeLocalRealFileSync(yamlPath);
+    const realParent = resolveSafeLocalRealDirSync(parentDir);
+    if (realYaml && realParent && isPathInsideRoot(realParent, realYaml, { allowEqual: false })) {
       try {
-        const content = readFileSync(yamlPath, 'utf8');
-        extraModelPaths = parseExtraModelPathsYaml(content, yamlPath);
+        const content = readFileSync(realYaml, 'utf8');
+        extraModelPaths = parseExtraModelPathsYaml(content, realYaml);
         break;
       } catch {
         // ignore unreadable YAML
