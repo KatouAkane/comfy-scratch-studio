@@ -559,4 +559,67 @@ describe('W3R-14 [P2]: Real-PNG Host mask ratio boundary (0.249 vs 0.250) on POS
     const queueRes = await host.request({ method: 'GET', url: '/comfy-scratch/api/queue' });
     expect(queueRes.json.queueDepth).toBe(0);
   });
+
+  it('W3R-09: preserves unsynced positive prompt edit when immediately clicking stage refine even if stage artwork has an archived galleryEntryId', async () => {
+    const host = mountHost({ defaultGateMode: 'auto_run' });
+    const initial = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initialWs = initial.json.workspace as ScratchWorkspaceAst;
+    const initialRev = initial.json.workspaceRevision as number;
+
+    let restoreCalls = 0;
+    const store = new StudioStore({
+      initialWorkspace: initialWs,
+      initialLearningMode: false,
+      transport: {
+        putWorkspace: async (ws, opts) => {
+          const r = await host.request({
+            method: 'PUT',
+            url: '/comfy-scratch/api/workspace',
+            body: { workspace: ws, ...(opts?.baseRevision !== undefined ? { baseRevision: opts.baseRevision } : {}) },
+          });
+          return r.json as never;
+        },
+        restoreGalleryEntry: async () => {
+          restoreCalls += 1;
+          return { ok: true, workspace: initialWs };
+        },
+        setWorkspaceGateMode: async (payload) => {
+          const r = await host.request({
+            method: 'POST',
+            url: '/comfy-scratch/api/workspace/gate-mode',
+            body: payload,
+          });
+          return r.json as never;
+        },
+      },
+    });
+    // Sync initial host revision
+    store.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initialWs, workspaceRevision: initialRev },
+    });
+
+    const editedText = 'fresh_stage_prompt_edit_before_refine_with_gallery_id';
+    store.updateBlockParam('prompt_pos_1', 'text', editedText);
+
+    // Immediately click Stage refine while galleryEntryId is non-null & debounce PUT hasn't fired
+    const entered = await store.sendImageToInpaintRefine({
+      origin: 'stage',
+      imageUrl: '/comfy-scratch/api/media/view?filename=gal_1.png',
+      filename: 'gal_1.png',
+      galleryEntryId: 'gal_archived_1',
+      seed: 12345,
+    });
+    expect(entered).toBe(true);
+    expect(restoreCalls).toBe(0);
+    expect(store.getSnapshot().workspace.gateMode).toBe('review_first');
+    expect(store.getSnapshot().workspace.blocks.prompt_pos_1?.params.text).toBe(editedText);
+
+    const hostAfter = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const hostWsAfter = hostAfter.json.workspace as ScratchWorkspaceAst;
+    expect(hostWsAfter.gateMode).toBe('review_first');
+    expect(hostWsAfter.blocks.prompt_pos_1?.params.text).toBe(editedText);
+  });
 });

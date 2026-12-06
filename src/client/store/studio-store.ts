@@ -2015,6 +2015,8 @@ export class StudioStore {
   private lastSyncedUpdatedAt: string | null = null;
   private hostWorkspaceRevision = 0;
   private localWorkspaceVersion = 0;
+  private lastUserCanvasEditVersion = 0;
+  private lastStageSelectionEditVersion = 0;
   private stageSelectionVersion = 0;
   private inpaintSessionSeq = 0;
   private pendingWorkspaceSyncCount = 0;
@@ -2345,6 +2347,9 @@ export class StudioStore {
     this.rejectedFeedback = null;
     if (options.markDirty !== undefined) {
       this.dirtyFromPreset = options.markDirty;
+      if (options.markDirty) {
+        this.lastUserCanvasEditVersion = this.localWorkspaceVersion;
+      }
     }
     if (options.focusPromptBlockId !== undefined) {
       this.focusPromptBlockId = options.focusPromptBlockId;
@@ -2888,6 +2893,7 @@ export class StudioStore {
     this.selectedGalleryEntryId = null;
     this.selectedImageIndex = safeIdx;
     this.stageSelectionVersion += 1;
+    this.lastStageSelectionEditVersion = this.localWorkspaceVersion;
     this.emit();
   }
 
@@ -2907,6 +2913,7 @@ export class StudioStore {
     this.selectedStageJobId = nextJobId;
     this.selectedImageIndex = safeIdx;
     this.stageSelectionVersion += 1;
+    this.lastStageSelectionEditVersion = this.localWorkspaceVersion;
     this.emit();
   }
 
@@ -5067,6 +5074,11 @@ export class StudioStore {
    * when falling back to the current canvas recipe & seed.
    */
   async sendImageToInpaintRefine(request: InpaintRefineRequest): Promise<boolean> {
+    // Capture pending local edit status BEFORE cancelling the debounced PUT timer (W3R-09)!
+    const hadPendingLocalSyncAtEntry =
+      this.syncTimer !== null || this.pendingWorkspaceSyncCount > 0;
+    const userEditedCanvasSinceStageSelect =
+      this.lastUserCanvasEditVersion > this.lastStageSelectionEditVersion;
     // Cancel any queued debounced workspace PUT so an older `auto_run` snapshot cannot race ahead
     if (this.syncTimer) {
       clearTimeout(this.syncTimer);
@@ -5116,7 +5128,11 @@ export class StudioStore {
       filename = request.filename;
       sourceSeed = request.seed ?? null;
       sourceEntryId = request.galleryEntryId ?? null;
-      if (sourceEntryId) {
+      // W3R-09: When refining directly from the Stage right after editing the canvas prompt/blocks,
+      // preserve the user's fresh edits instead of overwriting them with the archived gallery recipe!
+      const preserveFreshStageEdits =
+        hadPendingLocalSyncAtEntry || userEditedCanvasSinceStageSelect;
+      if (sourceEntryId && !preserveFreshStageEdits) {
         recipeRestored = await this.restoreGalleryEntry(sourceEntryId, true);
       }
       labelZh = sourceSeed !== null ? `舞台成图 #${sourceSeed}` : '舞台成图';
@@ -5126,13 +5142,16 @@ export class StudioStore {
     // entering refine (even if local state already shows review_first), and atomically include any
     // unsynced local canvas edits so entering refine never discards pending edits!
     const gateForcedReview = this.workspace.gateMode === 'auto_run';
-    const hadPendingLocalSync = this.syncTimer !== null || this.pendingWorkspaceSyncCount > 0;
+    const hadPendingLocalSync =
+      hadPendingLocalSyncAtEntry || this.syncTimer !== null || this.pendingWorkspaceSyncCount > 0;
     if (this.syncTimer) {
       clearTimeout(this.syncTimer);
       this.syncTimer = null;
     }
     const localGatedSnapshot = setWorkspaceGateMode(this.workspace, 'review_first');
-    const shouldCarryLocalEdits = !recipeRestored && (hadPendingLocalSync || this.dirtyFromPreset);
+    const shouldCarryLocalEdits =
+      !recipeRestored &&
+      (hadPendingLocalSync || this.dirtyFromPreset || userEditedCanvasSinceStageSelect);
 
     if (this.transport.setWorkspaceGateMode) {
       try {

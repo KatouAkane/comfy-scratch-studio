@@ -1877,36 +1877,54 @@ body[data-ds-dark-theme] .cs-block-svg-frame {
   bottom: 10px;
   margin: 12px auto 0;
   width: fit-content;
-  max-width: calc(100% - 24px);
-  display: inline-flex;
+  max-width: calc(100% - 20px);
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  padding: 8px 14px;
-  border-radius: 999px;
-  corner-shape: round;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 8px 12px;
+  border-radius: 12px;
   background: var(--cs-surface-elevated);
   color: var(--cs-text-primary);
   border: 1px solid var(--cs-border-strong);
   box-shadow: var(--cs-shadow-panel);
   font-size: 12px;
+  line-height: 1.4;
   font-weight: 500;
   z-index: 50;
 }
 
+.cs-undo-toast > span,
+.cs-status-toast > span {
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .cs-undo-toast-btn {
   border: 0;
-  border-radius: 999px;
-  corner-shape: round;
+  border-radius: 8px;
   padding: 3px 10px;
   background: var(--cs-accent-primary);
   color: #ffffff;
   font-size: 11.5px;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
 .cs-undo-toast-close {
   border: 0;
+  border-radius: 6px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
   background: transparent;
   color: var(--cs-text-secondary);
   font-size: 14px;
