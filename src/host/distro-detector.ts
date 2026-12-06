@@ -14,6 +14,12 @@ import {
   type HardwareProfileSetting,
 } from '../shared/index.js';
 import { isPathInsideRoot } from './network-security.js';
+import {
+  isPlausibleLocalPythonPathSync,
+  isUncOrDevicePath,
+  resolveSafeLocalRealDirSync,
+  resolveSafeLocalRealFileSync,
+} from './env-security.js';
 
 const GB = 1024 * 1024 * 1024;
 const MB = 1024 * 1024;
@@ -91,8 +97,23 @@ function safeDirExists(targetPath: string): boolean {
 }
 
 function isUncOrRemotePath(rawPath: string): boolean {
-  const trimmed = rawPath.trim();
-  return trimmed.startsWith('\\\\') || trimmed.startsWith('//') || /^[a-z]+:\/\//i.test(trimmed);
+  return isUncOrDevicePath(rawPath);
+}
+
+function hasParentTraversalSegment(rawPath: string): boolean {
+  return /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(rawPath);
+}
+
+function resolveTrustedDirWithChecker(
+  candidatePath: string,
+  checkDirExists: (dirPath: string) => boolean,
+): string | null {
+  if (checkDirExists === safeDirExists) {
+    return resolveSafeLocalRealDirSync(candidatePath);
+  }
+  const resolved = path.resolve(candidatePath);
+  if (isUncOrRemotePath(resolved)) return null;
+  return checkDirExists(resolved) ? resolved : null;
 }
 
 export function getDistroKindLabelZh(kind: ComfyDistroKind): string {
@@ -193,14 +214,40 @@ export function parseExtraModelPathsYaml(
   const controlnets = new Set<string>();
   const allRoots = new Set<string>();
 
+  const useRealFsValidation = checkDirExists === safeDirExists;
+  const realConfigDir = useRealFsValidation ? resolveSafeLocalRealDirSync(configDir) : configDir;
+
   for (const [, kv] of sections) {
     const rawBase = kv.base_path?.[0]?.trim() ?? '';
-    if (rawBase && isUncOrRemotePath(rawBase)) {
+    if (rawBase && (isUncOrRemotePath(rawBase) || hasParentTraversalSegment(rawBase))) {
       continue;
     }
-    const baseDir = rawBase ? path.resolve(configDir, rawBase) : configDir;
-    if (rawBase) onBasePath?.(baseDir, kv.is_default?.[0]?.toLowerCase() === 'true');
-    if (rawBase && checkDirExists(baseDir)) {
+
+    let baseDir: string;
+    if (!rawBase) {
+      if (!realConfigDir) continue;
+      baseDir = realConfigDir;
+    } else if (path.isAbsolute(rawBase)) {
+      // Explicit external local model root: must resolve to a local non-symlink/non-UNC volume directory
+      const trustedAbsBase = resolveTrustedDirWithChecker(rawBase, checkDirExists);
+      if (!trustedAbsBase) continue;
+      baseDir = trustedAbsBase;
+    } else {
+      // Relative `base_path`: strictly constrained inside configDir (both lexically and after realpath)
+      if (!realConfigDir) continue;
+      const lexicalBase = path.resolve(realConfigDir, rawBase);
+      if (!isPathInsideRoot(realConfigDir, lexicalBase, { allowEqual: true })) {
+        continue;
+      }
+      const trustedRelBase = resolveTrustedDirWithChecker(lexicalBase, checkDirExists);
+      if (!trustedRelBase || !isPathInsideRoot(realConfigDir, trustedRelBase, { allowEqual: true })) {
+        continue;
+      }
+      baseDir = trustedRelBase;
+    }
+
+    if (rawBase) {
+      onBasePath?.(baseDir, kv.is_default?.[0]?.toLowerCase() === 'true');
       allRoots.add(baseDir);
     }
 
@@ -210,17 +257,24 @@ export function parseExtraModelPathsYaml(
         for (const entry of entries) {
           for (const sub of entry.split(/\r?\n/)) {
             const cleaned = sub.trim();
-            if (!cleaned || isUncOrRemotePath(cleaned)) continue;
-            const resolved = path.resolve(baseDir, cleaned);
-            // Reject `..` traversal escaping explicit `base_path`
-            if (rawBase && !path.isAbsolute(cleaned)) {
-              if (!isPathInsideRoot(baseDir, resolved, { allowEqual: true })) {
-                continue;
+            if (!cleaned || isUncOrRemotePath(cleaned) || hasParentTraversalSegment(cleaned)) continue;
+            if (path.isAbsolute(cleaned)) {
+              const trustedAbs = resolveTrustedDirWithChecker(cleaned, checkDirExists);
+              if (trustedAbs) {
+                targetSet.add(trustedAbs);
+                allRoots.add(rawBase ? baseDir : trustedAbs);
               }
+              continue;
             }
-            if (checkDirExists(resolved)) {
-              targetSet.add(resolved);
-              allRoots.add(rawBase ? baseDir : resolved);
+            // Constrain ALL relative sub-entries inside `baseDir` (whether `rawBase` was explicit or implicit `configDir`)
+            const resolved = path.resolve(baseDir, cleaned);
+            if (!isPathInsideRoot(baseDir, resolved, { allowEqual: true })) {
+              continue;
+            }
+            const trustedRel = resolveTrustedDirWithChecker(resolved, checkDirExists);
+            if (trustedRel && isPathInsideRoot(baseDir, trustedRel, { allowEqual: true })) {
+              targetSet.add(trustedRel);
+              allRoots.add(rawBase ? baseDir : trustedRel);
             }
           }
         }
@@ -374,41 +428,68 @@ export function mergeParsedExtraModelPaths(
 export function readComfyDesktopUserConfig(
   appDataDir = process.platform === 'win32' ? process.env.APPDATA : '',
 ): ComfyDesktopUserConfigInfo {
-  const root = path.join(appDataDir || '.', 'Comfy Desktop');
-  const readJson = (name: string) => {
-    try { return appDataDir ? JSON.parse(readFileSync(path.join(root, name), 'utf8')) : null; }
-    catch { return null; }
+  const empty: ComfyDesktopUserConfigInfo = {
+    basePath: null,
+    installDirs: [],
+    defaultSharedRoot: null,
+    extraModelPaths: null,
   };
-  const local = (v: unknown): v is string =>
-    typeof v === 'string' && path.isAbsolute(v) && !isUncOrRemotePath(v);
+  if (!appDataDir) return empty;
+  const realRoot = resolveSafeLocalRealDirSync(path.join(appDataDir, 'Comfy Desktop'));
+  if (!realRoot) return empty;
+
+  const readJson = (name: string) => {
+    try {
+      const realFile = resolveSafeLocalRealFileSync(path.join(realRoot, name));
+      if (!realFile || !isPathInsideRoot(realRoot, realFile)) return null;
+      return JSON.parse(readFileSync(realFile, 'utf8'));
+    } catch {
+      return null;
+    }
+  };
+  const trustedLocalDir = (v: unknown): string | null => {
+    if (typeof v !== 'string' || !path.isAbsolute(v) || isUncOrRemotePath(v) || hasParentTraversalSegment(v)) {
+      return null;
+    }
+    return resolveSafeLocalRealDirSync(v);
+  };
   const base = readJson('config.json')?.basePath;
   const installations = readJson('installations.json');
   const installDirs = new Set<string>();
   function collect(value: unknown): void {
-    if (local(value)) installDirs.add(path.resolve(value));
+    const validDir = trustedLocalDir(value);
+    if (validDir) installDirs.add(validDir);
     else if (value && typeof value === 'object') Object.values(value).forEach(collect);
   }
   collect(installations);
-  const dir = path.join(root, 'instance-model-paths');
+  const realInstanceDir = resolveSafeLocalRealDirSync(path.join(realRoot, 'instance-model-paths'));
   const extras: ParsedExtraModelPaths[] = [];
   let defaultSharedRoot: string | null = null;
-  if (appDataDir && safeDirExists(dir)) {
+  if (realInstanceDir && isPathInsideRoot(realRoot, realInstanceDir)) {
     let names: string[] = [];
-    try { names = readdirSync(dir).sort(); } catch { /* inaccessible config */ }
+    try { names = readdirSync(realInstanceDir).sort(); } catch { /* inaccessible config */ }
     for (const name of names.filter(name => /\.ya?ml$/i.test(name))) {
-      const file = path.join(dir, name);
+      const realFile = resolveSafeLocalRealFileSync(path.join(realInstanceDir, name));
+      if (!realFile || !isPathInsideRoot(realInstanceDir, realFile)) continue;
       try {
-        const content = readFileSync(file, 'utf8');
-        extras.push(parseExtraModelPathsYaml(content, file, safeDirExists, (baseDir, isDefault) => {
-          const shared = path.basename(baseDir).toLowerCase() === 'models'
-            ? path.dirname(baseDir) : baseDir;
-          if ((!defaultSharedRoot || isDefault) && safeDirExists(shared)) defaultSharedRoot = shared;
+        const content = readFileSync(realFile, 'utf8');
+        extras.push(parseExtraModelPathsYaml(content, realFile, safeDirExists, (baseDir, isDefault) => {
+          const verifiedBase = resolveSafeLocalRealDirSync(baseDir);
+          if (!verifiedBase) return;
+          const sharedCandidate = path.basename(verifiedBase).toLowerCase() === 'models'
+            ? path.dirname(verifiedBase) : verifiedBase;
+          const verifiedShared = resolveSafeLocalRealDirSync(sharedCandidate);
+          if ((!defaultSharedRoot || isDefault) && verifiedShared) defaultSharedRoot = verifiedShared;
         }));
       } catch { /* skip unreadable instance configuration */ }
     }
   }
-  return { basePath: local(base) ? path.resolve(base) : null, installDirs: [...installDirs],
-    defaultSharedRoot, extraModelPaths: mergeParsedExtraModelPaths(extras) };
+  return {
+    basePath: trustedLocalDir(base),
+    installDirs: [...installDirs],
+    defaultSharedRoot,
+    extraModelPaths: mergeParsedExtraModelPaths(extras),
+  };
 }
 
 export function extractRuntimeModelPathsFromArgv(
@@ -417,16 +498,28 @@ export function extractRuntimeModelPathsFromArgv(
 ): { readonly baseDirectory: string | null; readonly extraModelPaths: ParsedExtraModelPaths | null } {
   let baseDirectory: string | null = null;
   const configs: ParsedExtraModelPaths[] = [];
+  const useRealFs = checkDirExists === safeDirExists;
   for (let i = 0; i < argv.length; i++) {
     const match = /^(--base-directory|--extra-model-paths-config)(?:=(.*))?$/.exec(argv[i]!);
     if (!match) continue;
     const value = match[2] ?? argv[i + 1];
-    if (!value || value.startsWith('--') || !path.isAbsolute(value) || isUncOrRemotePath(value)) continue;
+    if (
+      !value ||
+      value.startsWith('--') ||
+      !path.isAbsolute(value) ||
+      isUncOrRemotePath(value) ||
+      hasParentTraversalSegment(value)
+    ) {
+      continue;
+    }
     if (match[2] === undefined) i++;
     if (match[1] === '--base-directory') {
-      if (checkDirExists(value)) baseDirectory = path.resolve(value);
+      const verified = resolveTrustedDirWithChecker(value, checkDirExists);
+      if (verified) baseDirectory = verified;
     } else {
-      try { configs.push(parseExtraModelPathsYaml(readTextFile(value), value, checkDirExists)); }
+      const targetConfig = useRealFs ? resolveSafeLocalRealFileSync(value) : path.resolve(value);
+      if (!targetConfig) continue;
+      try { configs.push(parseExtraModelPathsYaml(readTextFile(targetConfig), targetConfig, checkDirExists)); }
       catch { /* stale runtime argument */ }
     }
   }
@@ -453,7 +546,7 @@ export function resolveDistroLayout(params: {
       comfyCodeDir: '',
       mainPyExists: false,
       pythonExecPath: explicitPython || (process.platform === 'win32' ? 'python.exe' : 'python3'),
-      pythonExists: explicitPython ? safeFileExists(explicitPython) : false,
+      pythonExists: explicitPython ? isPlausibleLocalPythonPathSync(explicitPython) : false,
       primaryAssetRoot: rawShared || '',
       inPlaceAssetMode: false,
       extraModelPaths: null,
@@ -542,8 +635,12 @@ export function resolveDistroLayout(params: {
 
   // Resolve Python executable
   const pythonCandidates: string[] = [];
-  if (explicitPython) {
-    pythonCandidates.push(path.resolve(explicitPython));
+  const validExplicitPython =
+    explicitPython && isPlausibleLocalPythonPathSync(explicitPython)
+      ? path.resolve(explicitPython)
+      : '';
+  if (validExplicitPython) {
+    pythonCandidates.push(validExplicitPython);
   }
   if (distroKind === 'akibanzu_launcher') {
     pythonCandidates.push(
@@ -577,7 +674,7 @@ export function resolveDistroLayout(params: {
       : 'python3';
   let pythonExists = false;
   for (const cand of pythonCandidates) {
-    if (safeFileExists(cand)) {
+    if (safeFileExists(cand) && (cand !== validExplicitPython || isPlausibleLocalPythonPathSync(cand))) {
       resolvedPython = cand;
       pythonExists = true;
       break;

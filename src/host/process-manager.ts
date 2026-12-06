@@ -14,6 +14,12 @@ import type {
 } from '../shared/index.js';
 import { Rx9070XtSimulator } from '../simulator/index.js';
 import { resolveDistroLayout } from './distro-detector.js';
+import {
+  validateComfyBaseUrl,
+  validateLocalFilesystemPath,
+  verifyTrustedComfyLayout,
+  verifyTrustedPythonInterpreter,
+} from './env-security.js';
 
 export type ProcessPriorityLevel = 'below_normal' | 'normal';
 
@@ -52,6 +58,7 @@ export interface ProcessManagerSettingsView {
   readonly belowNormalPriority: boolean;
   readonly hardwareProfile?: HardwareBackendProfile;
   readonly pythonExecPath?: string;
+  readonly approvedRemoteComfyOrigin?: string;
 }
 
 export interface ProcessStepOutputEvent {
@@ -78,6 +85,7 @@ export interface ProcessManagerOptions {
   readonly isPidAlive?: (pid: number) => boolean;
   readonly prioritySetter?: ProcessPrioritySetter;
   readonly resolvePythonExecutable?: (installDir: string) => string;
+  readonly dshHome?: string;
   readonly runtimeTempDir?: string;
   readonly coldStartTimeoutMs?: number;
   readonly restartReadyTimeoutMs?: number;
@@ -138,19 +146,44 @@ export async function prepareComfyLaunchSpec(params: {
   readonly runtimeTempDir: string;
   readonly hardwareProfile?: HardwareBackendProfile;
   readonly pythonExecPath?: string;
+  readonly dshHome?: string;
   readonly resolvePythonExecutable?: (installDir: string) => string;
 }): Promise<ComfyLaunchSpec> {
-  const parsedUrl = new URL(params.comfyBaseUrl);
-  const listenHost = parsedUrl.hostname || '127.0.0.1';
-  const listenPort = parsedUrl.port ? Number(parsedUrl.port) : 8188;
+  // W3-03: Local managed child process may ONLY listen on loopback!
+  const validatedUrl = validateComfyBaseUrl(params.comfyBaseUrl, { requireLoopback: true });
+  const listenHost = validatedUrl.hostname || '127.0.0.1';
+  const listenPort = validatedUrl.port;
 
+  // W3-01: Verify trusted ComfyUI layout & main.py (local non-reparse path)
+  const verifiedLayout = await verifyTrustedComfyLayout(params.comfyInstallDir);
   const layout = resolveDistroLayout({
-    comfyInstallDir: params.comfyInstallDir,
+    comfyInstallDir: verifiedLayout.comfyCodeDir,
     comfySharedDir: params.comfySharedDir,
     ...(params.pythonExecPath ? { pythonExecPath: params.pythonExecPath } : {}),
+    ...(params.dshHome ? { dshHome: params.dshHome } : {}),
   });
-  const effectiveCodeDir = layout.mainPyExists ? layout.comfyCodeDir : params.comfyInstallDir;
-  const effectiveAssetRoot = layout.primaryAssetRoot || params.comfySharedDir;
+  const effectiveCodeDir = verifiedLayout.comfyCodeDir;
+  const rawAssetRoot = layout.primaryAssetRoot || params.comfySharedDir;
+  const validatedAssetRoot = await validateLocalFilesystemPath(rawAssetRoot, {
+    labelZh: '共享模型目录',
+    requireExists: false,
+  });
+  const effectiveAssetRoot = validatedAssetRoot.realPath;
+
+  const explicitPython = params.pythonExecPath?.trim() ?? '';
+  const candidatePython = explicitPython
+    ? explicitPython
+    : params.resolvePythonExecutable
+      ? params.resolvePythonExecutable(effectiveCodeDir)
+      : layout.pythonExecPath;
+
+  // W3-01: Re-verify trusted Python interpreter provenance & CPython binary identity before launch!
+  const verifiedPython = await verifyTrustedPythonInterpreter({
+    pythonExecPath: candidatePython,
+    comfyInstallDir: effectiveCodeDir,
+    ...(params.dshHome ? { dshHome: params.dshHome } : {}),
+  });
+  const pythonCommand = verifiedPython.pythonRealPath;
 
   await mkdir(params.runtimeTempDir, { recursive: true, mode: 0o700 });
   const extraModelPathsFile = path.join(params.runtimeTempDir, 'extra_model_paths.yaml');
@@ -162,13 +195,6 @@ export async function prepareComfyLaunchSpec(params: {
   // (`runtimeTempDir/frozen_inputs`) rather than shared `ComfyUI-Shared/input`!
   const inputDir = path.join(params.runtimeTempDir, 'frozen_inputs');
   await mkdir(inputDir, { recursive: true, mode: 0o700 });
-
-  const explicitPython = params.pythonExecPath?.trim() ?? '';
-  const pythonCommand = explicitPython
-    ? explicitPython
-    : params.resolvePythonExecutable
-      ? params.resolvePythonExecutable(effectiveCodeDir)
-      : layout.pythonExecPath;
 
   const backendFlags =
     params.hardwareProfile === 'cuda_nvidia'
@@ -361,6 +387,7 @@ export class ProcessManager {
   private readonly isPidAliveFn?: (pid: number) => boolean;
   private readonly prioritySetter: ProcessPrioritySetter;
   private readonly resolvePythonExecutable?: (installDir: string) => string;
+  private readonly dshHome?: string;
   private readonly runtimeTempDir: string;
   private readonly coldStartTimeoutMs: number;
   private readonly restartReadyTimeoutMs: number;
@@ -407,6 +434,7 @@ export class ProcessManager {
     }
     this.prioritySetter = options.prioritySetter ?? defaultSetProcessPriority;
     this.resolvePythonExecutable = options.resolvePythonExecutable;
+    this.dshHome = options.dshHome;
     this.runtimeTempDir =
       options.runtimeTempDir ?? path.join(os.tmpdir(), 'comfy-scratch-runtime');
     this.coldStartTimeoutMs = Math.max(200, options.coldStartTimeoutMs ?? 60_000);
@@ -518,7 +546,18 @@ export class ProcessManager {
       return false;
     }
 
-    const baseUrl = this.settings.comfyBaseUrl.trim().replace(/\/+$/, '');
+    const trustedRemote = this.settings.approvedRemoteComfyOrigin
+      ? new Set([this.settings.approvedRemoteComfyOrigin])
+      : undefined;
+    let validatedBaseUrl: string;
+    try {
+      validatedBaseUrl = validateComfyBaseUrl(this.settings.comfyBaseUrl, {
+        ...(trustedRemote ? { trustedRemoteOrigins: trustedRemote } : {}),
+      }).normalizedUrl;
+    } catch {
+      return false;
+    }
+    const baseUrl = validatedBaseUrl;
     const reachable = await this.probeReadyFn(timeoutMs);
 
     if (reachable) {
@@ -831,7 +870,13 @@ export class ProcessManager {
       // R1-11: Always check for lingering managed child / residual PID BEFORE probing or spawning!
       this.assertNoLiveManagedProcess();
 
-      this.resolvedBaseUrl = this.settings.comfyBaseUrl.trim().replace(/\/+$/, '');
+      const trustedRemote = this.settings.approvedRemoteComfyOrigin
+        ? new Set([this.settings.approvedRemoteComfyOrigin])
+        : undefined;
+      const validatedTarget = validateComfyBaseUrl(this.settings.comfyBaseUrl, {
+        ...(trustedRemote ? { trustedRemoteOrigins: trustedRemote } : {}),
+      });
+      this.resolvedBaseUrl = validatedTarget.normalizedUrl;
       if (await this.probeReadyFn(1_000)) {
         this.managedExternalInstance = true;
         this.currentGeneration += 1;
@@ -867,6 +912,7 @@ export class ProcessManager {
         runtimeTempDir: this.runtimeTempDir,
         ...(this.settings.hardwareProfile ? { hardwareProfile: this.settings.hardwareProfile } : {}),
         ...(this.settings.pythonExecPath ? { pythonExecPath: this.settings.pythonExecPath } : {}),
+        ...(this.dshHome ? { dshHome: this.dshHome } : {}),
         ...(this.resolvePythonExecutable
           ? { resolvePythonExecutable: this.resolvePythonExecutable }
           : {}),
@@ -877,6 +923,12 @@ export class ProcessManager {
 
       const pinnedImpact = await matchesPinnedImpactImplementation(path.join(spec.cwd, 'custom_nodes'));
       this.assertNoLiveManagedProcess();
+      // W3-01: Final pre-spawn identity check right before calling spawner()
+      await verifyTrustedPythonInterpreter({
+        pythonExecPath: spec.pythonCommand,
+        comfyInstallDir: spec.cwd,
+        ...(this.dshHome ? { dshHome: this.dshHome } : {}),
+      });
       const launchSpec = pinnedImpact ? {
         ...spec,
         args: ['-B', '-X', 'pycache_prefix=' + path.join(this.runtimeTempDir, 'pycache-' + randomUUID()), ...spec.args],

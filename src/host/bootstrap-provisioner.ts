@@ -184,6 +184,240 @@ export async function isValidRealVenvPythonExecutable(
   }
 }
 
+type SimulatorArtifactDirStatus =
+  | 'missing'
+  | 'pure_sim_stub'
+  | 'real_or_mixed'
+  | 'read_error'
+  | 'reparse_point';
+
+async function readPositiveSimulatorPythonStubStatus(
+  pythonPath: string,
+): Promise<'sim_stub' | 'not_stub' | 'missing' | 'read_error' | 'reparse_point'> {
+  try {
+    const lst = await lstat(pythonPath);
+    if (lst.isSymbolicLink()) return 'reparse_point';
+    if (!lst.isFile()) return 'not_stub';
+    if (lst.size === 0 || lst.size > 4096) return 'not_stub';
+    const probeLen = Math.min(lst.size, 256);
+    const fh = await open(pythonPath, 'r');
+    const head = Buffer.alloc(probeLen);
+    try {
+      const { bytesRead } = await fh.read(head, 0, probeLen, 0);
+      if (bytesRead <= 0) return 'not_stub';
+      const ascii = head.subarray(0, bytesRead).toString('utf8');
+      if (
+        (ascii === SIMULATOR_VENV_STUB_CONTENT && lst.size <= 64) ||
+        ascii.includes('COMFY_SCRATCH_SIMULATOR_STUB')
+      ) {
+        return 'sim_stub';
+      }
+      return 'not_stub';
+    } finally {
+      await fh.close();
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return 'missing';
+    return 'read_error';
+  }
+}
+
+async function inspectSimulatorVenvDirOwnership(
+  targetRootDir: string,
+  venvPythonPath: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<{ readonly status: SimulatorArtifactDirStatus; readonly detailZh: string }> {
+  const venvDir = path.join(targetRootDir, '.venv');
+  let rootReal: string;
+  try {
+    rootReal = await realpath(targetRootDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return { status: 'missing', detailZh: '目标根目录不存在' };
+    return { status: 'read_error', detailZh: `无法解析目标根目录（${code ?? 'IO_ERROR'}）` };
+  }
+
+  try {
+    const lst = await lstat(venvDir);
+    if (lst.isSymbolicLink()) {
+      return { status: 'reparse_point', detailZh: '.venv 为符号链接或目录联接，禁止自动删除' };
+    }
+    if (!lst.isDirectory()) {
+      return { status: 'real_or_mixed', detailZh: '.venv 不是普通目录，禁止自动删除' };
+    }
+    const venvReal = await realpath(venvDir);
+    if (!isPathInsideRoot(rootReal, venvReal)) {
+      return { status: 'reparse_point', detailZh: '.venv 真实落点越出目标目录，禁止自动删除' };
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return { status: 'missing', detailZh: '.venv 不存在' };
+    return { status: 'read_error', detailZh: `读取 .venv 目录失败（${code ?? 'IO_ERROR'}）` };
+  }
+
+  const allowedRelFiles = new Set<string>(
+    platform === 'win32'
+      ? ['scripts/python.exe', 'lib/site-packages/torch/version.py']
+      : ['bin/python', 'lib/python3.12/site-packages/torch/version.py'],
+  );
+
+  const foundFiles: string[] = [];
+  const walk = async (dir: string, relPrefix: string, depth: number): Promise<SimulatorArtifactDirStatus | null> => {
+    if (depth > 8) return 'real_or_mixed';
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return 'read_error';
+    }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      let st;
+      try {
+        st = await lstat(full);
+      } catch {
+        return 'read_error';
+      }
+      if (st.isSymbolicLink()) return 'reparse_point';
+      if (st.isDirectory()) {
+        const sub = await walk(full, rel, depth + 1);
+        if (sub) return sub;
+      } else if (st.isFile()) {
+        const normRel = rel.toLowerCase();
+        if (!allowedRelFiles.has(normRel)) {
+          return 'real_or_mixed';
+        }
+        foundFiles.push(normRel);
+        if (foundFiles.length > allowedRelFiles.size) {
+          return 'real_or_mixed';
+        }
+      } else {
+        return 'real_or_mixed';
+      }
+    }
+    return null;
+  };
+
+  const walkProblem = await walk(venvDir, '', 0);
+  if (walkProblem === 'reparse_point') {
+    return { status: 'reparse_point', detailZh: '.venv 内存在符号链接/联接，禁止自动删除' };
+  }
+  if (walkProblem === 'read_error') {
+    return { status: 'read_error', detailZh: '.venv 内存在不可读条目，已保留目录' };
+  }
+  if (walkProblem === 'real_or_mixed') {
+    return { status: 'real_or_mixed', detailZh: '.venv 包含真实虚拟环境或用户文件（非纯沙盒桩），已保留目录' };
+  }
+
+  const pyStubStatus = await readPositiveSimulatorPythonStubStatus(venvPythonPath);
+  if (pyStubStatus === 'read_error') {
+    return { status: 'read_error', detailZh: '读取 .venv 解释器文件失败（权限不足或文件被占用），已保留目录' };
+  }
+  if (pyStubStatus === 'reparse_point') {
+    return { status: 'reparse_point', detailZh: '.venv 解释器为符号链接，已保留目录' };
+  }
+  if (pyStubStatus === 'not_stub') {
+    return { status: 'real_or_mixed', detailZh: '.venv 解释器不是沙盒占位桩，已保留目录' };
+  }
+
+  const hasTorchStub = await isSimulatorTorchStub(targetRootDir, platform);
+  if (pyStubStatus === 'sim_stub' || hasTorchStub) {
+    return { status: 'pure_sim_stub', detailZh: '已正向核验 .venv 仅含沙盒演练占位文件' };
+  }
+  return { status: 'real_or_mixed', detailZh: '.venv 未命中沙盒占位标记，已保留目录' };
+}
+
+async function inspectSimulatorComfyDirOwnership(
+  targetRootDir: string,
+  comfyCodeDir: string,
+): Promise<{ readonly status: SimulatorArtifactDirStatus; readonly detailZh: string }> {
+  let rootReal: string;
+  try {
+    rootReal = await realpath(targetRootDir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return { status: 'missing', detailZh: '目标根目录不存在' };
+    return { status: 'read_error', detailZh: `无法解析目标根目录（${code ?? 'IO_ERROR'}）` };
+  }
+
+  try {
+    const lst = await lstat(comfyCodeDir);
+    if (lst.isSymbolicLink()) {
+      return { status: 'reparse_point', detailZh: 'ComfyUI 目录为符号链接或目录联接，禁止自动删除' };
+    }
+    if (!lst.isDirectory()) {
+      return { status: 'real_or_mixed', detailZh: 'ComfyUI 目标不是普通目录，禁止自动删除' };
+    }
+    const codeReal = await realpath(comfyCodeDir);
+    if (!isPathInsideRoot(rootReal, codeReal)) {
+      return { status: 'reparse_point', detailZh: 'ComfyUI 目录真实落点越出目标目录，禁止自动删除' };
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return { status: 'missing', detailZh: 'ComfyUI 目录不存在' };
+    return { status: 'read_error', detailZh: `读取 ComfyUI 目录失败（${code ?? 'IO_ERROR'}）` };
+  }
+
+  let entries;
+  try {
+    entries = await readdir(comfyCodeDir, { withFileTypes: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return { status: 'read_error', detailZh: `读取 ComfyUI 目录项失败（${code ?? 'IO_ERROR'}）` };
+  }
+
+  let sawMainStub = false;
+  for (const ent of entries) {
+    const full = path.join(comfyCodeDir, ent.name);
+    let st;
+    try {
+      st = await lstat(full);
+    } catch {
+      return { status: 'read_error', detailZh: `读取 ComfyUI/${ent.name} 失败，已保留目录` };
+    }
+    if (st.isSymbolicLink()) {
+      return { status: 'reparse_point', detailZh: `ComfyUI/${ent.name} 为符号链接，已保留目录` };
+    }
+    if (!st.isFile()) {
+      return {
+        status: 'real_or_mixed',
+        detailZh: `ComfyUI 目录含子目录「${ent.name}」（可能为真实源码/插件/模型），已保留目录`,
+      };
+    }
+    const lower = ent.name.toLowerCase();
+    if (lower === 'main.py') {
+      if (st.size > 4096) {
+        return { status: 'real_or_mixed', detailZh: 'ComfyUI/main.py 为真实源码文件，已保留目录' };
+      }
+      try {
+        const content = await readFile(full, 'utf8');
+        if (!content.startsWith(SIMULATOR_COMFY_MAIN_PREFIX)) {
+          return { status: 'real_or_mixed', detailZh: 'ComfyUI/main.py 不含沙盒占位前缀（真实代码），已保留目录' };
+        }
+        sawMainStub = true;
+      } catch {
+        return { status: 'read_error', detailZh: '读取 ComfyUI/main.py 失败，已保留目录' };
+      }
+    } else if (lower === 'requirements.txt') {
+      if (st.size > 512) {
+        return { status: 'real_or_mixed', detailZh: 'ComfyUI/requirements.txt 为真实依赖清单，已保留目录' };
+      }
+    } else {
+      return {
+        status: 'real_or_mixed',
+        detailZh: `ComfyUI 目录含额外本地文件「${ent.name}」，禁止自动删除`,
+      };
+    }
+  }
+
+  if (!sawMainStub) {
+    return { status: 'real_or_mixed', detailZh: 'ComfyUI 目录未包含沙盒占位 main.py，已保留目录' };
+  }
+  return { status: 'pure_sim_stub', detailZh: '已正向核验 ComfyUI 仅含沙盒演练占位文件' };
+}
+
 async function isSimulatorComfyMainStub(mainPyPath: string): Promise<boolean> {
   try {
     const st = await stat(mainPyPath);
@@ -1882,16 +2116,55 @@ export class BootstrapProvisioner {
         const mainPyTarget = path.join(ticket.comfyCodeDir, 'main.py');
 
         if (!sim) {
-          const hasSimVenvStub =
-            existsSync(venvPythonPath) && !(await isValidRealVenvPythonExecutable(venvPythonPath));
-          const hasSimMainStub = await isSimulatorComfyMainStub(mainPyTarget);
-          const hasSimTorchStub = await isSimulatorTorchStub(ticket.targetRootDir);
-          if (cp?.simulated === true || hasSimVenvStub || hasSimMainStub || hasSimTorchStub) {
-            this.pushLog('检测到此目录残留旧版沙盒演练占位文件，正在自动清理并重建真实本地环境…');
-            if (hasSimVenvStub || hasSimTorchStub || cp?.simulated === true) {
+          const [venvInspect, comfyInspect] = await Promise.all([
+            inspectSimulatorVenvDirOwnership(ticket.targetRootDir, venvPythonPath),
+            inspectSimulatorComfyDirOwnership(ticket.targetRootDir, ticket.comfyCodeDir),
+          ]);
+          const hasAnySimArtifact =
+            cp?.simulated === true ||
+            venvInspect.status === 'pure_sim_stub' ||
+            comfyInspect.status === 'pure_sim_stub';
+
+          // W3-08: Never infer simulator stub from IO errors or stale simulated checkpoints!
+          if (
+            venvInspect.status === 'read_error' ||
+            venvInspect.status === 'reparse_point' ||
+            comfyInspect.status === 'read_error' ||
+            comfyInspect.status === 'reparse_point'
+          ) {
+            const reasons = [
+              venvInspect.status === 'read_error' || venvInspect.status === 'reparse_point'
+                ? venvInspect.detailZh
+                : null,
+              comfyInspect.status === 'read_error' || comfyInspect.status === 'reparse_point'
+                ? comfyInspect.detailZh
+                : null,
+            ].filter(Boolean);
+            throw new BootstrapError(
+              'E_BOOTSTRAP_INVALID_TARGET',
+              409,
+              `目标部署目录存在不可读或重解析点目录，已拒绝自动清理并完整保留现有文件：${reasons.join('；')}。请修复权限或改选新目录。`,
+            );
+          }
+
+          if (hasAnySimArtifact) {
+            const unsafeRealDirs = [
+              venvInspect.status === 'real_or_mixed' ? venvInspect.detailZh : null,
+              comfyInspect.status === 'real_or_mixed' ? comfyInspect.detailZh : null,
+            ].filter(Boolean);
+            if (unsafeRealDirs.length > 0) {
+              throw new BootstrapError(
+                'E_BOOTSTRAP_INVALID_TARGET',
+                409,
+                `检测到历史沙盒标记，但目标目录已存在真实或混合环境文件，已中止自动清理并完整保留目录：${unsafeRealDirs.join('；')}。请改选全新部署目录，或手动确认后再处理。`,
+              );
+            }
+
+            this.pushLog('已正向核验目录仅含旧版沙盒演练占位文件，正在自动清理并重建真实本地环境…');
+            if (venvInspect.status === 'pure_sim_stub') {
               await rm(path.join(ticket.targetRootDir, '.venv'), { recursive: true, force: true });
             }
-            if (hasSimMainStub || cp?.simulated === true) {
+            if (comfyInspect.status === 'pure_sim_stub') {
               await rm(ticket.comfyCodeDir, { recursive: true, force: true });
             }
             await rm(path.join(ticket.targetRootDir, '.bootstrap-checkpoint.json'), {

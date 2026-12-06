@@ -119,12 +119,14 @@ export function isAllowedWriteSecFetchSite(
 }
 
 /**
- * Verifies that a single-valued `Origin` header belongs to the exact same host[:port] authority
- * as the request's `Host` header (normalizing default ports under `Origin`'s HTTP/HTTPS scheme).
+ * Verifies that a single-valued `Origin` header matches the request's `Host` authority
+ * (and, when `expectedProtocol` is provided, strictly matches the server's actual transport
+ * scheme `http:` or `https:` per PROJECT_RULES.md §6.3).
  */
 export function isSameAuthorityWriteOrigin(
   originHeader: string | readonly string[] | undefined,
   hostHeader: string | readonly string[] | undefined,
+  expectedProtocol?: 'http:' | 'https:',
 ): boolean {
   const origin = extractSingleHeaderToken(originHeader);
   const host = extractSingleHeaderToken(hostHeader);
@@ -135,36 +137,41 @@ export function isSameAuthorityWriteOrigin(
   } catch {
     return false;
   }
-  const scheme =
+  const originScheme =
     originUrl.protocol === 'https:'
       ? 'https:'
       : originUrl.protocol === 'http:'
         ? 'http:'
         : null;
-  if (scheme === null) return false;
+  if (originScheme === null) return false;
+  const authoritativeScheme = expectedProtocol ?? originScheme;
+  if (originScheme !== authoritativeScheme) return false;
   let hostUrl: URL;
   try {
-    hostUrl = new URL(`${scheme}//${host}`);
+    hostUrl = new URL(`${authoritativeScheme}//${host}`);
   } catch {
     return false;
   }
-  return hostUrl.hostname !== '' && originUrl.host === hostUrl.host;
+  return hostUrl.hostname !== '' && originUrl.origin === hostUrl.origin;
 }
 
 /**
  * Enforces CSRF write fence across modern browsers (`Sec-Fetch-Site`), official/older DSH Desktop
  * Electron shells (`forwardWebRequest` stripping `Sec-Fetch-Site` & `Origin`), and plain-HTTP LAN
  * `dsh web` sessions (`window.isSecureContext === false` omitting `Sec-Fetch-Site`):
- * 1. If `Origin` is present, it MUST be single-valued and match `Host` authority.
+ * 1. If `Origin` is present, it MUST be single-valued and strictly same-origin with the trusted
+ *    listener protocol (`http:` / `https:`) + `Host` authority.
  * 2. If `Sec-Fetch-Site` is present, it MUST pass `isAllowedWriteSecFetchSite` (`'same-origin'` or `'none'`).
  * 3. If `Sec-Fetch-Site` is absent (`undefined`), the request MUST carry single-valued
  *    `X-Comfy-Scratch-Client: 1` (non-CORS-safelisted custom header).
  */
 export function isAllowedWriteRequestHeaders(
   headers: Readonly<Record<string, string | readonly string[] | undefined>>,
+  options?: { readonly protocol?: 'http:' | 'https:' },
 ): boolean {
   if (headers['origin'] !== undefined) {
-    if (!isSameAuthorityWriteOrigin(headers['origin'], headers['host'])) {
+    const expectedProtocol = options?.protocol ?? 'http:';
+    if (!isSameAuthorityWriteOrigin(headers['origin'], headers['host'], expectedProtocol)) {
       return false;
     }
   }

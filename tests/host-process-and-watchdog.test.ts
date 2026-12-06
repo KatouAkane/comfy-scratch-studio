@@ -25,6 +25,7 @@ import {
 } from '../src/host/index.js';
 import { compileWorkspaceAst } from '../src/compiler/index.js';
 import { buildPresetWorkspaceAst } from '../src/shared/index.js';
+import { createMockTrustedComfyLayout } from './helpers/trusted-comfy-fixture.js';
 
 class FakeChildProcess extends EventEmitter implements ManagedChildProcessHandle {
   readonly pid: number;
@@ -130,6 +131,10 @@ describe('Host ProcessManager, ComfyClient shared model scanner & 10-min Watchdo
     const installDir = path.join(tempRoot, 'ComfyUI-Install');
     const sharedDir = path.join(tempRoot, 'ComfyUI-Shared');
     const runtimeTempDir = path.join(tempRoot, 'runtime-temp');
+    const layout = await createMockTrustedComfyLayout(tempRoot, {
+      codeDir: installDir,
+      sharedDir,
+    });
 
     const spawnedSpecs: ComfyLaunchSpec[] = [];
     const spawnedChildren: FakeChildProcess[] = [];
@@ -153,7 +158,7 @@ describe('Host ProcessManager, ComfyClient shared model scanner & 10-min Watchdo
       settings,
       probeReady: (t) => client.probeReady(t),
       runtimeTempDir,
-      resolvePythonExecutable: () => 'E:\\Comfy-Desktop\\.venv\\Scripts\\python.exe',
+      resolvePythonExecutable: () => layout.pythonExecPath,
       spawner: (spec) => {
         spawnedSpecs.push(spec);
         const proc = new FakeChildProcess(nextPid++);
@@ -336,6 +341,10 @@ describe('Host ProcessManager, ComfyClient shared model scanner & 10-min Watchdo
     const sandbox = await mkdtemp(path.join(os.tmpdir(), 'comfy-cuda-spec-'));
     try {
       const sharedDir = path.join(sandbox, 'ComfyUI-Shared');
+      const layout = await createMockTrustedComfyLayout(sandbox, {
+        codeDir: path.join(sandbox, 'ComfyUI'),
+        sharedDir,
+      });
       await mkdir(path.join(sharedDir, 'models', 'unet'), { recursive: true });
       await writeFile(
         path.join(sharedDir, 'models', 'unet', 'krea2_turbo_nvfp4.safetensors'),
@@ -344,13 +353,13 @@ describe('Host ProcessManager, ComfyClient shared model scanner & 10-min Watchdo
 
       const cudaSpec = await prepareComfyLaunchSpec({
         comfyBaseUrl: 'http://127.0.0.1:8188',
-        comfyInstallDir: path.join(sandbox, 'ComfyUI'),
+        comfyInstallDir: layout.comfyCodeDir,
         comfySharedDir: sharedDir,
         runtimeTempDir: path.join(sandbox, 'rt'),
         hardwareProfile: 'cuda_nvidia',
-        pythonExecPath: 'C:\\custom\\python.exe',
+        pythonExecPath: layout.pythonExecPath,
       });
-      expect(cudaSpec.pythonCommand).toBe('C:\\custom\\python.exe');
+      expect(cudaSpec.pythonCommand).toBe(layout.pythonExecPath);
       expect(cudaSpec.args).toEqual(expect.arrayContaining([...NVIDIA_CUDA_VERIFIED_FLAGS]));
       expect(cudaSpec.args).not.toContain('--disable-dynamic-vram');
       expect(cudaSpec.args).not.toContain('--disable-smart-memory');

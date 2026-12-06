@@ -388,6 +388,9 @@ describe('T020-W2B: trending LoRA feed & manual environment paths', () => {
     expect(store.getSnapshot().env.lastErrorZh).toContain('绝对路径');
     expect(await store.applyManualEnvironmentPaths({ comfySharedDir: 'E:\\Comfy\\..\\Windows' })).toBe(false);
     expect(await store.applyManualEnvironmentPaths({ comfyBaseUrl: 'ftp://host' })).toBe(false);
+    expect(await store.applyManualEnvironmentPaths({ comfyBaseUrl: 'http://user:pass@127.0.0.1:8188' })).toBe(false);
+    expect(await store.applyManualEnvironmentPaths({ comfyBaseUrl: 'http://192.168.1.20:8188/' })).toBe(false);
+    expect(store.getSnapshot().env.lastErrorZh).toContain('非本机地址');
     expect(patches).toHaveLength(0);
 
     expect(
@@ -396,6 +399,7 @@ describe('T020-W2B: trending LoRA feed & manual environment paths', () => {
         comfySharedDir: 'E:\\Comfy-Desktop\\ComfyUI-Shared',
         pythonExecPath: '',
         comfyBaseUrl: 'http://192.168.1.20:8188/',
+        allowRemoteBaseUrl: true,
       }),
     ).toBe(true);
     expect(patches[0]).toEqual({
@@ -403,9 +407,16 @@ describe('T020-W2B: trending LoRA feed & manual environment paths', () => {
       comfyInstallDir: 'E:\\Comfy-Desktop\\ComfyUI-Installs\\ComfyUI\\ComfyUI',
       comfySharedDir: 'E:\\Comfy-Desktop\\ComfyUI-Shared',
       comfyBaseUrl: 'http://192.168.1.20:8188',
+      allowRemoteComfyBaseUrl: true,
     });
-    expect(await store.applyManualEnvironmentPaths({ comfyBaseUrl: 'https://comfy.lan', exitSimulator: false })).toBe(true);
-    expect(patches[1]).toEqual({ comfyBaseUrl: 'https://comfy.lan' });
+    expect(
+      await store.applyManualEnvironmentPaths({
+        comfyBaseUrl: 'https://comfy.lan',
+        exitSimulator: false,
+        allowRemoteBaseUrl: true,
+      }),
+    ).toBe(true);
+    expect(patches[1]).toEqual({ comfyBaseUrl: 'https://comfy.lan', allowRemoteComfyBaseUrl: true });
 
     store.openEnvDrawer({ tab: 'existing' });
     const html = renderToStaticMarkup(React.createElement(ComfyScratchWorkbench, { mode: 'right-dock', store }));

@@ -311,6 +311,8 @@ export interface ManualEnvironmentPathsInput {
   readonly comfyBaseUrl?: string;
   /** 默认 true：应用手填路径的同时退出零显存沙盒、连接真实 ComfyUI */
   readonly exitSimulator?: boolean;
+  /** 显式批准非本机局域网/远端 ComfyUI 地址（W3-03） */
+  readonly allowRemoteBaseUrl?: boolean;
 }
 
 /** 萌新学习模式偏好（本地持久化，仅影响展示层） */
@@ -667,6 +669,7 @@ export interface StudioTransport {
     readonly pythonExecPath?: string;
     readonly hardwareProfile?: HardwareProfileSetting;
     readonly comfyBaseUrl?: string;
+    readonly allowRemoteComfyBaseUrl?: boolean;
   }) => Promise<{
     readonly ok: boolean;
     readonly report?: EnvironmentDiagnosticReport;
@@ -3644,8 +3647,37 @@ export class StudioStore {
         return fail(`「${label}」里不能包含 .. 上级目录跳转`);
       }
     }
-    if (comfyBaseUrl && !/^https?:\/\/[^\s/?#]+/i.test(comfyBaseUrl)) {
-      return fail('ComfyUI 地址需要以 http:// 或 https:// 开头');
+    let normalizedBaseUrl = '';
+    let isRemoteBaseUrl = false;
+    if (comfyBaseUrl) {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(comfyBaseUrl);
+      } catch {
+        return fail('ComfyUI 地址格式无效，需要以 http:// 或 https:// 开头');
+      }
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        return fail('ComfyUI 地址需要以 http:// 或 https:// 开头');
+      }
+      if (parsedUrl.username !== '' || parsedUrl.password !== '') {
+        return fail('ComfyUI 地址不能包含内嵌用户名或密码');
+      }
+      if ((parsedUrl.pathname !== '/' && parsedUrl.pathname !== '') || parsedUrl.search !== '' || parsedUrl.hash !== '') {
+        return fail('ComfyUI 地址只能填协议加主机与端口，不能带子路径、查询串或锚点');
+      }
+      const host = parsedUrl.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      const isLoopback =
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host === '::1' ||
+        /^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(host);
+      isRemoteBaseUrl = !isLoopback;
+      if (isRemoteBaseUrl && input.allowRemoteBaseUrl !== true) {
+        return fail(
+          `非本机地址（${parsedUrl.origin}）会将提示词和工作流发往该主机；如确认连接，请勾选「允许连接非本机 ComfyUI 地址」`,
+        );
+      }
+      normalizedBaseUrl = parsedUrl.origin;
     }
 
     this.env = { ...this.env, isApplying: true, lastErrorZh: null };
@@ -3656,7 +3688,10 @@ export class StudioStore {
         ...(comfyInstallDir ? { comfyInstallDir } : {}),
         ...(comfySharedDir ? { comfySharedDir } : {}),
         ...(pythonExecPath ? { pythonExecPath } : {}),
-        ...(comfyBaseUrl ? { comfyBaseUrl: comfyBaseUrl.replace(/\/+$/, '') } : {}),
+        ...(normalizedBaseUrl ? { comfyBaseUrl: normalizedBaseUrl } : {}),
+        ...(isRemoteBaseUrl && input.allowRemoteBaseUrl === true
+          ? { allowRemoteComfyBaseUrl: true }
+          : {}),
       });
       if (!res.ok) {
         this.env = { ...this.env, isApplying: false, lastErrorZh: res.error ?? '应用手动路径失败' };

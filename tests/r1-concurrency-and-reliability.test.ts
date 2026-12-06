@@ -11,6 +11,7 @@ import type { WriteStream } from 'node:fs';
 import type { Context } from '@deepseek-ai/cordis';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildPresetWorkspaceAst } from '../src/compiler/index.js';
+import { createMockTrustedComfyLayout } from './helpers/trusted-comfy-fixture.js';
 import {
   ComfyClient,
   ComfyPromptRejectedError,
@@ -1569,10 +1570,15 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
 
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'r1-11-'));
     cleanups.push(() => rm(tmpRoot, { recursive: true, force: true }));
+    const r11Layout = await createMockTrustedComfyLayout(tmpRoot, {
+      codeDir: path.join(tmpRoot, 'install'),
+      sharedDir: path.join(tmpRoot, 'shared'),
+    });
     const baseSettings = createHostSettingsReader({
       comfyBaseUrl: 'http://127.0.0.1:18188',
-      comfyInstallDir: path.join(tmpRoot, 'install'),
-      comfySharedDir: path.join(tmpRoot, 'shared'),
+      comfyInstallDir: r11Layout.comfyCodeDir,
+      comfySharedDir: r11Layout.sharedDir,
+      pythonExecPath: r11Layout.pythonExecPath,
       simulatorMode: 'disabled',
     });
 
@@ -4258,7 +4264,15 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         async freeMemory() {},
       } as unknown as ComfyClient;
 
-      const pinSettings = createHostSettingsReader({ comfySharedDir: pinRoot, simulatorMode: 'disabled' });
+      const pinLayout = await createMockTrustedComfyLayout(path.join(pinRoot, 'env'), {
+        sharedDir: pinRoot,
+      });
+      const pinSettings = createHostSettingsReader({
+        comfyInstallDir: pinLayout.comfyCodeDir,
+        comfySharedDir: pinRoot,
+        pythonExecPath: pinLayout.pythonExecPath,
+        simulatorMode: 'disabled',
+      });
       let pinSpawned = false;
       let pinChild: FakeChildProcess | null = null;
       const pinPm = new ProcessManager({
@@ -4457,7 +4471,15 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
           async freeMemory() {},
         } as unknown as ComfyClient;
 
-        const st = createHostSettingsReader({ comfySharedDir: guardRoot, simulatorMode: 'disabled' });
+        const guardLayout = await createMockTrustedComfyLayout(path.join(guardRoot, 'env'), {
+          sharedDir: guardRoot,
+        });
+        const st = createHostSettingsReader({
+          comfyInstallDir: guardLayout.comfyCodeDir,
+          comfySharedDir: guardRoot,
+          pythonExecPath: guardLayout.pythonExecPath,
+          simulatorMode: 'disabled',
+        });
         let gSpawned = false;
         let gChild: FakeChildProcess | null = null;
         const pm = new ProcessManager({
@@ -4622,7 +4644,15 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         },
         async freeMemory() {},
       } as unknown as ComfyClient;
-      const psSt = createHostSettingsReader({ comfySharedDir: guardRoot, simulatorMode: 'disabled' });
+      const psLayout = await createMockTrustedComfyLayout(path.join(guardRoot, 'env-ps'), {
+        sharedDir: guardRoot,
+      });
+      const psSt = createHostSettingsReader({
+        comfyInstallDir: psLayout.comfyCodeDir,
+        comfySharedDir: guardRoot,
+        pythonExecPath: psLayout.pythonExecPath,
+        simulatorMode: 'disabled',
+      });
       let psSpawned = false;
       let psChild: FakeChildProcess | null = null;
       const psPm = new ProcessManager({

@@ -36,6 +36,7 @@ import {
   type DnsLookupFn,
   type OutboundPolicy,
 } from './network-security.js';
+import { verifyTrustedPythonInterpreter } from './env-security.js';
 
 const MB = 1024 * 1024;
 const TICKET_TTL_MS = 30 * 60 * 1_000;
@@ -1320,6 +1321,12 @@ export class CustomNodeManager {
           const rawReqTxt = await readFile(reqFilePath, 'utf8');
           const pyCmd =
             ticket.pythonExecPath || (process.platform === 'win32' ? 'python.exe' : 'python3');
+          if (env.simulatorMode !== 'rx9070xt_twin' && !this.opts.subprocessRunner) {
+            await verifyTrustedPythonInterpreter({
+              pythonExecPath: pyCmd,
+              comfyInstallDir: ticket.comfyCodeDir,
+            });
+          }
 
           // Resolve existing GPU stack versions before validating requirements & install plan
           const lockedGpuStack: Record<string, string> = {};

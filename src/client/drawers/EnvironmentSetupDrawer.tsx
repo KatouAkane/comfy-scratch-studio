@@ -172,6 +172,7 @@ export function EnvironmentSetupDrawer({
   const [manualPythonPath, setManualPythonPath] = useState('');
   const [manualBaseUrl, setManualBaseUrl] = useState('');
   const [manualExitSimulator, setManualExitSimulator] = useState(true);
+  const [manualAllowRemoteBaseUrl, setManualAllowRemoteBaseUrl] = useState(false);
 
   const fillManualPathsFromReport = (): void => {
     const report = env.report;
@@ -948,6 +949,7 @@ export function EnvironmentSetupDrawer({
                         pythonExecPath: manualPythonPath,
                         comfyBaseUrl: manualBaseUrl,
                         exitSimulator: manualExitSimulator,
+                        allowRemoteBaseUrl: manualAllowRemoteBaseUrl,
                       });
                     }}
                   >
@@ -1011,6 +1013,15 @@ export function EnvironmentSetupDrawer({
                         onChange={(e) => setManualExitSimulator(e.target.checked)}
                       />
                       <span>应用后连接真实 ComfyUI（退出零显存沙盒）</span>
+                    </label>
+                    <label className="cs-well-check cs-env-manual-check">
+                      <input
+                        type="checkbox"
+                        data-input="manual-allow-remote-base-url"
+                        checked={manualAllowRemoteBaseUrl}
+                        onChange={(e) => setManualAllowRemoteBaseUrl(e.target.checked)}
+                      />
+                      <span>允许连接非本机 ComfyUI 地址（局域网/远端，提示词将发往该主机）</span>
                     </label>
                     <div className="cs-env-manual-actions">
                       <button

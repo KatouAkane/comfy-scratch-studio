@@ -25,6 +25,7 @@ import {
   type ComfyWsMessageEvent,
 } from '../src/host/index.js';
 import * as hostPlugin from '../src/host/index.js';
+import { createMockTrustedComfyLayout } from './helpers/trusted-comfy-fixture.js';
 import {
   compileWorkspaceAst,
   inspectAndSanitizeWildWorkflow,
@@ -3040,12 +3041,16 @@ describe('R2 P1 Reliability, Integrity & Guardrail Regressions (R2-11..R2-25)', 
         };
       }
 
+      const r25Layout = await createMockTrustedComfyLayout(path.dirname(codeDir), {
+        codeDir,
+        sharedDir: path.join(tempRoot, `shared-${opts.name}`),
+      });
       const settings = {
         simulatorMode: 'disabled' as const,
         comfyBaseUrl: 'http://127.0.0.1:8188',
-        comfyInstallDir: codeDir,
-        comfySharedDir: path.join(tempRoot, `shared-${opts.name}`),
-        pythonExecPath: 'python.exe',
+        comfyInstallDir: r25Layout.comfyCodeDir,
+        comfySharedDir: r25Layout.sharedDir,
+        pythonExecPath: r25Layout.pythonExecPath,
         hardwareProfile: 'rocm_rx9070xt' as const,
         configuredHardwareProfile: 'rocm_rx9070xt' as const,
         defaultGateMode: 'review_first' as const,
