@@ -12,22 +12,25 @@
 
 > **数据永久保留承诺**：所有历史画廊成图、自定义模板、仿真显卡设置及下载的底座/LoRA 模型均独立保存在 `~/.dsh/storages/comfy-scratch-shared`（或您接入的本地 ComfyUI 目录）中，**更新或重装插件绝不会丢失任何作品与配置**。
 
-### 方式 1：在 DSH NEXT 软件内一键安装 & 更新（最推荐）
+### 方式 1：在 DSH NEXT 软件内一键安装 & 一键更新（最推荐）
 
-1. **通过 GitHub Release 预编译包直链或本地 `.tgz` 一键装（首发立即可用）**
-   - 打开 **`DSH NEXT → 设置 → 插件 → 安装插件`**，粘贴固定最新版直链：
-     ```text
-     https://github.com/KatouAkane/comfy-scratch-studio/releases/latest/download/dsh-plugin-comfy-scratch.tgz
-     ```
-   - 或在 [Releases 页面](https://github.com/KatouAkane/comfy-scratch-studio/releases/latest) 下载 `dsh-plugin-comfy-scratch-0.2.0.tgz`，在 DSH 插件页选择本地文件安装（更新时重新粘贴同一条直链或选新版 `.tgz` 即可覆盖升级）。
-2. **通过 `npm` 包名直装（已同步发布 npm 后可用，国内自动走 `npmmirror` 镜像免代理）**
+1. **通过 `npm` 包名直装（支持 DSH 内原生点按钮「一键更新」，国内自动走 `npmmirror` 镜像免代理）**
    - 打开 **`DSH NEXT → 设置 → 插件 → 安装插件`**，直接输入包名：
      ```text
      dsh-plugin-comfy-scratch
      ```
-   - **原生一键更新**：打开 **`DSH NEXT → 设置 → 插件 → 已安装 → dsh-plugin-comfy-scratch`**，在「版本」区域直接点击 **「更新」** 即可一键升级（若网络异常会自动回滚旧版）。
+   - **后续一键更新**：当发布新版后，打开 **`DSH NEXT → 设置 → 插件 → 已安装 → dsh-plugin-comfy-scratch`**，在「版本」区域直接点击 **「更新」** 即可一键无损升级（若网络异常会自动回滚旧版）。
+2. **通过 GitHub Release 预编译包直链或本地 `.tgz` 一键装**
+   - 打开 **`DSH NEXT → 设置 → 插件 → 安装插件`**，粘贴固定最新版直链：
+     ```text
+     https://github.com/KatouAkane/comfy-scratch-studio/releases/latest/download/dsh-plugin-comfy-scratch.tgz
+     ```
+   - 或在 [Releases 页面](https://github.com/KatouAkane/comfy-scratch-studio/releases/latest) 下载 `dsh-plugin-comfy-scratch-0.2.0.tgz` 选择本地文件安装。
 3. **通过 DSH「发现（自定义插件市场）」卡片浏览安装**
-   - 已同步 npm 后，可在 **`DSH NEXT → 插件 → 发现 → 管理索引源`** 中添加 `https://github.com/KatouAkane/comfy-scratch-studio/releases/latest/download/dsh-index.json` 卡片式浏览安装。
+   - 在 **`DSH NEXT → 插件 → 发现 → 管理索引源`** 中添加以下索引链接即可卡片式浏览与一键安装/更新：
+     ```text
+     https://github.com/KatouAkane/comfy-scratch-studio/releases/latest/download/dsh-index.json
+     ```
 
 ### 方式 2：纯离线双击安装 / 覆盖更新包（适合无代理或离线分享）
 

@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   build-and-release:
@@ -23,7 +24,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
           cache: 'npm'
 
       - name: Install dependencies
@@ -38,20 +38,23 @@ jobs:
           GITHUB_SHA: ${{ github.sha }}
         run: npm run release:pack
 
-      - name: Publish to npm registry (optional — runs automatically when NPM_TOKEN secret is set)
+      - name: Publish to npm registry (OIDC Trusted Publisher with provenance, or NPM_TOKEN fallback)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          LEGACY_NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          if [ -z "${NODE_AUTH_TOKEN}" ]; then
-            echo "NPM_TOKEN secret is not configured; skipping npm publish (GitHub Release artifacts still published)."
-            exit 0
-          fi
+          npm install -g npm@latest
+          TAG_ARGS="--access public --provenance"
           if echo "${GITHUB_REF_NAME}" | grep -q '-'; then
-            npm publish --access public --tag beta
-          else
-            npm publish --access public
+            TAG_ARGS="${TAG_ARGS} --tag beta"
           fi
+          if [ -n "${LEGACY_NPM_TOKEN}" ]; then
+            npm config set "//registry.npmjs.org/:_authToken" "${LEGACY_NPM_TOKEN}"
+          fi
+          npm publish --registry https://registry.npmjs.org ${TAG_ARGS} || {
+            echo "::warning::npm publish skipped or Trusted Publisher not bound yet; GitHub Release artifacts will still be published."
+            exit 0
+          }
 
       - name: Upload artifacts to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
