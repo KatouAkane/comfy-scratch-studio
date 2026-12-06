@@ -13,6 +13,7 @@ import {
   isValidSweepAxisKind,
   QUICK_STYLE_PRESETS,
   resolveHardwareTierId,
+  stripDiagnosticEmoji,
   SweepPlanError,
 } from '../compiler/index.js';
 import type { ContentBlock, ToolDefinition, ToolRunContext } from '../dsh-ambient.js';
@@ -2002,7 +2003,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         code: d.code,
         severity: d.severity,
         blockId: d.blockId ?? null,
-        messageZh: d.messageZh,
+        messageZh: stripDiagnosticEmoji(d.messageZh),
       }));
 
       if (!result.accepted) {
@@ -2031,7 +2032,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           accepted: false,
           status: 'blocked_by_guardrails',
           gateMode: workspace.gateMode,
-          messageZh: result.compiled.summaryZh,
+          messageZh: stripDiagnosticEmoji(result.compiled.summaryZh),
           job: null,
           diagnostics,
         };

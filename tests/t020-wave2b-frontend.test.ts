@@ -50,6 +50,7 @@ function makeCard(id: string, extra: Partial<LoraCandidateCard> = {}): LoraCandi
     downloadUrl: `https://example.invalid/${id}.safetensors`,
     filename: `${id}.safetensors`,
     confirmationToken: `lora_cfm_${id}`,
+    ticketExpiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
     ...extra,
   } as LoraCandidateCard;
 }

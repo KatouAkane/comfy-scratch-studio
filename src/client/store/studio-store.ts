@@ -2123,6 +2123,7 @@ export class StudioStore {
       readonly markSynced?: boolean;
     },
   ): void {
+    const prevArch = inferWorkspaceChainArch(this.workspace);
     this.workspace = nextAst;
     this.localWorkspaceVersion += 1;
     this.compiled = options?.compiled ?? compileWorkspaceAst(nextAst);
@@ -2130,6 +2131,7 @@ export class StudioStore {
       this.lastSyncedUpdatedAt = nextAst.updatedAt;
     }
     this.recordHostRevision(options?.workspaceRevision);
+    this.reconcileLoraTrendingForWorkspaceArchChange(prevArch);
   }
 
   private scheduleWorkspaceSync(ast: ScratchWorkspaceAst): void {
@@ -2327,6 +2329,7 @@ export class StudioStore {
     } = {},
   ): void {
     if (nextAst === this.workspace) return;
+    const prevArch = inferWorkspaceChainArch(this.workspace);
     this.past = [
       ...this.past.slice(-(this.maxUndo - 1)),
       {
@@ -2355,12 +2358,14 @@ export class StudioStore {
     if (options.syncHost !== false) {
       this.scheduleWorkspaceSync(nextAst);
     }
+    this.reconcileLoraTrendingForWorkspaceArchChange(prevArch);
     this.emit();
   }
 
   undo(): boolean {
     const previous = this.past[this.past.length - 1];
     if (!previous) return false;
+    const prevArch = inferWorkspaceChainArch(this.workspace);
     this.past = this.past.slice(0, -1);
     this.future = [
       ...this.future.slice(-(this.maxUndo - 1)),
@@ -2375,6 +2380,7 @@ export class StudioStore {
     this.compiled = compileWorkspaceAst(this.workspace);
     this.undoToast = null;
     this.scheduleWorkspaceSync(this.workspace);
+    this.reconcileLoraTrendingForWorkspaceArchChange(prevArch);
     this.flashStatus(`已撤销：${previous.labelZh}`);
     this.emit();
     return true;
@@ -2383,6 +2389,7 @@ export class StudioStore {
   redo(): boolean {
     const nextEntry = this.future[this.future.length - 1];
     if (!nextEntry) return false;
+    const prevArch = inferWorkspaceChainArch(this.workspace);
     this.future = this.future.slice(0, -1);
     this.past = [
       ...this.past.slice(-(this.maxUndo - 1)),
@@ -2396,6 +2403,7 @@ export class StudioStore {
     this.localWorkspaceVersion += 1;
     this.compiled = compileWorkspaceAst(this.workspace);
     this.scheduleWorkspaceSync(this.workspace);
+    this.reconcileLoraTrendingForWorkspaceArchChange(prevArch);
     this.flashStatus(`已重做：${nextEntry.labelZh}`);
     this.emit();
     return true;
@@ -3138,7 +3146,23 @@ export class StudioStore {
       void this.probeLoraConnectivity(this.lora.domesticOnly);
     }
 
-    if (this.lora.trending.loadedKey === null && !this.lora.trending.isLoading) {
+    const currentScope = this.computeLoraTrendingScope();
+    if (this.lora.trending.loadedKey !== currentScope.key) {
+      this.loraTrendingReqSeq += 1;
+      this.lora = {
+        ...this.lora,
+        trending: {
+          ...this.lora.trending,
+          isLoading: false,
+          candidates: [],
+          loadedKey: null,
+          expiresAt: null,
+          lastErrorZh: null,
+        },
+      };
+      this.emit();
+      void this.refreshLoraTrending();
+    } else if (!this.isTrendingCacheFresh(currentScope.key, this.now()) && !this.lora.trending.isLoading) {
       void this.refreshLoraTrending();
     }
   }
@@ -3165,9 +3189,57 @@ export class StudioStore {
     };
   }
 
+  /**
+   * W3R-10: When `archFilter === 'auto'` and the workspace's derived model arch changes
+   * (preset switch, restore, undo/redo, SSE update), immediately invalidate stale trending cards,
+   * clear any stuck `isLoading` flag, and reload immediately if the LoRA drawer is open.
+   */
+  private reconcileLoraTrendingForWorkspaceArchChange(prevArch: ModelArch): void {
+    if (this.lora.archFilter !== 'auto') return;
+    const nextArch = inferWorkspaceChainArch(this.workspace);
+    if (nextArch === prevArch) return;
+
+    const nextScope = this.computeLoraTrendingScope();
+    const hadLoadedOrLoading =
+      this.lora.trending.loadedKey !== null ||
+      this.lora.trending.candidates.length > 0 ||
+      this.lora.trending.isLoading;
+    if (!hadLoadedOrLoading && !this.lora.open) return;
+
+    if (this.lora.trending.loadedKey !== nextScope.key || this.lora.trending.isLoading) {
+      this.loraTrendingReqSeq += 1;
+      const confirmingStaleTrending =
+        this.lora.confirmingCandidateId !== null &&
+        this.lora.trending.candidates.some(
+          (c) => c.candidateId === this.lora.confirmingCandidateId,
+        );
+      this.lora = {
+        ...this.lora,
+        ...(confirmingStaleTrending ? { confirmingCandidateId: null } : {}),
+        trending: {
+          ...this.lora.trending,
+          isLoading: false,
+          candidates: [],
+          loadedKey: null,
+          expiresAt: null,
+          lastErrorZh: null,
+        },
+      };
+      if (this.lora.open) {
+        void this.refreshLoraTrending();
+      }
+    }
+  }
+
+  /**
+   * W3R-15: Missing or unparseable `ticketExpiresAt` MUST be treated as expired so
+   * stale/incomplete confirmation payloads trigger automatic ticket renewal.
+   */
   private isTrendingTicketFresh(card: LoraCandidateCard, nowMs: number): boolean {
     if (!card.confirmationToken) return false;
-    if (!card.ticketExpiresAt) return true;
+    if (typeof card.ticketExpiresAt !== 'string' || !card.ticketExpiresAt.trim()) {
+      return false;
+    }
     const expMs = Date.parse(card.ticketExpiresAt);
     return Number.isFinite(expMs) && expMs > nowMs + 15_000;
   }
@@ -3179,10 +3251,10 @@ export class StudioStore {
       const feedExpMs = Date.parse(trending.expiresAt);
       if (!Number.isFinite(feedExpMs) || feedExpMs <= nowMs + 15_000) return false;
     }
-    // W3-11: If any card carried a confirmation ticket that has now expired (30min TTL),
-    // re-fetch trending metadata so Host renews tickets before the user opens confirmation.
+    // W3-11 / W3R-15: Any card with a confirmation token whose ticket is expired OR missing/unparseable TTL
+    // invalidates the cached trending feed so Host renews tickets before confirmation.
     const anyTicketExpired = trending.candidates.some(
-      (c) => Boolean(c.confirmationToken && c.ticketExpiresAt) && !this.isTrendingTicketFresh(c, nowMs),
+      (c) => Boolean(c.confirmationToken) && !this.isTrendingTicketFresh(c, nowMs),
     );
     return !anyTicketExpired;
   }
@@ -3195,6 +3267,7 @@ export class StudioStore {
       trending: {
         ...this.lora.trending,
         category,
+        isLoading: false,
         candidates: [],
         loadedKey: null,
         expiresAt: null,
@@ -3227,8 +3300,19 @@ export class StudioStore {
     this.emit();
     try {
       const res = await fetchTrending({ arch, category, domesticOnly, refresh: options?.force === true });
-      // W3-07: Drop stale responses unless BOTH request sequence AND full (arch/category/domestic) scope match!
-      if (reqSeq !== this.loraTrendingReqSeq || this.computeLoraTrendingScope().key !== key) {
+      // W3-07 / W3R-10: Drop stale responses unless BOTH request sequence AND full (arch/category/domestic) scope match!
+      // If reqSeq is still latest yet scope drifted without launching a newer request, never leave isLoading stuck true!
+      if (reqSeq !== this.loraTrendingReqSeq) {
+        return false;
+      }
+      if (this.computeLoraTrendingScope().key !== key) {
+        if (this.lora.trending.isLoading) {
+          this.lora = {
+            ...this.lora,
+            trending: { ...this.lora.trending, isLoading: false, candidates: [], loadedKey: null },
+          };
+          this.emit();
+        }
         return false;
       }
       if (!res.ok) {
@@ -3266,8 +3350,18 @@ export class StudioStore {
       this.emit();
       return true;
     } catch {
-      // W3-07: Error path MUST also verify request sequence + full scope before touching UI state!
-      if (reqSeq !== this.loraTrendingReqSeq || this.computeLoraTrendingScope().key !== key) {
+      // W3-07 / W3R-10: Error path MUST also verify request sequence + full scope and clear stuck loading!
+      if (reqSeq !== this.loraTrendingReqSeq) {
+        return false;
+      }
+      if (this.computeLoraTrendingScope().key !== key) {
+        if (this.lora.trending.isLoading) {
+          this.lora = {
+            ...this.lora,
+            trending: { ...this.lora.trending, isLoading: false, candidates: [], loadedKey: null },
+          };
+          this.emit();
+        }
         return false;
       }
       this.lora = {
@@ -3287,10 +3381,29 @@ export class StudioStore {
   /**
    * Moves a trending card into the confirmable candidate list and opens the cover
    * confirmation ticket — trending never bypasses manual `.safetensors` confirmation.
-   * W3-11: Rejects expired tickets and automatically renews trending metadata so the
-   * user always inspects a fresh card before confirming download.
+   * W3-11 / W3R-10 / W3R-15: Verifies current scope key AND fresh parseable ticket TTL,
+   * automatically renewing trending metadata on drift or expiration.
    */
   openTrendingConfirmTicket(candidateId: string): boolean {
+    const currentScope = this.computeLoraTrendingScope();
+    if (this.lora.trending.loadedKey !== currentScope.key) {
+      this.loraTrendingReqSeq += 1;
+      this.lora = {
+        ...this.lora,
+        confirmingCandidateId: null,
+        lastErrorZh: '当前画布底座架构或筛选已切换，正在按新架构刷新热门榜单，请稍候重新核对确认',
+        trending: {
+          ...this.lora.trending,
+          isLoading: false,
+          candidates: [],
+          loadedKey: null,
+          expiresAt: null,
+        },
+      };
+      this.emit();
+      void this.refreshLoraTrending({ force: false });
+      return false;
+    }
     const card = this.lora.trending.candidates.find((c) => c.candidateId === candidateId);
     if (!card || !card.confirmationToken) {
       this.lora = { ...this.lora, lastErrorZh: '这张榜单卡片的确认票据已过期，请点「刷新」后再试' };
@@ -3300,7 +3413,7 @@ export class StudioStore {
     if (!this.isTrendingTicketFresh(card, this.now())) {
       this.lora = {
         ...this.lora,
-        lastErrorZh: '这张榜单卡片的确认票据已过期，正在自动续签元数据并刷新卡片，请稍候重新核对确认',
+        lastErrorZh: '这张榜单卡片的确认票据已过期或缺少有效期，正在自动续签元数据并刷新卡片，请稍候重新核对确认',
       };
       this.emit();
       void this.refreshLoraTrending({ force: false });
@@ -3343,6 +3456,7 @@ export class StudioStore {
       archFilter,
       trending: {
         ...this.lora.trending,
+        isLoading: false,
         candidates: [],
         loadedKey: null,
         expiresAt: null,
@@ -3364,6 +3478,7 @@ export class StudioStore {
         ? {
             trending: {
               ...this.lora.trending,
+              isLoading: false,
               candidates: [],
               loadedKey: null,
               expiresAt: null,

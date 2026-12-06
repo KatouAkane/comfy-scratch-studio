@@ -107,6 +107,21 @@ function isInpaintNodeClass(classType: string): boolean {
   );
 }
 
+const DIAGNOSTIC_EMOJI_RE = /[\p{Extended_Pictographic}\uFE0E\uFE0F\u200D]/gu;
+
+/**
+ * W3R-13: Strips decorative system emojis (e.g. `🔒` in block titles) when interpolating
+ * labels into public compiler/tool diagnostic text.
+ */
+export function stripDiagnosticEmoji(text: string): string {
+  return text
+    .replace(DIAGNOSTIC_EMOJI_RE, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\(\s+/g, '(')
+    .replace(/\s+\)/g, ')')
+    .trim();
+}
+
 export function deduplicateDiagnostics(
   diagnostics: readonly CompileDiagnostic[],
 ): CompileDiagnostic[] {
@@ -116,7 +131,13 @@ export function deduplicateDiagnostics(
     const key = `${diag.code}::${diag.severity}::${diag.blockId ?? ''}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    result.push(diag);
+    result.push({
+      ...diag,
+      messageZh: stripDiagnosticEmoji(diag.messageZh),
+      ...(diag.remediationZh !== undefined
+        ? { remediationZh: stripDiagnosticEmoji(diag.remediationZh) }
+        : {}),
+    });
   }
   return result;
 }
@@ -331,7 +352,7 @@ function validateEmbeddedBlockPorts(
         code: 'E_ARCH_SLOT_MISMATCH',
         severity: 'BLOCK',
         blockId: node.id,
-        messageZh: `架构隔离：积木「${nodeSpec.titleZh}」(${ARCH_LABEL_ZH_MAP[node.arch]}) 与当前主底座 ${ARCH_LABEL_ZH_MAP[chainArch]} 冲突。`,
+        messageZh: `架构隔离：积木「${stripDiagnosticEmoji(nodeSpec.titleZh)}」(${ARCH_LABEL_ZH_MAP[node.arch]}) 与当前主底座 ${ARCH_LABEL_ZH_MAP[chainArch]} 冲突。`,
         remediationZh: `请替换为匹配 ${ARCH_LABEL_ZH_MAP[chainArch]} 的积木，或切换工作流主底座。`,
       });
     }
@@ -346,7 +367,7 @@ function validateEmbeddedBlockPorts(
           code: 'E_SLOT_TYPE_MISMATCH',
           severity: 'BLOCK',
           blockId: node.id,
-          messageZh: `未知槽口绑定：积木「${nodeSpec.titleZh}」不存在输入槽口「${portId}」。`,
+          messageZh: `未知槽口绑定：积木「${stripDiagnosticEmoji(nodeSpec.titleZh)}」不存在输入槽口「${portId}」。`,
           remediationZh: '请移除无效槽口连线并重新磁吸吸附。',
         });
         continue;
@@ -384,7 +405,7 @@ function validateEmbeddedBlockPorts(
           code: 'E_SLOT_TYPE_MISMATCH',
           severity: 'BLOCK',
           blockId: node.id,
-          messageZh: `槽口类型不匹配：积木「${sourceSpec.titleZh}」没有可连接到「${SLOT_LABEL_ZH_MAP[targetPort.slotType]}」的输出槽口。`,
+          messageZh: `槽口类型不匹配：积木「${stripDiagnosticEmoji(sourceSpec.titleZh)}」没有可连接到「${SLOT_LABEL_ZH_MAP[targetPort.slotType]}」的输出槽口。`,
           remediationZh: `请拖入输出为「${SLOT_LABEL_ZH_MAP[targetPort.slotType]}」的兼容积木。`,
         });
         continue;

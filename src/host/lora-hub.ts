@@ -82,7 +82,8 @@ export type LoraHubErrorCode =
   | 'E_LORA_OUTBOUND_BLOCKED'
   | 'E_LORA_UNSUPPORTED_MEDIA'
   | 'E_LORA_SIZE_LIMIT'
-  | 'E_LORA_DOWNLOAD_FAILED';
+  | 'E_LORA_DOWNLOAD_FAILED'
+  | 'E_LORA_TRENDING_COOLDOWN';
 
 export class LoraHubError extends Error {
   readonly code: LoraHubErrorCode;
@@ -1287,7 +1288,10 @@ export class LoraHub {
   private readonly trendingCacheTtlMs: number;
   private readonly trendingForceRefreshMinIntervalMs: number;
   private readonly trending = new Map<string, LoraTrendingFeedResult>();
-  private readonly inFlightTrending = new Map<string, Promise<LoraTrendingFeedResult>>();
+  private readonly inFlightTrending = new Map<
+    string,
+    Promise<{ readonly metadata: LoraTrendingFeedResult; readonly fromCache: boolean }>
+  >();
   private readonly lastTrendingForceRefreshAt = new Map<string, number>();
   private cacheWrites = Promise.resolve();
   private readonly settings: LoraHubSettingsView;
@@ -2004,47 +2008,48 @@ export class LoraHub {
       candidates: metadata.candidates.map((card) => this.issueConfirmationTicket(card)),
     });
 
-    // W3-10: Coalesce concurrent requests sharing the same trending scope (avoid duplicate upstream probes/fetches)
+    // W3-10 / W3R-12: Coalesce ALL concurrent requests sharing the same trending scope
+    // (including cold-cache normal reads and mid-flight caller-1 aborts!).
     const existingInFlight = this.inFlightTrending.get(key);
     if (existingInFlight) {
-      const sharedMetadata = await this.awaitWithSignal(existingInFlight, options.signal);
+      const shared = await this.awaitWithSignal(existingInFlight, options.signal);
       throwIfAborted(options.signal);
-      return signCached(sharedMetadata, false);
+      return signCached(shared.metadata, shared.fromCache);
     }
 
-    // W3-10: Enforce minimum forceRefresh cooldown per scope; serve unexpired cache within cooldown window
-    let bypassCache = options.forceRefresh === true;
-    if (bypassCache) {
-      const lastForcedAt = this.lastTrendingForceRefreshAt.get(key);
-      if (
-        lastForcedAt !== undefined &&
-        this.trendingForceRefreshMinIntervalMs > 0 &&
-        this.now() - lastForcedAt < this.trendingForceRefreshMinIntervalMs
-      ) {
-        const throttledCached = await this.readValidCachedTrendingFeed(
-          key,
-          arch,
-          category,
-          options.signal,
-        );
-        if (throttledCached) {
-          return signCached(throttledCached, true);
-        }
-      }
-    }
+    const bypassCache = options.forceRefresh === true;
+    const lastForcedAt = this.lastTrendingForceRefreshAt.get(key);
+    const inForceCooldown =
+      bypassCache &&
+      lastForcedAt !== undefined &&
+      this.trendingForceRefreshMinIntervalMs > 0 &&
+      this.now() - lastForcedAt < this.trendingForceRefreshMinIntervalMs;
 
-    if (!bypassCache) {
-      const cached = await this.readValidCachedTrendingFeed(key, arch, category, options.signal);
-      if (cached) {
-        return signCached(cached, true);
-      }
-    }
-
-    if (bypassCache) {
+    if (bypassCache && !inForceCooldown) {
+      // Record cooldown timestamp BEFORE upstream fetch so failed/empty refreshes also enforce cooldown (W3R-12)
       this.lastTrendingForceRefreshAt.set(key, this.now());
     }
 
-    const fetchPromise = (async (): Promise<LoraTrendingFeedResult> => {
+    // Register shared task SYNCHRONOUSLY before any async cache read or upstream call,
+    // and decouple its lifetime from individual caller AbortSignals!
+    const sharedTask = (async (): Promise<{
+      readonly metadata: LoraTrendingFeedResult;
+      readonly fromCache: boolean;
+    }> => {
+      if (!bypassCache || inForceCooldown) {
+        const cached = await this.readValidCachedTrendingFeed(key, arch, category);
+        if (cached) {
+          return { metadata: cached, fromCache: true };
+        }
+        if (inForceCooldown) {
+          throw new LoraHubError(
+            'E_LORA_TRENDING_COOLDOWN',
+            429,
+            '热门榜单刷新过于频繁，当前处于冷却保护窗口，请稍后再试。',
+          );
+        }
+      }
+
       const result = await this.searchSources(
         {
           arch,
@@ -2093,19 +2098,27 @@ export class LoraHub {
           await this.cacheWrites;
         }
       }
-      return metadata;
+      return { metadata, fromCache: false };
     })();
 
-    this.inFlightTrending.set(key, fetchPromise);
-    try {
-      const metadata = await this.awaitWithSignal(fetchPromise, options.signal);
-      throwIfAborted(options.signal);
-      return signCached(metadata, false);
-    } finally {
-      if (this.inFlightTrending.get(key) === fetchPromise) {
-        this.inFlightTrending.delete(key);
-      }
-    }
+    this.inFlightTrending.set(key, sharedTask);
+    // Remove from inFlightTrending ONLY when the underlying sharedTask itself settles (NEVER on caller abort!)
+    void sharedTask.then(
+      () => {
+        if (this.inFlightTrending.get(key) === sharedTask) {
+          this.inFlightTrending.delete(key);
+        }
+      },
+      () => {
+        if (this.inFlightTrending.get(key) === sharedTask) {
+          this.inFlightTrending.delete(key);
+        }
+      },
+    );
+
+    const shared = await this.awaitWithSignal(sharedTask, options.signal);
+    throwIfAborted(options.signal);
+    return signCached(shared.metadata, shared.fromCache);
   }
 
   private issueConfirmationTicket(candidate: LoraCandidateCard): LoraCandidateCard {
