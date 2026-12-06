@@ -18,6 +18,10 @@ import {
   buildUncompressedZipBuffer,
   createValidSafetensorsBuffer,
 } from '../src/simulator/index.js';
+import {
+  buildSyntheticPeBinary,
+  createIsolatedDshPythonRuntime,
+} from './helpers/trusted-comfy-fixture.js';
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -57,9 +61,16 @@ describe('T019: Simulator-to-Real Bootstrap Auto-Heal, DSH Python 3.12 Discovery
     expect(await isValidRealVenvPythonExecutable(winStoreAlias, 'win32')).toBe(false);
 
     const validPePy = path.join(root, 'real_python.exe');
-    const peBuf = Buffer.concat([Buffer.from([0x4d, 0x5a, 0x90, 0x00]), Buffer.alloc(64)]);
+    const peBuf = buildSyntheticPeBinary({
+      importDlls: ['VERSION.dll', 'KERNEL32.dll'],
+      utf16Markers: ['Python Software Foundation', 'pyvenv.cfg'],
+    });
     await writeFile(validPePy, peBuf);
     expect(await isValidRealVenvPythonExecutable(validPePy, 'win32')).toBe(true);
+    // Raw 2-byte MZ dummy stub must NOT pass!
+    const rawMzDummy = path.join(root, 'raw_mz_dummy.exe');
+    await writeFile(rawMzDummy, Buffer.concat([Buffer.from([0x4d, 0x5a, 0x90, 0x00]), Buffer.alloc(64)]));
+    expect(await isValidRealVenvPythonExecutable(rawMzDummy, 'win32')).toBe(false);
 
     // 2. First run: simulated bootstrap writes stub .venv, stub ComfyUI/main.py, stub .safetensors & checkpoint
     const bootSim = new BootstrapSimulator({ stepDelayMs: 5 });
@@ -119,11 +130,24 @@ describe('T019: Simulator-to-Real Bootstrap Auto-Heal, DSH Python 3.12 Discovery
     expect((await readFile(stubUltraSharp)).length).toBeLessThan(2048);
 
     // 3. Second run: REAL bootstrap (`simulator: undefined`) onto the EXACT SAME `targetDir`!
+    const isolatedDshHome = path.join(root, 'isolated-dsh-home');
+    const isolatedHostStateDir = path.join(root, 'isolated-host-state');
+    const dshRuntime = await createIsolatedDshPythonRuntime(isolatedDshHome);
+    const dshLauncherBytes = await readFile(dshRuntime.venvLauncherTemplatePath);
+
     const realComfyZip = buildUncompressedZipBuffer([
       {
         name: 'ComfyUI-0.3.27/main.py',
-        content: '# Real ComfyUI production entrypoint\nimport os, sys\nprint("Real ComfyUI")\n'.repeat(16),
+        content:
+          '# Real ComfyUI production entrypoint\nimport folder_paths\nimport server\nimport execution\nimport nodes\nprint("Real ComfyUI")\n'.repeat(
+            12,
+          ),
       },
+      { name: 'ComfyUI-0.3.27/folder_paths.py', content: '# folder_paths\n' },
+      { name: 'ComfyUI-0.3.27/server.py', content: '# server\n' },
+      { name: 'ComfyUI-0.3.27/execution.py', content: '# execution\n' },
+      { name: 'ComfyUI-0.3.27/nodes.py', content: '# nodes\n' },
+      { name: 'ComfyUI-0.3.27/comfy/__init__.py', content: '# comfy\n' },
       {
         name: 'ComfyUI-0.3.27/requirements.txt',
         content: 'safetensors>=0.4.2\n',
@@ -144,6 +168,13 @@ describe('T019: Simulator-to-Real Bootstrap Auto-Heal, DSH Python 3.12 Discovery
 
     const realProvisioner = new BootstrapProvisioner({
       getProxyUrl: () => '',
+      dshHome: isolatedDshHome,
+      hostStateDir: isolatedHostStateDir,
+      trustContext: {
+        dshHome: isolatedDshHome,
+        hostStateDir: isolatedHostStateDir,
+        disableOsDistroDiscovery: true,
+      },
       // Simulate sandbox catalog having AMD RX 9070 XT selected while real physical host GPU is NVIDIA RTX 5070!
       detectGpu: async () =>
         parseWindowsVideoControllerJson(
@@ -196,7 +227,12 @@ describe('T019: Simulator-to-Real Bootstrap Auto-Heal, DSH Python 3.12 Discovery
               ? path.join(venvDir, 'Scripts', 'python.exe')
               : path.join(venvDir, 'bin', 'python');
           await mkdir(path.dirname(pyBin), { recursive: true });
-          await writeFile(pyBin, peBuf);
+          await writeFile(
+            path.join(venvDir, 'pyvenv.cfg'),
+            `home = ${dshRuntime.basePythonDir}\nversion = 3.12.10\n`,
+            'utf8',
+          );
+          await writeFile(pyBin, dshLauncherBytes);
           onLine('Created real isolated .venv');
           return;
         }

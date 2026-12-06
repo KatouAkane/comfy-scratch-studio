@@ -15,6 +15,7 @@ import type {
 import { Rx9070XtSimulator } from '../simulator/index.js';
 import { resolveDistroLayout } from './distro-detector.js';
 import {
+  type ExecutionTrustContext,
   validateComfyBaseUrl,
   validateLocalFilesystemPath,
   verifyTrustedComfyLayout,
@@ -86,6 +87,7 @@ export interface ProcessManagerOptions {
   readonly prioritySetter?: ProcessPrioritySetter;
   readonly resolvePythonExecutable?: (installDir: string) => string;
   readonly dshHome?: string;
+  readonly trustContext?: ExecutionTrustContext;
   readonly runtimeTempDir?: string;
   readonly coldStartTimeoutMs?: number;
   readonly restartReadyTimeoutMs?: number;
@@ -147,6 +149,7 @@ export async function prepareComfyLaunchSpec(params: {
   readonly hardwareProfile?: HardwareBackendProfile;
   readonly pythonExecPath?: string;
   readonly dshHome?: string;
+  readonly trustContext?: ExecutionTrustContext;
   readonly resolvePythonExecutable?: (installDir: string) => string;
 }): Promise<ComfyLaunchSpec> {
   // W3-03: Local managed child process may ONLY listen on loopback!
@@ -154,8 +157,20 @@ export async function prepareComfyLaunchSpec(params: {
   const listenHost = validatedUrl.hostname || '127.0.0.1';
   const listenPort = validatedUrl.port;
 
-  // W3-01: Verify trusted ComfyUI layout & main.py (local non-reparse path)
-  const verifiedLayout = await verifyTrustedComfyLayout(params.comfyInstallDir);
+  const effectiveTrustContext: ExecutionTrustContext | undefined =
+    params.trustContext || params.dshHome
+      ? {
+          ...params.trustContext,
+          ...(params.dshHome && !params.trustContext?.dshHome ? { dshHome: params.dshHome } : {}),
+        }
+      : undefined;
+
+  // W3-01 / W3R-01: Verify trusted ComfyUI layout & main.py entrypoint with independent trust anchor
+  const verifiedLayout = await verifyTrustedComfyLayout(
+    params.comfyInstallDir,
+    process.platform,
+    effectiveTrustContext,
+  );
   const layout = resolveDistroLayout({
     comfyInstallDir: verifiedLayout.comfyCodeDir,
     comfySharedDir: params.comfySharedDir,
@@ -177,13 +192,14 @@ export async function prepareComfyLaunchSpec(params: {
       ? params.resolvePythonExecutable(effectiveCodeDir)
       : layout.pythonExecPath;
 
-  // W3-01: Re-verify trusted Python interpreter provenance & CPython binary identity before launch!
+  // W3-01 / W3R-01: Re-verify trusted Python interpreter & independent binary/entrypoint trust before launch!
   const verifiedPython = await verifyTrustedPythonInterpreter({
     pythonExecPath: candidatePython,
     comfyInstallDir: effectiveCodeDir,
     ...(params.dshHome ? { dshHome: params.dshHome } : {}),
+    ...(effectiveTrustContext ? { trustContext: effectiveTrustContext } : {}),
   });
-  const pythonCommand = verifiedPython.pythonRealPath;
+  const pythonCommand = verifiedPython.pythonExecPath;
 
   await mkdir(params.runtimeTempDir, { recursive: true, mode: 0o700 });
   const extraModelPathsFile = path.join(params.runtimeTempDir, 'extra_model_paths.yaml');
@@ -388,6 +404,7 @@ export class ProcessManager {
   private readonly prioritySetter: ProcessPrioritySetter;
   private readonly resolvePythonExecutable?: (installDir: string) => string;
   private readonly dshHome?: string;
+  private readonly trustContext?: ExecutionTrustContext;
   private readonly runtimeTempDir: string;
   private readonly coldStartTimeoutMs: number;
   private readonly restartReadyTimeoutMs: number;
@@ -435,6 +452,7 @@ export class ProcessManager {
     this.prioritySetter = options.prioritySetter ?? defaultSetProcessPriority;
     this.resolvePythonExecutable = options.resolvePythonExecutable;
     this.dshHome = options.dshHome;
+    this.trustContext = options.trustContext;
     this.runtimeTempDir =
       options.runtimeTempDir ?? path.join(os.tmpdir(), 'comfy-scratch-runtime');
     this.coldStartTimeoutMs = Math.max(200, options.coldStartTimeoutMs ?? 60_000);
@@ -905,6 +923,13 @@ export class ProcessManager {
 
     let child: ManagedChildProcessHandle;
     try {
+      const effectiveTrustContext: ExecutionTrustContext | undefined =
+        this.trustContext || this.dshHome
+          ? {
+              ...this.trustContext,
+              ...(this.dshHome && !this.trustContext?.dshHome ? { dshHome: this.dshHome } : {}),
+            }
+          : undefined;
       const spec = await prepareComfyLaunchSpec({
         comfyBaseUrl: this.settings.comfyBaseUrl,
         comfyInstallDir: this.settings.comfyInstallDir,
@@ -913,6 +938,7 @@ export class ProcessManager {
         ...(this.settings.hardwareProfile ? { hardwareProfile: this.settings.hardwareProfile } : {}),
         ...(this.settings.pythonExecPath ? { pythonExecPath: this.settings.pythonExecPath } : {}),
         ...(this.dshHome ? { dshHome: this.dshHome } : {}),
+        ...(effectiveTrustContext ? { trustContext: effectiveTrustContext } : {}),
         ...(this.resolvePythonExecutable
           ? { resolvePythonExecutable: this.resolvePythonExecutable }
           : {}),
@@ -923,11 +949,12 @@ export class ProcessManager {
 
       const pinnedImpact = await matchesPinnedImpactImplementation(path.join(spec.cwd, 'custom_nodes'));
       this.assertNoLiveManagedProcess();
-      // W3-01: Final pre-spawn identity check right before calling spawner()
+      // W3-01 / W3R-01: Final pre-spawn independent identity & entrypoint digest check right before spawner()
       await verifyTrustedPythonInterpreter({
         pythonExecPath: spec.pythonCommand,
         comfyInstallDir: spec.cwd,
         ...(this.dshHome ? { dshHome: this.dshHome } : {}),
+        ...(effectiveTrustContext ? { trustContext: effectiveTrustContext } : {}),
       });
       const launchSpec = pinnedImpact ? {
         ...spec,

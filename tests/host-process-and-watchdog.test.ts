@@ -158,6 +158,7 @@ describe('Host ProcessManager, ComfyClient shared model scanner & 10-min Watchdo
       settings,
       probeReady: (t) => client.probeReady(t),
       runtimeTempDir,
+      trustContext: layout.trustContext,
       resolvePythonExecutable: () => layout.pythonExecPath,
       spawner: (spec) => {
         spawnedSpecs.push(spec);
@@ -358,6 +359,7 @@ describe('Host ProcessManager, ComfyClient shared model scanner & 10-min Watchdo
         runtimeTempDir: path.join(sandbox, 'rt'),
         hardwareProfile: 'cuda_nvidia',
         pythonExecPath: layout.pythonExecPath,
+        trustContext: layout.trustContext,
       });
       expect(cudaSpec.pythonCommand).toBe(layout.pythonExecPath);
       expect(cudaSpec.args).toEqual(expect.arrayContaining([...NVIDIA_CUDA_VERIFIED_FLAGS]));

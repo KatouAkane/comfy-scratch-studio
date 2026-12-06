@@ -36,7 +36,10 @@ import {
   type DnsLookupFn,
   type OutboundPolicy,
 } from './network-security.js';
-import { verifyTrustedPythonInterpreter } from './env-security.js';
+import {
+  type ExecutionTrustContext,
+  verifyTrustedPythonInterpreter,
+} from './env-security.js';
 
 const MB = 1024 * 1024;
 const TICKET_TTL_MS = 30 * 60 * 1_000;
@@ -692,6 +695,8 @@ export interface CustomNodeManagerOptions {
   readonly simulator?: CustomNodeSimulator;
   readonly resolveSimulator?: () => Promise<CustomNodeSimulator | null>;
   readonly subprocessRunner?: BootstrapSubprocessRunner;
+  readonly dshHome?: string;
+  readonly trustContext?: ExecutionTrustContext;
   readonly dnsLookup?: DnsLookupFn;
   readonly allowedOutboundOrigins?: readonly string[];
   readonly fetchImpl?: typeof fetch;
@@ -1321,11 +1326,24 @@ export class CustomNodeManager {
           const rawReqTxt = await readFile(reqFilePath, 'utf8');
           const pyCmd =
             ticket.pythonExecPath || (process.platform === 'win32' ? 'python.exe' : 'python3');
-          if (env.simulatorMode !== 'rx9070xt_twin' && !this.opts.subprocessRunner) {
-            await verifyTrustedPythonInterpreter({
+          const mergedNodeTrustCtx: ExecutionTrustContext | undefined =
+            this.opts.trustContext || this.opts.dshHome
+              ? {
+                  ...this.opts.trustContext,
+                  ...(this.opts.dshHome && !this.opts.trustContext?.dshHome
+                    ? { dshHome: this.opts.dshHome }
+                    : {}),
+                }
+              : undefined;
+          let verifiedPyCmd = pyCmd;
+          if (env.simulatorMode !== 'rx9070xt_twin') {
+            const verifiedPy = await verifyTrustedPythonInterpreter({
               pythonExecPath: pyCmd,
               comfyInstallDir: ticket.comfyCodeDir,
+              ...(this.opts.dshHome ? { dshHome: this.opts.dshHome } : {}),
+              ...(mergedNodeTrustCtx ? { trustContext: mergedNodeTrustCtx } : {}),
             });
+            verifiedPyCmd = verifiedPy.pythonExecPath;
           }
 
           // Resolve existing GPU stack versions before validating requirements & install plan
@@ -1334,7 +1352,7 @@ export class CustomNodeManager {
             lockedGpuStack.torch = ticket.detectedTorchVersion.trim();
           }
           if (this.opts.gpuStackProbe) {
-            const probed = await this.opts.gpuStackProbe(pyCmd).catch(() => ({}));
+            const probed = await this.opts.gpuStackProbe(verifiedPyCmd).catch(() => ({}));
             for (const [k, v] of Object.entries(probed)) {
               const norm = normalizePipPackageName(k);
               if (PROTECTED_TORCH_PACKAGES.has(norm) && typeof v === 'string' && v.trim()) {
@@ -1349,7 +1367,7 @@ export class CustomNodeManager {
             // Probe live Python environment for installed GPU stack versions
             const probeLines: string[] = [];
             await defaultSubprocessRunner({
-              command: pyCmd,
+              command: verifiedPyCmd,
               args: [
                 '-c',
                 'import importlib.metadata as m, json; pkgs=["torch","torchvision","torchaudio","rocm-sdk-core","rocm-sdk-devel","rocm-sdk-libraries-custom"]; out={}; [out.__setitem__(p, m.version(p)) for p in pkgs if any(d.metadata.get("Name","").lower().replace("_","-")==p for d in m.distributions())]; print(json.dumps(out))',
@@ -1439,7 +1457,7 @@ export class CustomNodeManager {
               ];
               if (this.opts.pipDryRunPlanRunner) {
                 await this.opts.pipDryRunPlanRunner({
-                  command: pyCmd,
+                  command: verifiedPyCmd,
                   args: dryRunArgs,
                   reportPath: planReportPath,
                   cwd: nodeStageDir,
@@ -1447,7 +1465,7 @@ export class CustomNodeManager {
                 });
               } else {
                 await this.subprocessRunner({
-                  command: pyCmd,
+                  command: verifiedPyCmd,
                   args: dryRunArgs,
                   cwd: nodeStageDir,
                   signal: abortCtrl.signal,
@@ -1584,8 +1602,17 @@ export class CustomNodeManager {
                   overallPercent: basePct + Math.round(40 / totalCount),
                   stepDetailZh: `正在为 ${spec.dirName} 离线安装已核验依赖…`,
                 });
+                if (env.simulatorMode !== 'rx9070xt_twin') {
+                  const reVerifiedPy = await verifyTrustedPythonInterpreter({
+                    pythonExecPath: verifiedPyCmd,
+                    comfyInstallDir: ticket.comfyCodeDir,
+                    ...(this.opts.dshHome ? { dshHome: this.opts.dshHome } : {}),
+                    ...(mergedNodeTrustCtx ? { trustContext: mergedNodeTrustCtx } : {}),
+                  });
+                  verifiedPyCmd = reVerifiedPy.pythonExecPath;
+                }
                 await this.subprocessRunner({
-                  command: pyCmd,
+                  command: verifiedPyCmd,
                   args: offlineInstallArgs,
                   cwd: nodeStageDir,
                   signal: abortCtrl.signal,

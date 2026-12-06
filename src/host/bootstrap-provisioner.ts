@@ -15,6 +15,7 @@ import {
   statfs,
   writeFile,
 } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { inflateRawSync } from 'node:zlib';
 import { buildPresetWorkspaceAst, resolveHardwareTierId } from '../compiler/index.js';
@@ -39,6 +40,15 @@ import {
 } from '../shared/index.js';
 import type { BootstrapSimulator } from '../simulator/index.js';
 import { resolveDshBundledPython312 } from './distro-detector.js';
+import {
+  buildManagedInstallTrustRecord,
+  type ExecutionTrustContext,
+  inspectPeBinaryBuffer,
+  upsertManagedInstallTrustRecord,
+  verifyTrustedBasePythonForBootstrap,
+  verifyTrustedBootstrapVenvInterpreter,
+  verifyTrustedComfyLayout,
+} from './env-security.js';
 import { verifyGgufFile } from './gguf-security.js';
 import { verifySafetensorsFile } from './lora-hub.js';
 import {
@@ -149,23 +159,40 @@ function isWindowsStorePythonAliasPath(filePath: string): boolean {
 export async function isValidRealVenvPythonExecutable(
   pythonPath: string,
   platform: NodeJS.Platform = process.platform,
+  options?: {
+    readonly targetRootDir?: string;
+    readonly trustContext?: ExecutionTrustContext;
+  },
 ): Promise<boolean> {
   if (!pythonPath || isWindowsStorePythonAliasPath(pythonPath)) {
     return false;
   }
-  try {
-    const st = await stat(pythonPath);
-    if (!st.isFile() || st.size <= 0) {
+  if (options?.targetRootDir) {
+    try {
+      await verifyTrustedBootstrapVenvInterpreter({
+        venvPythonPath: pythonPath,
+        targetRootDir: options.targetRootDir,
+        ...(options.trustContext ? { trustContext: options.trustContext } : {}),
+        platform,
+      });
+      return true;
+    } catch {
       return false;
     }
-    const probeLen = Math.min(st.size, 128);
+  }
+  try {
+    const st = await stat(pythonPath);
+    if (!st.isFile() || st.size < 64 || st.size > 64 * 1024 * 1024) {
+      return false;
+    }
+    const probeLen = Math.min(st.size, 2 * 1024 * 1024);
     const fh = await open(pythonPath, 'r');
     const head = Buffer.alloc(probeLen);
     try {
       const { bytesRead } = await fh.read(head, 0, probeLen, 0);
       if (bytesRead <= 0) return false;
       const slice = head.subarray(0, bytesRead);
-      const ascii = slice.toString('utf8');
+      const ascii = slice.subarray(0, Math.min(bytesRead, 128)).toString('utf8');
       if (
         (ascii.startsWith(SIMULATOR_VENV_STUB_CONTENT) && st.size <= 64) ||
         ascii.includes('COMFY_SCRATCH_SIMULATOR_STUB')
@@ -173,9 +200,24 @@ export async function isValidRealVenvPythonExecutable(
         return false;
       }
       if (platform === 'win32') {
-        return bytesRead >= 2 && slice[0] === 0x4d && slice[1] === 0x5a;
+        const pe = inspectPeBinaryBuffer(slice);
+        return (
+          pe.isValidPe &&
+          pe.isExecutable &&
+          !pe.isDll &&
+          (pe.importedPythonDlls.length > 0 || pe.hasCpythonVenvLauncherMarkers)
+        );
       }
-      return true;
+      const isElf =
+        bytesRead >= 4 && slice[0] === 0x7f && slice[1] === 0x45 && slice[2] === 0x4c && slice[3] === 0x46;
+      const magicBE = bytesRead >= 4 ? slice.readUInt32BE(0) : 0;
+      const isMachO =
+        magicBE === 0xfeedface ||
+        magicBE === 0xcefaedfe ||
+        magicBE === 0xfeedfacf ||
+        magicBE === 0xcffaedfe ||
+        magicBE === 0xcafebabe;
+      return isElf || isMachO;
     } finally {
       await fh.close();
     }
@@ -1221,6 +1263,9 @@ export interface BootstrapProvisionerOptions {
   readonly subprocessRunner?: BootstrapSubprocessRunner;
   readonly statfsImpl?: (targetPath: string) => Promise<{ bavail: number; blocks: number; bsize: number }>;
   readonly dshHome?: string;
+  readonly hostStateDir?: string;
+  readonly basePythonExecPath?: string;
+  readonly trustContext?: ExecutionTrustContext;
   readonly dnsLookup?: DnsLookupFn;
   readonly allowedOutboundOrigins?: readonly string[];
   readonly fetchImpl?: typeof fetch;
@@ -1243,6 +1288,68 @@ export class BootstrapProvisioner {
     this.now = options.now ?? (() => Date.now());
     this.subprocessRunner = options.subprocessRunner ?? defaultRunSubprocess;
     this.statfsFn = options.statfsImpl ?? ((p: string) => statfs(p));
+  }
+
+  private resolveExecutionTrustContext(): ExecutionTrustContext {
+    return {
+      ...this.opts.trustContext,
+      ...(this.opts.dshHome && !this.opts.trustContext?.dshHome
+        ? { dshHome: this.opts.dshHome }
+        : {}),
+      ...(this.opts.hostStateDir && !this.opts.trustContext?.hostStateDir
+        ? { hostStateDir: this.opts.hostStateDir }
+        : {}),
+    };
+  }
+
+  private resolveBootstrapBasePythonCandidate(): string | null {
+    if (this.opts.basePythonExecPath?.trim()) {
+      return this.opts.basePythonExecPath.trim();
+    }
+    const bundled = resolveDshBundledPython312(this.opts.dshHome);
+    if (bundled) return bundled;
+    if (process.platform === 'win32') {
+      const localAppData =
+        process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+      for (const ver of ['Python313', 'Python312', 'Python311']) {
+        const cand = path.join(localAppData, 'Programs', 'Python', ver, 'python.exe');
+        if (existsSync(cand)) return cand;
+      }
+      return null;
+    }
+    for (const cand of ['/usr/bin/python3', '/usr/local/bin/python3', '/opt/homebrew/bin/python3']) {
+      if (existsSync(cand)) return cand;
+    }
+    return null;
+  }
+
+  private async isTrustedBootstrapVenvReusable(
+    venvPythonPath: string,
+    targetRootDir: string,
+  ): Promise<boolean> {
+    try {
+      await verifyTrustedBootstrapVenvInterpreter({
+        venvPythonPath,
+        targetRootDir,
+        trustContext: this.resolveExecutionTrustContext(),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async isTrustedBootstrapComfyReusable(comfyCodeDir: string): Promise<boolean> {
+    try {
+      const layout = await verifyTrustedComfyLayout(
+        comfyCodeDir,
+        process.platform,
+        this.resolveExecutionTrustContext(),
+      );
+      return layout.entrypointTrustAnchor === 'host_trust_record';
+    } catch {
+      return false;
+    }
   }
 
   getActiveJob(): BootstrapJobSnapshot | null {
@@ -1517,15 +1624,16 @@ export class BootstrapProvisioner {
       process.platform === 'win32'
         ? path.join(targetRootDir, '.venv', 'Scripts', 'python.exe')
         : path.join(targetRootDir, '.venv', 'bin', 'python');
-    const mainPyPath = path.join(comfyCodeDir, 'main.py');
     const checkpointReusable =
       rawCheckpoint !== null &&
       (sim
         ? rawCheckpoint.simulated !== false
         : rawCheckpoint.simulated !== true &&
           rawCheckpoint.hardwareProfile === effectiveHardwareProfile &&
-          (!rawCheckpoint.venvCreated || (await isValidRealVenvPythonExecutable(venvPythonPath))) &&
-          (!rawCheckpoint.comfyExtracted || !(await isSimulatorComfyMainStub(mainPyPath))) &&
+          (!rawCheckpoint.venvCreated ||
+            (await this.isTrustedBootstrapVenvReusable(venvPythonPath, targetRootDir))) &&
+          (!rawCheckpoint.comfyExtracted ||
+            (await this.isTrustedBootstrapComfyReusable(comfyCodeDir))) &&
           (!rawCheckpoint.torchDepsInstalled || !(await isSimulatorTorchStub(targetRootDir))));
     const checkpoint = checkpointReusable ? rawCheckpoint : null;
     this.throwIfAborted(params.signal);
@@ -2174,17 +2282,35 @@ export class BootstrapProvisioner {
           }
         }
 
-        // Stage 2: Create isolated `.venv` using DSH bundled Python 3.12 (`cp312`)
-        const venvReusable =
-          Boolean(cp?.venvCreated) &&
-          (sim
-            ? cp?.simulated !== false && existsSync(venvPythonPath)
-            : await isValidRealVenvPythonExecutable(venvPythonPath));
+        // Stage 2: Create isolated `.venv` using independently verified DSH/CPython base interpreter
+        const trustCtx = this.resolveExecutionTrustContext();
+        let verifiedBasePythonForRecord: string | undefined;
+        let venvReusable = false;
+        if (Boolean(cp?.venvCreated)) {
+          if (sim) {
+            venvReusable = cp?.simulated !== false && existsSync(venvPythonPath);
+          } else if (existsSync(venvPythonPath)) {
+            const verifiedReuse = await verifyTrustedBootstrapVenvInterpreter({
+              venvPythonPath,
+              targetRootDir: ticket.targetRootDir,
+              trustContext: trustCtx,
+            });
+            verifiedBasePythonForRecord = verifiedReuse.basePythonRealPath;
+            venvReusable = true;
+          }
+        } else if (!sim && existsSync(venvPythonPath)) {
+          // Existing non-checkpointed .venv in real mode: refuse executing unverified binary!
+          await verifyTrustedBootstrapVenvInterpreter({
+            venvPythonPath,
+            targetRootDir: ticket.targetRootDir,
+            trustContext: trustCtx,
+          });
+        }
         if (venvReusable) {
           this.updateStage('create_venv', 'skipped', 22, {
-            detailZh: '检测到已完成断点：复用已有隔离 .venv',
+            detailZh: '检测到已完成断点：复用已有受管隔离 .venv',
           });
-          this.pushLog('✓ 跳过 .venv 创建（已存在有效断点检查点）');
+          this.pushLog('✓ 跳过 .venv 创建（已通过独立信任校验的断点检查点）');
         } else {
           this.updateStage('create_venv', 'running', 15, {
             detailZh: '基于 DSH Python 3.12 创建隔离虚拟环境',
@@ -2205,19 +2331,45 @@ export class BootstrapProvisioner {
             await writeFile(path.join(siteTorchDir, 'version.py'), verContent, 'utf8');
             this.pushLog('✓ [仿真器] 已初始化隔离 .venv 与 PyTorch 运行时标记');
           } else {
-            const basePython =
-              resolveDshBundledPython312(this.opts.dshHome) ??
-              (process.platform === 'win32' ? 'python.exe' : 'python3');
-            this.pushLog(`正在调用基础解释器创建隔离虚拟环境：${basePython}`);
+            const basePythonCandidate = this.resolveBootstrapBasePythonCandidate();
+            if (!basePythonCandidate) {
+              throw new BootstrapError(
+                'E_BOOTSTRAP_INVALID_TARGET',
+                400,
+                '未找到受信任的基础 Python 解释器（DSH 内置 Python 3.12 或系统签名 CPython），拒绝创建虚拟环境。',
+              );
+            }
+            const verifiedBase = await verifyTrustedBasePythonForBootstrap({
+              pythonExecPath: basePythonCandidate,
+              trustContext: trustCtx,
+            });
+            verifiedBasePythonForRecord = verifiedBase.pythonRealPath;
+            this.pushLog(`正在调用已验签/受管基础解释器创建隔离虚拟环境：${verifiedBase.pythonExecPath}`);
             await this.subprocessRunner({
-              command: basePython,
+              command: verifiedBase.pythonExecPath,
               args: ['-m', 'venv', path.join(ticket.targetRootDir, '.venv')],
               cwd: ticket.targetRootDir,
               signal,
               onLine: (l) => this.pushLog(l),
             });
+            const verifiedCreatedVenv = await verifyTrustedBootstrapVenvInterpreter({
+              venvPythonPath,
+              targetRootDir: ticket.targetRootDir,
+              trustContext: trustCtx,
+            });
+            if (trustCtx.hostStateDir) {
+              await mkdir(ticket.comfyCodeDir, { recursive: true });
+              const venvRecord = await buildManagedInstallTrustRecord({
+                sourceKind: 'bootstrap_managed',
+                installRootDir: ticket.targetRootDir,
+                comfyCodeDir: ticket.comfyCodeDir,
+                pythonExecPath: verifiedCreatedVenv.pythonExecPath,
+                basePythonExecPath: verifiedBase.pythonRealPath,
+              });
+              await upsertManagedInstallTrustRecord(trustCtx.hostStateDir, venvRecord);
+            }
             await this.subprocessRunner({
-              command: venvPythonPath,
+              command: verifiedCreatedVenv.pythonExecPath,
               args: ['-m', 'pip', 'install', '--upgrade', 'pip', '-i', ticket.mirrorStatus.pypiIndexUrl],
               cwd: ticket.targetRootDir,
               signal,
@@ -2236,16 +2388,32 @@ export class BootstrapProvisioner {
           });
         }
 
-        // Stage 3: Fetch & Safe-Extract Official ComfyUI Release ZIP (Zip-Slip Guarded)
-        const comfyReusable =
-          Boolean(cp?.comfyExtracted) &&
-          existsSync(mainPyTarget) &&
-          (sim ? cp?.simulated !== false : !(await isSimulatorComfyMainStub(mainPyTarget)));
+        // Stage 3: Fetch & Safe-Extract Official ComfyUI Release ZIP (Zip-Slip Guarded + Host Trust Record)
+        let comfyReusable = false;
+        if (Boolean(cp?.comfyExtracted) && existsSync(mainPyTarget)) {
+          if (sim) {
+            comfyReusable = cp?.simulated !== false;
+          } else {
+            const verifiedComfy = await verifyTrustedComfyLayout(
+              ticket.comfyCodeDir,
+              process.platform,
+              trustCtx,
+            );
+            if (verifiedComfy.entrypointTrustAnchor !== 'host_trust_record') {
+              throw new BootstrapError(
+                'E_BOOTSTRAP_INVALID_TARGET',
+                403,
+                '检测到 ComfyUI 断点文件，但宿主受管信任记录中缺少对应入口摘要，拒绝复用未验证代码树。',
+              );
+            }
+            comfyReusable = true;
+          }
+        }
         if (comfyReusable) {
           this.updateStage('fetch_comfy', 'skipped', 36, {
-            detailZh: '检测到已完成断点：复用已解压 ComfyUI 源码',
+            detailZh: '检测到已完成断点：复用已校验摘要的 ComfyUI 源码',
           });
-          this.pushLog('✓ 跳过源码下载（ComfyUI/main.py 已就绪）');
+          this.pushLog('✓ 跳过源码下载（ComfyUI 入口摘要已通过宿主受管记录复核）');
         } else {
           this.updateStage('fetch_comfy', 'running', 28, {
             detailZh: '正在下载并校验官方稳定版 ComfyUI 源码归档',
@@ -2254,10 +2422,24 @@ export class BootstrapProvisioner {
             ? [`${simOrigin}/releases/comfyui-stable.zip`]
             : [...OFFICIAL_COMFY_RELEASE_ZIP_URLS];
           const zipBytes = await this.downloadSmallBufferWithFallback(releaseUrls, policy, proxyUrl, signal);
+          const releaseArchiveSha256 = createHash('sha256').update(zipBytes).digest('hex');
           const extracted = await extractZipBufferSafe(zipBytes, ticket.comfyCodeDir, {
             stripSingleTopFolder: true,
             trustedRootDir: ticket.targetRootDir,
           });
+          if (!sim && trustCtx.hostStateDir) {
+            const fullRecord = await buildManagedInstallTrustRecord({
+              sourceKind: 'bootstrap_managed',
+              installRootDir: ticket.targetRootDir,
+              comfyCodeDir: ticket.comfyCodeDir,
+              pythonExecPath: venvPythonPath,
+              ...(verifiedBasePythonForRecord
+                ? { basePythonExecPath: verifiedBasePythonForRecord }
+                : {}),
+              releaseArchiveSha256,
+            });
+            await upsertManagedInstallTrustRecord(trustCtx.hostStateDir, fullRecord);
+          }
           this.pushLog(`✓ 已安全校验并解压 ComfyUI 源码（${extracted.extractedFilesCount} 个文件，零路径穿越）`);
           cp = await this.saveCheckpoint(ticket.targetRootDir, {
             hardwareProfile: ticket.effectiveHardwareProfile,
@@ -2295,9 +2477,14 @@ export class BootstrapProvisioner {
                 : '✓ [仿真器] 已安装 AMD Windows ROCm 7.2.1 cp312 轮子与核心依赖',
             );
           } else {
+            const verifiedPipPy = await verifyTrustedBootstrapVenvInterpreter({
+              venvPythonPath,
+              targetRootDir: ticket.targetRootDir,
+              trustContext: trustCtx,
+            });
             if (ticket.effectiveHardwareProfile === 'cuda_nvidia') {
               await this.subprocessRunner({
-                command: venvPythonPath,
+                command: verifiedPipPy.pythonExecPath,
                 args: [
                   '-m',
                   'pip',
@@ -2314,15 +2501,20 @@ export class BootstrapProvisioner {
               });
             } else {
               await this.subprocessRunner({
-                command: venvPythonPath,
+                command: verifiedPipPy.pythonExecPath,
                 args: ['-m', 'pip', 'install', '--no-cache-dir', ...AMD_WINDOWS_ROCM_CP312_WHEELS],
                 cwd: ticket.comfyCodeDir,
                 signal,
                 onLine: (l) => this.pushLog(l),
               });
             }
+            const verifiedReqPy = await verifyTrustedBootstrapVenvInterpreter({
+              venvPythonPath,
+              targetRootDir: ticket.targetRootDir,
+              trustContext: trustCtx,
+            });
             await this.subprocessRunner({
-              command: venvPythonPath,
+              command: verifiedReqPy.pythonExecPath,
               args: [
                 '-m',
                 'pip',
@@ -2461,8 +2653,13 @@ export class BootstrapProvisioner {
         );
 
         if (!sim) {
+          const verifiedSmokePy = await verifyTrustedBootstrapVenvInterpreter({
+            venvPythonPath,
+            targetRootDir: ticket.targetRootDir,
+            trustContext: this.resolveExecutionTrustContext(),
+          });
           await this.subprocessRunner({
-            command: venvPythonPath,
+            command: verifiedSmokePy.pythonExecPath,
             args: [
               '-c',
               'import torch; print("PyTorch:", torch.__version__, "GPU_Available:", torch.cuda.is_available())',

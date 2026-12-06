@@ -137,7 +137,20 @@ function mountTestHost(
 describe('W3-01 [P0]: Trusted Python interpreter identity, layout provenance & Host path boundary enforcement', () => {
   it('rejects arbitrary executables, renamed non-Python PEs, dummy MZ stubs, outside-layout Pythons, UNC/device/traversal/overlong/junction paths at POST /api/env/apply and pre-spawn', async () => {
     const layout = await createMockTrustedComfyLayout(path.join(root, 'trusted-env'));
-    const host = mountTestHost();
+    const renamedLayout = await createMockTrustedComfyLayout(path.join(root, 'renamed-pe-env'));
+    const venvLayout = await createMockTrustedComfyLayout(path.join(root, 'venv-ok'), {
+      layoutKind: 'venv',
+    });
+    const host = mountTestHost(
+      {},
+      {
+        executionTrustContext: {
+          trustRecords: [layout.trustRecord, renamedLayout.trustRecord, venvLayout.trustRecord],
+          verifyAuthenticode: layout.trustContext.verifyAuthenticode,
+          disableOsDistroDiscovery: true,
+        },
+      },
+    );
 
     // 1. Non-Python executable name (cmd.exe / arbitrary binary)
     const fakeCmd = path.join(path.dirname(layout.pythonExecPath), 'cmd.exe');
@@ -156,7 +169,6 @@ describe('W3-01 [P0]: Trusted Python interpreter identity, layout provenance & H
     expect(resCmd.json.code).toBe('E_ENV_UNTRUSTED_PYTHON');
 
     // 2. Renamed non-Python PE binary placed right inside trusted layout as `python.exe`!
-    const renamedLayout = await createMockTrustedComfyLayout(path.join(root, 'renamed-pe-env'));
     await writeFile(
       renamedLayout.pythonExecPath,
       buildSyntheticPeBinary({ importDlls: ['KERNEL32.dll', 'USER32.dll'] }),
@@ -253,9 +265,6 @@ describe('W3-01 [P0]: Trusted Python interpreter identity, layout provenance & H
     expect(spawnCalled).toBe(0);
 
     // 8. Positive path: genuine trusted layout + venv launcher succeeds cleanly
-    const venvLayout = await createMockTrustedComfyLayout(path.join(root, 'venv-ok'), {
-      layoutKind: 'venv',
-    });
     const resOk = await host.request({
       method: 'POST',
       url: '/comfy-scratch/api/env/apply',
@@ -284,8 +293,10 @@ describe('W3-01 [P0]: Trusted Python interpreter identity, layout provenance & H
         pythonExecPath: dshPy,
         comfyInstallDir: layout.comfyCodeDir,
         dshHome: path.join(os.homedir(), '.dsh'),
+        trustContext: layout.trustContext,
       });
       expect(verifiedRealDshPy.interpreterKind).toBe('base_cpython');
+      expect(verifiedRealDshPy.trustAnchor).toBe('dsh_host_runtime');
     }
 
     // resolveDistroLayout must not flag cmd.exe as pythonExists=true
@@ -305,6 +316,7 @@ describe('W3-02 [P1]: Atomic environment switch, queue busy guard, and full roll
     // Case 1: Persistence write failure keeps runtime state untouched
     let failNextEnvWrite = true;
     const hostWriteFail = mountTestHost({}, {
+      executionTrustContext: layoutA.trustContext,
       envPersistOps: {
         writeFile: (async (...args: Parameters<typeof writeFile>) => {
           if (failNextEnvWrite) {
@@ -340,6 +352,7 @@ describe('W3-02 [P1]: Atomic environment switch, queue busy guard, and full roll
     const rtRollback = path.join(root, 'rt-rollback');
     const hostRollback = mountTestHost({}, {
       runtimeTempDir: rtRollback,
+      executionTrustContext: layoutA.trustContext,
       envApplyAfterPersistHook: () => {
         if (failAfterPersist) {
           failAfterPersist = false;
@@ -371,6 +384,7 @@ describe('W3-02 [P1]: Atomic environment switch, queue busy guard, and full roll
     const slowSim = new Rx9070XtSimulator({ stepIntervalMs: 250 });
     const hostBusy = mountTestHost({}, {
       runtimeTempDir: path.join(root, 'rt-busy'),
+      executionTrustContext: layoutA.trustContext,
       simulator: slowSim,
     });
     const submitRes = await hostBusy.request({

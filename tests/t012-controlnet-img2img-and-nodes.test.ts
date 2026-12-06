@@ -43,6 +43,7 @@ import {
   encodeDeterministicPng,
   Rx9070XtSimulator,
 } from '../src/simulator/index.js';
+import { createMockTrustedComfyLayout } from './helpers/trusted-comfy-fixture.js';
 
 const cleanupCallbacks: Array<() => Promise<void> | void> = [];
 
@@ -370,7 +371,10 @@ describe('T012: Hybrid ControlNet + Img2Img + Safe Face Detailer, Custom Node Ma
 
     // 2. End-to-end CustomNodeManager + CustomNodeSimulator
     const tempDir = await makeTempDir('t012-cnodes-');
-    const customNodesDir = path.join(tempDir, 'ComfyUI', 'custom_nodes');
+    const cnodeLayout = await createMockTrustedComfyLayout(tempDir, {
+      codeDir: path.join(tempDir, 'ComfyUI'),
+    });
+    const customNodesDir = path.join(cnodeLayout.comfyCodeDir, 'custom_nodes');
     const nodeSim = new CustomNodeSimulator();
     await nodeSim.start();
     cleanupCallbacks.push(() => nodeSim.stop());
@@ -380,13 +384,14 @@ describe('T012: Hybrid ControlNet + Img2Img + Safe Face Detailer, Custom Node Ma
     const manager = new CustomNodeManager({
       getTargetEnvironment: () => ({
         simulatorMode: 'disabled',
-        comfyCodeDir: path.join(tempDir, 'ComfyUI'),
+        comfyCodeDir: cnodeLayout.comfyCodeDir,
         customNodesDir,
-        pythonExecPath: 'C:\\Comfy\\.venv\\Scripts\\python.exe',
+        pythonExecPath: cnodeLayout.pythonExecPath,
         pythonExists: true,
         detectedTorchVersion: '2.11.0+cu128',
         proxyUrl: '',
       }),
+      trustContext: cnodeLayout.trustContext,
       simulator: nodeSim,
       allowedOutboundOrigins: [nodeSim.baseUrl],
       pypiIndexUrl: `${nodeSim.baseUrl}/simple`,

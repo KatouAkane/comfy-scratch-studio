@@ -1592,6 +1592,7 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         settings: baseSettings,
         probeReady: async () => ready,
         runtimeTempDir: path.join(tmpRoot, 'rt-deny'),
+        trustContext: r11Layout.trustContext,
         pollIntervalMs: 10,
         spawner: () => {
           spawnCount += 1;
@@ -1633,6 +1634,7 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         settings: baseSettings,
         probeReady: async () => ready,
         runtimeTempDir: path.join(tmpRoot, 'rt-hang'),
+        trustContext: r11Layout.trustContext,
         pollIntervalMs: 10,
         killVerifyTimeoutMs: 80,
         spawner: () => {
@@ -1661,6 +1663,7 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         settings: baseSettings,
         probeReady: async () => true, // External ComfyUI already online before ensureReady()!
         runtimeTempDir: path.join(tmpRoot, 'rt-ext'),
+        trustContext: r11Layout.trustContext,
         spawner: () => {
           spawnCount += 1;
           return new FakeChildProcess(5400);
@@ -1697,6 +1700,7 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
           return managedOnline;
         },
         runtimeTempDir: path.join(tmpRoot, 'rt-concurrent-ready'),
+        trustContext: r11Layout.trustContext,
         pollIntervalMs: 10,
         spawner: () => {
           spawnCount += 1;
@@ -4279,6 +4283,7 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         settings: pinSettings,
         probeReady: async () => pinSpawned,
         runtimeTempDir: path.join(pinRoot, 'rt-pin'),
+        trustContext: pinLayout.trustContext,
         spawner: () => {
           pinSpawned = true;
           pinChild = new FakeChildProcess(6101);
@@ -4486,6 +4491,7 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
           settings: st,
           probeReady: async () => gSpawned,
           runtimeTempDir: path.join(guardRoot, 'rt-guard'),
+          trustContext: guardLayout.trustContext,
           spawner: () => {
             gSpawned = true;
             gChild = new FakeChildProcess(6102);
@@ -4659,6 +4665,7 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         settings: psSt,
         probeReady: async () => psSpawned,
         runtimeTempDir: path.join(guardRoot, 'rt-ps'),
+        trustContext: psLayout.trustContext,
         spawner: () => {
           psSpawned = true;
           psChild = new FakeChildProcess(6103);

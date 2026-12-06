@@ -1,5 +1,13 @@
+import { createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import {
+  buildManagedInstallTrustRecord,
+  type AuthenticodeSignatureInfo,
+  type ExecutionTrustContext,
+  type ManagedInstallTrustRecord,
+  upsertManagedInstallTrustRecord,
+} from '../../src/host/env-security.js';
 
 /**
  * Builds a minimal, structurally valid Windows PE32+ executable or DLL buffer with a real
@@ -102,11 +110,77 @@ export interface MockTrustedComfyLayout {
   readonly sharedDir: string;
   readonly pythonExecPath: string;
   readonly mainPyPath: string;
+  readonly basePythonExecPath?: string;
+  readonly dshHome?: string;
+  readonly hostStateDir?: string;
+  readonly trustRecord: ManagedInstallTrustRecord;
+  readonly trustContext: ExecutionTrustContext;
 }
 
 /**
- * Materializes a structurally valid local ComfyUI + CPython layout under `rootDir`
- * so ProcessManager / Host env tests exercise the real unbypassed W3-01 verification path.
+ * Materializes an isolated DSH bundled Python runtime inside `dshHome` so bootstrap & venv tests
+ * exercise the real unbypassed W3R-01 DSH host runtime trust anchor without touching host `%USERPROFILE%/.dsh`.
+ */
+export async function createIsolatedDshPythonRuntime(dshHome: string): Promise<{
+  readonly dshHome: string;
+  readonly basePythonDir: string;
+  readonly basePythonExecPath: string;
+  readonly venvLauncherTemplatePath: string;
+  readonly pythonDllPath?: string;
+}> {
+  const root = path.resolve(dshHome);
+  const basePythonDir = path.join(root, 'dsh-runtimes', 'dsh-next-primary-runtime', 'dependencies', 'python');
+  if (process.platform === 'win32') {
+    await mkdir(path.join(basePythonDir, 'Lib', 'venv', 'scripts', 'nt'), { recursive: true });
+    const basePythonExecPath = path.join(basePythonDir, 'python.exe');
+    const pythonDllPath = path.join(basePythonDir, 'python312.dll');
+    const venvLauncherTemplatePath = path.join(
+      basePythonDir,
+      'Lib',
+      'venv',
+      'scripts',
+      'nt',
+      'python.exe',
+    );
+    await writeFile(
+      basePythonExecPath,
+      buildSyntheticPeBinary({ importDlls: ['python312.dll', 'KERNEL32.dll'] }),
+    );
+    await writeFile(pythonDllPath, buildSyntheticPeBinary({ isDll: true }));
+    await writeFile(path.join(basePythonDir, 'Lib', 'os.py'), '# stdlib os\n', 'utf8');
+    await writeFile(
+      venvLauncherTemplatePath,
+      buildSyntheticPeBinary({
+        importDlls: ['VERSION.dll', 'KERNEL32.dll'],
+        utf16Markers: ['Python Software Foundation', 'pyvenv.cfg'],
+      }),
+    );
+    return {
+      dshHome: root,
+      basePythonDir,
+      basePythonExecPath,
+      venvLauncherTemplatePath,
+      pythonDllPath,
+    };
+  }
+  const binDir = path.join(basePythonDir, 'bin');
+  await mkdir(binDir, { recursive: true });
+  await mkdir(path.join(basePythonDir, 'lib', 'python3.12'), { recursive: true });
+  const basePythonExecPath = path.join(binDir, 'python3');
+  await writeFile(basePythonExecPath, buildSyntheticPosixElfBinary());
+  return {
+    dshHome: root,
+    basePythonDir: binDir,
+    basePythonExecPath,
+    venvLauncherTemplatePath: basePythonExecPath,
+  };
+}
+
+/**
+ * Materializes a complete local ComfyUI + CPython layout under `rootDir` AND establishes
+ * an independent Host-private trust anchor (`trustRecord` + `trustContext`, optionally persisted
+ * into `hostStateDir` outside the install tree) so ProcessManager / Host / CustomNodeManager tests
+ * exercise the real unbypassed W3-01 / W3R-01 independent trust verification path.
  */
 export async function createMockTrustedComfyLayout(
   rootDir: string,
@@ -114,6 +188,10 @@ export async function createMockTrustedComfyLayout(
     readonly codeDir?: string;
     readonly sharedDir?: string;
     readonly layoutKind?: 'akibanzu' | 'venv';
+    readonly hostStateDir?: string;
+    readonly dshHome?: string;
+    readonly sourceKind?: ManagedInstallTrustRecord['sourceKind'];
+    readonly signWithPublisher?: string;
   },
 ): Promise<MockTrustedComfyLayout> {
   const packageRoot = path.resolve(rootDir);
@@ -130,51 +208,63 @@ export async function createMockTrustedComfyLayout(
   const mainPyPath = path.join(comfyCodeDir, 'main.py');
   await writeFile(
     mainPyPath,
-    'import folder_paths\nimport server\nimport execution\nimport nodes\nprint("ComfyUI ready")\n',
+    'import folder_paths\nimport server\nimport execution\nimport nodes\nfrom comfy import options\nprint("ComfyUI ready")\n',
     'utf8',
   );
   await writeFile(path.join(comfyCodeDir, 'folder_paths.py'), '# folder_paths\n', 'utf8');
+  await writeFile(path.join(comfyCodeDir, 'server.py'), '# server\n', 'utf8');
+  await writeFile(path.join(comfyCodeDir, 'execution.py'), '# execution\n', 'utf8');
+  await writeFile(path.join(comfyCodeDir, 'nodes.py'), '# nodes\n', 'utf8');
   await writeFile(path.join(comfyCodeDir, 'comfy', '__init__.py'), '# comfy\n', 'utf8');
 
   let pythonExecPath: string;
+  let basePythonExecPath: string | undefined;
+  const signedPathShaMap = new Map<string, string>();
+  const publisher = options?.signWithPublisher ?? 'Python Software Foundation';
+  const recordSigned = (filePath: string, buf: Buffer) => {
+    const norm = process.platform === 'win32' ? path.resolve(filePath).toLowerCase() : path.resolve(filePath);
+    signedPathShaMap.set(norm, createHash('sha256').update(buf).digest('hex'));
+  };
+
   if (process.platform === 'win32') {
     if (options?.layoutKind === 'venv') {
-      const baseHome = path.join(packageRoot, 'python_base');
-      await mkdir(path.join(baseHome, 'Lib'), { recursive: true });
-      await writeFile(
-        path.join(baseHome, 'python.exe'),
-        buildSyntheticPeBinary({ importDlls: ['python312.dll', 'KERNEL32.dll'] }),
-      );
-      await writeFile(
-        path.join(baseHome, 'python312.dll'),
-        buildSyntheticPeBinary({ isDll: true }),
-      );
-      await writeFile(path.join(baseHome, 'Lib', 'os.py'), '# stdlib os\n', 'utf8');
+      const baseHome = options?.dshHome
+        ? (await createIsolatedDshPythonRuntime(options.dshHome)).basePythonDir
+        : path.join(packageRoot, 'python_base');
+      const baseExeBuf = buildSyntheticPeBinary({ importDlls: ['python312.dll', 'KERNEL32.dll'] });
+      const dllBuf = buildSyntheticPeBinary({ isDll: true });
+      const launcherBuf = buildSyntheticPeBinary({
+        importDlls: ['VERSION.dll', 'KERNEL32.dll'],
+        utf16Markers: ['Python Software Foundation', 'pyvenv.cfg'],
+      });
+      if (!options?.dshHome) {
+        await mkdir(path.join(baseHome, 'Lib', 'venv', 'scripts', 'nt'), { recursive: true });
+        await writeFile(path.join(baseHome, 'python.exe'), baseExeBuf);
+        await writeFile(path.join(baseHome, 'python312.dll'), dllBuf);
+        await writeFile(path.join(baseHome, 'Lib', 'os.py'), '# stdlib os\n', 'utf8');
+        await writeFile(path.join(baseHome, 'Lib', 'venv', 'scripts', 'nt', 'python.exe'), launcherBuf);
+        recordSigned(path.join(baseHome, 'python.exe'), baseExeBuf);
+        recordSigned(path.join(baseHome, 'python312.dll'), dllBuf);
+      }
+      basePythonExecPath = path.join(baseHome, 'python.exe');
 
       const venvDir = path.join(packageRoot, '.venv');
       await mkdir(path.join(venvDir, 'Scripts'), { recursive: true });
       await writeFile(path.join(venvDir, 'pyvenv.cfg'), `home = ${baseHome}\nversion = 3.12.10\n`, 'utf8');
       pythonExecPath = path.join(venvDir, 'Scripts', 'python.exe');
-      await writeFile(
-        pythonExecPath,
-        buildSyntheticPeBinary({
-          importDlls: ['VERSION.dll', 'KERNEL32.dll'],
-          utf16Markers: ['Python Software Foundation', 'pyvenv.cfg'],
-        }),
-      );
+      await writeFile(pythonExecPath, launcherBuf);
+      recordSigned(pythonExecPath, launcherBuf);
     } else {
       const pyDir = path.join(path.dirname(comfyCodeDir), 'python');
       await mkdir(path.join(pyDir, 'Lib'), { recursive: true });
       pythonExecPath = path.join(pyDir, 'python.exe');
-      await writeFile(
-        pythonExecPath,
-        buildSyntheticPeBinary({ importDlls: ['python312.dll', 'KERNEL32.dll'] }),
-      );
-      await writeFile(
-        path.join(pyDir, 'python312.dll'),
-        buildSyntheticPeBinary({ isDll: true }),
-      );
+      const exeBuf = buildSyntheticPeBinary({ importDlls: ['python312.dll', 'KERNEL32.dll'] });
+      const dllBuf = buildSyntheticPeBinary({ isDll: true });
+      await writeFile(pythonExecPath, exeBuf);
+      await writeFile(path.join(pyDir, 'python312.dll'), dllBuf);
       await writeFile(path.join(pyDir, 'Lib', 'os.py'), '# stdlib os\n', 'utf8');
+      recordSigned(pythonExecPath, exeBuf);
+      recordSigned(path.join(pyDir, 'python312.dll'), dllBuf);
     }
   } else {
     const venvDir = path.join(path.dirname(comfyCodeDir), '.venv');
@@ -185,11 +275,50 @@ export async function createMockTrustedComfyLayout(
     await writeFile(pythonExecPath, buildSyntheticPosixElfBinary());
   }
 
+  const trustRecord = await buildManagedInstallTrustRecord({
+    sourceKind: options?.sourceKind ?? 'bootstrap_managed',
+    installRootDir: packageRoot,
+    comfyCodeDir,
+    pythonExecPath,
+    ...(basePythonExecPath ? { basePythonExecPath } : {}),
+  });
+
+  if (options?.hostStateDir) {
+    await upsertManagedInstallTrustRecord(options.hostStateDir, trustRecord);
+  }
+
+  const verifyAuthenticode = async (filePath: string): Promise<AuthenticodeSignatureInfo> => {
+    const norm = process.platform === 'win32' ? path.resolve(filePath).toLowerCase() : path.resolve(filePath);
+    const expectedSha = signedPathShaMap.get(norm);
+    if (!expectedSha) {
+      return { status: 'NotSigned', subject: '' };
+    }
+    const { readFile } = await import('node:fs/promises');
+    const actualSha = createHash('sha256').update(await readFile(filePath)).digest('hex');
+    if (actualSha !== expectedSha) {
+      return { status: 'HashMismatch', subject: `CN=${publisher}` };
+    }
+    return { status: 'Valid', subject: `CN=${publisher}, O=${publisher}` };
+  };
+
+  const trustContext: ExecutionTrustContext = {
+    ...(options?.dshHome ? { dshHome: options.dshHome } : {}),
+    ...(options?.hostStateDir ? { hostStateDir: options.hostStateDir } : {}),
+    trustRecords: [trustRecord],
+    verifyAuthenticode,
+    disableOsDistroDiscovery: true,
+  };
+
   return {
     packageRoot,
     comfyCodeDir,
     sharedDir,
     pythonExecPath,
     mainPyPath,
+    ...(basePythonExecPath ? { basePythonExecPath } : {}),
+    ...(options?.dshHome ? { dshHome: options.dshHome } : {}),
+    ...(options?.hostStateDir ? { hostStateDir: options.hostStateDir } : {}),
+    trustRecord,
+    trustContext,
   };
 }

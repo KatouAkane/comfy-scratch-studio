@@ -98,6 +98,7 @@ import {
 } from './gguf-security.js';
 import {
   EnvSecurityError,
+  type ExecutionTrustContext,
   validateComfyBaseUrl,
   validateLocalFilesystemPath,
   validateLocalFilesystemPathSync,
@@ -353,6 +354,8 @@ export interface HostRuntimeDeps {
   readonly diskScanner?: () => Promise<readonly DiskVolumeSpaceInfo[]>;
   readonly distroScanner?: (customRootDir?: string) => Promise<readonly DiscoveredDistroCandidate[]>;
   readonly dshHome?: string;
+  readonly hostStateDir?: string;
+  readonly executionTrustContext?: ExecutionTrustContext;
   /** Persistent fallback shared dir (`<DSH_HOME>/storages/comfy-scratch-shared`) for zero-config DSH in-app installs. */
   readonly autoPersistentSharedDir?: string;
   readonly maxWorkflowImportBytes?: number;
@@ -562,6 +565,7 @@ export function createHostRuntime(
       ? { resolvePythonExecutable: deps.resolvePythonExecutable }
       : {}),
     ...(deps.dshHome ? { dshHome: deps.dshHome } : {}),
+    ...(deps.executionTrustContext ? { trustContext: deps.executionTrustContext } : {}),
     ...(deps.runtimeTempDir ? { runtimeTempDir: deps.runtimeTempDir } : {}),
     ...(deps.coldStartTimeoutMs !== undefined
       ? { coldStartTimeoutMs: deps.coldStartTimeoutMs }
@@ -1160,6 +1164,8 @@ export function createHostRuntime(
       ...(deps.customNodeSubprocessRunner
         ? { subprocessRunner: deps.customNodeSubprocessRunner }
         : {}),
+      ...(deps.dshHome ? { dshHome: deps.dshHome } : {}),
+      ...(deps.executionTrustContext ? { trustContext: deps.executionTrustContext } : {}),
       ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
       ...(deps.allowedOutboundOrigins ? { allowedOutboundOrigins: deps.allowedOutboundOrigins } : {}),
       ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
@@ -1241,6 +1247,8 @@ export function createHostRuntime(
         ? { subprocessRunner: deps.bootstrapSubprocessRunner }
         : {}),
       ...(deps.dshHome ? { dshHome: deps.dshHome } : {}),
+      ...(deps.hostStateDir ? { hostStateDir: deps.hostStateDir } : {}),
+      ...(deps.executionTrustContext ? { trustContext: deps.executionTrustContext } : {}),
       ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
       ...(deps.allowedOutboundOrigins ? { allowedOutboundOrigins: deps.allowedOutboundOrigins } : {}),
       ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
@@ -2150,12 +2158,31 @@ export function apply(
     }
   };
 
+  const rawStaticInstallDir = liveValue(config?.comfyInstallDir);
+  const rawStaticPythonPath = liveValue(config?.pythonExecPath);
+  const effectiveHostDshHome =
+    runtimeDeps?.dshHome ?? (!isIsolatedTestSandbox ? resolvedDshHome : undefined);
+  const effectiveExecutionTrustContext: ExecutionTrustContext = {
+    ...(effectiveHostDshHome ? { dshHome: effectiveHostDshHome } : {}),
+    hostStateDir: stateStorageDir,
+    ...(typeof rawStaticInstallDir === 'string' && rawStaticInstallDir.trim()
+      ? { hostConfiguredInstallDir: rawStaticInstallDir.trim() }
+      : {}),
+    ...(typeof rawStaticPythonPath === 'string' && rawStaticPythonPath.trim()
+      ? { hostConfiguredPythonPath: rawStaticPythonPath.trim() }
+      : {}),
+    ...runtimeDeps?.executionTrustContext,
+  };
+
   let buildSnapshotPayloadRef = null as (() => Record<string, unknown>) | null;
 
   const runtime = createHostRuntime(
     settings,
     {
       ...runtimeDeps,
+      ...(effectiveHostDshHome ? { dshHome: effectiveHostDshHome } : {}),
+      hostStateDir: stateStorageDir,
+      executionTrustContext: effectiveExecutionTrustContext,
       flushWorkspacePersistence,
       ...(persistState ? { trendingCacheFilePath: path.join(stateStorageDir, 'lora-trending-cache.json') } : {}),
       ...(autoPersistentSharedDir ? { autoPersistentSharedDir } : {}),
@@ -2256,12 +2283,16 @@ export function apply(
         validateComfyBaseUrl(prevBaseUrl, { trustedRemoteOrigins });
       }
 
-      // 2. Validate & canonicalize `comfyInstallDir`, `comfySharedDir`, `pythonExecPath` (W3-01)
+      // 2. Validate & canonicalize `comfyInstallDir`, `comfySharedDir`, `pythonExecPath` (W3-01 / W3R-01)
       let effectiveNextInstall = prevInstall;
       if (patch.comfyInstallDir !== undefined) {
         const trimmedInstall = patch.comfyInstallDir.trim();
         if (trimmedInstall) {
-          const verifiedLayout = await verifyTrustedComfyLayout(trimmedInstall);
+          const verifiedLayout = await verifyTrustedComfyLayout(
+            trimmedInstall,
+            process.platform,
+            effectiveExecutionTrustContext,
+          );
           candidateOverrides.comfyInstallDir = verifiedLayout.comfyCodeDir;
           effectiveNextInstall = verifiedLayout.comfyCodeDir;
         } else {
@@ -2294,10 +2325,11 @@ export function apply(
           const verifiedPy = await verifyTrustedPythonInterpreter({
             pythonExecPath: trimmedPy,
             comfyInstallDir: effectiveNextInstall,
-            ...(runtimeDeps?.dshHome ? { dshHome: runtimeDeps.dshHome } : {}),
+            ...(effectiveHostDshHome ? { dshHome: effectiveHostDshHome } : {}),
+            trustContext: effectiveExecutionTrustContext,
           });
-          candidateOverrides.pythonExecPath = verifiedPy.pythonRealPath;
-          effectiveNextPython = verifiedPy.pythonRealPath;
+          candidateOverrides.pythonExecPath = verifiedPy.pythonExecPath;
+          effectiveNextPython = verifiedPy.pythonExecPath;
         } else {
           candidateOverrides.pythonExecPath = '';
           effectiveNextPython = '';

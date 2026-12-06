@@ -1,6 +1,18 @@
-import { existsSync, lstatSync, openSync, readFileSync, readSync, closeSync, realpathSync, statSync } from 'node:fs';
-import { lstat, open, realpath, stat } from 'node:fs/promises';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import {
+  existsSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  closeSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
+import { lstat, mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { isPathInsideRoot } from './network-security.js';
 
@@ -28,14 +40,44 @@ const COMFY_MAIN_MARKERS = [
   'import execution',
   'import nodes',
   'from comfy',
+  'apply_custom_paths',
+  'init_extra_nodes',
   'Real ComfyUI',
 ] as const;
-const COMFY_CORE_SIBLINGS = ['comfy', 'nodes.py', 'execution.py', 'server.py', 'folder_paths.py'] as const;
+const COMFY_REQUIRED_CORE_FILES = [
+  'folder_paths.py',
+  'server.py',
+  'execution.py',
+  'nodes.py',
+] as const;
+const COMFY_REQUIRED_CORE_DIRS = ['comfy'] as const;
+const PYTHON_HIJACK_SHADOW_FILES = ['sitecustomize.py', 'usercustomize.py'] as const;
+export const TRUSTED_EXECUTION_RECORDS_FILENAME = 'trusted-execution-records.json';
+const MAX_TRUST_RECORDS_BYTES = 2 * 1024 * 1024;
+const AUTHENTICODE_CACHE_MAX = 256;
+
+export const DEFAULT_TRUSTED_AUTHENTICODE_PUBLISHERS = [
+  'Python Software Foundation',
+  'Hangzhou DeepSeek Artificial Intelligence Co., Ltd.',
+  'Astral Software Inc.',
+  'Anaconda, Inc.',
+  'Continuum Analytics, Inc.',
+  'Comfy Org',
+  'Comfy-Org',
+  'Drizzle',
+] as const;
+
+export const COMFY_DESKTOP_PUBLISHERS = [
+  'Comfy Org',
+  'Comfy-Org',
+  'Drizzle',
+] as const;
 
 export type EnvSecurityErrorCode =
   | 'E_ENV_INVALID_PATH'
   | 'E_ENV_PATH_REPARSE_REJECTED'
   | 'E_ENV_UNTRUSTED_LAYOUT'
+  | 'E_ENV_UNTRUSTED_ENTRYPOINT'
   | 'E_ENV_UNTRUSTED_PYTHON'
   | 'E_ENV_INVALID_BASE_URL'
   | 'E_ENV_REMOTE_BASE_URL_NOT_APPROVED'
@@ -432,12 +474,16 @@ export function validateLocalFilesystemPathSync(
  * Used by auto-discovery (Desktop YAML, extra_model_paths.yaml, argv) so symlinks/junctions
  * and UNC/device paths can never redirect model discovery or shared-root selection.
  */
-export function resolveSafeLocalRealDirSync(rawPath: string): string | null {
+export function resolveSafeLocalRealDirSync(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
   try {
     const res = validateLocalFilesystemPathSync(rawPath, {
       labelZh: '目录',
       requireExists: true,
       expectKind: 'dir',
+      platform,
     });
     return res.realPath;
   } catch {
@@ -445,12 +491,16 @@ export function resolveSafeLocalRealDirSync(rawPath: string): string | null {
   }
 }
 
-export function resolveSafeLocalRealFileSync(rawPath: string): string | null {
+export function resolveSafeLocalRealFileSync(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
   try {
     const res = validateLocalFilesystemPathSync(rawPath, {
       labelZh: '文件',
       requireExists: true,
       expectKind: 'file',
+      platform,
     });
     return res.realPath;
   } catch {
@@ -790,6 +840,9 @@ function hasWindowsPythonStdlibAtSync(pythonDir: string, pythonDlls: readonly st
 function verifyWindowsBasePythonHomeSync(pythonExePath: string): {
   readonly ok: boolean;
   readonly reasonZh?: string;
+  readonly realPath?: string;
+  readonly pythonDllPath?: string;
+  readonly pythonDllName?: string;
 } {
   let validFile: { readonly realPath: string };
   try {
@@ -823,7 +876,8 @@ function verifyWindowsBasePythonHomeSync(pythonExePath: string): {
   }
 
   const pyDir = path.dirname(validFile.realPath);
-  let foundValidDll = false;
+  let matchedDllPath: string | undefined;
+  let matchedDllName: string | undefined;
   for (const dllName of pe.importedPythonDlls) {
     const dllPath = resolveSafeLocalRealFileSync(path.join(pyDir, dllName));
     if (!dllPath) continue;
@@ -831,14 +885,15 @@ function verifyWindowsBasePythonHomeSync(pythonExePath: string): {
       const dllBuf = readBoundedFilePrefixSync(dllPath, 64 * 1024);
       const dllPe = inspectPeBinaryBuffer(dllBuf);
       if (dllPe.isValidPe && dllPe.isDll) {
-        foundValidDll = true;
+        matchedDllPath = dllPath;
+        matchedDllName = dllName;
         break;
       }
     } catch {
       // keep checking
     }
   }
-  if (!foundValidDll) {
+  if (!matchedDllPath || !matchedDllName) {
     return {
       ok: false,
       reasonZh: `同目录缺少与解释器匹配的受信任 Python 运行库（${pe.importedPythonDlls.join(', ')}）。`,
@@ -850,7 +905,12 @@ function verifyWindowsBasePythonHomeSync(pythonExePath: string): {
       reasonZh: '同目录缺少 Python 标准库结构（Lib/os.py、python3*.zip 或 ._pth）。',
     };
   }
-  return { ok: true };
+  return {
+    ok: true,
+    realPath: validFile.realPath,
+    pythonDllPath: matchedDllPath,
+    pythonDllName: matchedDllName,
+  };
 }
 
 function parsePyvenvHomeSync(pyvenvCfgPath: string): string | null {
@@ -902,7 +962,1200 @@ function verifyPosixPythonBinarySync(realPyPath: string): {
 }
 
 /* -------------------------------------------------------------------------- */
-/* W3-01: Trusted ComfyUI Layout & Interpreter Provenance                     */
+/* W3R-01: Independent Execution Trust Anchors & Host-Private Trust Store     */
+/* -------------------------------------------------------------------------- */
+
+export interface AuthenticodeSignatureInfo {
+  readonly status: 'Valid' | 'NotSigned' | 'HashMismatch' | 'NotTrusted' | 'UnknownError';
+  readonly subject: string;
+  readonly thumbprint?: string;
+}
+
+export type AuthenticodeVerifier = (filePath: string) => Promise<AuthenticodeSignatureInfo>;
+
+export type EntrypointTrustAnchorKind =
+  | 'host_trust_record'
+  | 'host_static_config'
+  | 'os_registered_distro';
+
+export type PythonTrustAnchorKind =
+  | 'host_trust_record'
+  | 'dsh_host_runtime'
+  | 'dsh_host_runtime_venv'
+  | 'os_authenticode'
+  | 'os_authenticode_venv'
+  | 'posix_system_runtime';
+
+export interface ManagedInstallTrustRecord {
+  readonly schemaVersion: 1;
+  readonly recordId: string;
+  readonly sourceKind:
+    | 'bootstrap_managed'
+    | 'host_static_config'
+    | 'os_registered_distro'
+    | 'operator_enrolled';
+  readonly recordedAt: string;
+  readonly installRootReal: string;
+  readonly comfyCodeDir: string;
+  readonly mainPyRealPath?: string;
+  readonly mainPySha256?: string;
+  readonly coreFileDigests?: Readonly<Record<string, string>>;
+  readonly pythonRealPath?: string;
+  readonly pythonAliasPath?: string;
+  readonly pythonSha256?: string;
+  readonly basePythonRealPath?: string;
+  readonly basePythonSha256?: string;
+  readonly pythonDllName?: string;
+  readonly pythonDllSha256?: string;
+  readonly releaseArchiveSha256?: string;
+}
+
+export interface ExecutionTrustContext {
+  /** Host-owned DSH home directory (never from HTTP env/apply). */
+  readonly dshHome?: string;
+  /** Host-private state directory holding `trusted-execution-records.json` (outside user install tree). */
+  readonly hostStateDir?: string;
+  /** Explicit Host-private trust records (in-memory or test fixture). */
+  readonly trustRecords?: readonly ManagedInstallTrustRecord[];
+  /** Operator-configured static ComfyUI install path from Host config (`cordis.patch.yml`), never HTTP. */
+  readonly hostConfiguredInstallDir?: string;
+  /** Operator-configured static Python path from Host config (`cordis.patch.yml`), never HTTP. */
+  readonly hostConfiguredPythonPath?: string;
+  /** OS Authenticode signature verifier (defaults to real Windows Get-AuthenticodeSignature). */
+  readonly verifyAuthenticode?: AuthenticodeVerifier;
+  /** Explicit allowlist of trusted Authenticode publisher CN/O values. */
+  readonly trustedPublishers?: readonly string[];
+  /** OS-registered supported distro roots (ComfyUI Desktop / Stability Matrix) for isolated testing. */
+  readonly osRegisteredDistroRoots?: readonly string[];
+  /** Disable reading real OS %APPDATA%/%LOCALAPPDATA% distro registries (used in isolated unit tests). */
+  readonly disableOsDistroDiscovery?: boolean;
+}
+
+const authenticodeCache = new Map<string, AuthenticodeSignatureInfo>();
+
+export async function computeFileSha256Hex(filePath: string): Promise<string> {
+  const fh = await open(filePath, 'r');
+  try {
+    const hash = createHash('sha256');
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    let pos = 0;
+    while (true) {
+      const { bytesRead } = await fh.read(chunk, 0, chunk.length, pos);
+      if (bytesRead <= 0) break;
+      hash.update(chunk.subarray(0, bytesRead));
+      pos += bytesRead;
+    }
+    return hash.digest('hex');
+  } finally {
+    await fh.close();
+  }
+}
+
+function sha256Equal(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b || a.length !== 64 || b.length !== 64) return false;
+  const bufA = Buffer.from(a.toLowerCase(), 'utf8');
+  const bufB = Buffer.from(b.toLowerCase(), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function normalizePathCmp(p: string, platform: NodeJS.Platform): string {
+  const norm = path.normalize(p);
+  return platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+function parseX500SubjectValues(subject: string): readonly string[] {
+  const values: string[] = [];
+  const re = /(?:^|,\s*)(CN|O)\s*=\s*(?:"([^"]+)"|([^,]+))/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(subject)) !== null) {
+    const val = (match[2] ?? match[3] ?? '').trim();
+    if (val) values.push(val);
+  }
+  return values;
+}
+
+export function isTrustedAuthenticodeSubject(
+  subject: string,
+  trustedPublishers: readonly string[] = DEFAULT_TRUSTED_AUTHENTICODE_PUBLISHERS,
+): boolean {
+  if (!subject.trim()) return false;
+  const rdnValues = parseX500SubjectValues(subject);
+  if (rdnValues.length === 0) return false;
+  const allowed = new Set(trustedPublishers.map((p) => p.trim().toLowerCase()).filter(Boolean));
+  return rdnValues.some((v) => allowed.has(v.toLowerCase()));
+}
+
+export async function verifyWindowsAuthenticodeSignature(
+  filePath: string,
+): Promise<AuthenticodeSignatureInfo> {
+  if (process.platform !== 'win32') {
+    return { status: 'UnknownError', subject: '' };
+  }
+  let realFile: string;
+  let st: { size: number; mtimeMs: number };
+  let digest: string;
+  try {
+    realFile = await realpath(filePath);
+    const s = await stat(realFile);
+    if (!s.isFile()) return { status: 'UnknownError', subject: '' };
+    st = { size: s.size, mtimeMs: s.mtimeMs };
+    digest = await computeFileSha256Hex(realFile);
+  } catch {
+    return { status: 'UnknownError', subject: '' };
+  }
+
+  const cacheKey = `${realFile.toLowerCase()}|${st.size}|${st.mtimeMs}|${digest}`;
+  const cached = authenticodeCache.get(cacheKey);
+  if (cached) return cached;
+
+  const psExe = path.win32.join(
+    process.env.SystemRoot || 'C:\\Windows',
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe',
+  );
+  const psScript =
+    '$p=$env:COMFY_VERIFY_TARGET;' +
+    '$s=Get-AuthenticodeSignature -LiteralPath $p -ErrorAction Stop;' +
+    '[pscustomobject]@{status=[string]$s.Status;subject=[string]$s.SignerCertificate.Subject;thumbprint=[string]$s.SignerCertificate.Thumbprint}|ConvertTo-Json -Compress';
+
+  const result = await new Promise<AuthenticodeSignatureInfo>((resolve) => {
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const finish = (info: AuthenticodeSignatureInfo) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(info);
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(
+        psExe,
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+        {
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'ignore'],
+          env: { ...process.env, COMFY_VERIFY_TARGET: realFile },
+        },
+      );
+    } catch {
+      resolve({ status: 'UnknownError', subject: '' });
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      finish({ status: 'UnknownError', subject: '' });
+    }, 10_000);
+
+    child.stdout?.on('data', (d: Buffer) => {
+      chunks.push(d);
+    });
+    child.on('error', () => finish({ status: 'UnknownError', subject: '' }));
+    child.on('close', (code) => {
+      if (code !== 0) {
+        finish({ status: 'UnknownError', subject: '' });
+        return;
+      }
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8').trim();
+        const parsed = JSON.parse(raw) as {
+          status?: string;
+          subject?: string;
+          thumbprint?: string;
+        };
+        const status: AuthenticodeSignatureInfo['status'] =
+          parsed.status === 'Valid' ||
+          parsed.status === 'NotSigned' ||
+          parsed.status === 'HashMismatch' ||
+          parsed.status === 'NotTrusted'
+            ? parsed.status
+            : 'UnknownError';
+        finish({
+          status,
+          subject: typeof parsed.subject === 'string' ? parsed.subject : '',
+          ...(typeof parsed.thumbprint === 'string' && parsed.thumbprint
+            ? { thumbprint: parsed.thumbprint }
+            : {}),
+        });
+      } catch {
+        finish({ status: 'UnknownError', subject: '' });
+      }
+    });
+  });
+
+  if (authenticodeCache.size >= AUTHENTICODE_CACHE_MAX) {
+    const firstKey = authenticodeCache.keys().next().value;
+    if (firstKey !== undefined) authenticodeCache.delete(firstKey);
+  }
+  authenticodeCache.set(cacheKey, result);
+  return result;
+}
+
+export async function loadManagedInstallTrustRecords(
+  hostStateDir: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<readonly ManagedInstallTrustRecord[]> {
+  if (!hostStateDir?.trim()) return [];
+  let stateDirReal: string;
+  try {
+    const validated = await validateLocalFilesystemPath(hostStateDir, {
+      labelZh: '宿主可信记录目录',
+      requireExists: true,
+      expectKind: 'dir',
+      platform,
+    });
+    stateDirReal = validated.realPath;
+  } catch {
+    return [];
+  }
+  const filePath = path.join(stateDirReal, TRUSTED_EXECUTION_RECORDS_FILENAME);
+  if (!existsSync(filePath)) return [];
+  try {
+    const validatedFile = await validateLocalFilesystemPath(filePath, {
+      labelZh: '宿主执行信任记录',
+      requireExists: true,
+      expectKind: 'file',
+      platform,
+    });
+    const st = await stat(validatedFile.realPath);
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_TRUST_RECORDS_BYTES) return [];
+    const parsed = JSON.parse(await readFile(validatedFile.realPath, 'utf8')) as {
+      schemaVersion?: number;
+      records?: unknown[];
+    };
+    if (!parsed || parsed.schemaVersion !== 1 || !Array.isArray(parsed.records)) return [];
+    return parsed.records.filter(
+      (r): r is ManagedInstallTrustRecord =>
+        Boolean(r) &&
+        typeof r === 'object' &&
+        (r as ManagedInstallTrustRecord).schemaVersion === 1 &&
+        typeof (r as ManagedInstallTrustRecord).recordId === 'string' &&
+        typeof (r as ManagedInstallTrustRecord).comfyCodeDir === 'string' &&
+        typeof (r as ManagedInstallTrustRecord).installRootReal === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+export async function upsertManagedInstallTrustRecord(
+  hostStateDir: string,
+  record: ManagedInstallTrustRecord,
+  platform: NodeJS.Platform = process.platform,
+): Promise<void> {
+  const validatedDir = await validateLocalFilesystemPath(hostStateDir, {
+    labelZh: '宿主可信记录目录',
+    requireExists: false,
+    platform,
+  });
+  await mkdir(validatedDir.realPath, { recursive: true, mode: 0o700 });
+  const existing = await loadManagedInstallTrustRecords(validatedDir.realPath, platform);
+  const key = normalizePathCmp(record.comfyCodeDir, platform);
+  const merged = existing.filter(
+    (r) =>
+      r.recordId !== record.recordId &&
+      normalizePathCmp(r.comfyCodeDir, platform) !== key,
+  );
+  merged.push(record);
+  const destPath = path.join(validatedDir.realPath, TRUSTED_EXECUTION_RECORDS_FILENAME);
+  const tmpPath = `${destPath}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    await writeFile(
+      tmpPath,
+      JSON.stringify({ schemaVersion: 1, updatedAt: new Date().toISOString(), records: merged }, null, 2),
+      'utf8',
+    );
+    await rename(tmpPath, destPath);
+  } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+export async function collectCoreComfyFileDigests(
+  comfyCodeDir: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<{
+  readonly mainPyRealPath: string;
+  readonly mainPySha256: string;
+  readonly coreFileDigests: Readonly<Record<string, string>>;
+}> {
+  const validatedCode = await validateLocalFilesystemPath(comfyCodeDir, {
+    labelZh: 'ComfyUI 代码目录',
+    requireExists: true,
+    expectKind: 'dir',
+    platform,
+  });
+  const validatedMain = await validateLocalFilesystemPath(
+    path.join(validatedCode.realPath, 'main.py'),
+    {
+      labelZh: 'ComfyUI main.py',
+      requireExists: true,
+      expectKind: 'file',
+      platform,
+    },
+  );
+  const mainPySha256 = await computeFileSha256Hex(validatedMain.realPath);
+  const digests: Record<string, string> = {};
+  for (const rel of COMFY_REQUIRED_CORE_FILES) {
+    const candidate = path.join(validatedCode.realPath, rel);
+    if (!existsSync(candidate)) continue;
+    const validCore = await validateLocalFilesystemPath(candidate, {
+      labelZh: `ComfyUI 核心模块 ${rel}`,
+      requireExists: true,
+      expectKind: 'file',
+      platform,
+    });
+    digests[rel] = await computeFileSha256Hex(validCore.realPath);
+  }
+  const comfyInit = path.join(validatedCode.realPath, 'comfy', '__init__.py');
+  if (existsSync(comfyInit)) {
+    const validInit = await validateLocalFilesystemPath(comfyInit, {
+      labelZh: 'ComfyUI comfy/__init__.py',
+      requireExists: true,
+      expectKind: 'file',
+      platform,
+    });
+    digests['comfy/__init__.py'] = await computeFileSha256Hex(validInit.realPath);
+  }
+  return {
+    mainPyRealPath: validatedMain.realPath,
+    mainPySha256,
+    coreFileDigests: digests,
+  };
+}
+
+export async function buildManagedInstallTrustRecord(params: {
+  readonly recordId?: string;
+  readonly sourceKind: ManagedInstallTrustRecord['sourceKind'];
+  readonly installRootDir: string;
+  readonly comfyCodeDir: string;
+  readonly pythonExecPath?: string;
+  readonly basePythonExecPath?: string;
+  readonly releaseArchiveSha256?: string;
+  readonly platform?: NodeJS.Platform;
+}): Promise<ManagedInstallTrustRecord> {
+  const platform = params.platform ?? process.platform;
+  const validInstall = await validateLocalFilesystemPath(params.installRootDir, {
+    labelZh: 'ComfyUI 安装根目录',
+    requireExists: true,
+    expectKind: 'dir',
+    platform,
+  });
+  const validCode = await validateLocalFilesystemPath(params.comfyCodeDir, {
+    labelZh: 'ComfyUI 代码目录',
+    requireExists: true,
+    expectKind: 'dir',
+    platform,
+  });
+
+  let mainPyRealPath: string | undefined;
+  let mainPySha256: string | undefined;
+  let coreFileDigests: Readonly<Record<string, string>> | undefined;
+  if (existsSync(path.join(validCode.realPath, 'main.py'))) {
+    const core = await collectCoreComfyFileDigests(validCode.realPath, platform);
+    mainPyRealPath = core.mainPyRealPath;
+    mainPySha256 = core.mainPySha256;
+    coreFileDigests = core.coreFileDigests;
+  }
+
+  let pythonRealPath: string | undefined;
+  let pythonAliasPath: string | undefined;
+  let pythonSha256: string | undefined;
+  let basePythonRealPath: string | undefined;
+  let basePythonSha256: string | undefined;
+  let pythonDllName: string | undefined;
+  let pythonDllSha256: string | undefined;
+
+  if (params.pythonExecPath?.trim() && existsSync(params.pythonExecPath.trim())) {
+    const validPy = await validateLocalFilesystemPath(params.pythonExecPath.trim(), {
+      labelZh: 'Python 解释器',
+      requireExists: true,
+      expectKind: 'file',
+      allowLeafSymlinkOnPosix: true,
+      platform,
+    });
+    pythonRealPath = validPy.realPath;
+    pythonAliasPath = validPy.resolvedPath;
+    pythonSha256 = await computeFileSha256Hex(validPy.realPath);
+
+    if (platform === 'win32') {
+      const baseDirect = verifyWindowsBasePythonHomeSync(validPy.realPath);
+      if (baseDirect.ok && baseDirect.pythonDllPath && baseDirect.pythonDllName) {
+        pythonDllName = baseDirect.pythonDllName;
+        pythonDllSha256 = await computeFileSha256Hex(baseDirect.pythonDllPath);
+      } else {
+        const venvRoot = path.dirname(path.dirname(validPy.realPath));
+        const homeDirRaw = parsePyvenvHomeSync(path.join(venvRoot, 'pyvenv.cfg'));
+        const basePathCand =
+          params.basePythonExecPath?.trim() ||
+          (homeDirRaw ? path.join(homeDirRaw, 'python.exe') : '');
+        if (basePathCand && existsSync(basePathCand)) {
+          const baseInfo = verifyWindowsBasePythonHomeSync(basePathCand);
+          if (baseInfo.ok && baseInfo.realPath) {
+            basePythonRealPath = baseInfo.realPath;
+            basePythonSha256 = await computeFileSha256Hex(baseInfo.realPath);
+            if (baseInfo.pythonDllPath && baseInfo.pythonDllName) {
+              pythonDllName = baseInfo.pythonDllName;
+              pythonDllSha256 = await computeFileSha256Hex(baseInfo.pythonDllPath);
+            }
+          }
+        }
+      }
+    } else if (params.basePythonExecPath?.trim() && existsSync(params.basePythonExecPath.trim())) {
+      const validBase = await validateLocalFilesystemPath(params.basePythonExecPath.trim(), {
+        labelZh: '基础 Python 解释器',
+        requireExists: true,
+        expectKind: 'file',
+        allowLeafSymlinkOnPosix: true,
+        platform,
+      });
+      basePythonRealPath = validBase.realPath;
+      basePythonSha256 = await computeFileSha256Hex(validBase.realPath);
+    }
+  }
+
+  return {
+    schemaVersion: 1,
+    recordId: params.recordId ?? `trust_${randomUUID()}`,
+    sourceKind: params.sourceKind,
+    recordedAt: new Date().toISOString(),
+    installRootReal: validInstall.realPath,
+    comfyCodeDir: validCode.realPath,
+    ...(mainPyRealPath ? { mainPyRealPath } : {}),
+    ...(mainPySha256 ? { mainPySha256 } : {}),
+    ...(coreFileDigests ? { coreFileDigests } : {}),
+    ...(pythonRealPath ? { pythonRealPath } : {}),
+    ...(pythonAliasPath ? { pythonAliasPath } : {}),
+    ...(pythonSha256 ? { pythonSha256 } : {}),
+    ...(basePythonRealPath ? { basePythonRealPath } : {}),
+    ...(basePythonSha256 ? { basePythonSha256 } : {}),
+    ...(pythonDllName ? { pythonDllName } : {}),
+    ...(pythonDllSha256 ? { pythonDllSha256 } : {}),
+    ...(params.releaseArchiveSha256 ? { releaseArchiveSha256: params.releaseArchiveSha256 } : {}),
+  };
+}
+
+async function resolveAllTrustRecords(
+  trustContext: ExecutionTrustContext | undefined,
+  platform: NodeJS.Platform,
+): Promise<readonly ManagedInstallTrustRecord[]> {
+  const list: ManagedInstallTrustRecord[] = [];
+  if (trustContext?.trustRecords) {
+    list.push(...trustContext.trustRecords);
+  }
+  if (trustContext?.hostStateDir) {
+    const persisted = await loadManagedInstallTrustRecords(trustContext.hostStateDir, platform);
+    list.push(...persisted);
+  }
+  return list;
+}
+
+function collectTrustedDshPythonHomesSync(
+  dshHome: string | undefined,
+  platform: NodeJS.Platform,
+): readonly string[] {
+  if (!dshHome?.trim()) return [];
+  const dshReal = resolveSafeLocalRealDirSync(dshHome, platform);
+  if (!dshReal) return [];
+  const homes: string[] = [];
+  for (const rt of ['dsh-next-primary-runtime', 'dsh-primary-runtime']) {
+    for (const rel of [
+      path.join('dsh-runtimes', rt, 'dependencies', 'python'),
+      path.join('dsh-runtimes', rt, 'dependencies', 'python', 'bin'),
+    ]) {
+      const candidate = resolveSafeLocalRealDirSync(path.join(dshReal, rel), platform);
+      if (candidate) homes.push(candidate);
+    }
+  }
+  return homes;
+}
+
+function isPosixSystemPythonRoot(dirPath: string): boolean {
+  const normalized = path.posix.normalize(dirPath);
+  if (
+    normalized === '/usr/bin' ||
+    normalized === '/usr/local/bin' ||
+    normalized === '/opt/homebrew/bin'
+  ) {
+    return true;
+  }
+  if (
+    /^\/Library\/Frameworks\/Python\.framework\/Versions\/[^/]+\/bin$/.test(normalized) ||
+    /^\/usr\/lib\/python3(?:\.\d+)?$/.test(normalized)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function collectOsRegisteredDistroCodeDirs(
+  trustContext: ExecutionTrustContext | undefined,
+  platform: NodeJS.Platform,
+): Promise<readonly string[]> {
+  const roots: string[] = [];
+  const addCandidateRoot = (rawRoot: string) => {
+    const resolved = resolveSafeLocalRealDirSync(rawRoot, platform);
+    if (!resolved) return;
+    roots.push(resolved);
+    for (const sub of [
+      path.join(resolved, 'ComfyUI'),
+      path.join(resolved, 'ComfyUI-Installs', 'ComfyUI', 'ComfyUI'),
+      path.join(resolved, 'resources', 'ComfyUI'),
+    ]) {
+      const subReal = resolveSafeLocalRealDirSync(sub, platform);
+      if (subReal) roots.push(subReal);
+    }
+  };
+
+  if (trustContext?.osRegisteredDistroRoots) {
+    for (const raw of trustContext.osRegisteredDistroRoots) {
+      addCandidateRoot(raw);
+    }
+  }
+
+  if (trustContext?.disableOsDistroDiscovery) {
+    return roots;
+  }
+
+  const verifySig = trustContext?.verifyAuthenticode ?? verifyWindowsAuthenticodeSignature;
+
+  // 1. ComfyUI Desktop OS config (`%APPDATA%\ComfyUI\config.json` / `%LOCALAPPDATA%\Programs\@comfyorgcomfyui-electron`)
+  const appData =
+    process.env.APPDATA ||
+    (platform === 'win32'
+      ? path.join(os.homedir(), 'AppData', 'Roaming')
+      : path.join(os.homedir(), '.config'));
+  const localAppData =
+    process.env.LOCALAPPDATA ||
+    (platform === 'win32'
+      ? path.join(os.homedir(), 'AppData', 'Local')
+      : path.join(os.homedir(), '.local', 'share'));
+
+  const comfyDesktopCfg = resolveSafeLocalRealFileSync(
+    path.join(appData, 'ComfyUI', 'config.json'),
+    platform,
+  );
+  if (comfyDesktopCfg) {
+    try {
+      const parsed = JSON.parse(await readFile(comfyDesktopCfg, 'utf8')) as {
+        basePath?: string;
+        comfyPath?: string;
+      };
+      if (typeof parsed.basePath === 'string' && parsed.basePath.trim()) {
+        addCandidateRoot(parsed.basePath.trim());
+      }
+      if (typeof parsed.comfyPath === 'string' && parsed.comfyPath.trim()) {
+        addCandidateRoot(parsed.comfyPath.trim());
+      }
+    } catch {
+      // ignore malformed desktop config
+    }
+  }
+
+  if (platform === 'win32') {
+    const electronAppDir = resolveSafeLocalRealDirSync(
+      path.join(localAppData, 'Programs', '@comfyorgcomfyui-electron'),
+      'win32',
+    );
+    if (electronAppDir) {
+      const desktopExe = resolveSafeLocalRealFileSync(
+        path.join(electronAppDir, 'ComfyUI.exe'),
+        'win32',
+      );
+      if (desktopExe) {
+        const sig = await verifySig(desktopExe);
+        if (sig.status === 'Valid' && isTrustedAuthenticodeSubject(sig.subject, COMFY_DESKTOP_PUBLISHERS)) {
+          addCandidateRoot(electronAppDir);
+        }
+      }
+    }
+  }
+
+  // 2. Stability Matrix OS config (`%APPDATA%\StabilityMatrix\settings.json`)
+  const smCfg = resolveSafeLocalRealFileSync(
+    path.join(appData, 'StabilityMatrix', 'settings.json'),
+    platform,
+  );
+  if (smCfg) {
+    try {
+      const parsed = JSON.parse(await readFile(smCfg, 'utf8')) as { LibraryDir?: string };
+      if (typeof parsed.LibraryDir === 'string' && parsed.LibraryDir.trim()) {
+        const libReal = resolveSafeLocalRealDirSync(parsed.LibraryDir.trim(), platform);
+        if (libReal) {
+          addCandidateRoot(path.join(libReal, 'Packages', 'ComfyUI'));
+          addCandidateRoot(path.join(libReal, 'Data', 'Packages', 'ComfyUI'));
+        }
+      }
+    } catch {
+      // ignore malformed Stability Matrix settings
+    }
+  }
+
+  return roots;
+}
+
+function assertNoPythonHijackShadowFiles(dirPath: string, labelZh: string): void {
+  for (const shadow of PYTHON_HIJACK_SHADOW_FILES) {
+    const p = path.join(dirPath, shadow);
+    if (existsSync(p)) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `${labelZh}中存在可劫持 Python 启动链的危险文件「${shadow}」，已拒绝执行。`,
+      );
+    }
+  }
+}
+
+async function verifyEntrypointAgainstTrustRecord(
+  record: ManagedInstallTrustRecord,
+  comfyCodeDirReal: string,
+  mainPyRealPath: string,
+  platform: NodeJS.Platform,
+): Promise<boolean> {
+  if (
+    normalizePathCmp(record.comfyCodeDir, platform) !== normalizePathCmp(comfyCodeDirReal, platform)
+  ) {
+    return false;
+  }
+  if (
+    !record.mainPyRealPath ||
+    !record.mainPySha256 ||
+    normalizePathCmp(record.mainPyRealPath, platform) !== normalizePathCmp(mainPyRealPath, platform)
+  ) {
+    return false;
+  }
+  const actualMainSha = await computeFileSha256Hex(mainPyRealPath);
+  if (!sha256Equal(actualMainSha, record.mainPySha256)) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_ENTRYPOINT',
+      400,
+      `ComfyUI 入口 main.py 摘要与宿主受管记录不一致（疑似安装后被篡改），已拒绝执行。`,
+    );
+  }
+  if (record.coreFileDigests) {
+    for (const [rel, expectedSha] of Object.entries(record.coreFileDigests)) {
+      const target = path.join(comfyCodeDirReal, rel);
+      const validCore = await validateLocalFilesystemPath(target, {
+        labelZh: `ComfyUI 核心模块 ${rel}`,
+        requireExists: true,
+        expectKind: 'file',
+        platform,
+      });
+      if (!isPathInsideRoot(comfyCodeDirReal, validCore.realPath)) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_ENTRYPOINT',
+          400,
+          `ComfyUI 核心模块 ${rel} 越出安装目录边界，已拒绝执行。`,
+        );
+      }
+      const actualSha = await computeFileSha256Hex(validCore.realPath);
+      if (!sha256Equal(actualSha, expectedSha)) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_ENTRYPOINT',
+          400,
+          `ComfyUI 核心模块「${rel}」摘要与宿主受管记录不一致（疑似被篡改），已拒绝执行。`,
+        );
+      }
+    }
+  }
+  return true;
+}
+
+async function verifyWindowsBasePythonTrustAnchor(
+  basePyPath: string,
+  trustContext: ExecutionTrustContext | undefined,
+): Promise<{
+  readonly trusted: boolean;
+  readonly anchor?: 'dsh_host_runtime' | 'os_authenticode';
+  readonly baseRealPath?: string;
+  readonly pythonDllPath?: string;
+  readonly reasonZh?: string;
+}> {
+  const baseCheck = verifyWindowsBasePythonHomeSync(basePyPath);
+  if (!baseCheck.ok || !baseCheck.realPath || !baseCheck.pythonDllPath) {
+    return { trusted: false, reasonZh: baseCheck.reasonZh ?? '基础 Python 未通过结构校验。' };
+  }
+
+  const baseDir = path.dirname(baseCheck.realPath);
+  assertNoPythonHijackShadowFiles(baseDir, 'Python 运行时目录');
+
+  // Anchor P2: Host-owned DSH bundled runtime directory (independent of inspected install tree)
+  const dshHomes = collectTrustedDshPythonHomesSync(trustContext?.dshHome, 'win32');
+  if (dshHomes.some((h) => normalizePathCmp(h, 'win32') === normalizePathCmp(baseDir, 'win32'))) {
+    return {
+      trusted: true,
+      anchor: 'dsh_host_runtime',
+      baseRealPath: baseCheck.realPath,
+      pythonDllPath: baseCheck.pythonDllPath,
+    };
+  }
+
+  // Anchor P3: OS Authenticode valid signature from trusted publisher on BOTH python.exe AND python3*.dll
+  const verifySig = trustContext?.verifyAuthenticode ?? verifyWindowsAuthenticodeSignature;
+  const publishers = trustContext?.trustedPublishers ?? DEFAULT_TRUSTED_AUTHENTICODE_PUBLISHERS;
+  const [pySig, dllSig] = await Promise.all([
+    verifySig(baseCheck.realPath),
+    verifySig(baseCheck.pythonDllPath),
+  ]);
+  if (
+    pySig.status === 'Valid' &&
+    isTrustedAuthenticodeSubject(pySig.subject, publishers) &&
+    dllSig.status === 'Valid' &&
+    isTrustedAuthenticodeSubject(dllSig.subject, publishers)
+  ) {
+    return {
+      trusted: true,
+      anchor: 'os_authenticode',
+      baseRealPath: baseCheck.realPath,
+      pythonDllPath: baseCheck.pythonDllPath,
+    };
+  }
+
+  return {
+    trusted: false,
+    reasonZh:
+      `基础 Python（${baseCheck.realPath}）或其运行库（${baseCheck.pythonDllName}）缺少受信任数字签名` +
+      `（python=${pySig.status}, dll=${dllSig.status}），且不在 DSH 宿主内置运行时目录内。`,
+  };
+}
+
+async function verifyPythonAgainstTrustRecord(
+  record: ManagedInstallTrustRecord,
+  validatedPy: { readonly resolvedPath: string; readonly realPath: string },
+  platform: NodeJS.Platform,
+  expectedComfyCodeDir?: string,
+): Promise<boolean> {
+  if (
+    expectedComfyCodeDir &&
+    normalizePathCmp(record.comfyCodeDir, platform) !==
+      normalizePathCmp(expectedComfyCodeDir, platform)
+  ) {
+    return false;
+  }
+  if (!record.pythonRealPath || !record.pythonSha256) return false;
+  const realMatches =
+    normalizePathCmp(record.pythonRealPath, platform) ===
+    normalizePathCmp(validatedPy.realPath, platform);
+  if (!realMatches) return false;
+
+  const actualPySha = await computeFileSha256Hex(validatedPy.realPath);
+  if (!sha256Equal(actualPySha, record.pythonSha256)) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_PYTHON',
+      400,
+      'Python 解释器 SHA-256 摘要与宿主受管记录不一致（疑似部署后被替换），已拒绝执行。',
+    );
+  }
+  if (record.basePythonRealPath && record.basePythonSha256) {
+    const validBase = await validateLocalFilesystemPath(record.basePythonRealPath, {
+      labelZh: '受管基础 Python 解释器',
+      requireExists: true,
+      expectKind: 'file',
+      allowLeafSymlinkOnPosix: true,
+      platform,
+    });
+    const actualBaseSha = await computeFileSha256Hex(validBase.realPath);
+    if (!sha256Equal(actualBaseSha, record.basePythonSha256)) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_PYTHON',
+        400,
+        '虚拟环境关联的基础 Python 摘要与宿主受管记录不一致，已拒绝执行。',
+      );
+    }
+    const venvRoot = path.dirname(path.dirname(validatedPy.resolvedPath));
+    const homeRaw = parsePyvenvHomeSync(path.join(venvRoot, 'pyvenv.cfg'));
+    if (!homeRaw) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_PYTHON',
+        400,
+        '受管虚拟环境缺少有效 pyvenv.cfg，已拒绝执行。',
+      );
+    }
+    const validHome = validateLocalFilesystemPathSync(homeRaw, {
+      labelZh: 'pyvenv.cfg home 目录',
+      requireExists: true,
+      expectKind: 'dir',
+      platform,
+    });
+    if (
+      normalizePathCmp(validHome.realPath, platform) !==
+      normalizePathCmp(path.dirname(validBase.realPath), platform)
+    ) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_PYTHON',
+        400,
+        '虚拟环境 pyvenv.cfg home 与宿主受管基础 Python 记录不一致，已拒绝执行。',
+      );
+    }
+  }
+  if (record.pythonDllName && record.pythonDllSha256 && platform === 'win32') {
+    const dllDir = record.basePythonRealPath
+      ? path.dirname(record.basePythonRealPath)
+      : path.dirname(validatedPy.realPath);
+    const validDll = await validateLocalFilesystemPath(path.join(dllDir, record.pythonDllName), {
+      labelZh: `Python 运行库 ${record.pythonDllName}`,
+      requireExists: true,
+      expectKind: 'file',
+      platform: 'win32',
+    });
+    const actualDllSha = await computeFileSha256Hex(validDll.realPath);
+    if (!sha256Equal(actualDllSha, record.pythonDllSha256)) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_PYTHON',
+        400,
+        `Python 运行库「${record.pythonDllName}」摘要与宿主受管记录不一致，已拒绝执行。`,
+      );
+    }
+  }
+  return true;
+}
+
+/**
+ * Verifies a base Python executable before invoking `python -m venv` in BootstrapProvisioner.
+ * Requires independent trust (Host-owned DSH runtime, OS Authenticode signature on exe + DLL,
+ * Host trust record, or POSIX OS system root).
+ */
+export async function verifyTrustedBasePythonForBootstrap(params: {
+  readonly pythonExecPath: string;
+  readonly trustContext?: ExecutionTrustContext;
+  readonly platform?: NodeJS.Platform;
+}): Promise<{
+  readonly pythonExecPath: string;
+  readonly pythonRealPath: string;
+  readonly trustAnchor: PythonTrustAnchorKind;
+}> {
+  const platform = params.platform ?? process.platform;
+  const raw = params.pythonExecPath.trim();
+  if (!raw || isWindowsStorePythonAlias(raw)) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_PYTHON',
+      400,
+      '基础 Python 解释器为空或指向 WindowsApps 假别名，拒绝用于创建虚拟环境。',
+    );
+  }
+  const validated = await validateLocalFilesystemPath(raw, {
+    labelZh: '基础 Python 解释器',
+    requireExists: true,
+    expectKind: 'file',
+    allowLeafSymlinkOnPosix: true,
+    platform,
+  });
+  const baseName = path.basename(validated.resolvedPath);
+  const nameValid =
+    platform === 'win32'
+      ? WINDOWS_PYTHON_BASENAME_RE.test(baseName)
+      : POSIX_PYTHON_BASENAME_RE.test(baseName);
+  if (!nameValid) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_PYTHON',
+      400,
+      `基础解释器文件名「${baseName}」不是合法 Python 可执行文件名。`,
+    );
+  }
+
+  if (platform === 'win32') {
+    const baseTrust = await verifyWindowsBasePythonTrustAnchor(
+      validated.realPath,
+      params.trustContext,
+    );
+    if (baseTrust.trusted && baseTrust.anchor) {
+      return {
+        pythonExecPath: validated.realPath,
+        pythonRealPath: validated.realPath,
+        trustAnchor: baseTrust.anchor,
+      };
+    }
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_PYTHON',
+      400,
+      `拒绝调用未通过独立信任校验的基础 Python 解释器：${baseTrust.reasonZh ?? validated.realPath}`,
+    );
+  }
+
+  const posixCheck = verifyPosixPythonBinarySync(validated.realPath);
+  if (!posixCheck.ok) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_PYTHON',
+      400,
+      `POSIX 基础 Python 校验未通过：${posixCheck.reasonZh ?? '无效二进制'}`,
+    );
+  }
+  const pyDir = path.dirname(validated.realPath);
+  const dshHomes = collectTrustedDshPythonHomesSync(params.trustContext?.dshHome, platform);
+  if (dshHomes.some((h) => normalizePathCmp(h, platform) === normalizePathCmp(pyDir, platform))) {
+    return {
+      pythonExecPath: validated.resolvedPath,
+      pythonRealPath: validated.realPath,
+      trustAnchor: 'dsh_host_runtime',
+    };
+  }
+  if (isPosixSystemPythonRoot(pyDir)) {
+    return {
+      pythonExecPath: validated.resolvedPath,
+      pythonRealPath: validated.realPath,
+      trustAnchor: 'posix_system_runtime',
+    };
+  }
+  throw new EnvSecurityError(
+    'E_ENV_UNTRUSTED_PYTHON',
+    400,
+    `POSIX 基础 Python「${validated.realPath}」不在系统目录或 DSH 宿主运行时目录内，已拒绝。`,
+  );
+}
+
+/**
+ * Verifies a bootstrap-managed `.venv` Python interpreter BEFORE reusing a checkpoint or running pip/smoke commands.
+ * Never relies solely on MZ magic or files inside `targetRootDir`; requires independent trust via
+ * Host-private trust record, DSH host runtime template SHA-256, OS Authenticode, or POSIX system base.
+ */
+export async function verifyTrustedBootstrapVenvInterpreter(params: {
+  readonly venvPythonPath: string;
+  readonly targetRootDir: string;
+  readonly trustContext?: ExecutionTrustContext;
+  readonly platform?: NodeJS.Platform;
+}): Promise<{
+  readonly pythonExecPath: string;
+  readonly pythonRealPath: string;
+  readonly trustAnchor: PythonTrustAnchorKind;
+  readonly basePythonRealPath?: string;
+}> {
+  const platform = params.platform ?? process.platform;
+  const raw = params.venvPythonPath.trim();
+  if (!raw || isWindowsStorePythonAlias(raw)) {
+    throw new EnvSecurityError('E_ENV_UNTRUSTED_PYTHON', 400, '部署虚拟环境解释器路径非法。');
+  }
+  const validatedRoot = await validateLocalFilesystemPath(params.targetRootDir, {
+    labelZh: '部署根目录',
+    requireExists: true,
+    expectKind: 'dir',
+    platform,
+  });
+  const validatedPy = await validateLocalFilesystemPath(raw, {
+    labelZh: '部署虚拟环境 Python',
+    requireExists: true,
+    expectKind: 'file',
+    allowLeafSymlinkOnPosix: true,
+    platform,
+  });
+  const baseName = path.basename(validatedPy.resolvedPath);
+  const nameValid =
+    platform === 'win32'
+      ? WINDOWS_PYTHON_BASENAME_RE.test(baseName)
+      : POSIX_PYTHON_BASENAME_RE.test(baseName);
+  if (!nameValid) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_PYTHON',
+      400,
+      `部署虚拟环境解释器文件名非法：${baseName}`,
+    );
+  }
+  const expectedVenvDir =
+    platform === 'win32'
+      ? path.join(validatedRoot.realPath, '.venv', 'Scripts')
+      : path.join(validatedRoot.realPath, '.venv', 'bin');
+  const actualPyDir = resolveSafeLocalRealDirSync(path.dirname(validatedPy.resolvedPath), platform);
+  const expectedVenvDirReal = resolveSafeLocalRealDirSync(expectedVenvDir, platform);
+  if (
+    !actualPyDir ||
+    !expectedVenvDirReal ||
+    normalizePathCmp(actualPyDir, platform) !== normalizePathCmp(expectedVenvDirReal, platform)
+  ) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_PYTHON',
+      400,
+      '部署虚拟环境解释器不在目标 .venv 目录内，已拒绝执行。',
+    );
+  }
+  assertNoPythonHijackShadowFiles(actualPyDir, '虚拟环境目录');
+
+  const records = await resolveAllTrustRecords(params.trustContext, platform);
+  for (const rec of records) {
+    if (await verifyPythonAgainstTrustRecord(rec, validatedPy, platform)) {
+      return {
+        pythonExecPath: validatedPy.resolvedPath,
+        pythonRealPath: validatedPy.realPath,
+        trustAnchor: 'host_trust_record',
+        ...(rec.basePythonRealPath ? { basePythonRealPath: rec.basePythonRealPath } : {}),
+      };
+    }
+  }
+
+  const venvRoot = path.join(validatedRoot.realPath, '.venv');
+  const pyvenvCfgPath = path.join(venvRoot, 'pyvenv.cfg');
+  const homeDirRaw = parsePyvenvHomeSync(pyvenvCfgPath);
+
+  if (platform !== 'win32') {
+    const posixCheck = verifyPosixPythonBinarySync(validatedPy.realPath);
+    if (!posixCheck.ok) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_PYTHON',
+        400,
+        `POSIX 虚拟环境 Python 校验失败：${posixCheck.reasonZh ?? '无效二进制'}`,
+      );
+    }
+    const targetDir = path.dirname(validatedPy.realPath);
+    const dshHomes = collectTrustedDshPythonHomesSync(params.trustContext?.dshHome, platform);
+    if (dshHomes.some((h) => normalizePathCmp(h, platform) === normalizePathCmp(targetDir, platform))) {
+      return {
+        pythonExecPath: validatedPy.resolvedPath,
+        pythonRealPath: validatedPy.realPath,
+        trustAnchor: 'dsh_host_runtime_venv',
+        basePythonRealPath: validatedPy.realPath,
+      };
+    }
+    if (isPosixSystemPythonRoot(targetDir)) {
+      return {
+        pythonExecPath: validatedPy.resolvedPath,
+        pythonRealPath: validatedPy.realPath,
+        trustAnchor: 'posix_system_runtime',
+        basePythonRealPath: validatedPy.realPath,
+      };
+    }
+    if (homeDirRaw) {
+      const homeValid = validateLocalFilesystemPathSync(homeDirRaw, {
+        labelZh: 'pyvenv.cfg home 目录',
+        requireExists: true,
+        expectKind: 'dir',
+        platform,
+      });
+      const homeTrusted =
+        isPosixSystemPythonRoot(homeValid.realPath) ||
+        dshHomes.some(
+          (h) => normalizePathCmp(h, platform) === normalizePathCmp(homeValid.realPath, platform),
+        );
+      if (homeTrusted) {
+        const pySha = await computeFileSha256Hex(validatedPy.realPath);
+        for (const candName of ['python3', 'python']) {
+          const baseCand = resolveSafeLocalRealFileSync(path.join(homeValid.realPath, candName), platform);
+          if (baseCand && sha256Equal(pySha, await computeFileSha256Hex(baseCand))) {
+            return {
+              pythonExecPath: validatedPy.resolvedPath,
+              pythonRealPath: validatedPy.realPath,
+              trustAnchor: isPosixSystemPythonRoot(homeValid.realPath)
+                ? 'posix_system_runtime'
+                : 'dsh_host_runtime_venv',
+              basePythonRealPath: baseCand,
+            };
+          }
+        }
+      }
+    }
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_PYTHON',
+      400,
+      'POSIX 虚拟环境解释器缺少独立信任依据（非宿主受管记录、非 DSH 宿主运行时且非系统 Python 链接/副本）。',
+    );
+  }
+
+  // Windows: structural PE check + independent trust anchor on BOTH launcher AND base Python home!
+  const st = await stat(validatedPy.realPath);
+  if (st.size < 256 || st.size > 64 * 1024 * 1024) {
+    throw new EnvSecurityError('E_ENV_UNTRUSTED_PYTHON', 400, `虚拟环境解释器体积异常（${st.size} bytes）。`);
+  }
+  const buf = await readBoundedFilePrefix(validatedPy.realPath);
+  if (isSimulatorStubBuffer(buf, st.size)) {
+    throw new EnvSecurityError('E_ENV_UNTRUSTED_PYTHON', 400, '检测到沙盒占位 python 桩文件，拒绝执行。');
+  }
+  const pe = inspectPeBinaryBuffer(buf);
+  if (!pe.isValidPe || !pe.isExecutable || pe.isDll) {
+    throw new EnvSecurityError('E_ENV_UNTRUSTED_PYTHON', 400, '虚拟环境解释器不是合法 PE 可执行镜像。');
+  }
+
+  if (!homeDirRaw || (!pe.hasCpythonVenvLauncherMarkers && pe.importedPythonDlls.length === 0)) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_PYTHON',
+      400,
+      '虚拟环境缺少合法 pyvenv.cfg 或 CPython 启动器结构，拒绝作为受管虚拟环境复用或执行。',
+    );
+  }
+
+  const homeValidated = validateLocalFilesystemPathSync(homeDirRaw, {
+    labelZh: 'pyvenv.cfg home 目录',
+    requireExists: true,
+    expectKind: 'dir',
+    platform: 'win32',
+  });
+  let verifiedBase: {
+    readonly anchor: 'dsh_host_runtime' | 'os_authenticode';
+    readonly baseRealPath: string;
+  } | null = null;
+  let lastBaseReason = '';
+  for (const baseNameCand of ['python.exe', 'python3.exe']) {
+    const baseCand = path.join(homeValidated.realPath, baseNameCand);
+    if (!existsSync(baseCand)) continue;
+    const baseTrust = await verifyWindowsBasePythonTrustAnchor(baseCand, params.trustContext);
+    if (baseTrust.trusted && baseTrust.anchor && baseTrust.baseRealPath) {
+      verifiedBase = { anchor: baseTrust.anchor, baseRealPath: baseTrust.baseRealPath };
+      break;
+    }
+    if (baseTrust.reasonZh) lastBaseReason = baseTrust.reasonZh;
+  }
+  if (!verifiedBase) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_PYTHON',
+      400,
+      `虚拟环境 pyvenv.cfg 指向的基础 Python 未通过独立信任校验：${lastBaseReason || homeValidated.realPath}`,
+    );
+  }
+
+  // Launcher binary ITSELF must be independently trusted:
+  // Either valid OS Authenticode signature from a trusted publisher OR exact byte-for-byte SHA-256 match
+  // against the trusted base Python home's `Lib/venv/scripts/nt/python.exe` or `python.exe`!
+  const verifySig = params.trustContext?.verifyAuthenticode ?? verifyWindowsAuthenticodeSignature;
+  const publishers = params.trustContext?.trustedPublishers ?? DEFAULT_TRUSTED_AUTHENTICODE_PUBLISHERS;
+  const launcherSig = await verifySig(validatedPy.realPath);
+  if (launcherSig.status === 'Valid' && isTrustedAuthenticodeSubject(launcherSig.subject, publishers)) {
+    return {
+      pythonExecPath: validatedPy.realPath,
+      pythonRealPath: validatedPy.realPath,
+      trustAnchor:
+        verifiedBase.anchor === 'dsh_host_runtime'
+          ? 'dsh_host_runtime_venv'
+          : 'os_authenticode_venv',
+      basePythonRealPath: verifiedBase.baseRealPath,
+    };
+  }
+
+  const launcherSha = await computeFileSha256Hex(validatedPy.realPath);
+  const templateCandidates = [
+    path.join(homeValidated.realPath, 'Lib', 'venv', 'scripts', 'nt', 'python.exe'),
+    verifiedBase.baseRealPath,
+  ];
+  for (const tpl of templateCandidates) {
+    const realTpl = resolveSafeLocalRealFileSync(tpl, 'win32');
+    if (!realTpl) continue;
+    const tplSha = await computeFileSha256Hex(realTpl);
+    if (sha256Equal(launcherSha, tplSha)) {
+      return {
+        pythonExecPath: validatedPy.realPath,
+        pythonRealPath: validatedPy.realPath,
+        trustAnchor:
+          verifiedBase.anchor === 'dsh_host_runtime'
+            ? 'dsh_host_runtime_venv'
+            : 'os_authenticode_venv',
+        basePythonRealPath: verifiedBase.baseRealPath,
+      };
+    }
+  }
+
+  throw new EnvSecurityError(
+    'E_ENV_UNTRUSTED_PYTHON',
+    400,
+    `虚拟环境启动器「${validatedPy.realPath}」既缺少受信任数字签名（${launcherSig.status}），也与受信任基础 Python 启动模板摘要不匹配，严禁执行。`,
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* W3-01 / W3R-01: Trusted ComfyUI Layout & Interpreter Provenance            */
 /* -------------------------------------------------------------------------- */
 
 export interface VerifiedComfyLayout {
@@ -910,11 +2163,13 @@ export interface VerifiedComfyLayout {
   readonly comfyCodeDir: string;
   readonly packageRoot: string;
   readonly mainPyPath: string;
+  readonly entrypointTrustAnchor: EntrypointTrustAnchorKind;
 }
 
 export async function verifyTrustedComfyLayout(
   comfyInstallDir: string,
   platform: NodeJS.Platform = process.platform,
+  trustContext?: ExecutionTrustContext,
 ): Promise<VerifiedComfyLayout> {
   const validatedInstall = await validateLocalFilesystemPath(comfyInstallDir, {
     labelZh: 'ComfyUI 安装目录',
@@ -981,21 +2236,118 @@ export async function verifyTrustedComfyLayout(
         '检测到沙盒占位 main.py，不能作为真实 ComfyUI 安装目录启用。',
       );
     }
-    const hasMarker = COMFY_MAIN_MARKERS.some((marker) => text.includes(marker));
-    const hasCoreSibling = COMFY_CORE_SIBLINGS.some((sib) => {
-      const sibPath = path.join(validatedCodeDir.realPath, sib);
-      try {
-        const lst = lstatSync(sibPath);
-        return !lst.isSymbolicLink() && (lst.isDirectory() || lst.isFile());
-      } catch {
-        return false;
-      }
-    });
-    if (!hasMarker && !hasCoreSibling) {
+
+    // W3R-01: Require BOTH genuine ComfyUI entrypoint markers AND complete non-symlink core module tree!
+    const matchedMarkers = COMFY_MAIN_MARKERS.filter((marker) => text.includes(marker));
+    if (matchedMarkers.length < 2) {
       throw new EnvSecurityError(
         'E_ENV_UNTRUSTED_LAYOUT',
         400,
-        `目录「${validatedCodeDir.realPath}」中的 main.py 缺少 ComfyUI 入口结构特征，拒绝作为可信 ComfyUI 安装布局。`,
+        `目录「${validatedCodeDir.realPath}」中的 main.py 缺少完整 ComfyUI 入口结构特征，拒绝作为可信 ComfyUI 安装布局。`,
+      );
+    }
+    for (const coreFile of COMFY_REQUIRED_CORE_FILES) {
+      const cfPath = path.join(validatedCodeDir.realPath, coreFile);
+      let ok = false;
+      try {
+        const lst = lstatSync(cfPath);
+        ok = !lst.isSymbolicLink() && lst.isFile();
+      } catch {
+        ok = false;
+      }
+      if (!ok) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_LAYOUT',
+          400,
+          `目录「${validatedCodeDir.realPath}」缺少受信任的 ComfyUI 核心模块「${coreFile}」（或为符号链接），已拒绝。`,
+        );
+      }
+    }
+    for (const coreDir of COMFY_REQUIRED_CORE_DIRS) {
+      const cdPath = path.join(validatedCodeDir.realPath, coreDir);
+      let ok = false;
+      try {
+        const lst = lstatSync(cdPath);
+        ok = !lst.isSymbolicLink() && lst.isDirectory();
+      } catch {
+        ok = false;
+      }
+      if (!ok) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_LAYOUT',
+          400,
+          `目录「${validatedCodeDir.realPath}」缺少受信任的 ComfyUI 核心目录「${coreDir}/」（或为符号链接），已拒绝。`,
+        );
+      }
+    }
+    assertNoPythonHijackShadowFiles(validatedCodeDir.realPath, 'ComfyUI 代码目录');
+
+    // W3R-01: Independent Entrypoint Trust Anchor OUTSIDE the inspected directory tree!
+    // Selecting an arbitrary directory via HTTP API cannot confer execution publisher identity on main.py.
+    let entrypointTrustAnchor: EntrypointTrustAnchorKind | null = null;
+
+    // Anchor E1: Host-private trust record with SHA-256 verification of main.py & core modules
+    const trustRecords = await resolveAllTrustRecords(trustContext, platform);
+    for (const rec of trustRecords) {
+      if (
+        await verifyEntrypointAgainstTrustRecord(
+          rec,
+          validatedCodeDir.realPath,
+          validatedMainPy.realPath,
+          platform,
+        )
+      ) {
+        entrypointTrustAnchor = 'host_trust_record';
+        break;
+      }
+    }
+
+    // Anchor E2: Host-configured static install directory (cordis.patch.yml / Host startup config)
+    if (!entrypointTrustAnchor && trustContext?.hostConfiguredInstallDir?.trim()) {
+      const staticRoot = resolveSafeLocalRealDirSync(
+        trustContext.hostConfiguredInstallDir.trim(),
+        platform,
+      );
+      if (staticRoot) {
+        const staticCandidates = [
+          staticRoot,
+          resolveSafeLocalRealDirSync(path.join(staticRoot, 'ComfyUI'), platform),
+          resolveSafeLocalRealDirSync(
+            path.join(staticRoot, 'ComfyUI-Installs', 'ComfyUI', 'ComfyUI'),
+            platform,
+          ),
+        ].filter((p): p is string => Boolean(p));
+        if (
+          staticCandidates.some(
+            (c) =>
+              normalizePathCmp(c, platform) === normalizePathCmp(validatedCodeDir.realPath, platform),
+          )
+        ) {
+          entrypointTrustAnchor = 'host_static_config';
+        }
+      }
+    }
+
+    // Anchor E3: OS-registered supported distro (ComfyUI Desktop / Stability Matrix)
+    if (!entrypointTrustAnchor) {
+      const osCodeDirs = await collectOsRegisteredDistroCodeDirs(trustContext, platform);
+      if (
+        osCodeDirs.some(
+          (c) =>
+            normalizePathCmp(c, platform) === normalizePathCmp(validatedCodeDir.realPath, platform),
+        )
+      ) {
+        entrypointTrustAnchor = 'os_registered_distro';
+      }
+    }
+
+    if (!entrypointTrustAnchor) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `ComfyUI 安装目录「${validatedCodeDir.realPath}」缺少独立于待验证目录树的执行信任依据` +
+          `（既无宿主受管安装记录摘要，也非宿主静态配置目录或系统登记的 ComfyUI Desktop/Stability Matrix），` +
+          `手工选择目录不能授予本地脚本执行权限；如需连接外部整合包请使用外部附着模式，或通过一键受管部署/宿主配置建立信任记录。`,
       );
     }
 
@@ -1007,6 +2359,7 @@ export async function verifyTrustedComfyLayout(
       comfyCodeDir: validatedCodeDir.realPath,
       packageRoot,
       mainPyPath: validatedMainPy.realPath,
+      entrypointTrustAnchor,
     };
   }
 
@@ -1025,10 +2378,12 @@ export function collectTrustedPythonDirectories(params: {
   readonly comfyCodeDir: string;
   readonly packageRoot: string;
   readonly dshHome?: string;
+  readonly platform?: NodeJS.Platform;
 }): readonly string[] {
+  const platform = params.platform ?? process.platform;
   const dirs = new Set<string>();
   const add = (dirPath: string) => {
-    const resolved = resolveSafeLocalRealDirSync(dirPath);
+    const resolved = resolveSafeLocalRealDirSync(dirPath, platform);
     if (resolved) dirs.add(resolved);
   };
 
@@ -1051,7 +2406,7 @@ export function collectTrustedPythonDirectories(params: {
   add(path.join(packageRoot, 'venv', 'bin'));
 
   if (params.dshHome?.trim()) {
-    const dshReal = resolveSafeLocalRealDirSync(params.dshHome);
+    const dshReal = resolveSafeLocalRealDirSync(params.dshHome, platform);
     if (dshReal) {
       add(path.join(dshReal, 'comfy-cuda-venv', 'Scripts'));
       add(path.join(dshReal, 'comfy-cuda-venv', 'bin'));
@@ -1070,13 +2425,28 @@ export async function verifyTrustedPythonInterpreter(params: {
   readonly comfyInstallDir: string;
   readonly dshHome?: string;
   readonly platform?: NodeJS.Platform;
+  readonly trustContext?: ExecutionTrustContext;
 }): Promise<{
+  readonly pythonExecPath: string;
   readonly pythonRealPath: string;
   readonly layout: VerifiedComfyLayout;
   readonly interpreterKind: 'base_cpython' | 'venv_cpython' | 'posix_cpython';
+  readonly trustAnchor: PythonTrustAnchorKind;
 }> {
   const platform = params.platform ?? process.platform;
-  const layout = await verifyTrustedComfyLayout(params.comfyInstallDir, platform);
+  const mergedTrustContext: ExecutionTrustContext | undefined =
+    params.trustContext || params.dshHome
+      ? {
+          ...params.trustContext,
+          ...(params.dshHome && !params.trustContext?.dshHome ? { dshHome: params.dshHome } : {}),
+        }
+      : undefined;
+
+  const layout = await verifyTrustedComfyLayout(
+    params.comfyInstallDir,
+    platform,
+    mergedTrustContext,
+  );
 
   const rawPy = params.pythonExecPath.trim();
   if (isWindowsStorePythonAlias(rawPy)) {
@@ -1110,21 +2480,46 @@ export async function verifyTrustedPythonInterpreter(params: {
 
   // Provenance check: must reside directly in a trusted ComfyUI / DSH installation layout directory
   const pyDir = path.dirname(validatedPy.resolvedPath);
-  const pyDirReal = resolveSafeLocalRealDirSync(pyDir);
+  const pyDirReal = resolveSafeLocalRealDirSync(pyDir, platform);
+  const effectiveDshHome = mergedTrustContext?.dshHome ?? params.dshHome;
   const trustedDirs = collectTrustedPythonDirectories({
     comfyCodeDir: layout.comfyCodeDir,
     packageRoot: layout.packageRoot,
-    ...(params.dshHome ? { dshHome: params.dshHome } : {}),
+    ...(effectiveDshHome ? { dshHome: effectiveDshHome } : {}),
+    platform,
   });
-  const cmp = (p: string) => (platform === 'win32' ? p.toLowerCase() : p);
   const inTrustedLayout =
-    pyDirReal !== null && trustedDirs.some((dir) => cmp(dir) === cmp(pyDirReal));
+    pyDirReal !== null &&
+    trustedDirs.some(
+      (dir) => normalizePathCmp(dir, platform) === normalizePathCmp(pyDirReal, platform),
+    );
   if (!inTrustedLayout) {
     throw new EnvSecurityError(
       'E_ENV_UNTRUSTED_PYTHON',
       400,
       `Python 解释器「${validatedPy.resolvedPath}」不在当前 ComfyUI 可信安装布局或 DSH 受管虚拟环境目录内，已拒绝。`,
     );
+  }
+  assertNoPythonHijackShadowFiles(pyDirReal, 'Python 解释器目录');
+
+  // Trust Anchor P1: Host-private trust record (with live SHA-256 verification)
+  const trustRecords = await resolveAllTrustRecords(mergedTrustContext, platform);
+  for (const rec of trustRecords) {
+    if (await verifyPythonAgainstTrustRecord(rec, validatedPy, platform, layout.comfyCodeDir)) {
+      const kind: 'base_cpython' | 'venv_cpython' | 'posix_cpython' =
+        platform !== 'win32'
+          ? 'posix_cpython'
+          : rec.basePythonRealPath
+            ? 'venv_cpython'
+            : 'base_cpython';
+      return {
+        pythonExecPath: platform !== 'win32' ? validatedPy.resolvedPath : validatedPy.realPath,
+        pythonRealPath: validatedPy.realPath,
+        layout,
+        interpreterKind: kind,
+        trustAnchor: 'host_trust_record',
+      };
+    }
   }
 
   if (platform !== 'win32') {
@@ -1136,10 +2531,68 @@ export async function verifyTrustedPythonInterpreter(params: {
         `Python 解释器身份核验未通过：${posixCheck.reasonZh ?? '无效二进制'}`,
       );
     }
-    return { pythonRealPath: validatedPy.realPath, layout, interpreterKind: 'posix_cpython' };
+    const targetDir = path.dirname(validatedPy.realPath);
+    const dshHomes = collectTrustedDshPythonHomesSync(effectiveDshHome, platform);
+    if (dshHomes.some((h) => normalizePathCmp(h, platform) === normalizePathCmp(targetDir, platform))) {
+      return {
+        pythonExecPath: validatedPy.resolvedPath,
+        pythonRealPath: validatedPy.realPath,
+        layout,
+        interpreterKind: 'posix_cpython',
+        trustAnchor: 'dsh_host_runtime',
+      };
+    }
+    if (isPosixSystemPythonRoot(targetDir)) {
+      return {
+        pythonExecPath: validatedPy.resolvedPath,
+        pythonRealPath: validatedPy.realPath,
+        layout,
+        interpreterKind: 'posix_cpython',
+        trustAnchor: 'posix_system_runtime',
+      };
+    }
+    // Check copied POSIX venv binary whose pyvenv.cfg home is an OS system or DSH runtime root
+    const venvRoot = path.dirname(pyDirReal);
+    const homeRaw = parsePyvenvHomeSync(path.join(venvRoot, 'pyvenv.cfg'));
+    if (homeRaw) {
+      const homeValid = validateLocalFilesystemPathSync(homeRaw, {
+        labelZh: 'pyvenv.cfg home 目录',
+        requireExists: true,
+        expectKind: 'dir',
+        platform,
+      });
+      const homeIsSystem = isPosixSystemPythonRoot(homeValid.realPath);
+      const homeIsDsh = dshHomes.some(
+        (h) => normalizePathCmp(h, platform) === normalizePathCmp(homeValid.realPath, platform),
+      );
+      if (homeIsSystem || homeIsDsh) {
+        const pySha = await computeFileSha256Hex(validatedPy.realPath);
+        for (const candName of ['python3', 'python']) {
+          const baseCand = resolveSafeLocalRealFileSync(
+            path.join(homeValid.realPath, candName),
+            platform,
+          );
+          if (baseCand && sha256Equal(pySha, await computeFileSha256Hex(baseCand))) {
+            return {
+              pythonExecPath: validatedPy.resolvedPath,
+              pythonRealPath: validatedPy.realPath,
+              layout,
+              interpreterKind: 'posix_cpython',
+              trustAnchor: homeIsDsh ? 'dsh_host_runtime_venv' : 'posix_system_runtime',
+            };
+          }
+        }
+      }
+    }
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_PYTHON',
+      400,
+      `POSIX Python 解释器「${validatedPy.resolvedPath}」缺少独立信任依据（非宿主受管记录、非 DSH 宿主运行时且非系统 Python 链接/副本），已拒绝。`,
+    );
   }
 
-  // Windows: deep PE + CPython runtime identity verification (never trust filename or MZ magic alone!)
+  // Windows: deep PE + INDEPENDENT publisher/runtime identity verification
+  // (NEVER trusts self-attested PE structure, sibling DLL name, or pyvenv.cfg alone!)
   const st = await stat(validatedPy.realPath);
   if (st.size < 256 || st.size > 64 * 1024 * 1024) {
     throw new EnvSecurityError(
@@ -1166,20 +2619,28 @@ export async function verifyTrustedPythonInterpreter(params: {
     );
   }
 
-  // Form A: Standalone / Embedded CPython importing python3*.dll with sibling DLL + stdlib
+  // Form A: Standalone / Embedded CPython importing python3*.dll with INDEPENDENT trust anchor
+  // (DSH Host Runtime OR valid OS Authenticode signature on BOTH python.exe AND python3*.dll)
+  let baseFailureReason = '';
   if (pe.importedPythonDlls.length > 0) {
-    const baseCheck = verifyWindowsBasePythonHomeSync(validatedPy.realPath);
-    if (baseCheck.ok) {
+    const baseTrust = await verifyWindowsBasePythonTrustAnchor(
+      validatedPy.realPath,
+      mergedTrustContext,
+    );
+    if (baseTrust.trusted && baseTrust.anchor) {
       return {
+        pythonExecPath: validatedPy.realPath,
         pythonRealPath: validatedPy.realPath,
         layout,
         interpreterKind: 'base_cpython',
+        trustAnchor: baseTrust.anchor,
       };
     }
-    // Some venvs copy python.exe without DLL while still having ../pyvenv.cfg -> fall through to Form B
+    baseFailureReason = baseTrust.reasonZh ?? '';
+    // Fall through to Form B in case venv copied python.exe next to ../pyvenv.cfg
   }
 
-  // Form B: CPython venv launcher (`Scripts/python.exe` + `../pyvenv.cfg` -> verified base Python home)
+  // Form B: CPython venv launcher (`Scripts/python.exe` + `../pyvenv.cfg` -> independently trusted base home)
   const venvRoot = path.dirname(path.dirname(validatedPy.realPath));
   const pyvenvCfgPath = path.join(venvRoot, 'pyvenv.cfg');
   const homeDirRaw = parsePyvenvHomeSync(pyvenvCfgPath);
@@ -1200,33 +2661,79 @@ export async function verifyTrustedPythonInterpreter(params: {
         `虚拟环境 pyvenv.cfg 的基础 Python 目录非法：${err instanceof Error ? err.message : homeDirRaw}`,
       );
     }
-    const basePyCandidates = [
-      path.join(homeDirReal, 'python.exe'),
-      path.join(homeDirReal, 'python3.exe'),
-    ];
-    for (const baseCand of basePyCandidates) {
-      if (existsSync(baseCand)) {
-        const baseCheck = verifyWindowsBasePythonHomeSync(baseCand);
-        if (baseCheck.ok) {
-          return {
-            pythonRealPath: validatedPy.realPath,
-            layout,
-            interpreterKind: 'venv_cpython',
-          };
-        }
+
+    let verifiedBase: {
+      readonly anchor: 'dsh_host_runtime' | 'os_authenticode';
+      readonly baseRealPath: string;
+    } | null = null;
+    let venvBaseReason = '';
+    for (const baseCand of [path.join(homeDirReal, 'python.exe'), path.join(homeDirReal, 'python3.exe')]) {
+      if (!existsSync(baseCand)) continue;
+      const baseTrust = await verifyWindowsBasePythonTrustAnchor(baseCand, mergedTrustContext);
+      if (baseTrust.trusted && baseTrust.anchor && baseTrust.baseRealPath) {
+        verifiedBase = { anchor: baseTrust.anchor, baseRealPath: baseTrust.baseRealPath };
+        break;
+      }
+      if (baseTrust.reasonZh) venvBaseReason = baseTrust.reasonZh;
+    }
+    if (!verifiedBase) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_PYTHON',
+        400,
+        `虚拟环境 pyvenv.cfg 指向的基础 Python 未通过独立信任核验：${venvBaseReason || homeDirReal}`,
+      );
+    }
+
+    // Launcher binary ITSELF must pass OS Authenticode OR exact SHA-256 match against trusted base home template
+    const verifySig = mergedTrustContext?.verifyAuthenticode ?? verifyWindowsAuthenticodeSignature;
+    const publishers = mergedTrustContext?.trustedPublishers ?? DEFAULT_TRUSTED_AUTHENTICODE_PUBLISHERS;
+    const launcherSig = await verifySig(validatedPy.realPath);
+    if (launcherSig.status === 'Valid' && isTrustedAuthenticodeSubject(launcherSig.subject, publishers)) {
+      return {
+        pythonExecPath: validatedPy.realPath,
+        pythonRealPath: validatedPy.realPath,
+        layout,
+        interpreterKind: 'venv_cpython',
+        trustAnchor:
+          verifiedBase.anchor === 'dsh_host_runtime'
+            ? 'dsh_host_runtime_venv'
+            : 'os_authenticode_venv',
+      };
+    }
+
+    const launcherSha = await computeFileSha256Hex(validatedPy.realPath);
+    for (const tpl of [
+      path.join(homeDirReal, 'Lib', 'venv', 'scripts', 'nt', 'python.exe'),
+      verifiedBase.baseRealPath,
+    ]) {
+      const realTpl = resolveSafeLocalRealFileSync(tpl, 'win32');
+      if (!realTpl) continue;
+      if (sha256Equal(launcherSha, await computeFileSha256Hex(realTpl))) {
+        return {
+          pythonExecPath: validatedPy.realPath,
+          pythonRealPath: validatedPy.realPath,
+          layout,
+          interpreterKind: 'venv_cpython',
+          trustAnchor:
+            verifiedBase.anchor === 'dsh_host_runtime'
+              ? 'dsh_host_runtime_venv'
+              : 'os_authenticode_venv',
+        };
       }
     }
+
     throw new EnvSecurityError(
       'E_ENV_UNTRUSTED_PYTHON',
       400,
-      `虚拟环境 pyvenv.cfg 指向的基础目录（${homeDirReal}）未通过 CPython 运行库身份核验。`,
+      `虚拟环境启动器「${validatedPy.realPath}」缺少受信任数字签名（${launcherSig.status}）且与基础 Python 启动模板摘要不匹配，严禁执行。`,
     );
   }
 
   throw new EnvSecurityError(
     'E_ENV_UNTRUSTED_PYTHON',
     400,
-    '目标文件未通过 CPython 身份核验（既未绑定受信任 python3*.dll 运行库，也非有效 pyvenv.cfg 虚拟环境启动器），严禁作为受管解释器执行。',
+    baseFailureReason ||
+      '目标文件未通过独立的 CPython 信任核验（既无受管信任记录、非 DSH 宿主运行时，也无受信任数字签名），严禁作为受管解释器执行。',
   );
 }
 
