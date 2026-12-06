@@ -55,6 +55,24 @@ export function resolveDraftToDanbooruTag(raw: string): string {
 }
 
 /**
+ * Resolves Enter-key selection in the bilingual combobox (W3-15):
+ * - Explicit user keyboard/hover navigation ALWAYS wins over exact-match auto-commit.
+ * - Without explicit user navigation, an exact dictionary hit (including weighted `(马尾:1.2)`)
+ *   commits the typed draft directly; otherwise the auto-preselected top suggestion is picked.
+ */
+export function resolveDanbooruEnterAction(params: {
+  readonly draft: string;
+  readonly pickedSuggestion?: DanbooruBilingualEntry;
+  readonly userNavigatedSuggest: boolean;
+}): { readonly kind: 'pick'; readonly entry: DanbooruBilingualEntry } | { readonly kind: 'commit'; readonly raw: string } {
+  const exact = translateZhInputToDanbooruTag(params.draft.trim());
+  if (params.pickedSuggestion && (params.userNavigatedSuggest || !exact.zhLabel)) {
+    return { kind: 'pick', entry: params.pickedSuggestion };
+  }
+  return { kind: 'commit', raw: params.draft };
+}
+
+/**
  * Bilingual Danbooru capsule editor for Illustrious (SDXL) prompt blocks.
  * - Capsules show the English tag with a Chinese sub-label from the built-in dictionary
  * - Typing Chinese or English opens prefix + substring suggestions; Enter converts to English
@@ -70,7 +88,9 @@ export function DanbooruTagEditor({
 }: DanbooruTagEditorProps): React.ReactElement {
   const [draft, setDraft] = useState('');
   const [activeIndex, setActiveIndex] = useState(-1);
+  const [userNavigatedSuggest, setUserNavigatedSuggest] = useState(false);
   const [suggestOpen, setSuggestOpen] = useState(false);
+  const isComposingRef = useRef(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listboxId = `${useId().replace(/:/g, '')}-tag-suggest`;
 
@@ -113,6 +133,7 @@ export function DanbooruTagEditor({
   const resetDraft = (): void => {
     setDraft('');
     setActiveIndex(-1);
+    setUserNavigatedSuggest(false);
     setSuggestOpen(false);
   };
 
@@ -219,41 +240,58 @@ export function DanbooruTagEditor({
           className="cs-tag-input"
           value={draft}
           placeholder={tags.length === 0 ? placeholder : '+ 加标签（中英都行）'}
-          onFocus={() => setSuggestOpen(true)}
+          onFocus={() => {
+            setUserNavigatedSuggest(false);
+            setSuggestOpen(true);
+          }}
+          onCompositionStart={() => {
+            isComposingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            isComposingRef.current = false;
+          }}
           onChange={(e) => {
             const val = e.target.value;
-            if (/[,，、]/.test(val)) {
+            if (!isComposingRef.current && /[,，、]/.test(val)) {
               commitDraft(val);
             } else {
               setDraft(val);
               // Chinese drafts preselect the top hit (Illustrious can't read raw Chinese);
               // Latin drafts keep custom tags unless the user arrows into the list.
               setActiveIndex(val.trim() && CJK_RE.test(val) ? 0 : -1);
+              setUserNavigatedSuggest(false);
               setSuggestOpen(true);
             }
           }}
           onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing) return;
+            if (e.nativeEvent.isComposing || isComposingRef.current || e.keyCode === 229) return;
             if (e.key === 'ArrowDown' && suggestions.length > 0) {
               e.preventDefault();
               setSuggestOpen(true);
+              setUserNavigatedSuggest(true);
               setActiveIndex((i) => (i + 1) % suggestions.length);
             } else if (e.key === 'ArrowUp' && suggestions.length > 0) {
               e.preventDefault();
               setSuggestOpen(true);
+              setUserNavigatedSuggest(true);
               setActiveIndex((i) => (i <= 0 ? suggestions.length - 1 : i - 1));
             } else if (e.key === 'Enter') {
               e.preventDefault();
               const picked = showSuggestions && activeIndex >= 0 ? suggestions[activeIndex] : undefined;
-              const exact = translateZhInputToDanbooruTag(draft.trim());
-              if (picked && !exact.zhLabel) {
-                pickSuggestion(picked);
+              const action = resolveDanbooruEnterAction({
+                draft,
+                ...(picked ? { pickedSuggestion: picked } : {}),
+                userNavigatedSuggest,
+              });
+              if (action.kind === 'pick') {
+                pickSuggestion(action.entry);
               } else {
-                commitDraft(draft);
+                commitDraft(action.raw);
               }
             } else if (e.key === 'Escape' && showSuggestions) {
               e.preventDefault();
               e.stopPropagation();
+              setUserNavigatedSuggest(false);
               setSuggestOpen(false);
             } else if (e.key === 'Backspace' && draft === '' && tags.length > 0) {
               handleRemove(tags.length - 1);
@@ -282,7 +320,10 @@ export function DanbooruTagEditor({
                 e.preventDefault();
                 pickSuggestion(entry);
               }}
-              onMouseEnter={() => setActiveIndex(idx)}
+              onMouseEnter={() => {
+                setActiveIndex(idx);
+                setUserNavigatedSuggest(true);
+              }}
             >
               <span className="cs-tag-suggest-zh">{entry.zh}</span>
               <span className="cs-tag-suggest-en cs-mono">{entry.en}</span>

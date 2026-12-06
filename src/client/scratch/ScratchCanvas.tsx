@@ -736,7 +736,7 @@ export function ScratchCanvas({
                 }}
               >
                 <span className="cs-inspector-code cs-mono">{diag.code}</span>
-                <span className="cs-inspector-msg">{diag.messageZh}</span>
+                <span className="cs-inspector-msg">{stripEmoji(diag.messageZh)}</span>
               </button>
             ))}
           </div>

@@ -148,6 +148,7 @@ const TRENDING_CATEGORY_ZH_ALIASES: Readonly<Record<string, string>> = {
 export interface LoraHubOptions {
   readonly trendingCacheFilePath?: string;
   readonly trendingCacheTtlMs?: number;
+  readonly trendingForceRefreshMinIntervalMs?: number;
   readonly settings: LoraHubSettingsView;
   readonly resolveSharedDir?: () => Promise<string> | string;
   readonly comfyClient?: Pick<ComfyClient, 'discoverModels'>;
@@ -1284,7 +1285,10 @@ export function mountLoraIntoWorkspace(
 export class LoraHub {
   private readonly trendingCacheFilePath: string | undefined;
   private readonly trendingCacheTtlMs: number;
+  private readonly trendingForceRefreshMinIntervalMs: number;
   private readonly trending = new Map<string, LoraTrendingFeedResult>();
+  private readonly inFlightTrending = new Map<string, Promise<LoraTrendingFeedResult>>();
+  private readonly lastTrendingForceRefreshAt = new Map<string, number>();
   private cacheWrites = Promise.resolve();
   private readonly settings: LoraHubSettingsView;
   private readonly resolveSharedDirFn?: () => Promise<string> | string;
@@ -1316,6 +1320,10 @@ export class LoraHub {
   constructor(options: LoraHubOptions) {
     this.trendingCacheFilePath = options.trendingCacheFilePath;
     this.trendingCacheTtlMs = options.trendingCacheTtlMs ?? 6 * 60 * 60_000;
+    this.trendingForceRefreshMinIntervalMs = Math.max(
+      0,
+      options.trendingForceRefreshMinIntervalMs ?? 30_000,
+    );
     this.settings = options.settings;
     if (options.resolveSharedDir) this.resolveSharedDirFn = options.resolveSharedDir;
     if (options.comfyClient) this.comfyClient = options.comfyClient;
@@ -1930,6 +1938,53 @@ export class LoraHub {
     }
   }
 
+  private async readValidCachedTrendingFeed(
+    key: string,
+    arch: ModelArch,
+    category: LoraTrendingCategory,
+    signal?: AbortSignal,
+  ): Promise<LoraTrendingFeedResult | null> {
+    const file = this.trendingCacheFilePath;
+    let cached = this.trending.get(key);
+    try {
+      if (!cached && file) cached = JSON.parse(await readFile(file, 'utf8'))[key];
+      if (
+        cached &&
+        Date.parse(cached.expiresAt) > this.now() &&
+        cached.arch === arch &&
+        cached.category === category &&
+        Array.isArray(cached.candidates) &&
+        cached.candidates.every((card) => isSafetensorsUrlOrName(card.downloadUrl, card.filename))
+      ) {
+        this.trending.set(key, cached);
+        throwIfAborted(signal);
+        return cached;
+      }
+    } catch {
+      throwIfAborted(signal);
+    }
+    return null;
+  }
+
+  private async awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+    throwIfAborted(signal);
+    if (!signal) return await promise;
+    return await new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(createAbortError(signal));
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
   async getTrendingFeed(options: {
     readonly arch?: ModelArch; readonly category?: LoraTrendingCategory;
     readonly domesticOnly?: boolean; readonly forceRefresh?: boolean; readonly signal?: AbortSignal;
@@ -1942,51 +1997,115 @@ export class LoraHub {
     const { endpoints } = await this.getActiveEndpointsAndPolicy();
     const scope = createHash('sha256').update(JSON.stringify(endpoints)).digest('hex');
     const key = [scope, this.settings.simulatorMode, arch, category, domesticOnly].join(':');
-    if (!options.forceRefresh) {
-      let cached = this.trending.get(key);
-      try {
-        if (!cached && file) cached = JSON.parse(await readFile(file, 'utf8'))[key];
-        if (cached && Date.parse(cached.expiresAt) > this.now() && cached.arch === arch &&
-            cached.category === category && Array.isArray(cached.candidates) &&
-            cached.candidates.every(card => isSafetensorsUrlOrName(card.downloadUrl, card.filename))) {
-          throwIfAborted(options.signal);
-          return { ...cached, fromCache: true, candidates: cached.candidates.map(card => this.issueConfirmationTicket(card)) };
-        }
-      } catch { throwIfAborted(options.signal); }
+
+    const signCached = (metadata: LoraTrendingFeedResult, fromCache: boolean): LoraTrendingFeedResult => ({
+      ...metadata,
+      fromCache,
+      candidates: metadata.candidates.map((card) => this.issueConfirmationTicket(card)),
+    });
+
+    // W3-10: Coalesce concurrent requests sharing the same trending scope (avoid duplicate upstream probes/fetches)
+    const existingInFlight = this.inFlightTrending.get(key);
+    if (existingInFlight) {
+      const sharedMetadata = await this.awaitWithSignal(existingInFlight, options.signal);
+      throwIfAborted(options.signal);
+      return signCached(sharedMetadata, false);
     }
-    const result = await this.searchSources({ ...options, arch, domesticOnly,
-      query: category === 'all' ? '' : category }, true);
-    const now = this.now();
-    const feed: LoraTrendingFeedResult = {
-      candidates: result.candidates.filter(card => !card.incompatibleBase &&
-        (arch === 'universal' || card.arch === 'universal' || card.arch === arch)),
-      arch, category, fromCache: false, cachedAt: new Date(now).toISOString(),
-      expiresAt: new Date(now + this.trendingCacheTtlMs).toISOString(),
-      searchedSources: result.searchedSources, proxyRequiredNotice: result.proxyProbe.requiresProxyNotice,
-      sourceErrors: Object.fromEntries(result.sourceErrors.map(e => [e.source, e.message])),
-    };
-    if (result.searchedSources.length) {
-      const metadata = { ...feed, candidates: feed.candidates.map(({ confirmationToken, ticketExpiresAt, ...card }) => card) };
-      this.trending.set(key, metadata);
-      if (file) {
-        this.cacheWrites = this.cacheWrites.then(async () => {
-          const temp = file + '.tmp-' + randomBytes(12).toString('hex');
-          try {
-            let entries: Record<string, LoraTrendingFeedResult> = {};
-            try { entries = JSON.parse(await readFile(file, 'utf8')) ?? {}; } catch { /* first write */ }
-            for (const [id, entry] of Object.entries(entries)) {
-              if (!(Date.parse(entry.expiresAt) > now)) delete entries[id];
-            }
-            entries[key] = metadata;
-            await mkdir(path.dirname(file), { recursive: true });
-            await writeFile(temp, JSON.stringify(entries));
-            await rename(temp, file);
-          } catch { await rm(temp, { force: true }).catch(() => {}); }
-        });
-        await this.cacheWrites;
+
+    // W3-10: Enforce minimum forceRefresh cooldown per scope; serve unexpired cache within cooldown window
+    let bypassCache = options.forceRefresh === true;
+    if (bypassCache) {
+      const lastForcedAt = this.lastTrendingForceRefreshAt.get(key);
+      if (
+        lastForcedAt !== undefined &&
+        this.trendingForceRefreshMinIntervalMs > 0 &&
+        this.now() - lastForcedAt < this.trendingForceRefreshMinIntervalMs
+      ) {
+        const throttledCached = await this.readValidCachedTrendingFeed(
+          key,
+          arch,
+          category,
+          options.signal,
+        );
+        if (throttledCached) {
+          return signCached(throttledCached, true);
+        }
       }
     }
-    return feed;
+
+    if (!bypassCache) {
+      const cached = await this.readValidCachedTrendingFeed(key, arch, category, options.signal);
+      if (cached) {
+        return signCached(cached, true);
+      }
+    }
+
+    if (bypassCache) {
+      this.lastTrendingForceRefreshAt.set(key, this.now());
+    }
+
+    const fetchPromise = (async (): Promise<LoraTrendingFeedResult> => {
+      const result = await this.searchSources(
+        {
+          arch,
+          domesticOnly,
+          query: category === 'all' ? '' : category,
+        },
+        true,
+      );
+      const now = this.now();
+      const filteredCards = result.candidates.filter(
+        (card) =>
+          !card.incompatibleBase &&
+          (arch === 'universal' || card.arch === 'universal' || card.arch === arch),
+      );
+      const strippedCards = filteredCards.map(
+        ({ confirmationToken: _tok, ticketExpiresAt: _exp, ...card }) => card,
+      );
+      const metadata: LoraTrendingFeedResult = {
+        candidates: strippedCards,
+        arch,
+        category,
+        fromCache: false,
+        cachedAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + this.trendingCacheTtlMs).toISOString(),
+        searchedSources: result.searchedSources,
+        proxyRequiredNotice: result.proxyProbe.requiresProxyNotice,
+        sourceErrors: Object.fromEntries(result.sourceErrors.map((e) => [e.source, e.message])),
+      };
+      if (result.searchedSources.length) {
+        this.trending.set(key, metadata);
+        if (file) {
+          this.cacheWrites = this.cacheWrites.then(async () => {
+            const temp = file + '.tmp-' + randomBytes(12).toString('hex');
+            try {
+              let entries: Record<string, LoraTrendingFeedResult> = {};
+              try { entries = JSON.parse(await readFile(file, 'utf8')) ?? {}; } catch { /* first write */ }
+              for (const [id, entry] of Object.entries(entries)) {
+                if (!(Date.parse(entry.expiresAt) > now)) delete entries[id];
+              }
+              entries[key] = metadata;
+              await mkdir(path.dirname(file), { recursive: true });
+              await writeFile(temp, JSON.stringify(entries));
+              await rename(temp, file);
+            } catch { await rm(temp, { force: true }).catch(() => {}); }
+          });
+          await this.cacheWrites;
+        }
+      }
+      return metadata;
+    })();
+
+    this.inFlightTrending.set(key, fetchPromise);
+    try {
+      const metadata = await this.awaitWithSignal(fetchPromise, options.signal);
+      throwIfAborted(options.signal);
+      return signCached(metadata, false);
+    } finally {
+      if (this.inFlightTrending.get(key) === fetchPromise) {
+        this.inFlightTrending.delete(key);
+      }
+    }
   }
 
   private issueConfirmationTicket(candidate: LoraCandidateCard): LoraCandidateCard {

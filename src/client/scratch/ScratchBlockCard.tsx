@@ -590,9 +590,9 @@ export function ScratchBlockCard({
                     />
                     {diag.code}
                   </strong>{' '}
-                  {diag.messageZh}
+                  {stripEmoji(diag.messageZh)}
                 </div>
-                <div className="cs-diag-fix">建议：{diag.remediationZh}</div>
+                <div className="cs-diag-fix">建议：{stripEmoji(diag.remediationZh)}</div>
               </div>
             ))}
           </div>

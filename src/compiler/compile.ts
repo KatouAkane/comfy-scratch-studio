@@ -166,7 +166,7 @@ function buildCompileSummaryZh(
     return `静态编译已拦截（${blockCount} 项红线阻断${warnCount > 0 ? `，${warnCount} 项告警` : ''}）· ${archLabel} · ${tierLabel}`;
   }
 
-  return `编译通过（${nodeCount} 个 ComfyUI 节点${warnCount > 0 ? `，含 ${warnCount} 项性能告警` : '，零红线阻断'}）· ${archLabel} · ${tierLabel} · Seed ${seed} · VAE 512/64 🔒`;
+  return `编译通过（${nodeCount} 个 ComfyUI 节点${warnCount > 0 ? `，含 ${warnCount} 项性能告警` : '，零红线阻断'}）· ${archLabel} · ${tierLabel} · Seed ${seed} · VAE 512/64 锁定`;
 }
 
 /**

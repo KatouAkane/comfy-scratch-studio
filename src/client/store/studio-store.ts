@@ -928,6 +928,8 @@ export interface CreateStudioStoreOptions {
   readonly transport?: StudioTransport;
   /** Overrides the persisted 萌新学习模式 preference (tests / SSR). */
   readonly initialLearningMode?: boolean;
+  /** Injectable clock for deterministic TTL/expiry verification. */
+  readonly now?: () => number;
 }
 
 const DEFAULT_MAX_UNDO = 50;
@@ -1918,6 +1920,8 @@ export class StudioStore {
   private readonly rejectFeedbackMs: number;
   private readonly undoToastMs: number;
   private readonly transport: StudioTransport;
+  private readonly now: () => number;
+  private loraTrendingReqSeq = 0;
 
   private workspace: ScratchWorkspaceAst;
   private compiled: CompileOutput;
@@ -1977,6 +1981,7 @@ export class StudioStore {
     this.rejectFeedbackMs = options.rejectFeedbackMs ?? DEFAULT_REJECT_MS;
     this.undoToastMs = options.undoToastMs ?? DEFAULT_UNDO_TOAST_MS;
     this.transport = options.transport ?? createRelativeHostTransport();
+    this.now = options.now ?? (() => Date.now());
     this.customPresets = options.initialCustomPresets ? [...options.initialCustomPresets] : [];
     this.learningMode = options.initialLearningMode ?? readLearningModePreference();
     this.workspace =
@@ -2922,11 +2927,59 @@ export class StudioStore {
   /* v0.2.3 Wave 2B: 热门角色 / 画风榜单（GET /api/lora/trending）            */
   /* ------------------------------------------------------------------------ */
 
+  private computeLoraTrendingScope(): {
+    readonly arch: ModelArch;
+    readonly category: LoraTrendingTab;
+    readonly domesticOnly: boolean;
+    readonly key: string;
+  } {
+    const arch: ModelArch =
+      this.lora.archFilter === 'auto' ? inferWorkspaceChainArch(this.workspace) : this.lora.archFilter;
+    const category = this.lora.trending.category;
+    const domesticOnly = this.lora.domesticOnly;
+    return {
+      arch,
+      category,
+      domesticOnly,
+      key: `${arch}:${category}:${domesticOnly ? 'cn' : 'all'}`,
+    };
+  }
+
+  private isTrendingTicketFresh(card: LoraCandidateCard, nowMs: number): boolean {
+    if (!card.confirmationToken) return false;
+    if (!card.ticketExpiresAt) return true;
+    const expMs = Date.parse(card.ticketExpiresAt);
+    return Number.isFinite(expMs) && expMs > nowMs + 15_000;
+  }
+
+  private isTrendingCacheFresh(expectedKey: string, nowMs: number): boolean {
+    const { trending } = this.lora;
+    if (trending.loadedKey !== expectedKey || trending.candidates.length === 0) return false;
+    if (trending.expiresAt) {
+      const feedExpMs = Date.parse(trending.expiresAt);
+      if (!Number.isFinite(feedExpMs) || feedExpMs <= nowMs + 15_000) return false;
+    }
+    // W3-11: If any card carried a confirmation ticket that has now expired (30min TTL),
+    // re-fetch trending metadata so Host renews tickets before the user opens confirmation.
+    const anyTicketExpired = trending.candidates.some(
+      (c) => Boolean(c.confirmationToken && c.ticketExpiresAt) && !this.isTrendingTicketFresh(c, nowMs),
+    );
+    return !anyTicketExpired;
+  }
+
   setLoraTrendingCategory(category: LoraTrendingTab): void {
     if (this.lora.trending.category === category) return;
+    this.loraTrendingReqSeq += 1;
     this.lora = {
       ...this.lora,
-      trending: { ...this.lora.trending, category, candidates: [], loadedKey: null, lastErrorZh: null },
+      trending: {
+        ...this.lora.trending,
+        category,
+        candidates: [],
+        loadedKey: null,
+        expiresAt: null,
+        lastErrorZh: null,
+      },
     };
     this.emit();
     void this.refreshLoraTrending();
@@ -2935,23 +2988,29 @@ export class StudioStore {
   async refreshLoraTrending(options?: { readonly force?: boolean }): Promise<boolean> {
     const fetchTrending = this.transport.fetchLoraTrending;
     if (!fetchTrending) return false;
-    const arch: ModelArch =
-      this.lora.archFilter === 'auto' ? inferWorkspaceChainArch(this.workspace) : this.lora.archFilter;
-    const { category } = this.lora.trending;
-    const domesticOnly = this.lora.domesticOnly;
-    const key = `${arch}:${category}:${domesticOnly ? 'cn' : 'all'}`;
-    if (!options?.force && this.lora.trending.loadedKey === key && this.lora.trending.candidates.length > 0) {
+    const scope = this.computeLoraTrendingScope();
+    const { arch, category, domesticOnly, key } = scope;
+    if (!options?.force && this.isTrendingCacheFresh(key, this.now())) {
       return true;
     }
+    const reqSeq = ++this.loraTrendingReqSeq;
+    const scopeChanged = this.lora.trending.loadedKey !== key;
     this.lora = {
       ...this.lora,
-      trending: { ...this.lora.trending, isLoading: true, lastErrorZh: null },
+      trending: {
+        ...this.lora.trending,
+        isLoading: true,
+        ...(scopeChanged ? { candidates: [], loadedKey: null, expiresAt: null } : {}),
+        lastErrorZh: null,
+      },
     };
     this.emit();
     try {
       const res = await fetchTrending({ arch, category, domesticOnly, refresh: options?.force === true });
-      // Drop stale responses when the user switched tab / scope mid-flight
-      if (this.lora.trending.category !== category) return false;
+      // W3-07: Drop stale responses unless BOTH request sequence AND full (arch/category/domestic) scope match!
+      if (reqSeq !== this.loraTrendingReqSeq || this.computeLoraTrendingScope().key !== key) {
+        return false;
+      }
       if (!res.ok) {
         this.lora = {
           ...this.lora,
@@ -2987,6 +3046,10 @@ export class StudioStore {
       this.emit();
       return true;
     } catch {
+      // W3-07: Error path MUST also verify request sequence + full scope before touching UI state!
+      if (reqSeq !== this.loraTrendingReqSeq || this.computeLoraTrendingScope().key !== key) {
+        return false;
+      }
       this.lora = {
         ...this.lora,
         trending: {
@@ -3004,12 +3067,23 @@ export class StudioStore {
   /**
    * Moves a trending card into the confirmable candidate list and opens the cover
    * confirmation ticket — trending never bypasses manual `.safetensors` confirmation.
+   * W3-11: Rejects expired tickets and automatically renews trending metadata so the
+   * user always inspects a fresh card before confirming download.
    */
   openTrendingConfirmTicket(candidateId: string): boolean {
     const card = this.lora.trending.candidates.find((c) => c.candidateId === candidateId);
     if (!card || !card.confirmationToken) {
       this.lora = { ...this.lora, lastErrorZh: '这张榜单卡片的确认票据已过期，请点「刷新」后再试' };
       this.emit();
+      return false;
+    }
+    if (!this.isTrendingTicketFresh(card, this.now())) {
+      this.lora = {
+        ...this.lora,
+        lastErrorZh: '这张榜单卡片的确认票据已过期，正在自动续签元数据并刷新卡片，请稍候重新核对确认',
+      };
+      this.emit();
+      void this.refreshLoraTrending({ force: false });
       return false;
     }
     const exists = this.lora.candidates.some((c) => c.candidateId === candidateId);
@@ -3043,13 +3117,41 @@ export class StudioStore {
 
   setLoraArchFilter(archFilter: ModelArch | 'auto'): void {
     if (this.lora.archFilter === archFilter) return;
-    this.lora = { ...this.lora, archFilter };
+    this.loraTrendingReqSeq += 1;
+    this.lora = {
+      ...this.lora,
+      archFilter,
+      trending: {
+        ...this.lora.trending,
+        candidates: [],
+        loadedKey: null,
+        expiresAt: null,
+        lastErrorZh: null,
+      },
+    };
     this.emit();
     if (this.lora.open) void this.refreshLoraTrending();
   }
 
   setLoraDomesticOnly(domesticOnly: boolean, rerunSearch = false): void {
-    this.lora = { ...this.lora, domesticOnly, lastErrorZh: null };
+    const changed = this.lora.domesticOnly !== domesticOnly;
+    if (changed) this.loraTrendingReqSeq += 1;
+    this.lora = {
+      ...this.lora,
+      domesticOnly,
+      lastErrorZh: null,
+      ...(changed
+        ? {
+            trending: {
+              ...this.lora.trending,
+              candidates: [],
+              loadedKey: null,
+              expiresAt: null,
+              lastErrorZh: null,
+            },
+          }
+        : {}),
+    };
     this.emit();
     if (rerunSearch) {
       void this.searchLoras({ domesticOnly });

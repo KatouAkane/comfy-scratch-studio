@@ -379,7 +379,7 @@ export const DANBOORU_BILINGUAL_ENTRIES: readonly DanbooruBilingualEntry[] = [
   { en: 'ninja', zh: '忍者', category: 'character_trait' },
   { en: 'magical girl', zh: '魔法少女', category: 'character_trait' },
   { en: 'maid', zh: '女仆', category: 'character_trait', aliasesZh: ['女仆装'] },
-  { en: 'nurse', zh: '护士', category: 'character_trait', aliasesZh: ['护士服'] },
+  { en: 'nurse', zh: '护士', category: 'character_trait' },
 
   // 微表情 / 姿势
   { en: 'light smile', zh: '浅笑', category: 'expression_pose' },
@@ -495,6 +495,7 @@ export const DANBOORU_BILINGUAL_ENTRIES: readonly DanbooruBilingualEntry[] = [
   { en: 'pajamas', zh: '睡衣', category: 'outfit' },
   { en: 'military uniform', zh: '军装', category: 'outfit' },
   { en: 'police uniform', zh: '警服', category: 'outfit' },
+  { en: 'nurse uniform', zh: '护士服', category: 'outfit' },
   { en: 'business suit', zh: '职业西装', category: 'outfit' },
   { en: 'trench coat', zh: '风衣', category: 'outfit' },
   { en: 'fur trim', zh: '毛边', category: 'outfit' },

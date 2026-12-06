@@ -740,7 +740,7 @@ export function validateAstGuardrails(
         severity: 'BLOCK',
         blockId: cnBlock.id,
         messageZh: `安全格式拦截：ControlNet 权重「${cnName || '(空)'}」不是受信任的 .safetensors 格式（严禁 .ckpt/.pt/.pth/.pickle）。`,
-        remediationZh: '请在「环境向导 -> 📦 底座商城 -> 🎯 ControlNet」下载或选择 .safetensors 格式一合一控图模型。',
+        remediationZh: '请在「环境向导 -> 底座商城 -> ControlNet」下载或选择 .safetensors 格式一合一控图模型。',
       });
     }
 
@@ -764,7 +764,7 @@ export function validateAstGuardrails(
         blockId: cnBlock.id,
         messageZh: `当前后端未安装或未启用 comfyui_controlnet_aux 扩展节点包，无法执行「${preprocessor}」预处理。`,
         remediationZh:
-          '点击「一键修复」可自动切回免插件官方「canny_native 线稿提取」，或前往「环境向导 -> 🧩 扩展节点」一键安装 comfyui_controlnet_aux。',
+          '点击「一键修复」可自动切回免插件官方「canny_native 线稿提取」，或前往「环境向导 -> 扩展节点」一键安装 comfyui_controlnet_aux。',
       });
     }
 
@@ -855,8 +855,8 @@ export function validateAstGuardrails(
       code: 'E_RX9070_VAE_TILE_UNSAFE',
       severity: 'BLOCK',
       ...(topology.rootHat ? { blockId: topology.rootHat.id } : {}),
-      messageZh: 'RX 9070 XT 红线 1 阻断：工作流缺少翡翠绿「统一 VAE 编解码 (Tiled 512/64 🔒)」积木。',
-      remediationZh: '请挂载「统一 VAE 编解码 (Tiled 512/64 🔒)」积木以保障分块安全解码。',
+      messageZh: 'RX 9070 XT 红线 1 阻断：工作流缺少翡翠绿「统一 VAE 编解码 (Tiled 512/64 锁定)」积木。',
+      remediationZh: '请挂载「统一 VAE 编解码 (Tiled 512/64 锁定)」积木以保障分块安全解码。',
     });
   }
 
@@ -954,7 +954,7 @@ export function validateAstGuardrails(
           ? `RX 9070 XT 红线 2 阻断：当前硬件档位（${topology.tier === 'safe_720p' ? '保底档 720p' : '中档 864p'}）强制单遍采样，「面部与焦点安全精修」严禁开启二遍重绘采样模式（${String(offendingSampler.params.engineMode)}）。`
           : `RX 9070 XT 红线 2 阻断：当前硬件档位（${topology.tier === 'safe_720p' ? '保底档 720p' : '中档 864p'}）强制单遍采样，严禁挂载第二个 KSampler（当前共 ${totalSamplers} 个）。`,
         remediationZh: isDetailerOffender
-          ? '请将面部精修模式切换为「🛡 零采样超分锐化融合（全档位通用）」或点击「一键修复」自动切换；若需局部采样重绘请切至「高档 1080p」。'
+          ? '请将面部精修模式切换为「零采样超分锐化融合（全档位通用）」或点击「一键修复」自动切换；若需局部采样重绘请切至「高档 1080p」。'
           : '请移除第二个采样器并改用青蓝「后期纯像素高清放大」积木；若确需专家二遍精修请切换至「高档 1080p」。',
       });
     }
@@ -987,7 +987,7 @@ export function validateAstGuardrails(
         messageZh:
           'RX 9070 XT 红线 2 标黄告警：已开启第二个采样阶段（专家二遍采样或局部重绘修脸），组件换出可能导致耗时延长并伴随偶发 ROCm 死锁风险。',
         remediationZh:
-          '日常快出图建议优先使用「🛡 零采样超分锐化」修脸 + 纯像素放大，或将高档任务放入「离开电脑 · 闲时队列」执行。',
+          '日常快出图建议优先使用「零采样超分锐化」修脸 + 纯像素放大，或将高档任务放入「离开电脑 · 闲时队列」执行。',
       });
     }
   }
