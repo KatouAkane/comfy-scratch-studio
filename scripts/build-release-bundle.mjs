@@ -237,17 +237,18 @@ export function buildUninstallBatContent() {
 
 function buildQuickStartTxt(version) {
   return [
-    `Comfy 积木工坊 (dsh-plugin-comfy-scratch) v${version} [内测预览版 / Preview]`,
+    `Comfy Scratch Studio · Comfy 积木工坊 (dsh-plugin-comfy-scratch) v${version} [内测预览版 / Preview]`,
     '========================================================================',
-    'Required Notice: Copyright (c) 2026 KatouAkane. 本软件采用 PolyForm-Noncommercial-1.0.0 非商业协议免费发布，严禁任何闲鱼/淘宝售卖、付费整合包捆绑或收费代装。如您付费购得请立即退款举报！',
+    'Required Notice: Copyright (c) 2026 KatouAkane (https://github.com/KatouAkane/comfy-scratch-studio). 本软件采用 PolyForm-Noncommercial-1.0.0 非商业协议免费发布，严禁任何闲鱼/淘宝售卖、付费整合包捆绑或收费代装。如您付费购得请立即退款举报！',
     '',
     '⚠️ 版本说明：当前为早期内测预览版（0.x），功能与交互仍在持续完善迭代中。',
     '',
     '【方式一：在 DSH NEXT 软件内直接安装 / 更新（推荐）】',
-    '1. 若本插件已发布至 npm：打开「DSH NEXT -> 设置 -> 插件 -> 安装」，输入：',
-    '   dsh-plugin-comfy-scratch',
-    '   即可免代理一键安装；后续发新版时在「已安装」详情页可直接点击「更新」一键升级。',
-    '2. 或直接选择本文件夹内的预编译包 `dsh-plugin-comfy-scratch-' + version + '.tgz` 安装。',
+    '1. 在「DSH NEXT -> 设置 -> 插件 -> 安装」粘贴官方最新版直链（或直接选择本目录内的 `' +
+      `dsh-plugin-comfy-scratch-${version}.tgz` +
+      '` 文件）：',
+    '   https://github.com/KatouAkane/comfy-scratch-studio/releases/latest/download/dsh-plugin-comfy-scratch.tgz',
+    '2. 若已同步发布至 npm，也可直接输入包名 `dsh-plugin-comfy-scratch` 免代理安装，并在「已安装」页一键点击「更新」。',
     '',
     '【方式二：纯离线免环境双击安装 / 覆盖更新（无需 Node.js / Git / Python）】',
     '1. 先完全退出 DSH NEXT 桌面端（包括右下角系统托盘图标）；',

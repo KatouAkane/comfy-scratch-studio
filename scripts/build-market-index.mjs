@@ -51,10 +51,18 @@ export async function buildMarketIndexObject(options = {}) {
       : Math.floor(Date.now() / 1000);
 
   const sourceType = options.sourceType === 'git' ? 'git' : 'npm';
+  const pkgRepoRaw =
+    typeof pkg.repository === 'string'
+      ? pkg.repository
+      : typeof pkg.repository?.url === 'string'
+        ? pkg.repository.url
+        : undefined;
   const repoUrl = canonicalHttpsRepoUrl(
     options.repoUrl ??
       process.env.GITHUB_REPOSITORY_URL ??
-      (process.env.GITHUB_REPOSITORY ? `https://github.com/${process.env.GITHUB_REPOSITORY}` : undefined),
+      (process.env.GITHUB_REPOSITORY
+        ? `https://github.com/${process.env.GITHUB_REPOSITORY}`
+        : pkgRepoRaw),
   );
 
   let source;

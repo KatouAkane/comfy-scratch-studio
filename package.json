@@ -4,6 +4,15 @@
   "description": "[Preview] Scratch-style modular ComfyUI studio for DeepSeek Harness (Krea 2 Turbo & Illustrious, CUDA/ROCm guardrails & zero-VRAM GPU sandbox)",
   "type": "module",
   "license": "PolyForm-Noncommercial-1.0.0",
+  "author": "KatouAkane",
+  "homepage": "https://github.com/KatouAkane/comfy-scratch-studio#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KatouAkane/comfy-scratch-studio.git"
+  },
+  "bugs": {
+    "url": "https://github.com/KatouAkane/comfy-scratch-studio/issues"
+  },
   "icon": "./icon.svg",
   "keywords": [
     "deepseek",

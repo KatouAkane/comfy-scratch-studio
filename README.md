@@ -1,10 +1,10 @@
-# dsh-plugin-comfy-scratch · Comfy 积木工坊（内测预览版 `v0.2.0`）
+# Comfy Scratch Studio · Comfy 积木工坊（内测预览版 `v0.2.0`）
 
-> **⚠️ 内测预览版说明（Preview / Early Access `0.x`）**：本项目当前处于 `0.2.x` 早期内测与朋友体验打磨阶段（尚未进入 `1.0.0` 正式版），功能细节与交互仍在持续迭代完善中，欢迎反馈问题与建议。
+> **⚠️ 内测预览版说明（Preview / Early Access `0.x`）**：本项目当前处于 `0.2.x` 早期内测与朋友体验打磨阶段（尚未进入 `1.0.0` 正式版），功能细节与交互仍在持续迭代完善中，欢迎在 [Issues](https://github.com/KatouAkane/comfy-scratch-studio/issues) 反馈问题与建议。
 >
-> **🛡️ 永久免费与防倒卖声明（`PolyForm-Noncommercial-1.0.0`）**：本插件在 GitHub 免费公开供个人与非商业学习娱乐使用，**严禁任何形式的闲鱼/淘宝/知识星球售卖、付费整合包捆绑或收费代装**。如您通过任何付费渠道购得本安装包，请立即申请全额退款并举报卖家！
+> **🛡️ 永久免费与防倒卖声明（`PolyForm-Noncommercial-1.0.0`）**：本软件唯一官方免费发布主页为 `https://github.com/KatouAkane/comfy-scratch-studio`，仅供个人与非商业学习娱乐使用，**严禁任何形式的闲鱼/淘宝/知识星球售卖、付费整合包捆绑或收费代装**。如您通过任何付费渠道购得本安装包，请立即申请全额退款并举报卖家！
 
-面向 **DeepSeek Harness (`dsh` / `DSH NEXT`)** 的类 Scratch 模块化 ComfyUI 出图与炼丹工坊，深度适配 **NVIDIA CUDA（含 RTX 50 系 Blackwell NVFP4）** 与 **AMD Radeon RX 9070 XT（16G ROCm / Navi 48）**，双主力支持 **Krea 2 Turbo / Qwen-Image**（自然语言流）与 **Illustrious / SDXL**（Danbooru 标签流），并内置**全谱系 32 款显卡「零显存体验沙盒」**——**电脑未安装 ComfyUI、Python、Git 或 Node.js 亦可 100% 零配置开箱体验**。
+面向 **DeepSeek Harness (`dsh` / `DSH NEXT`)**（并预留多端 MCP / 独立桌面架构）的类 Scratch 模块化 ComfyUI 出图与炼丹工坊，深度适配 **NVIDIA CUDA（含 RTX 50 系 Blackwell NVFP4）** 与 **AMD Radeon RX 9070 XT（16G ROCm / Navi 48）**，双主力支持 **Krea 2 Turbo / Qwen-Image**（自然语言流）与 **Illustrious / SDXL**（Danbooru 标签流），并内置**全谱系 32 款显卡「零显存体验沙盒」**——**电脑未安装 ComfyUI、Python、Git 或 Node.js 亦可 100% 零配置开箱体验**。
 
 ---
 
@@ -12,22 +12,22 @@
 
 > **数据永久保留承诺**：所有历史画廊成图、自定义模板、仿真显卡设置及下载的底座/LoRA 模型均独立保存在 `~/.dsh/storages/comfy-scratch-shared`（或您接入的本地 ComfyUI 目录）中，**更新或重装插件绝不会丢失任何作品与配置**。
 
-### 方式 1：在 DSH NEXT 软件内一键安装 & 一键更新（最推荐）
+### 方式 1：在 DSH NEXT 软件内一键安装 & 更新（最推荐）
 
-1. **通过 `npm` 包名直装（支持 DSH 内原生「一键更新」，国内自动走 `npmmirror` 镜像免代理）**
+1. **通过 GitHub Release 预编译包直链或本地 `.tgz` 一键装（首发立即可用）**
+   - 打开 **`DSH NEXT → 设置 → 插件 → 安装插件`**，粘贴固定最新版直链：
+     ```text
+     https://github.com/KatouAkane/comfy-scratch-studio/releases/latest/download/dsh-plugin-comfy-scratch.tgz
+     ```
+   - 或在 [Releases 页面](https://github.com/KatouAkane/comfy-scratch-studio/releases/latest) 下载 `dsh-plugin-comfy-scratch-0.2.0.tgz`，在 DSH 插件页选择本地文件安装（更新时重新粘贴同一条直链或选新版 `.tgz` 即可覆盖升级）。
+2. **通过 `npm` 包名直装（已同步发布 npm 后可用，国内自动走 `npmmirror` 镜像免代理）**
    - 打开 **`DSH NEXT → 设置 → 插件 → 安装插件`**，直接输入包名：
      ```text
      dsh-plugin-comfy-scratch
      ```
-   - **后续一键更新**：当发布 `0.2.1` / `0.3.0` 等新版后，打开 **`DSH NEXT → 设置 → 插件 → 已安装 → dsh-plugin-comfy-scratch`**，在「版本」区域直接点击 **「更新」** 即可一键升级（若网络异常会自动回滚旧版）。
-2. **通过 GitHub Release 预编译包直链或本地 `.tgz` 安装**
-   - 在 **`DSH NEXT → 设置 → 插件 → 安装插件`** 粘贴固定 Release 直链：
-     ```text
-     https://github.com/<GitHub用户名>/dsh-plugin-comfy-scratch/releases/latest/download/dsh-plugin-comfy-scratch.tgz
-     ```
-   - 或下载 Release 中的 `dsh-plugin-comfy-scratch-0.2.0.tgz`，在 DSH 插件页选择本地文件安装（也可直接在聊天框对 DeepSeek 说「帮我安装这个插件包」）。
+   - **原生一键更新**：打开 **`DSH NEXT → 设置 → 插件 → 已安装 → dsh-plugin-comfy-scratch`**，在「版本」区域直接点击 **「更新」** 即可一键升级（若网络异常会自动回滚旧版）。
 3. **通过 DSH「发现（自定义插件市场）」卡片浏览安装**
-   - 在 **`DSH NEXT → 插件 → 发现 → 管理索引源`** 中添加 Release / GitHub Pages 提供的 `dsh-index.json` 完整链接，即可卡片式浏览安装。
+   - 已同步 npm 后，可在 **`DSH NEXT → 插件 → 发现 → 管理索引源`** 中添加 `https://github.com/KatouAkane/comfy-scratch-studio/releases/latest/download/dsh-index.json` 卡片式浏览安装。
 
 ### 方式 2：纯离线双击安装 / 覆盖更新包（适合无代理或离线分享）
 

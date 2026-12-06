@@ -63,11 +63,13 @@ jobs:
           body: |
             > **⚠️ 内测预览版（Preview / Early Access）**：当前为 `0.x` 持续完善中的早期预览版本，升级插件不会影响已有画廊成图与自定义模板。
 
-            ### 🚀 三种零门槛安装 / 更新方式
-            1. **DSH 内包名一键安装与更新（已发 npm 时最推荐，国内自动走镜像免代理）**：打开 `DSH NEXT → 设置 → 插件 → 安装插件`，输入 `dsh-plugin-comfy-scratch`；后续在「已安装」页可直接点 **「更新」**。
-            2. **DSH 内直链 / 本地 `.tgz` 一键装**：在 `DSH NEXT → 设置 → 插件 → 安装插件` 粘贴下方固定直链（或下载 `dsh-plugin-comfy-scratch.tgz` 选本地文件）：
+            ### 🚀 零门槛安装 / 更新方式
+            1. **DSH 内直链 / 本地 `.tgz` 一键安装（立即可用）**：打开 `DSH NEXT → 设置 → 插件 → 安装插件`，直接粘贴下方固定直链（或下载下方 `dsh-plugin-comfy-scratch.tgz` 选本地文件）：
                `https://github.com/${{ github.repository }}/releases/latest/download/dsh-plugin-comfy-scratch.tgz`
-            3. **纯离线免环境双击安装 / 更新包**：下载附件中的 `*-win-installer.zip` 完整解压后，退出 DSH NEXT 并双击 `一键安装或更新到DSH.bat`（无需电脑安装 Node.js / Git / Python）。
+            2. **纯离线免环境双击安装 / 覆盖更新包**：下载下方附件 `*-win-installer.zip` 完整解压后，先退出 DSH NEXT 并双击 `一键安装或更新到DSH.bat`（无需电脑安装 Node.js / Git / Python）。
+            3. **DSH 内包名一键安装与更新（已同步发布 npm 后可用，国内自动走镜像免代理）**：在 `DSH NEXT → 设置 → 插件 → 安装插件` 输入 `dsh-plugin-comfy-scratch`；后续可在「已安装」页直接点 **「更新」**。
+            
+            > **🛡️ 防倒卖声明（`PolyForm-Noncommercial-1.0.0`）**：本插件在 `https://github.com/${{ github.repository }}` 永久免费公开供个人与非商业使用，严禁任何闲鱼/淘宝售卖、付费整合包捆绑或收费代装。
           files: |
             release-artifacts/*.tgz
             release-artifacts/dsh-index.json
