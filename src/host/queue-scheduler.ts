@@ -1680,12 +1680,20 @@ export class QueueScheduler {
       };
     }
 
-    if (maskCheck.workspace.gateMode === 'review_first' && params.userApproved !== true) {
+    const authoritativeGate = this.getCurrentGateModeFn?.() ?? maskCheck.workspace.gateMode;
+    if (
+      (maskCheck.workspace.gateMode === 'review_first' || authoritativeGate === 'review_first') &&
+      params.userApproved !== true
+    ) {
+      const gatedWorkspace =
+        maskCheck.workspace.gateMode === 'review_first'
+          ? maskCheck.workspace
+          : { ...maskCheck.workspace, gateMode: 'review_first' as const };
       return {
         accepted: false,
         status: 'awaiting_user_approval',
         compiled,
-        preparedWorkspace: applySeedToWorkspace(maskCheck.workspace, compiled.seed),
+        preparedWorkspace: applySeedToWorkspace(gatedWorkspace, compiled.seed),
       };
     }
 

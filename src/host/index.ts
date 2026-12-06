@@ -325,6 +325,12 @@ export interface HostRuntimeDeps {
   readonly envApplyAfterPersistHook?: (
     nextOverrides: Readonly<RuntimeEnvOverrides>,
   ) => Promise<void> | void;
+  /** Deterministic test hook invoked inside `compileWorkspaceOnHost` to pin concurrent commit interleavings. */
+  readonly beforeWorkspaceCompileHook?: (info: {
+    readonly route: string;
+    readonly workspace: ScratchWorkspaceAst;
+    readonly presetId?: string;
+  }) => Promise<void> | void;
   readonly loraHub?: LoraHub;
   readonly loraSimulator?: LoraHubSimulator;
   readonly loraEndpoints?: Partial<LoraSourceEndpoints>;
@@ -2025,6 +2031,8 @@ export function apply(
     settings.simulatorMode,
   );
   let workspaceRevision = 1;
+  let authoritativeGateMode: ExecutionGateMode = activeWorkspace.gateMode;
+  let gateModeEpoch = 0;
 
   const setGateModeOnAst = (
     ws: ScratchWorkspaceAst,
@@ -2116,14 +2124,29 @@ export function apply(
     }
   }
   function schedulePersistWorkspace(ws: ScratchWorkspaceAst): number {
-    activeWorkspace = ws;
+    const alignedWs =
+      ws.gateMode === authoritativeGateMode ? ws : setGateModeOnAst(ws, authoritativeGateMode);
+    activeWorkspace = alignedWs;
     workspaceRevision += 1;
     if (!persistState) return workspaceRevision;
-    pendingWorkspace = ws;
+    pendingWorkspace = alignedWs;
     pendingWorkspaceSeq += 1;
     clearTimeout(persistTimer);
     persistTimer = setTimeout(() => void flushWorkspacePersistence(), 150);
     return workspaceRevision;
+  }
+
+  function refreshActiveWorkspaceAtCurrentRevision(ws: ScratchWorkspaceAst): ScratchWorkspaceAst {
+    const alignedWs =
+      ws.gateMode === authoritativeGateMode ? ws : setGateModeOnAst(ws, authoritativeGateMode);
+    activeWorkspace = alignedWs;
+    if (persistState) {
+      pendingWorkspace = alignedWs;
+      pendingWorkspaceSeq += 1;
+      clearTimeout(persistTimer);
+      persistTimer = setTimeout(() => void flushWorkspacePersistence(), 150);
+    }
+    return alignedWs;
   }
 
   let eventSeq = 0;
@@ -2186,7 +2209,7 @@ export function apply(
       flushWorkspacePersistence,
       ...(persistState ? { trendingCacheFilePath: path.join(stateStorageDir, 'lora-trending-cache.json') } : {}),
       ...(autoPersistentSharedDir ? { autoPersistentSharedDir } : {}),
-      getCurrentGateMode: runtimeDeps?.getCurrentGateMode ?? (() => activeWorkspace.gateMode),
+      getCurrentGateMode: runtimeDeps?.getCurrentGateMode ?? (() => authoritativeGateMode),
     },
     {
       onSseBroadcast: broadcastSse,
@@ -2482,8 +2505,19 @@ export function apply(
 
   const compileWorkspaceOnHost = async (
     workspace: ScratchWorkspaceAst,
-    options?: { readonly seedOverride?: number },
+    options?: {
+      readonly seedOverride?: number;
+      readonly route?: string;
+      readonly presetId?: string;
+    },
   ) => {
+    if (runtimeDeps?.beforeWorkspaceCompileHook) {
+      await runtimeDeps.beforeWorkspaceCompileHook({
+        route: options?.route ?? 'unknown',
+        workspace,
+        ...(options?.presetId ? { presetId: options.presetId } : {}),
+      });
+    }
     const hasInpaint = Object.values(workspace.blocks).some(
       (b) => b.kind === 'image_load_inpaint_mask' && !b.disabled,
     );
@@ -2715,18 +2749,40 @@ export function apply(
       ? { maxWorkflowImportBytes: runtimeDeps.maxWorkflowImportBytes }
       : {}),
     ...(runtimeDeps?.inspectWorkflow ? { inspectWorkflow: runtimeDeps.inspectWorkflow } : {}),
-    getWorkspace: () => activeWorkspace,
+    getWorkspace: () =>
+      activeWorkspace.gateMode === authoritativeGateMode
+        ? activeWorkspace
+        : setGateModeOnAst(activeWorkspace, authoritativeGateMode),
     setWorkspace: (nextWorkspace, meta) => {
+      if (meta?.source === 'agent_approval_request') {
+        const snapshotAst =
+          activeWorkspace.gateMode === authoritativeGateMode
+            ? activeWorkspace
+            : setGateModeOnAst(activeWorkspace, authoritativeGateMode);
+        const snapshotRev = workspaceRevision;
+        const compiled = compileWorkspaceAst(snapshotAst);
+        broadcastSse('workspace_updated', {
+          workspace: snapshotAst,
+          workspaceRevision: snapshotRev,
+          compiled,
+          ...(meta?.source ? { source: meta.source } : {}),
+          ...(meta?.changedBlockIds ? { changedBlockIds: meta.changedBlockIds } : {}),
+          ...(meta?.actionSummaryZh ? { actionSummaryZh: meta.actionSummaryZh } : {}),
+          awaitingUserApproval: true,
+        });
+        return compiled;
+      }
       const effShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
-      schedulePersistWorkspace(hydrateWorkspaceForInstalledKreaWeights(
-        nextWorkspace,
-        effShared,
-        settings.simulatorMode,
-      ));
-      const compiled = compileWorkspaceAst(activeWorkspace);
+      // Agent tools may NEVER relax an authoritative review_first gate back to auto_run!
+      const gatedNext = setGateModeOnAst(nextWorkspace, authoritativeGateMode);
+      const nextRev = schedulePersistWorkspace(
+        hydrateWorkspaceForInstalledKreaWeights(gatedNext, effShared, settings.simulatorMode),
+      );
+      const committedAst = activeWorkspace;
+      const compiled = compileWorkspaceAst(committedAst);
       broadcastSse('workspace_updated', {
-        workspace: activeWorkspace,
-        workspaceRevision,
+        workspace: committedAst,
+        workspaceRevision: nextRev,
         compiled,
         ...(meta?.source ? { source: meta.source } : {}),
         ...(meta?.changedBlockIds ? { changedBlockIds: meta.changedBlockIds } : {}),
@@ -2800,11 +2856,17 @@ export function apply(
           }
 
           if (method === 'GET' && pathname === `${API_PREFIX}/api/workspace`) {
-            const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
+            const snapshotAst =
+              activeWorkspace.gateMode === authoritativeGateMode
+                ? activeWorkspace
+                : setGateModeOnAst(activeWorkspace, authoritativeGateMode);
+            const snapshotRev = workspaceRevision;
+            const hostCompiled = await compileWorkspaceOnHost(snapshotAst, { route: 'get_workspace' });
             sendJson(res, 200, {
               ok: true,
               workspace: hostCompiled.workspace,
-              workspaceRevision,
+              workspaceRevision: snapshotRev,
+              gateMode: hostCompiled.workspace.gateMode,
               compiled: hostCompiled.compiled,
             });
             return;
@@ -2820,21 +2882,70 @@ export function apply(
               });
               return;
             }
-            // W3-04: Synchronously commit gate switch BEFORE any async compilation so concurrent
-            // Agent Tool generate requests immediately observe the authoritative review_first gate.
-            const updatedAst = setGateModeOnAst(activeWorkspace, rawMode);
+            const baseRevision =
+              typeof body.baseRevision === 'number' && Number.isInteger(body.baseRevision)
+                ? body.baseRevision
+                : undefined;
+            const candidateWs = isScratchWorkspaceCandidate(body.workspace)
+              ? body.workspace
+              : undefined;
+
+            // W3-04 / W3R-02: Synchronously update authoritative Host gate & commit BEFORE any await
+            // so concurrent Agent generate requests immediately observe review_first and any in-flight
+            // preset compile detects the revision/gateEpoch bump at its commit point!
+            const gateChanged = authoritativeGateMode !== rawMode;
+            authoritativeGateMode = rawMode;
+            if (gateChanged || rawMode === 'review_first') {
+              gateModeEpoch += 1;
+            }
+
+            let workspaceConflict = false;
+            let baseAstForGate = activeWorkspace;
+            if (candidateWs) {
+              if (baseRevision === undefined || baseRevision === workspaceRevision) {
+                baseAstForGate = candidateWs;
+              } else {
+                workspaceConflict = true;
+              }
+            }
+            const updatedAst = setGateModeOnAst(baseAstForGate, rawMode);
             const committedRevision = schedulePersistWorkspace(updatedAst);
-            const hostCompiled = await compileWorkspaceOnHost(updatedAst);
-            broadcastSse('workspace_updated', {
-              workspace: activeWorkspace,
-              workspaceRevision: committedRevision,
-              compiled: hostCompiled.compiled,
-              source: 'http_api',
+            const committedSnapshot = activeWorkspace;
+
+            const hostCompiled = await compileWorkspaceOnHost(committedSnapshot, {
+              route: 'gate_mode',
             });
+            const compiledAst = setGateModeOnAst(hostCompiled.workspace, rawMode);
+
+            // Never pair `committedRevision` with a newer post-await `activeWorkspace`!
+            if (workspaceRevision === committedRevision) {
+              const consistentAst = refreshActiveWorkspaceAtCurrentRevision(compiledAst);
+              broadcastSse('workspace_updated', {
+                workspace: consistentAst,
+                workspaceRevision: committedRevision,
+                gateMode: consistentAst.gateMode,
+                compiled: hostCompiled.compiled,
+                source: 'http_api',
+              });
+              sendJson(res, 200, {
+                ok: true,
+                workspace: consistentAst,
+                workspaceRevision: committedRevision,
+                gateMode: consistentAst.gateMode,
+                workspaceConflict,
+                compiled: hostCompiled.compiled,
+              });
+              return;
+            }
+
+            // A newer commit superseded `committedRevision` during async compile:
+            // return this transition's exact consistent snapshot without emitting an out-of-order SSE.
             sendJson(res, 200, {
               ok: true,
-              workspace: activeWorkspace,
+              workspace: compiledAst,
               workspaceRevision: committedRevision,
+              gateMode: compiledAst.gateMode,
+              workspaceConflict,
               compiled: hostCompiled.compiled,
             });
             return;
@@ -2857,32 +2968,55 @@ export function apply(
                 code: 'E_WORKSPACE_STALE_REVISION',
                 error: '工作区版本已过期，已拒绝旧写入覆盖当前画布',
                 workspaceRevision,
+                gateMode: authoritativeGateMode,
                 workspace: activeWorkspace,
               });
               return;
             }
             const revBeforeCompile = workspaceRevision;
-            const hostCompiled = await compileWorkspaceOnHost(candidate);
-            if (workspaceRevision !== revBeforeCompile) {
+            const gateEpochBeforeCompile = gateModeEpoch;
+            // W3R-03: Unversioned legacy PUTs may NEVER change authoritative Host gateMode!
+            const preparedCandidate =
+              baseRevision === undefined
+                ? setGateModeOnAst(candidate, authoritativeGateMode)
+                : candidate;
+            const hostCompiled = await compileWorkspaceOnHost(preparedCandidate, {
+              route: 'put_workspace',
+            });
+            if (
+              workspaceRevision !== revBeforeCompile ||
+              gateModeEpoch !== gateEpochBeforeCompile
+            ) {
               sendJson(res, 409, {
                 ok: false,
                 code: 'E_WORKSPACE_STALE_REVISION',
-                error: '写入期间工作区已被更新，已拒绝过期写入',
+                error: '写入期间工作区或门禁已被更新，已拒绝过期写入',
                 workspaceRevision,
+                gateMode: authoritativeGateMode,
                 workspace: activeWorkspace,
               });
               return;
             }
+            if (
+              baseRevision !== undefined &&
+              hostCompiled.workspace.gateMode !== authoritativeGateMode
+            ) {
+              authoritativeGateMode = hostCompiled.workspace.gateMode;
+              gateModeEpoch += 1;
+            }
             const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
+            const committedAst = activeWorkspace;
             broadcastSse('workspace_updated', {
-              workspace: activeWorkspace,
+              workspace: committedAst,
               workspaceRevision: nextRev,
+              gateMode: committedAst.gateMode,
               compiled: hostCompiled.compiled,
             });
             sendJson(res, 200, {
               ok: true,
-              workspace: activeWorkspace,
+              workspace: committedAst,
               workspaceRevision: nextRev,
+              gateMode: committedAst.gateMode,
               compiled: hostCompiled.compiled,
             });
             return;
@@ -2892,29 +3026,67 @@ export function apply(
             const body = await readJsonBody(req);
             const rawPresetId = typeof body.presetId === 'string' ? body.presetId.trim() : '';
             const explicitTier = isHardwareTierId(body.tier) ? body.tier : undefined;
+            const baseRevision =
+              typeof body.baseRevision === 'number' && Number.isInteger(body.baseRevision)
+                ? body.baseRevision
+                : undefined;
+
+            if (baseRevision !== undefined && baseRevision !== workspaceRevision) {
+              sendJson(res, 409, {
+                ok: false,
+                code: 'E_WORKSPACE_STALE_REVISION',
+                error: '预设切换基线版本已过期，已保留当前工作区与门禁',
+                workspaceRevision,
+                gateMode: authoritativeGateMode,
+                workspace: activeWorkspace,
+              });
+              return;
+            }
+
+            const startRev = workspaceRevision;
+            const startGateEpoch = gateModeEpoch;
 
             if (rawPresetId && Object.prototype.hasOwnProperty.call(QUICK_STYLE_PRESETS, rawPresetId)) {
               const builtInId = rawPresetId as QuickStylePresetId;
               const tier = explicitTier ?? QUICK_STYLE_PRESETS[builtInId].defaultTier ?? settings.defaultTier;
               const expanded = hydrateWorkspaceForInstalledKreaWeights(
                 buildPresetWorkspaceAst(builtInId, {
-                  gateMode: activeWorkspace.gateMode,
+                  gateMode: authoritativeGateMode,
                   tier,
                 }),
                 runtime.queueScheduler.resolveEffectiveSharedDirSync(),
                 settings.simulatorMode,
               );
-              const hostCompiled = await compileWorkspaceOnHost(expanded);
-              const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
+              const hostCompiled = await compileWorkspaceOnHost(expanded, {
+                route: 'preset_builtin',
+                presetId: builtInId,
+              });
+              if (workspaceRevision !== startRev || gateModeEpoch !== startGateEpoch) {
+                sendJson(res, 409, {
+                  ok: false,
+                  code: 'E_WORKSPACE_STALE_REVISION',
+                  error: '预设展开期间工作区或安全门禁已变更，已拒绝过期预设覆盖',
+                  workspaceRevision,
+                  gateMode: authoritativeGateMode,
+                  workspace: activeWorkspace,
+                });
+                return;
+              }
+              const nextRev = schedulePersistWorkspace(
+                setGateModeOnAst(hostCompiled.workspace, authoritativeGateMode),
+              );
+              const committedAst = activeWorkspace;
               broadcastSse('workspace_updated', {
-                workspace: activeWorkspace,
+                workspace: committedAst,
                 workspaceRevision: nextRev,
+                gateMode: committedAst.gateMode,
                 compiled: hostCompiled.compiled,
               });
               sendJson(res, 200, {
                 ok: true,
-                workspace: activeWorkspace,
+                workspace: committedAst,
                 workspaceRevision: nextRev,
+                gateMode: committedAst.gateMode,
                 compiled: hostCompiled.compiled,
               });
               return;
@@ -2923,25 +3095,55 @@ export function apply(
             if (rawPresetId) {
               const customRecord = await runtime.presetLibrary.findPreset(rawPresetId);
               if (customRecord) {
+                if (workspaceRevision !== startRev || gateModeEpoch !== startGateEpoch) {
+                  sendJson(res, 409, {
+                    ok: false,
+                    code: 'E_WORKSPACE_STALE_REVISION',
+                    error: '自定义预设加载期间工作区或安全门禁已变更，已拒绝过期预设覆盖',
+                    workspaceRevision,
+                    gateMode: authoritativeGateMode,
+                    workspace: activeWorkspace,
+                  });
+                  return;
+                }
                 const instantiated = hydrateWorkspaceForInstalledKreaWeights(
                   runtime.presetLibrary.instantiateWorkspace(customRecord, {
-                    currentGateMode: activeWorkspace.gateMode,
+                    currentGateMode: authoritativeGateMode,
                     ...(explicitTier ? { tierOverride: explicitTier } : {}),
                   }),
                   runtime.queueScheduler.resolveEffectiveSharedDirSync(),
                   settings.simulatorMode,
                 );
-                const hostCompiled = await compileWorkspaceOnHost(instantiated);
-                const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
+                const hostCompiled = await compileWorkspaceOnHost(instantiated, {
+                  route: 'preset_custom',
+                  presetId: rawPresetId,
+                });
+                if (workspaceRevision !== startRev || gateModeEpoch !== startGateEpoch) {
+                  sendJson(res, 409, {
+                    ok: false,
+                    code: 'E_WORKSPACE_STALE_REVISION',
+                    error: '自定义预设展开期间工作区或安全门禁已变更，已拒绝过期预设覆盖',
+                    workspaceRevision,
+                    gateMode: authoritativeGateMode,
+                    workspace: activeWorkspace,
+                  });
+                  return;
+                }
+                const nextRev = schedulePersistWorkspace(
+                  setGateModeOnAst(hostCompiled.workspace, authoritativeGateMode),
+                );
+                const committedAst = activeWorkspace;
                 broadcastSse('workspace_updated', {
-                  workspace: activeWorkspace,
+                  workspace: committedAst,
                   workspaceRevision: nextRev,
+                  gateMode: committedAst.gateMode,
                   compiled: hostCompiled.compiled,
                 });
                 sendJson(res, 200, {
                   ok: true,
-                  workspace: activeWorkspace,
+                  workspace: committedAst,
                   workspaceRevision: nextRev,
+                  gateMode: committedAst.gateMode,
                   compiled: hostCompiled.compiled,
                 });
                 return;
@@ -3124,16 +3326,24 @@ export function apply(
               });
               return;
             }
-            // NEVER trigger generation on restore; load cleanly in review_first / current non-running state
+            // NEVER trigger generation on restore; atomically lock Host authoritativeGateMode to review_first
             const restoredAst = runtime.galleryLibrary.instantiateRestoredWorkspace(entry, {
               lockSeed,
               forceReviewFirst: true,
             });
-            const hostCompiled = await compileWorkspaceOnHost(restoredAst);
-            const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
+            authoritativeGateMode = 'review_first';
+            gateModeEpoch += 1;
+            const hostCompiled = await compileWorkspaceOnHost(restoredAst, {
+              route: 'gallery_restore',
+            });
+            const nextRev = schedulePersistWorkspace(
+              setGateModeOnAst(hostCompiled.workspace, 'review_first'),
+            );
+            const committedAst = activeWorkspace;
             broadcastSse('workspace_updated', {
-              workspace: activeWorkspace,
+              workspace: committedAst,
               workspaceRevision: nextRev,
+              gateMode: committedAst.gateMode,
               compiled: hostCompiled.compiled,
               source: 'http_api',
               actionSummaryZh: lockSeed
@@ -3144,8 +3354,9 @@ export function apply(
               ok: true,
               entry,
               lockSeed,
-              workspace: activeWorkspace,
+              workspace: committedAst,
               workspaceRevision: nextRev,
+              gateMode: committedAst.gateMode,
               compiled: hostCompiled.compiled,
             });
             return;
@@ -4258,15 +4469,27 @@ export function apply(
               ...(sweepId ? { sweepId } : {}),
             });
             const effShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
-            const nextRev = schedulePersistWorkspace(hydrateWorkspaceForInstalledKreaWeights(
-              applied.workspace,
-              effShared,
-              settings.simulatorMode,
-            ));
-            const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
+            authoritativeGateMode = 'review_first';
+            gateModeEpoch += 1;
+            const candidateApplied = setGateModeOnAst(
+              hydrateWorkspaceForInstalledKreaWeights(
+                applied.workspace,
+                effShared,
+                settings.simulatorMode,
+              ),
+              'review_first',
+            );
+            const hostCompiled = await compileWorkspaceOnHost(candidateApplied, {
+              route: 'batch_apply_cell',
+            });
+            const nextRev = schedulePersistWorkspace(
+              setGateModeOnAst(hostCompiled.workspace, 'review_first'),
+            );
+            const committedAst = activeWorkspace;
             broadcastSse('workspace_updated', {
-              workspace: activeWorkspace,
+              workspace: committedAst,
               workspaceRevision: nextRev,
+              gateMode: committedAst.gateMode,
               compiled: hostCompiled.compiled,
               source: 'http_api',
               awaitingUserApproval: true,
@@ -4277,8 +4500,9 @@ export function apply(
               sweepId: applied.sweepId,
               cellIndex: applied.cell.cellIndex,
               seed: applied.cell.seed,
-              workspace: activeWorkspace,
+              workspace: committedAst,
               workspaceRevision: nextRev,
+              gateMode: committedAst.gateMode,
               compiled: hostCompiled.compiled,
             });
             return;

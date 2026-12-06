@@ -4447,6 +4447,10 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
         },
       };
 
+      const guardLayout = await createMockTrustedComfyLayout(path.join(guardRoot, 'env'), {
+        sharedDir: guardRoot,
+      });
+
       const runSingleGuardJob = async (
         pinFsOps?: ConstructorParameters<typeof QueueScheduler>[0]['pinFsOps'],
       ): Promise<{ status: string; submitCalls: number }> => {
@@ -4476,9 +4480,6 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
           async freeMemory() {},
         } as unknown as ComfyClient;
 
-        const guardLayout = await createMockTrustedComfyLayout(path.join(guardRoot, 'env'), {
-          sharedDir: guardRoot,
-        });
         const st = createHostSettingsReader({
           comfyInstallDir: guardLayout.comfyCodeDir,
           comfySharedDir: guardRoot,

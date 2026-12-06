@@ -358,13 +358,15 @@ describe('T005: Preview Stage, Option B Pop-out, Deadlock Recovery & DeepSeek Ag
     expect(blockedReview.status).toBe('awaiting_user_approval');
     expect(blockedReview.job).toBeNull();
 
-    // 3. User explicitly switches top bar to auto_run via PUT /api/workspace
+    // 3. User explicitly switches top bar to auto_run via versioned PUT /api/workspace
     const wsGet = (await harness.request('GET', '/comfy-scratch/api/workspace')).res.json<{
       workspace: ScratchWorkspaceAst;
+      workspaceRevision: number;
     }>();
     const autoRunWs: ScratchWorkspaceAst = { ...wsGet.workspace, gateMode: 'auto_run' };
     const putRes = await harness.request('PUT', '/comfy-scratch/api/workspace', {
       workspace: autoRunWs,
+      baseRevision: wsGet.workspaceRevision,
     });
     expect(putRes.res.statusCode).toBe(200);
 
@@ -463,11 +465,17 @@ describe('T005: Preview Stage, Option B Pop-out, Deadlock Recovery & DeepSeek Ag
 
     // 2. Inject silent deadlock at step 3 on high_1080p job with Seed 11223344
     harness.simulator.injectSilentDeadlock({ afterStep: 3 });
+    const wsBeforeHigh = (await harness.request('GET', '/comfy-scratch/api/workspace')).res.json<{
+      workspaceRevision: number;
+    }>();
     const highWs = buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
       gateMode: 'auto_run',
       tier: 'high_1080p',
     });
-    await harness.request('PUT', '/comfy-scratch/api/workspace', { workspace: highWs });
+    await harness.request('PUT', '/comfy-scratch/api/workspace', {
+      workspace: highWs,
+      baseRevision: wsBeforeHigh.workspaceRevision,
+    });
 
     const submitRes = await harness.request('POST', '/comfy-scratch/api/queue/submit', {
       workspace: highWs,
@@ -1032,11 +1040,14 @@ describe('T005: Preview Stage, Option B Pop-out, Deadlock Recovery & DeepSeek Ag
     expect(brokenRendered).toContain('Source Transport Errors:');
 
     // D4 + D5 + D6: Warm backend probed /system_stats + manual vs auto_idle purge breakdown + reclaimed VRAM MB
-    const wsCurrent = (await harness.request('GET', '/comfy-scratch/api/workspace')).res.json<{
+    const wsCurrentResp = (await harness.request('GET', '/comfy-scratch/api/workspace')).res.json<{
       workspace: ScratchWorkspaceAst;
-    }>().workspace;
+      workspaceRevision: number;
+    }>();
+    const wsCurrent = wsCurrentResp.workspace;
     await harness.request('PUT', '/comfy-scratch/api/workspace', {
       workspace: { ...wsCurrent, gateMode: 'auto_run' },
+      baseRevision: wsCurrentResp.workspaceRevision,
     });
     const runRes = (await submitTool.execute(
       { targetQueue: 'normal', waitForCompletion: true },

@@ -496,16 +496,29 @@ export interface StudioTransport {
   readonly setWorkspaceGateMode?: (params: {
     readonly gateMode: ExecutionGateMode;
     readonly reason?: string;
+    readonly workspace?: ScratchWorkspaceAst;
+    readonly baseRevision?: number;
   }) => Promise<{
     readonly ok: boolean;
     readonly workspace?: ScratchWorkspaceAst;
     readonly workspaceRevision?: number;
+    readonly gateMode?: ExecutionGateMode;
+    readonly workspaceConflict?: boolean;
     readonly error?: string;
   }>;
   readonly applyPreset?: (
     presetId: string,
     tier?: HardwareTierId,
-  ) => Promise<{ readonly ok?: boolean; readonly workspaceRevision?: number } | void>;
+    options?: { readonly baseRevision?: number },
+  ) => Promise<{
+    readonly ok?: boolean;
+    readonly status?: number;
+    readonly code?: string;
+    readonly workspace?: ScratchWorkspaceAst;
+    readonly workspaceRevision?: number;
+    readonly gateMode?: ExecutionGateMode;
+    readonly error?: string;
+  } | void>;
   readonly fetchPresets?: () => Promise<{
     readonly ok: boolean;
     readonly customPresets?: readonly CustomStylePresetRecord[];
@@ -1176,6 +1189,8 @@ export function createRelativeHostTransport(): StudioTransport {
         readonly ok?: boolean;
         readonly workspace?: ScratchWorkspaceAst;
         readonly workspaceRevision?: number;
+        readonly gateMode?: ExecutionGateMode;
+        readonly workspaceConflict?: boolean;
         readonly error?: string;
       };
       return {
@@ -1184,25 +1199,36 @@ export function createRelativeHostTransport(): StudioTransport {
         ...(typeof parsed.workspaceRevision === 'number'
           ? { workspaceRevision: parsed.workspaceRevision }
           : {}),
+        ...(parsed.gateMode === 'review_first' || parsed.gateMode === 'auto_run'
+          ? { gateMode: parsed.gateMode }
+          : {}),
+        ...(parsed.workspaceConflict === true ? { workspaceConflict: true } : {}),
         ...(parsed.error ? { error: parsed.error } : {}),
       };
     },
-    async applyPreset(presetId, tier) {
+    async applyPreset(presetId, tier, options) {
       if (typeof fetch !== 'function') return;
       const resp = await fetch('comfy-scratch/api/workspace/preset', {
         method: 'POST',
         headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify({ presetId, ...(tier ? { tier } : {}) }),
+        body: JSON.stringify({
+          presetId,
+          ...(tier ? { tier } : {}),
+          ...(options?.baseRevision !== undefined ? { baseRevision: options.baseRevision } : {}),
+        }),
       });
       const parsed = (await resp.json().catch(() => ({}))) as {
         readonly ok?: boolean;
+        readonly code?: string;
+        readonly workspace?: ScratchWorkspaceAst;
         readonly workspaceRevision?: number;
+        readonly gateMode?: ExecutionGateMode;
+        readonly error?: string;
       };
       return {
+        ...parsed,
         ok: resp.ok && parsed.ok !== false,
-        ...(typeof parsed.workspaceRevision === 'number'
-          ? { workspaceRevision: parsed.workspaceRevision }
-          : {}),
+        status: resp.status,
       };
     },
     async fetchPresets() {
@@ -2289,10 +2315,26 @@ export class StudioStore {
         : {}),
     });
     this.lastSyncedUpdatedAt = nextAst.updatedAt;
-    void Promise.resolve(this.transport.applyPreset?.(presetId, presetMeta.defaultTier))
+    const presetBaseRev = this.hostWorkspaceRevision > 0 ? this.hostWorkspaceRevision : undefined;
+    void Promise.resolve(
+      this.transport.applyPreset?.(
+        presetId,
+        presetMeta.defaultTier,
+        presetBaseRev !== undefined ? { baseRevision: presetBaseRev } : undefined,
+      ),
+    )
       .then((res) => {
-        if (res && typeof res === 'object' && typeof res.workspaceRevision === 'number') {
+        if (!res || typeof res !== 'object') return;
+        if (typeof res.workspaceRevision === 'number') {
           this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, res.workspaceRevision);
+        }
+        if (res.ok === false && res.status === 409 && res.workspace) {
+          // Stale preset conflicted with a newer Host revision/gate (e.g. review_first): adopt authoritative Host AST!
+          this.workspace = res.workspace;
+          this.localWorkspaceVersion += 1;
+          this.compiled = compileWorkspaceAst(res.workspace);
+          this.lastSyncedUpdatedAt = res.workspace.updatedAt;
+          this.emit();
         }
       })
       .catch(() => {});
@@ -2345,10 +2387,25 @@ export class StudioStore {
         : {}),
     });
     this.lastSyncedUpdatedAt = nextAst.updatedAt;
-    void Promise.resolve(this.transport.applyPreset?.(record.presetId))
+    const customPresetBaseRev = this.hostWorkspaceRevision > 0 ? this.hostWorkspaceRevision : undefined;
+    void Promise.resolve(
+      this.transport.applyPreset?.(
+        record.presetId,
+        undefined,
+        customPresetBaseRev !== undefined ? { baseRevision: customPresetBaseRev } : undefined,
+      ),
+    )
       .then((res) => {
-        if (res && typeof res === 'object' && typeof res.workspaceRevision === 'number') {
+        if (!res || typeof res !== 'object') return;
+        if (typeof res.workspaceRevision === 'number') {
           this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, res.workspaceRevision);
+        }
+        if (res.ok === false && res.status === 409 && res.workspace) {
+          this.workspace = res.workspace;
+          this.localWorkspaceVersion += 1;
+          this.compiled = compileWorkspaceAst(res.workspace);
+          this.lastSyncedUpdatedAt = res.workspace.updatedAt;
+          this.emit();
         }
       })
       .catch(() => {});
@@ -4816,74 +4873,96 @@ export class StudioStore {
       labelZh = sourceSeed !== null ? `舞台成图 #${sourceSeed}` : '舞台成图';
     }
 
-    // W3-04: Never report or enter refine while Host still holds `auto_run`!
+    // W3-04 / W3R-02 / W3R-09: ALWAYS obtain authoritative Host review_first confirmation before
+    // entering refine (even if local state already shows review_first), and atomically include any
+    // unsynced local canvas edits so entering refine never discards pending edits!
     const gateForcedReview = this.workspace.gateMode === 'auto_run';
-    if (gateForcedReview) {
-      if (this.syncTimer) {
-        clearTimeout(this.syncTimer);
-        this.syncTimer = null;
-      }
-      if (this.transport.setWorkspaceGateMode) {
-        try {
-          const gateRes = await this.transport.setWorkspaceGateMode({
-            gateMode: 'review_first',
-            reason: 'inpaint_refine',
-          });
-          if (!gateRes.ok) {
-            this.flashStatus(
-              gateRes.error ?? '未能与后端确认切回「先审积木再跑」，已取消进入精修以防静默出图',
-            );
-            this.emit();
-            return false;
-          }
-          if (typeof gateRes.workspaceRevision === 'number') {
-            this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, gateRes.workspaceRevision);
-          }
-          const confirmedAst =
-            gateRes.workspace && gateRes.workspace.gateMode === 'review_first'
-              ? gateRes.workspace
-              : setWorkspaceGateMode(this.workspace, 'review_first');
-          this.commitWorkspace(confirmedAst, '精修强制切回先审积木再跑', {
-            syncHost: false,
-            markDirty: true,
-          });
-          this.lastSyncedUpdatedAt = confirmedAst.updatedAt;
-        } catch {
-          this.flashStatus('切换「先审积木再跑」门禁请求失败，已取消进入精修以防静默出图');
-          this.emit();
-          return false;
-        }
-      } else if (this.transport.putWorkspace) {
-        const nextAst = setWorkspaceGateMode(this.workspace, 'review_first');
-        try {
-          const baseRevision = this.hostWorkspaceRevision > 0 ? this.hostWorkspaceRevision : undefined;
-          const putRes = await this.transport.putWorkspace(
-            nextAst,
-            baseRevision !== undefined ? { baseRevision } : undefined,
+    const hadPendingLocalSync = this.syncTimer !== null || this.pendingWorkspaceSyncCount > 0;
+    if (this.syncTimer) {
+      clearTimeout(this.syncTimer);
+      this.syncTimer = null;
+    }
+    const localGatedSnapshot = setWorkspaceGateMode(this.workspace, 'review_first');
+    const shouldCarryLocalEdits = !recipeRestored && (hadPendingLocalSync || this.dirtyFromPreset);
+
+    if (this.transport.setWorkspaceGateMode) {
+      try {
+        const baseRevision = this.hostWorkspaceRevision > 0 ? this.hostWorkspaceRevision : undefined;
+        const gateRes = await this.transport.setWorkspaceGateMode({
+          gateMode: 'review_first',
+          reason: 'inpaint_refine',
+          ...(shouldCarryLocalEdits
+            ? {
+                workspace: localGatedSnapshot,
+                ...(baseRevision !== undefined ? { baseRevision } : {}),
+              }
+            : {}),
+        });
+        const hostConfirmedReview =
+          gateRes.ok === true &&
+          (gateRes.gateMode === undefined || gateRes.gateMode === 'review_first') &&
+          (gateRes.workspace === undefined || gateRes.workspace.gateMode === 'review_first');
+        if (!hostConfirmedReview) {
+          this.flashStatus(
+            gateRes.error ?? '后端未能确认「先审积木再跑」安全门禁，已取消进入精修以防静默出图',
           );
-          if (putRes && typeof putRes === 'object' && putRes.ok === false) {
-            this.flashStatus(
-              putRes.error ?? '同步「先审积木再跑」门禁到后端失败，已取消进入精修',
-            );
-            this.emit();
-            return false;
-          }
-          if (putRes && typeof putRes === 'object' && typeof putRes.workspaceRevision === 'number') {
-            this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, putRes.workspaceRevision);
-          }
-          this.commitWorkspace(nextAst, '精修强制切回先审积木再跑', {
-            syncHost: false,
-            markDirty: true,
-          });
-          this.lastSyncedUpdatedAt = nextAst.updatedAt;
-        } catch {
-          this.flashStatus('同步「先审积木再跑」门禁到后端失败，已取消进入精修');
           this.emit();
           return false;
         }
-      } else {
-        this.setGateMode('review_first');
+        if (typeof gateRes.workspaceRevision === 'number') {
+          this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, gateRes.workspaceRevision);
+        }
+        const confirmedAst = gateRes.workspace ?? localGatedSnapshot;
+        if (gateForcedReview || confirmedAst !== this.workspace) {
+          this.commitWorkspace(confirmedAst, '精修确认先审积木再跑', {
+            syncHost: false,
+            markDirty: this.dirtyFromPreset || shouldCarryLocalEdits,
+          });
+        }
+        this.lastSyncedUpdatedAt = confirmedAst.updatedAt;
+      } catch {
+        this.flashStatus('切换「先审积木再跑」门禁请求失败，已取消进入精修以防静默出图');
+        this.emit();
+        return false;
       }
+    } else if (this.transport.putWorkspace && (gateForcedReview || hadPendingLocalSync)) {
+      try {
+        const baseRevision = this.hostWorkspaceRevision > 0 ? this.hostWorkspaceRevision : undefined;
+        const putRes = await this.transport.putWorkspace(
+          localGatedSnapshot,
+          baseRevision !== undefined ? { baseRevision } : undefined,
+        );
+        const putConfirmed =
+          putRes === undefined ||
+          (putRes.ok !== false &&
+            (putRes.workspace === undefined || putRes.workspace.gateMode === 'review_first'));
+        if (!putConfirmed) {
+          this.flashStatus(
+            (putRes && typeof putRes === 'object' ? putRes.error : undefined) ??
+              '同步「先审积木再跑」门禁到后端失败，已取消进入精修',
+          );
+          this.emit();
+          return false;
+        }
+        if (putRes && typeof putRes === 'object' && typeof putRes.workspaceRevision === 'number') {
+          this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, putRes.workspaceRevision);
+        }
+        const confirmedAst =
+          putRes && typeof putRes === 'object' && putRes.workspace
+            ? putRes.workspace
+            : localGatedSnapshot;
+        this.commitWorkspace(confirmedAst, '精修确认先审积木再跑', {
+          syncHost: false,
+          markDirty: this.dirtyFromPreset || shouldCarryLocalEdits,
+        });
+        this.lastSyncedUpdatedAt = confirmedAst.updatedAt;
+      } catch {
+        this.flashStatus('同步「先审积木再跑」门禁到后端失败，已取消进入精修');
+        this.emit();
+        return false;
+      }
+    } else if (gateForcedReview) {
+      this.setGateMode('review_first');
     }
 
     // W3-12: Only report seed as locked when the source recipe was actually restored onto the canvas!

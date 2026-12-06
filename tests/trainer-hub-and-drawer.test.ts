@@ -485,11 +485,17 @@ describe('T007 — Cloud ai-toolkit Training Hub, Hardware Risk Precheck & Drawe
     expect(crossSite.res.statusCode).toBe(403);
 
     // Switch workspace to `auto_run` mode — training MUST STILL NEVER be exempted!
+    const wsBeforeAuto = (await harness.request('GET', '/comfy-scratch/api/workspace')).res.json<{
+      workspaceRevision: number;
+    }>();
     const autoWs = buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
       gateMode: 'auto_run',
       tier: 'balanced_864p',
     });
-    await harness.request('PUT', '/comfy-scratch/api/workspace', { workspace: autoWs });
+    await harness.request('PUT', '/comfy-scratch/api/workspace', {
+      workspace: autoWs,
+      baseRevision: wsBeforeAuto.workspaceRevision,
+    });
 
     // Agent calls `comfy_train_prepare` -> prepares draft, NEVER starts, NEVER leaks confirmationToken
     const sse = harness.openSseCapture();
