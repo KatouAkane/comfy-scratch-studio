@@ -10,6 +10,7 @@ import {
   COMFY_SCRATCH_CLIENT_CSRF_VALUE,
   CURATED_CUSTOM_NODE_PACKS,
   HARDWARE_TIER_PRESETS,
+  normalizeDanbooruBareTagKey,
   QUICK_STYLE_PRESETS,
   SCRATCH_SVG_GEOMETRY,
   buildPresetWorkspaceAst,
@@ -266,6 +267,9 @@ export interface StageCompareState {
 
 export interface InpaintMaskModalState {
   readonly open: boolean;
+  readonly sessionId: number;
+  readonly boundWorkspaceId: string | null;
+  readonly boundWorkspaceVersion: number;
   readonly targetBlockId: string | null;
   readonly sourceImageUrl: string | null;
   readonly sourceFilename: string;
@@ -370,10 +374,11 @@ function pickDownloadState(card: LoraCandidateCard): Partial<LoraCandidateCard> 
 
 function appendUniqueTags(base: readonly string[], extra: readonly string[]): string[] {
   const next = [...base];
-  const seen = new Set(base.map((t) => t.replace(/^\((.+):[0-9.]+\)$/, '$1').trim().toLowerCase()));
+  const seen = new Set(base.map((t) => normalizeDanbooruBareTagKey(t)));
   for (const tag of extra) {
-    if (!seen.has(tag.toLowerCase())) {
-      seen.add(tag.toLowerCase());
+    const key = normalizeDanbooruBareTagKey(tag);
+    if (key && !seen.has(key)) {
+      seen.add(key);
       next.push(tag);
     }
   }
@@ -473,8 +478,30 @@ export interface StudioStoreSnapshot {
 }
 
 export interface StudioTransport {
-  readonly fetchWorkspace?: () => Promise<{ workspace?: ScratchWorkspaceAst } | null>;
-  readonly putWorkspace?: (workspace: ScratchWorkspaceAst) => Promise<void>;
+  readonly fetchWorkspace?: () => Promise<{
+    readonly workspace?: ScratchWorkspaceAst;
+    readonly workspaceRevision?: number;
+  } | null>;
+  readonly putWorkspace?: (
+    workspace: ScratchWorkspaceAst,
+    options?: { readonly baseRevision?: number },
+  ) => Promise<{
+    readonly ok?: boolean;
+    readonly status?: number;
+    readonly code?: string;
+    readonly workspaceRevision?: number;
+    readonly workspace?: ScratchWorkspaceAst;
+    readonly error?: string;
+  } | void>;
+  readonly setWorkspaceGateMode?: (params: {
+    readonly gateMode: ExecutionGateMode;
+    readonly reason?: string;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly workspace?: ScratchWorkspaceAst;
+    readonly workspaceRevision?: number;
+    readonly error?: string;
+  }>;
   readonly applyPreset?: (presetId: string, tier?: HardwareTierId) => Promise<void>;
   readonly fetchPresets?: () => Promise<{
     readonly ok: boolean;
@@ -830,6 +857,7 @@ export interface StudioTransport {
     readonly ok: boolean;
     readonly entry?: GalleryArtworkRecord;
     readonly workspace?: ScratchWorkspaceAst;
+    readonly workspaceRevision?: number;
     readonly compiled?: CompileOutput;
     readonly error?: string;
   }>;
@@ -881,6 +909,7 @@ export interface StudioTransport {
     readonly cellIndex?: number;
     readonly seed?: number;
     readonly workspace?: ScratchWorkspaceAst;
+    readonly workspaceRevision?: number;
     readonly compiled?: CompileOutput;
     readonly error?: string;
   }>;
@@ -1042,6 +1071,9 @@ const DEFAULT_STAGE_COMPARE_STATE: StageCompareState = {
 
 const DEFAULT_INPAINT_MODAL_STATE: InpaintMaskModalState = {
   open: false,
+  sessionId: 0,
+  boundWorkspaceId: null,
+  boundWorkspaceVersion: 0,
   targetBlockId: null,
   sourceImageUrl: null,
   sourceFilename: 'inpaint_mask.png',
@@ -1100,15 +1132,55 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return null;
       const resp = await fetch('comfy-scratch/api/workspace', { cache: 'no-store' });
       if (!resp.ok) return null;
-      return (await resp.json()) as { workspace?: ScratchWorkspaceAst };
+      return (await resp.json()) as {
+        readonly workspace?: ScratchWorkspaceAst;
+        readonly workspaceRevision?: number;
+      };
     },
-    async putWorkspace(workspace) {
+    async putWorkspace(workspace, options) {
       if (typeof fetch !== 'function') return;
-      await fetch('comfy-scratch/api/workspace', {
+      const resp = await fetch('comfy-scratch/api/workspace', {
         method: 'PUT',
         headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify({ workspace }),
+        body: JSON.stringify({
+          workspace,
+          ...(options?.baseRevision !== undefined ? { baseRevision: options.baseRevision } : {}),
+        }),
       });
+      const parsed = (await resp.json().catch(() => ({}))) as {
+        readonly ok?: boolean;
+        readonly code?: string;
+        readonly workspaceRevision?: number;
+        readonly workspace?: ScratchWorkspaceAst;
+        readonly error?: string;
+      };
+      return {
+        ...parsed,
+        ok: resp.ok && parsed.ok !== false,
+        status: resp.status,
+      };
+    },
+    async setWorkspaceGateMode(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持切换安全门禁' };
+      const resp = await fetch('comfy-scratch/api/workspace/gate-mode', {
+        method: 'POST',
+        headers: JSON_WRITE_HEADERS,
+        body: JSON.stringify(params),
+      });
+      const parsed = (await resp.json().catch(() => ({}))) as {
+        readonly ok?: boolean;
+        readonly workspace?: ScratchWorkspaceAst;
+        readonly workspaceRevision?: number;
+        readonly error?: string;
+      };
+      return {
+        ok: resp.ok && parsed.ok === true,
+        ...(parsed.workspace ? { workspace: parsed.workspace } : {}),
+        ...(typeof parsed.workspaceRevision === 'number'
+          ? { workspaceRevision: parsed.workspaceRevision }
+          : {}),
+        ...(parsed.error ? { error: parsed.error } : {}),
+      };
     },
     async applyPreset(presetId, tier) {
       if (typeof fetch !== 'function') return;
@@ -1891,6 +1963,10 @@ export class StudioStore {
   private statusTimer: ReturnType<typeof setTimeout> | null = null;
   private syncTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSyncedUpdatedAt: string | null = null;
+  private hostWorkspaceRevision = 0;
+  private localWorkspaceVersion = 0;
+  private inpaintSessionSeq = 0;
+  private pendingWorkspaceSyncCount = 0;
   private activeConnections = 0;
   private closeEventStream: (() => void) | null = null;
   private cachedSnapshot: StudioStoreSnapshot;
@@ -1984,7 +2060,23 @@ export class StudioStore {
     if (this.syncTimer) clearTimeout(this.syncTimer);
     this.syncTimer = setTimeout(() => {
       this.syncTimer = null;
-      void this.transport.putWorkspace?.(ast).catch(() => {});
+      const baseRevision = this.hostWorkspaceRevision > 0 ? this.hostWorkspaceRevision : undefined;
+      this.pendingWorkspaceSyncCount += 1;
+      void Promise.resolve(
+        this.transport.putWorkspace?.(
+          ast,
+          baseRevision !== undefined ? { baseRevision } : undefined,
+        ),
+      )
+        .then((res) => {
+          if (res && typeof res === 'object' && typeof res.workspaceRevision === 'number') {
+            this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, res.workspaceRevision);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          this.pendingWorkspaceSyncCount = Math.max(0, this.pendingWorkspaceSyncCount - 1);
+        });
     }, 180);
   }
 
@@ -2091,6 +2183,7 @@ export class StudioStore {
     ];
     this.future = [];
     this.workspace = nextAst;
+    this.localWorkspaceVersion += 1;
     this.compiled = compileWorkspaceAst(nextAst);
     this.rejectedFeedback = null;
     if (options.markDirty !== undefined) {
@@ -2124,6 +2217,7 @@ export class StudioStore {
       },
     ];
     this.workspace = previous.workspace;
+    this.localWorkspaceVersion += 1;
     this.compiled = compileWorkspaceAst(this.workspace);
     this.undoToast = null;
     this.scheduleWorkspaceSync(this.workspace);
@@ -2145,6 +2239,7 @@ export class StudioStore {
       },
     ];
     this.workspace = nextEntry.workspace;
+    this.localWorkspaceVersion += 1;
     this.compiled = compileWorkspaceAst(this.workspace);
     this.scheduleWorkspaceSync(this.workspace);
     this.flashStatus(`已重做：${nextEntry.labelZh}`);
@@ -4385,6 +4480,10 @@ export class StudioStore {
           this.emit();
           return false;
         }
+        if (typeof res.workspaceRevision === 'number') {
+          this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, res.workspaceRevision);
+        }
+        this.lastSyncedUpdatedAt = res.workspace.updatedAt;
         this.commitWorkspace(
           res.workspace,
           lockSeed ? '从画廊恢复配方并锁定 Seed' : '从画廊恢复配方',
@@ -4502,8 +4601,12 @@ export class StudioStore {
     readonly sourceEntryId?: string | null;
     readonly refineContext?: InpaintRefineContext | null;
   }): void {
+    this.inpaintSessionSeq += 1;
     this.inpaintModal = {
       open: true,
+      sessionId: this.inpaintSessionSeq,
+      boundWorkspaceId: this.workspace.workspaceId,
+      boundWorkspaceVersion: this.localWorkspaceVersion,
       targetBlockId: options?.targetBlockId ?? null,
       sourceImageUrl: options?.sourceImageUrl ?? null,
       sourceFilename: options?.sourceFilename?.trim() || 'inpaint_mask.png',
@@ -4514,16 +4617,22 @@ export class StudioStore {
   }
 
   /**
-   * v0.2.3 Wave 2B: one-click 「局部精修」 from an N-draw / X-Y grid cell, a gallery
-   * artwork or the stage. Restores that image's exact recipe (locked seed) when known,
-   * forces 「先审积木再跑」, then opens the RGBA mask painter preloaded with the image.
-   * Nothing is queued: the user paints, mounts the inpaint block and reviews before running.
+   * v0.2.3 Wave 2B + W3-04/W3-12: one-click 「局部精修」 from an N-draw / X-Y grid cell,
+   * a gallery artwork or the stage. Restores that image's exact recipe (locked seed) when
+   * known, confirms 「先审积木再跑」 with Host BEFORE opening the modal, and reports honestly
+   * when falling back to the current canvas recipe & seed.
    */
   async sendImageToInpaintRefine(request: InpaintRefineRequest): Promise<boolean> {
+    // Cancel any queued debounced workspace PUT so an older `auto_run` snapshot cannot race ahead
+    if (this.syncTimer) {
+      clearTimeout(this.syncTimer);
+      this.syncTimer = null;
+    }
+
     let imageUrl: string | undefined;
     let filename = 'refine.png';
     let labelZh = '';
-    let seed: number | null = null;
+    let sourceSeed: number | null = null;
     let sourceEntryId: string | null = null;
     let recipeRestored = false;
 
@@ -4538,7 +4647,7 @@ export class StudioStore {
       recipeRestored = await this.applySweepCell(cell.cellIndex, request.sweepId ?? sweep?.sweepId);
       if (!recipeRestored) return false;
       imageUrl = cell.outputImageUrl;
-      seed = cell.seed;
+      sourceSeed = cell.seed;
       sourceEntryId = cell.galleryEntryId ?? null;
       filename = `sweep_cell${cell.cellIndex + 1}_seed_${cell.seed}.png`;
       const scope = sweep?.mode === 'xy_grid' ? 'X/Y 网格' : `${sweep?.totalCells ?? ''} 连抽`.trim();
@@ -4554,32 +4663,110 @@ export class StudioStore {
       }
       this.closeGalleryDrawer();
       recipeRestored = await this.restoreGalleryEntry(entry.entryId, true);
-      seed = entry.seed;
+      sourceSeed = entry.seed;
       sourceEntryId = entry.entryId;
       filename = `${entry.entryId}.png`;
       labelZh = `画廊作品 #${entry.seed}`;
     } else {
       imageUrl = request.imageUrl;
       filename = request.filename;
-      seed = request.seed ?? null;
+      sourceSeed = request.seed ?? null;
       sourceEntryId = request.galleryEntryId ?? null;
       if (sourceEntryId) {
         recipeRestored = await this.restoreGalleryEntry(sourceEntryId, true);
       }
-      labelZh = seed !== null ? `舞台成图 #${seed}` : '舞台成图';
+      labelZh = sourceSeed !== null ? `舞台成图 #${sourceSeed}` : '舞台成图';
     }
 
+    // W3-04: Never report or enter refine while Host still holds `auto_run`!
     const gateForcedReview = this.workspace.gateMode === 'auto_run';
-    if (gateForcedReview) this.setGateMode('review_first');
+    if (gateForcedReview) {
+      if (this.syncTimer) {
+        clearTimeout(this.syncTimer);
+        this.syncTimer = null;
+      }
+      if (this.transport.setWorkspaceGateMode) {
+        try {
+          const gateRes = await this.transport.setWorkspaceGateMode({
+            gateMode: 'review_first',
+            reason: 'inpaint_refine',
+          });
+          if (!gateRes.ok) {
+            this.flashStatus(
+              gateRes.error ?? '未能与后端确认切回「先审积木再跑」，已取消进入精修以防静默出图',
+            );
+            this.emit();
+            return false;
+          }
+          if (typeof gateRes.workspaceRevision === 'number') {
+            this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, gateRes.workspaceRevision);
+          }
+          const confirmedAst =
+            gateRes.workspace && gateRes.workspace.gateMode === 'review_first'
+              ? gateRes.workspace
+              : setWorkspaceGateMode(this.workspace, 'review_first');
+          this.commitWorkspace(confirmedAst, '精修强制切回先审积木再跑', {
+            syncHost: false,
+            markDirty: true,
+          });
+          this.lastSyncedUpdatedAt = confirmedAst.updatedAt;
+        } catch {
+          this.flashStatus('切换「先审积木再跑」门禁请求失败，已取消进入精修以防静默出图');
+          this.emit();
+          return false;
+        }
+      } else if (this.transport.putWorkspace) {
+        const nextAst = setWorkspaceGateMode(this.workspace, 'review_first');
+        try {
+          const baseRevision = this.hostWorkspaceRevision > 0 ? this.hostWorkspaceRevision : undefined;
+          const putRes = await this.transport.putWorkspace(
+            nextAst,
+            baseRevision !== undefined ? { baseRevision } : undefined,
+          );
+          if (putRes && typeof putRes === 'object' && putRes.ok === false) {
+            this.flashStatus(
+              putRes.error ?? '同步「先审积木再跑」门禁到后端失败，已取消进入精修',
+            );
+            this.emit();
+            return false;
+          }
+          if (putRes && typeof putRes === 'object' && typeof putRes.workspaceRevision === 'number') {
+            this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, putRes.workspaceRevision);
+          }
+          this.commitWorkspace(nextAst, '精修强制切回先审积木再跑', {
+            syncHost: false,
+            markDirty: true,
+          });
+          this.lastSyncedUpdatedAt = nextAst.updatedAt;
+        } catch {
+          this.flashStatus('同步「先审积木再跑」门禁到后端失败，已取消进入精修');
+          this.emit();
+          return false;
+        }
+      } else {
+        this.setGateMode('review_first');
+      }
+    }
+
+    // W3-12: Only report seed as locked when the source recipe was actually restored onto the canvas!
+    const lockedSeed = recipeRestored ? sourceSeed : null;
 
     this.openInpaintMaskModal({
       sourceImageUrl: imageUrl,
       sourceFilename: filename,
       sourceEntryId,
-      refineContext: { origin: request.origin, labelZh, seed, recipeRestored, gateForcedReview },
+      refineContext: {
+        origin: request.origin,
+        labelZh,
+        seed: lockedSeed,
+        recipeRestored,
+        gateForcedReview,
+      },
     });
     this.flashStatus(
-      `${recipeRestored ? '已载入成图与原配方' : '已载入成图'}${seed !== null ? `（Seed #${seed} 已锁定）` : ''}，涂抹要修的地方后点「应用」· 不会自动出图`,
+      recipeRestored
+        ? `已载入成图与原配方${lockedSeed !== null ? `（Seed #${lockedSeed} 已锁定）` : ''}，涂抹要修的地方后点「应用」· 不会自动出图`
+        : '已载入成图（沿用当前画布配方与种子），涂抹要修的地方后点「应用」· 不会自动出图',
     );
     this.emit();
     return true;
@@ -4587,8 +4774,11 @@ export class StudioStore {
 
   closeInpaintMaskModal(): void {
     if (!this.inpaintModal.open) return;
+    // W3-05: Invalidate active sessionId so any in-flight encode/upload commit is discarded!
+    this.inpaintSessionSeq += 1;
     this.inpaintModal = {
       ...DEFAULT_INPAINT_MODAL_STATE,
+      sessionId: this.inpaintSessionSeq,
     };
     this.emit();
   }
@@ -4598,45 +4788,78 @@ export class StudioStore {
     readonly dataBase64: string;
     readonly clientMaskAreaRatio: number;
     readonly refineIntent?: InpaintRefineIntent;
+    readonly sessionId?: number;
   }): Promise<boolean> {
     if (!this.transport.uploadInputImage) {
       this.flashStatus('当前环境不支持上传手绘遮罩 PNG');
       return false;
     }
+
+    // W3-05: Capture session token, workspace identity/version, target block & refineContext BEFORE await
+    const capturedModal = this.inpaintModal;
+    const wasModalOpen = capturedModal.open;
+    if (params.sessionId !== undefined && (!wasModalOpen || params.sessionId !== capturedModal.sessionId)) {
+      return false;
+    }
+    const capturedSessionId = capturedModal.sessionId;
+    const capturedWorkspaceId = wasModalOpen
+      ? (capturedModal.boundWorkspaceId ?? this.workspace.workspaceId)
+      : this.workspace.workspaceId;
+    const capturedWorkspaceVersion = wasModalOpen
+      ? capturedModal.boundWorkspaceVersion
+      : this.localWorkspaceVersion;
+    const capturedTargetBlockId = capturedModal.targetBlockId;
+    const capturedRefineContext = capturedModal.refineContext;
+
     try {
       const res = await this.transport.uploadInputImage({
         filename: params.filename,
         dataBase64: params.dataBase64,
       });
+
+      // W3-05: Drop stale/cancelled commits if modal was closed, reopened, or workspace changed mid-flight!
+      if (
+        (wasModalOpen && !this.inpaintModal.open) ||
+        this.inpaintModal.sessionId !== capturedSessionId ||
+        this.workspace.workspaceId !== capturedWorkspaceId ||
+        this.localWorkspaceVersion !== capturedWorkspaceVersion
+      ) {
+        return false;
+      }
+
       if (!res.ok || !res.relativePath) {
         this.flashStatus(res.error ?? '手绘遮罩 PNG 安全校验未通过');
         return false;
       }
 
-      const authoritativeRatio =
-        res.maskAreaKnown === true && typeof res.maskAreaRatio === 'number'
-          ? res.maskAreaRatio
-          : params.clientMaskAreaRatio;
-      const maskKnown = res.maskAreaKnown === true || Number.isFinite(authoritativeRatio);
+      // W3-06: NEVER promote client-side estimate to `maskAreaKnown = true` when Host measurement is unknown!
+      const hostMaskKnown =
+        res.maskAreaKnown === true &&
+        typeof res.maskAreaRatio === 'number' &&
+        Number.isFinite(res.maskAreaRatio) &&
+        res.maskAreaRatio >= 0 &&
+        res.maskAreaRatio <= 1;
+      const authoritativeRatio = hostMaskKnown ? res.maskAreaRatio! : undefined;
 
       const mounted = mountInputImageIntoWorkspace(this.workspace, {
         target: 'inpaint',
         relativePath: res.relativePath,
-        ...(this.inpaintModal.targetBlockId ? { targetBlockId: this.inpaintModal.targetBlockId } : {}),
+        ...(capturedTargetBlockId ? { targetBlockId: capturedTargetBlockId } : {}),
         frozenRelPath: res.frozenRelPath ?? null,
         maskPath: res.relativePath,
-        maskAreaKnown: maskKnown,
-        maskAreaRatio: authoritativeRatio,
+        maskAreaKnown: hostMaskKnown,
+        ...(authoritativeRatio !== undefined ? { maskAreaRatio: authoritativeRatio } : {}),
         ...(res.maskFingerprint ? { maskFingerprint: res.maskFingerprint } : {}),
         ...(res.maskFrozenPath ? { maskFrozenPath: res.maskFrozenPath } : {}),
       });
 
-      const refineContext = this.inpaintModal.refineContext;
       const intent: InpaintRefineIntent = params.refineIntent ?? 'free';
       const hinted = applyInpaintRefineIntentHints(mounted.workspace, intent);
       // Refine flows must never auto-run: keep the 「先审积木再跑」 gate on the mounted AST
       const gated =
-        refineContext && hinted.gateMode === 'auto_run' ? setWorkspaceGateMode(hinted, 'review_first') : hinted;
+        capturedRefineContext && hinted.gateMode === 'auto_run'
+          ? setWorkspaceGateMode(hinted, 'review_first')
+          : hinted;
       const intentLabel = intent === 'free' ? null : REFINE_INTENT_HINTS[intent].labelZh;
 
       this.commitWorkspace(
@@ -4648,16 +4871,26 @@ export class StudioStore {
         },
       );
       this.selectedBlockId = mounted.mountedBlockId;
-      this.inpaintModal = { ...DEFAULT_INPAINT_MODAL_STATE };
-      const pct = Math.round(authoritativeRatio * 100);
+      this.inpaintSessionSeq += 1;
+      this.inpaintModal = {
+        ...DEFAULT_INPAINT_MODAL_STATE,
+        sessionId: this.inpaintSessionSeq,
+      };
+      const ratioSummary =
+        authoritativeRatio !== undefined
+          ? `涂抹 ${Math.round(authoritativeRatio * 100)}%`
+          : '遮罩占比待后端实测（Krea 2 红线按未知大遮罩保守拦截）';
       this.flashStatus(
-        refineContext
-          ? `局部精修已就绪（涂抹 ${pct}%${intentLabel ? ` · 已补「${intentLabel}」提示词` : ''}），确认积木后再点「生成」`
-          : `手绘 RGBA 遮罩已无损导入（涂抹占比 ${pct}%），已自动挂载至局部重绘积木`,
+        capturedRefineContext
+          ? `局部精修已就绪（${ratioSummary}${intentLabel ? ` · 已补「${intentLabel}」提示词` : ''}），确认积木后再点「生成」`
+          : `手绘 RGBA 遮罩已无损导入（${ratioSummary}），已自动挂载至局部重绘积木`,
       );
       this.emit();
       return true;
     } catch (err) {
+      if (!this.inpaintModal.open || this.inpaintModal.sessionId !== capturedSessionId) {
+        return false;
+      }
       this.flashStatus(err instanceof Error ? err.message : '上传手绘遮罩异常');
       return false;
     }
@@ -4879,6 +5112,10 @@ export class StudioStore {
         this.emit();
         return false;
       }
+      if (typeof res.workspaceRevision === 'number') {
+        this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, res.workspaceRevision);
+      }
+      this.lastSyncedUpdatedAt = res.workspace.updatedAt;
       this.commitWorkspace(res.workspace, `采纳批次第 ${cellIndex + 1} 格参数`, {
         syncHost: false,
         markDirty: true,
@@ -5569,9 +5806,19 @@ export class StudioStore {
         this.past.length === 0
       ) {
         const incoming = payload.workspace as ScratchWorkspaceAst;
+        const incomingRev =
+          typeof payload.workspaceRevision === 'number' ? payload.workspaceRevision : null;
+        if (incomingRev !== null && incomingRev < this.hostWorkspaceRevision) {
+          this.emit();
+          return;
+        }
         if (incoming.updatedAt !== this.lastSyncedUpdatedAt) {
           this.workspace = incoming;
+          this.localWorkspaceVersion += 1;
           this.compiled = compileWorkspaceAst(incoming);
+          if (incomingRev !== null) {
+            this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, incomingRev);
+          }
         }
       }
       this.emit();
@@ -5586,6 +5833,8 @@ export class StudioStore {
 
     if (envelope.type === 'workspace_updated' && payload.workspace && typeof payload.workspace === 'object') {
       const incoming = payload.workspace as ScratchWorkspaceAst;
+      const incomingRev =
+        typeof payload.workspaceRevision === 'number' ? payload.workspaceRevision : null;
       const source = typeof payload.source === 'string' ? payload.source : undefined;
       const changedIds = Array.isArray(payload.changedBlockIds)
         ? payload.changedBlockIds.filter((id): id is string => typeof id === 'string')
@@ -5609,6 +5858,11 @@ export class StudioStore {
         return;
       }
 
+      // W3-04: Reject stale SSE workspace pushes carrying an older Host revision
+      if (incomingRev !== null && this.hostWorkspaceRevision > 0 && incomingRev < this.hostWorkspaceRevision) {
+        return;
+      }
+
       if (source === 'agent_tool') {
         if (incoming.updatedAt !== this.lastSyncedUpdatedAt) {
           this.past = [
@@ -5621,8 +5875,12 @@ export class StudioStore {
           ];
           this.future = [];
           this.workspace = incoming;
+          this.localWorkspaceVersion += 1;
           this.compiled = compileWorkspaceAst(incoming);
           this.lastSyncedUpdatedAt = incoming.updatedAt;
+          if (incomingRev !== null) {
+            this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, incomingRev);
+          }
           this.dirtyFromPreset = true;
           if (changedIds.length > 0) {
             this.flashHighlight(changedIds);
@@ -5635,9 +5893,39 @@ export class StudioStore {
         return;
       }
 
-      if (incoming.updatedAt !== this.lastSyncedUpdatedAt) {
+      // W3-04: When revision is missing or local unsynced edits / active refine gate are in progress,
+      // do not let stale SSE echoes overwrite the current canvas or revert review_first -> auto_run!
+      if (incomingRev === null) {
+        if (this.syncTimer !== null || this.pendingWorkspaceSyncCount > 0) {
+          return;
+        }
+        if (
+          this.lastSyncedUpdatedAt &&
+          Date.parse(incoming.updatedAt) < Date.parse(this.lastSyncedUpdatedAt)
+        ) {
+          return;
+        }
+        if (
+          this.inpaintModal.open &&
+          this.inpaintModal.refineContext &&
+          this.workspace.gateMode === 'review_first' &&
+          incoming.gateMode === 'auto_run'
+        ) {
+          return;
+        }
+      }
+
+      if (
+        incoming.updatedAt !== this.lastSyncedUpdatedAt ||
+        (incomingRev !== null && incomingRev > this.hostWorkspaceRevision)
+      ) {
         this.workspace = incoming;
+        this.localWorkspaceVersion += 1;
         this.compiled = compileWorkspaceAst(incoming);
+        this.lastSyncedUpdatedAt = incoming.updatedAt;
+        if (incomingRev !== null) {
+          this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, incomingRev);
+        }
         this.emit();
       }
       return;
@@ -6088,6 +6376,13 @@ export class StudioStore {
               data.workspace.updatedAt !== this.lastSyncedUpdatedAt
             ) {
               this.workspace = data.workspace;
+              this.localWorkspaceVersion += 1;
+              if (typeof data.workspaceRevision === 'number') {
+                this.hostWorkspaceRevision = Math.max(
+                  this.hostWorkspaceRevision,
+                  data.workspaceRevision,
+                );
+              }
               this.compiled = compileWorkspaceAst(data.workspace);
               this.emit();
             }

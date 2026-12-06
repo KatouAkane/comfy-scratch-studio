@@ -275,7 +275,11 @@ describe('T020-W2B: one-click batch / gallery single-image inpaint refine', () =
     ws = store.getSnapshot().workspace;
     expect(String(findChainBlock(ws, 'prompt_positive')?.params.text)).toContain('detailed eyes');
     expect(store.getSnapshot().compiled.ok).toBe(false);
-    expect(store.getSnapshot().compiled.diagnostics.some((d) => d.severity === 'BLOCK')).toBe(true);
+    expect(
+      store.getSnapshot().compiled.diagnostics.some(
+        (d) => d.code === 'E_KREA2_CFG_LARGE_MASK_DEADLOCK' && d.severity === 'BLOCK',
+      ),
+    ).toBe(true);
   });
 
   it('applies intent hints as a pure AST transform and ignores free painting', () => {

@@ -690,15 +690,36 @@ for (const entry of DANBOORU_BILINGUAL_ENTRIES) {
   }
 }
 
+const WEIGHTED_TAG_RE = /^\((.+):([+-]?(?:\d+(?:\.\d*)?|\.\d+))\)$/;
+
+/**
+ * Unified bare-tag normalization key (W3-13): strips optional signed numeric weight wrapper
+ * `(tag:1.2)` / `(tag:+1.2)`, normalizes underscores/whitespace & case, and resolves
+ * known Chinese dictionary names/aliases to their canonical English bare tag key.
+ */
+export function normalizeDanbooruBareTagKey(rawTag: string): string {
+  const trimmed = rawTag.trim();
+  const weighted = WEIGHTED_TAG_RE.exec(trimmed);
+  const bare = normalize(weighted?.[1] ?? trimmed);
+  const entry = entriesByName.get(bare);
+  return entry ? normalize(entry.en) : bare;
+}
+
 export function translateZhInputToDanbooruTag(rawInput: string): {
   readonly enTag: string; readonly zhLabel: string | null; readonly translated: boolean;
 } {
-  const weighted = /^\((.+):([+-]?(?:\d+(?:\.\d*)?|\.\d+))\)$/.exec(rawInput.trim());
-  const name = normalize(weighted?.[1] ?? rawInput);
+  const trimmed = rawInput.trim();
+  const weighted = WEIGHTED_TAG_RE.exec(trimmed);
+  const name = normalize(weighted?.[1] ?? trimmed);
   const entry = entriesByName.get(name);
   if (!entry) return { enTag: rawInput, zhLabel: null, translated: false };
-  const enTag = weighted ? '(' + entry.en + ':' + weighted[2] + ')' : entry.en;
-  return { enTag, zhLabel: entry.zh, translated: name !== normalize(entry.en) };
+  const translated = name !== normalize(entry.en);
+  const enTag = translated
+    ? weighted
+      ? '(' + entry.en + ':' + weighted[2] + ')'
+      : entry.en
+    : trimmed;
+  return { enTag, zhLabel: entry.zh, translated };
 }
 
 export function lookupDanbooruZhLabel(rawTag: string): string | null {

@@ -2016,6 +2016,29 @@ export function apply(
     settings.comfySharedDir,
     settings.simulatorMode,
   );
+  let workspaceRevision = 1;
+
+  const setGateModeOnAst = (
+    ws: ScratchWorkspaceAst,
+    mode: ExecutionGateMode,
+  ): ScratchWorkspaceAst => {
+    const rootBlock = ws.blocks[ws.rootHatId];
+    const nextBlocks = rootBlock
+      ? {
+          ...ws.blocks,
+          [ws.rootHatId]: {
+            ...rootBlock,
+            params: { ...rootBlock.params, gateMode: mode },
+          },
+        }
+      : ws.blocks;
+    return {
+      ...ws,
+      gateMode: mode,
+      blocks: nextBlocks,
+      updatedAt: new Date(runtimeDeps?.now ? runtimeDeps.now() : Date.now()).toISOString(),
+    };
+  };
 
   let pendingWorkspace: ScratchWorkspaceAst | undefined;
   let pendingWorkspaceSeq = 0;
@@ -2084,13 +2107,15 @@ export function apply(
       throw lastWorkspacePersistError;
     }
   }
-  function schedulePersistWorkspace(ws: ScratchWorkspaceAst): void {
+  function schedulePersistWorkspace(ws: ScratchWorkspaceAst): number {
     activeWorkspace = ws;
-    if (!persistState) return;
+    workspaceRevision += 1;
+    if (!persistState) return workspaceRevision;
     pendingWorkspace = ws;
     pendingWorkspaceSeq += 1;
     clearTimeout(persistTimer);
     persistTimer = setTimeout(() => void flushWorkspacePersistence(), 150);
+    return workspaceRevision;
   }
 
   let eventSeq = 0;
@@ -2619,6 +2644,7 @@ export function apply(
   const buildSnapshotPayload = (): Record<string, unknown> => ({
     health: buildHealthSnapshot(),
     workspace: activeWorkspace,
+    workspaceRevision,
     customPresets: runtime.presetLibrary.getCachedList(),
     galleryEntries: runtime.galleryLibrary.getCachedList(),
     activeSweep: batchSweepManager.getActiveSweep(),
@@ -2668,6 +2694,7 @@ export function apply(
       const compiled = compileWorkspaceAst(activeWorkspace);
       broadcastSse('workspace_updated', {
         workspace: activeWorkspace,
+        workspaceRevision,
         compiled,
         ...(meta?.source ? { source: meta.source } : {}),
         ...(meta?.changedBlockIds ? { changedBlockIds: meta.changedBlockIds } : {}),
@@ -2745,6 +2772,37 @@ export function apply(
             sendJson(res, 200, {
               ok: true,
               workspace: hostCompiled.workspace,
+              workspaceRevision,
+              compiled: hostCompiled.compiled,
+            });
+            return;
+          }
+
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/workspace/gate-mode`) {
+            const body = await readJsonBody(req);
+            const rawMode = body.gateMode;
+            if (rawMode !== 'review_first' && rawMode !== 'auto_run') {
+              sendJson(res, 400, {
+                ok: false,
+                error: 'gateMode must be review_first or auto_run',
+              });
+              return;
+            }
+            // W3-04: Synchronously commit gate switch BEFORE any async compilation so concurrent
+            // Agent Tool generate requests immediately observe the authoritative review_first gate.
+            const updatedAst = setGateModeOnAst(activeWorkspace, rawMode);
+            const committedRevision = schedulePersistWorkspace(updatedAst);
+            const hostCompiled = await compileWorkspaceOnHost(updatedAst);
+            broadcastSse('workspace_updated', {
+              workspace: activeWorkspace,
+              workspaceRevision: committedRevision,
+              compiled: hostCompiled.compiled,
+              source: 'http_api',
+            });
+            sendJson(res, 200, {
+              ok: true,
+              workspace: activeWorkspace,
+              workspaceRevision: committedRevision,
               compiled: hostCompiled.compiled,
             });
             return;
@@ -2757,15 +2815,42 @@ export function apply(
               sendJson(res, 400, { ok: false, error: 'Invalid ScratchWorkspaceAst payload' });
               return;
             }
+            const baseRevision =
+              typeof body.baseRevision === 'number' && Number.isInteger(body.baseRevision)
+                ? body.baseRevision
+                : undefined;
+            if (baseRevision !== undefined && baseRevision !== workspaceRevision) {
+              sendJson(res, 409, {
+                ok: false,
+                code: 'E_WORKSPACE_STALE_REVISION',
+                error: '工作区版本已过期，已拒绝旧写入覆盖当前画布',
+                workspaceRevision,
+                workspace: activeWorkspace,
+              });
+              return;
+            }
+            const revBeforeCompile = workspaceRevision;
             const hostCompiled = await compileWorkspaceOnHost(candidate);
-            schedulePersistWorkspace(hostCompiled.workspace);
+            if (workspaceRevision !== revBeforeCompile) {
+              sendJson(res, 409, {
+                ok: false,
+                code: 'E_WORKSPACE_STALE_REVISION',
+                error: '写入期间工作区已被更新，已拒绝过期写入',
+                workspaceRevision,
+                workspace: activeWorkspace,
+              });
+              return;
+            }
+            const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
             broadcastSse('workspace_updated', {
               workspace: activeWorkspace,
+              workspaceRevision: nextRev,
               compiled: hostCompiled.compiled,
             });
             sendJson(res, 200, {
               ok: true,
               workspace: activeWorkspace,
+              workspaceRevision: nextRev,
               compiled: hostCompiled.compiled,
             });
             return;
@@ -3009,9 +3094,10 @@ export function apply(
               forceReviewFirst: true,
             });
             const hostCompiled = await compileWorkspaceOnHost(restoredAst);
-            schedulePersistWorkspace(hostCompiled.workspace);
+            const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
             broadcastSse('workspace_updated', {
               workspace: activeWorkspace,
+              workspaceRevision: nextRev,
               compiled: hostCompiled.compiled,
               source: 'http_api',
               actionSummaryZh: lockSeed
@@ -3023,6 +3109,7 @@ export function apply(
               entry,
               lockSeed,
               workspace: activeWorkspace,
+              workspaceRevision: nextRev,
               compiled: hostCompiled.compiled,
             });
             return;
@@ -4135,7 +4222,7 @@ export function apply(
               ...(sweepId ? { sweepId } : {}),
             });
             const effShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
-            schedulePersistWorkspace(hydrateWorkspaceForInstalledKreaWeights(
+            const nextRev = schedulePersistWorkspace(hydrateWorkspaceForInstalledKreaWeights(
               applied.workspace,
               effShared,
               settings.simulatorMode,
@@ -4143,6 +4230,7 @@ export function apply(
             const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
             broadcastSse('workspace_updated', {
               workspace: activeWorkspace,
+              workspaceRevision: nextRev,
               compiled: hostCompiled.compiled,
               source: 'http_api',
               awaitingUserApproval: true,
@@ -4154,6 +4242,7 @@ export function apply(
               cellIndex: applied.cell.cellIndex,
               seed: applied.cell.seed,
               workspace: activeWorkspace,
+              workspaceRevision: nextRev,
               compiled: hostCompiled.compiled,
             });
             return;

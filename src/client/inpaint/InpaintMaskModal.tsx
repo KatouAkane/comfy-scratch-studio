@@ -245,8 +245,14 @@ export function InpaintMaskModal({
     [hydrateBuffersIntoCanvases],
   );
 
-  // Load modal initial image whenever opened
+  const activeSessionIdRef = useRef<number>(modal.sessionId);
+  const isOpenRef = useRef<boolean>(isOpen);
+  activeSessionIdRef.current = modal.sessionId;
+  isOpenRef.current = isOpen;
+
+  // Load modal initial image whenever opened or session changes
   useEffect(() => {
+    setSavingMask(false);
     if (!isOpen) return;
     setTool('brush');
     setRefineIntent('free');
@@ -267,7 +273,7 @@ export function InpaintMaskModal({
       setPaintedPixels(0);
       setTotalPixels(0);
     }
-  }, [isOpen, modal.sourceImageUrl, modal.sourceFilename, loadFromRawBytesOrUrl]);
+  }, [isOpen, modal.sessionId, modal.sourceImageUrl, modal.sourceFilename, loadFromRawBytesOrUrl]);
 
   const handleUndoStroke = useCallback(() => {
     const stack = undoStackRef.current;
@@ -428,11 +434,16 @@ export function InpaintMaskModal({
       setErrorZh('请先使用画笔涂抹需要重绘的区域（当前涂抹面积为 0%）。');
       return;
     }
+    const commitSessionId = modal.sessionId;
     setSavingMask(true);
     setErrorZh(null);
     try {
       const mergedRgba = synthesizeNonDestructiveRgba(sourceRgba, mask);
       const pngBytes = await encodeNonInterlacedRgbaPng(mergedRgba, imgDims.width, imgDims.height);
+      // W3-05: Discard immediately if the user closed or switched the modal during PNG encoding!
+      if (!isOpenRef.current || activeSessionIdRef.current !== commitSessionId) {
+        return;
+      }
       const dataBase64 = uint8ArrayToBase64(pngBytes);
       const cleanStem = activeFilename
         .replace(/\.[^.]+$/, '')
@@ -443,14 +454,23 @@ export function InpaintMaskModal({
         dataBase64,
         clientMaskAreaRatio: maskAreaRatio,
         refineIntent,
+        sessionId: commitSessionId,
       });
+      if (!isOpenRef.current || activeSessionIdRef.current !== commitSessionId) {
+        return;
+      }
       if (!ok) {
         setErrorZh('上传遮罩 PNG 未成功，请检查工作台提示并重试。');
       }
     } catch (err) {
+      if (!isOpenRef.current || activeSessionIdRef.current !== commitSessionId) {
+        return;
+      }
       setErrorZh(err instanceof Error ? err.message : '合成非破坏性 RGBA 遮罩 PNG 失败');
     } finally {
-      setSavingMask(false);
+      if (activeSessionIdRef.current === commitSessionId) {
+        setSavingMask(false);
+      }
     }
   };
 
@@ -467,7 +487,7 @@ export function InpaintMaskModal({
       aria-label="手绘局部重绘遮罩板"
       data-inpaint-modal="true"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) {
+        if (e.target === e.currentTarget && !savingMask) {
           store.closeInpaintMaskModal();
         }
       }}
@@ -605,7 +625,7 @@ export function InpaintMaskModal({
               <span>
                 {refineContext.recipeRestored
                   ? '已载入这张图的原配方与锁定种子'
-                  : '已载入这张图（沿用当前积木配方）'}
+                  : '已载入这张图（沿用当前积木配方与种子）'}
                 {' · '}
                 {refineContext.gateForcedReview ? '已为你切回「先审积木再跑」' : '保持「先审积木再跑」'}
                 ，应用后不会自动出图
