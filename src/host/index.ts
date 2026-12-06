@@ -3179,33 +3179,38 @@ export function apply(
               ...(presetId !== undefined ? { presetId } : {}),
             });
 
-            // Stamp active workspace's rootHat presetId so the newly saved card highlights immediately
+            // Stamp active workspace's rootHat presetId so the newly saved card highlights immediately (single revision bump!)
             const rootHat = activeWorkspace.blocks[activeWorkspace.rootHatId];
-            if (rootHat) {
-              schedulePersistWorkspace({
-                ...activeWorkspace,
-                title: saved.preset.labelZh,
-                blocks: {
-                  ...activeWorkspace.blocks,
-                  [activeWorkspace.rootHatId]: {
-                    ...rootHat,
-                    params: {
-                      ...rootHat.params,
-                      presetId: saved.preset.presetId,
+            const stampedWorkspace: ScratchWorkspaceAst = rootHat
+              ? {
+                  ...activeWorkspace,
+                  title: saved.preset.labelZh,
+                  blocks: {
+                    ...activeWorkspace.blocks,
+                    [activeWorkspace.rootHatId]: {
+                      ...rootHat,
+                      params: {
+                        ...rootHat.params,
+                        presetId: saved.preset.presetId,
+                      },
                     },
                   },
-                },
-                updatedAt: new Date().toISOString(),
-              });
-            }
-            const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
-            schedulePersistWorkspace(hostCompiled.workspace);
+                  updatedAt: new Date().toISOString(),
+                }
+              : activeWorkspace;
+            const hostCompiled = await compileWorkspaceOnHost(stampedWorkspace, {
+              route: 'presets_save',
+            });
+            const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
+            const committedAst = activeWorkspace;
 
             broadcastSse('presets_updated', {
               customPresets: saved.allPresets,
             });
             broadcastSse('workspace_updated', {
-              workspace: activeWorkspace,
+              workspace: committedAst,
+              workspaceRevision: nextRev,
+              gateMode: committedAst.gateMode,
               compiled: hostCompiled.compiled,
             });
             sendJson(res, 200, {
@@ -3213,7 +3218,9 @@ export function apply(
               created: saved.created,
               preset: saved.preset,
               customPresets: saved.allPresets,
-              workspace: activeWorkspace,
+              workspace: committedAst,
+              workspaceRevision: nextRev,
+              gateMode: committedAst.gateMode,
               compiled: hostCompiled.compiled,
             });
             return;
@@ -3224,8 +3231,10 @@ export function apply(
             const presetId = typeof body.presetId === 'string' ? body.presetId : '';
             const removed = await runtime.presetLibrary.deletePreset(presetId);
             const rootHat = activeWorkspace.blocks[activeWorkspace.rootHatId];
+            let updatedWorkspaceOnDelete: ScratchWorkspaceAst | undefined;
+            let updatedRevisionOnDelete: number | undefined;
             if (rootHat && rootHat.params.presetId === removed.deleted.presetId) {
-              schedulePersistWorkspace({
+              const clearedWs: ScratchWorkspaceAst = {
                 ...activeWorkspace,
                 blocks: {
                   ...activeWorkspace.blocks,
@@ -3238,11 +3247,16 @@ export function apply(
                   },
                 },
                 updatedAt: new Date().toISOString(),
+              };
+              const hostCompiled = await compileWorkspaceOnHost(clearedWs, {
+                route: 'presets_delete',
               });
-              const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
-              schedulePersistWorkspace(hostCompiled.workspace);
+              updatedRevisionOnDelete = schedulePersistWorkspace(hostCompiled.workspace);
+              updatedWorkspaceOnDelete = activeWorkspace;
               broadcastSse('workspace_updated', {
-                workspace: activeWorkspace,
+                workspace: updatedWorkspaceOnDelete,
+                workspaceRevision: updatedRevisionOnDelete,
+                gateMode: updatedWorkspaceOnDelete.gateMode,
                 compiled: hostCompiled.compiled,
               });
             }
@@ -3253,6 +3267,10 @@ export function apply(
               ok: true,
               deletedPresetId: removed.deleted.presetId,
               customPresets: removed.allPresets,
+              ...(updatedWorkspaceOnDelete ? { workspace: updatedWorkspaceOnDelete } : {}),
+              ...(updatedRevisionOnDelete !== undefined
+                ? { workspaceRevision: updatedRevisionOnDelete }
+                : {}),
             });
             return;
           }
@@ -3389,10 +3407,15 @@ export function apply(
               inputDir: runtime.processManager.activeInputDir,
               frozenInputDir: runtime.processManager.activeFrozenInputDir,
             });
-            const hostCompiled = await compileWorkspaceOnHost(sent.workspace);
-            schedulePersistWorkspace(hostCompiled.workspace);
+            const hostCompiled = await compileWorkspaceOnHost(sent.workspace, {
+              route: 'gallery_send_to_input',
+            });
+            const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
+            const committedAst = activeWorkspace;
             broadcastSse('workspace_updated', {
-              workspace: activeWorkspace,
+              workspace: committedAst,
+              workspaceRevision: nextRev,
+              gateMode: committedAst.gateMode,
               compiled: hostCompiled.compiled,
               source: 'http_api',
               changedBlockIds: [sent.mountedBlockId],
@@ -3409,7 +3432,9 @@ export function apply(
               maskAreaRatio: sent.maskAreaRatio,
               mountedBlockId: sent.mountedBlockId,
               removedBlockIds: sent.removedBlockIds,
-              workspace: activeWorkspace,
+              workspace: committedAst,
+              workspaceRevision: nextRev,
+              gateMode: committedAst.gateMode,
               compiled: hostCompiled.compiled,
             });
             return;
@@ -3540,6 +3565,8 @@ export function apply(
               health: buildHealthSnapshot(),
               curatedPacks: packs,
               workspace: activeWorkspace,
+              workspaceRevision,
+              gateMode: activeWorkspace.gateMode,
             });
             return;
           }
@@ -3623,21 +3650,28 @@ export function apply(
               sendJson(res, 400, { ok: false, error: 'Invalid base model packId' });
               return;
             }
-            schedulePersistWorkspace(runtime.bootstrapProvisioner.applyInstalledPackToWorkspace(
+            const packCandidate = runtime.bootstrapProvisioner.applyInstalledPackToWorkspace(
               activeWorkspace,
               body.packId,
-            ));
-            const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
-            schedulePersistWorkspace(hostCompiled.workspace);
+            );
+            const hostCompiled = await compileWorkspaceOnHost(packCandidate, {
+              route: 'bootstrap_use_pack',
+            });
+            const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
+            const committedAst = activeWorkspace;
             broadcastSse('workspace_updated', {
-              workspace: activeWorkspace,
+              workspace: committedAst,
+              workspaceRevision: nextRev,
+              gateMode: committedAst.gateMode,
               compiled: hostCompiled.compiled,
               source: 'http_api',
               actionSummaryZh: `已切换画布底座为「${body.packId}」`,
             });
             sendJson(res, 200, {
               ok: true,
-              workspace: activeWorkspace,
+              workspace: committedAst,
+              workspaceRevision: nextRev,
+              gateMode: committedAst.gateMode,
               compiled: hostCompiled.compiled,
             });
             return;
@@ -3684,13 +3718,25 @@ export function apply(
               userConfirmed,
             });
             const nodes = await runtime.customNodeManager.listNodes();
-            const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
-            schedulePersistWorkspace(hostCompiled.workspace);
+            const hostCompiled = await compileWorkspaceOnHost(activeWorkspace, {
+              route: 'nodes_install',
+            });
+            const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
+            const committedAst = activeWorkspace;
             broadcastSse('workspace_updated', {
-              workspace: activeWorkspace,
+              workspace: committedAst,
+              workspaceRevision: nextRev,
+              gateMode: committedAst.gateMode,
               compiled: hostCompiled.compiled,
             });
-            sendJson(res, 200, { ok: true, job, nodes, compiled: hostCompiled.compiled });
+            sendJson(res, 200, {
+              ok: true,
+              job,
+              nodes,
+              workspace: committedAst,
+              workspaceRevision: nextRev,
+              compiled: hostCompiled.compiled,
+            });
             return;
           }
 
@@ -3700,13 +3746,24 @@ export function apply(
               nodeId: body.nodeId,
               enabled: body.enabled === true,
             });
-            const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
-            schedulePersistWorkspace(hostCompiled.workspace);
+            const hostCompiled = await compileWorkspaceOnHost(activeWorkspace, {
+              route: 'nodes_toggle',
+            });
+            const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
+            const committedAst = activeWorkspace;
             broadcastSse('workspace_updated', {
-              workspace: activeWorkspace,
+              workspace: committedAst,
+              workspaceRevision: nextRev,
+              gateMode: committedAst.gateMode,
               compiled: hostCompiled.compiled,
             });
-            sendJson(res, 200, { ok: true, nodes, compiled: hostCompiled.compiled });
+            sendJson(res, 200, {
+              ok: true,
+              nodes,
+              workspace: committedAst,
+              workspaceRevision: nextRev,
+              compiled: hostCompiled.compiled,
+            });
             return;
           }
 
@@ -3883,13 +3940,16 @@ export function apply(
                 ...(strengthClip !== undefined ? { strengthClip } : {}),
               });
               if (mounted.mounted) {
-                schedulePersistWorkspace(mounted.workspace);
+                const nextRev = schedulePersistWorkspace(mounted.workspace);
+                const committedAst = activeWorkspace;
                 mountedToCanvas = true;
                 mountedBlockId = mounted.blockId;
-                updatedWorkspace = mounted.workspace;
+                updatedWorkspace = committedAst;
                 updatedCompiled = mounted.compiled;
                 broadcastSse('workspace_updated', {
-                  workspace: activeWorkspace,
+                  workspace: committedAst,
+                  workspaceRevision: nextRev,
+                  gateMode: committedAst.gateMode,
                   compiled: updatedCompiled,
                   source: 'http_api',
                   changedBlockIds: [mounted.blockId],
@@ -3906,7 +3966,7 @@ export function apply(
               mountedToCanvas,
               ...(mountedBlockId ? { mountedBlockId } : {}),
               ...(mountRejectedReasonZh ? { mountRejectedReasonZh } : {}),
-              ...(updatedWorkspace ? { workspace: updatedWorkspace } : {}),
+              ...(updatedWorkspace ? { workspace: updatedWorkspace, workspaceRevision } : {}),
               ...(updatedCompiled ? { compiled: updatedCompiled } : {}),
             });
             return;
@@ -3935,9 +3995,12 @@ export function apply(
               sendJson(res, 422, { ok: false, error: mounted.reasonZh });
               return;
             }
-            schedulePersistWorkspace(mounted.workspace);
+            const nextRev = schedulePersistWorkspace(mounted.workspace);
+            const committedAst = activeWorkspace;
             broadcastSse('workspace_updated', {
-              workspace: activeWorkspace,
+              workspace: committedAst,
+              workspaceRevision: nextRev,
+              gateMode: committedAst.gateMode,
               compiled: mounted.compiled,
               source: 'http_api',
               changedBlockIds: [mounted.blockId],
@@ -3946,7 +4009,8 @@ export function apply(
             sendJson(res, 200, {
               ok: true,
               blockId: mounted.blockId,
-              workspace: mounted.workspace,
+              workspace: committedAst,
+              workspaceRevision: nextRev,
               compiled: mounted.compiled,
             });
             return;
@@ -4193,9 +4257,12 @@ export function apply(
               currentGateMode: activeWorkspace.gateMode,
               ...(strengthModel !== undefined ? { strengthModel } : {}),
             });
-            schedulePersistWorkspace(built.workspace);
+            const nextRev = schedulePersistWorkspace(built.workspace);
+            const committedAst = activeWorkspace;
             broadcastSse('workspace_updated', {
-              workspace: activeWorkspace,
+              workspace: committedAst,
+              workspaceRevision: nextRev,
+              gateMode: committedAst.gateMode,
               compiled: built.compiled,
               source: 'http_api',
               changedBlockIds: [built.mountedBlockId, built.promptBlockId].filter(Boolean),
@@ -4210,7 +4277,8 @@ export function apply(
               baseArch: built.baseArch,
               mountedBlockId: built.mountedBlockId,
               promptBlockId: built.promptBlockId,
-              workspace: built.workspace,
+              workspace: committedAst,
+              workspaceRevision: nextRev,
               compiled: built.compiled,
               summaryZh: built.summaryZh,
             });
@@ -4907,10 +4975,15 @@ export function apply(
                 });
                 return;
               }
-              schedulePersistWorkspace(candidateWorkspace);
+              authoritativeGateMode = 'review_first';
+              gateModeEpoch += 1;
+              const nextRev = schedulePersistWorkspace(candidateWorkspace);
+              const committedAst = activeWorkspace;
               compiled = candidateCompiled;
               broadcastSse('workspace_updated', {
-                workspace: activeWorkspace,
+                workspace: committedAst,
+                workspaceRevision: nextRev,
+                gateMode: committedAst.gateMode,
                 compiled,
                 source: 'http_api',
                 actionSummaryZh: report.headlineZh,
@@ -4921,7 +4994,9 @@ export function apply(
               ok: true,
               appliedToWorkspace: applyToWorkspace,
               report,
-              ...(compiled ? { workspace: activeWorkspace, compiled } : {}),
+              ...(compiled
+                ? { workspace: activeWorkspace, workspaceRevision, compiled }
+                : {}),
             });
             return;
           }

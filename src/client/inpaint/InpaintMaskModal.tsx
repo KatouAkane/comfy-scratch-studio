@@ -247,8 +247,12 @@ export function InpaintMaskModal({
 
   const activeSessionIdRef = useRef<number>(modal.sessionId);
   const isOpenRef = useRef<boolean>(isOpen);
+  const activeWorkspaceVersionRef = useRef<number>(snapshot.localWorkspaceVersion);
+  const activeStageSelectionVersionRef = useRef<number>(snapshot.stageSelectionVersion);
   activeSessionIdRef.current = modal.sessionId;
   isOpenRef.current = isOpen;
+  activeWorkspaceVersionRef.current = snapshot.localWorkspaceVersion;
+  activeStageSelectionVersionRef.current = snapshot.stageSelectionVersion;
 
   // Load modal initial image whenever opened or session changes
   useEffect(() => {
@@ -435,13 +439,20 @@ export function InpaintMaskModal({
       return;
     }
     const commitSessionId = modal.sessionId;
+    const commitWorkspaceVersion = modal.boundWorkspaceVersion;
+    const commitStageSelectionVersion = modal.boundStageSelectionVersion;
     setSavingMask(true);
     setErrorZh(null);
     try {
       const mergedRgba = synthesizeNonDestructiveRgba(sourceRgba, mask);
       const pngBytes = await encodeNonInterlacedRgbaPng(mergedRgba, imgDims.width, imgDims.height);
-      // W3-05: Discard immediately if the user closed or switched the modal during PNG encoding!
-      if (!isOpenRef.current || activeSessionIdRef.current !== commitSessionId) {
+      // W3-05 / W3R-08: Discard immediately if modal closed/reopened, workspace replaced, or stage artwork/index changed during PNG encoding!
+      if (
+        !isOpenRef.current ||
+        activeSessionIdRef.current !== commitSessionId ||
+        activeWorkspaceVersionRef.current !== commitWorkspaceVersion ||
+        activeStageSelectionVersionRef.current !== commitStageSelectionVersion
+      ) {
         return;
       }
       const dataBase64 = uint8ArrayToBase64(pngBytes);

@@ -270,6 +270,7 @@ export interface InpaintMaskModalState {
   readonly sessionId: number;
   readonly boundWorkspaceId: string | null;
   readonly boundWorkspaceVersion: number;
+  readonly boundStageSelectionVersion: number;
   readonly targetBlockId: string | null;
   readonly sourceImageUrl: string | null;
   readonly sourceFilename: string;
@@ -462,6 +463,8 @@ export interface StudioStoreSnapshot {
   readonly selectedStageJobId: string | null;
   readonly selectedGalleryEntryId: string | null;
   readonly selectedImageIndex: number;
+  readonly localWorkspaceVersion: number;
+  readonly stageSelectionVersion: number;
   readonly livePreview: LivePreviewFrame | null;
   readonly pipStageOpen: boolean;
   readonly popoutGuideNoticeZh: string | null;
@@ -534,12 +537,15 @@ export interface StudioTransport {
     readonly preset?: CustomStylePresetRecord;
     readonly customPresets?: readonly CustomStylePresetRecord[];
     readonly workspace?: ScratchWorkspaceAst;
+    readonly workspaceRevision?: number;
     readonly error?: string;
   }>;
   readonly deleteCustomPreset?: (presetId: string) => Promise<{
     readonly ok: boolean;
     readonly deletedPresetId?: string;
     readonly customPresets?: readonly CustomStylePresetRecord[];
+    readonly workspace?: ScratchWorkspaceAst;
+    readonly workspaceRevision?: number;
     readonly error?: string;
   }>;
   readonly submitQueue?: (params: {
@@ -1092,6 +1098,7 @@ const DEFAULT_INPAINT_MODAL_STATE: InpaintMaskModalState = {
   sessionId: 0,
   boundWorkspaceId: null,
   boundWorkspaceVersion: 0,
+  boundStageSelectionVersion: 0,
   targetBlockId: null,
   sourceImageUrl: null,
   sourceFilename: 'inpaint_mask.png',
@@ -2008,8 +2015,10 @@ export class StudioStore {
   private lastSyncedUpdatedAt: string | null = null;
   private hostWorkspaceRevision = 0;
   private localWorkspaceVersion = 0;
+  private stageSelectionVersion = 0;
   private inpaintSessionSeq = 0;
   private pendingWorkspaceSyncCount = 0;
+  private syncAttemptSeq = 0;
   private activeConnections = 0;
   private closeEventStream: (() => void) | null = null;
   private cachedSnapshot: StudioStoreSnapshot;
@@ -2075,6 +2084,8 @@ export class StudioStore {
       selectedStageJobId: this.selectedStageJobId,
       selectedGalleryEntryId: this.selectedGalleryEntryId,
       selectedImageIndex: this.selectedImageIndex,
+      localWorkspaceVersion: this.localWorkspaceVersion,
+      stageSelectionVersion: this.stageSelectionVersion,
       livePreview: this.livePreview,
       pipStageOpen: this.pipStageOpen,
       popoutGuideNoticeZh: this.popoutGuideNoticeZh,
@@ -2098,29 +2109,128 @@ export class StudioStore {
     }
   }
 
+  private recordHostRevision(rev: unknown): void {
+    if (typeof rev === 'number' && Number.isFinite(rev) && rev > 0) {
+      this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, rev);
+    }
+  }
+
+  private adoptAuthoritativeWorkspace(
+    nextAst: ScratchWorkspaceAst,
+    options?: {
+      readonly compiled?: CompileOutput;
+      readonly workspaceRevision?: number;
+      readonly markSynced?: boolean;
+    },
+  ): void {
+    this.workspace = nextAst;
+    this.localWorkspaceVersion += 1;
+    this.compiled = options?.compiled ?? compileWorkspaceAst(nextAst);
+    if (options?.markSynced !== false) {
+      this.lastSyncedUpdatedAt = nextAst.updatedAt;
+    }
+    this.recordHostRevision(options?.workspaceRevision);
+  }
+
   private scheduleWorkspaceSync(ast: ScratchWorkspaceAst): void {
     this.lastSyncedUpdatedAt = ast.updatedAt;
     if (!this.transport.putWorkspace) return;
     if (this.syncTimer) clearTimeout(this.syncTimer);
+    // W3R-03: Capture baseRevision AT EDIT TIME (synchronously), never inside the 180ms timer callback!
+    const editBaseRevision = this.hostWorkspaceRevision > 0 ? this.hostWorkspaceRevision : undefined;
+    const editLocalVersion = this.localWorkspaceVersion;
+    this.syncAttemptSeq += 1;
+    const attemptId = this.syncAttemptSeq;
+
+    const sendPutWithConflictReconcile = async (
+      payloadAst: ScratchWorkspaceAst,
+      baseRev: number | undefined,
+      retriesLeft: number,
+    ): Promise<void> => {
+      this.pendingWorkspaceSyncCount += 1;
+      try {
+        const res = await Promise.resolve(
+          this.transport.putWorkspace?.(
+            payloadAst,
+            baseRev !== undefined ? { baseRevision: baseRev } : undefined,
+          ),
+        );
+        if (!res || typeof res !== 'object') return;
+        this.recordHostRevision(res.workspaceRevision);
+
+        if (res.ok === false && res.status === 409) {
+          // Newer local edit already superseded this attempt
+          if (attemptId !== this.syncAttemptSeq || this.localWorkspaceVersion !== editLocalVersion) {
+            return;
+          }
+          const latestHostAst = res.workspace;
+          const latestHostRev =
+            typeof res.workspaceRevision === 'number' && res.workspaceRevision > 0
+              ? res.workspaceRevision
+              : this.hostWorkspaceRevision;
+
+          if (latestHostAst && retriesLeft > 0 && latestHostRev > 0) {
+            // Reconcile: preserve Host's authoritative gateMode (never revert review_first!) & rootHat presetId stamp,
+            // while keeping the user's uncommitted local block edits on the same workspace.
+            let reconciledAst: ScratchWorkspaceAst = {
+              ...payloadAst,
+              gateMode: latestHostAst.gateMode,
+              updatedAt: new Date().toISOString(),
+            };
+            const hostRoot = latestHostAst.blocks[latestHostAst.rootHatId];
+            const localRoot = reconciledAst.blocks[reconciledAst.rootHatId];
+            if (hostRoot && localRoot) {
+              reconciledAst = {
+                ...reconciledAst,
+                blocks: {
+                  ...reconciledAst.blocks,
+                  [reconciledAst.rootHatId]: {
+                    ...localRoot,
+                    params: {
+                      ...localRoot.params,
+                      gateMode: latestHostAst.gateMode,
+                      ...(hostRoot.params.presetId !== undefined
+                        ? { presetId: hostRoot.params.presetId }
+                        : {}),
+                    },
+                  },
+                },
+              };
+            }
+            this.workspace = reconciledAst;
+            this.compiled = compileWorkspaceAst(reconciledAst);
+            this.lastSyncedUpdatedAt = reconciledAst.updatedAt;
+            this.emit();
+            await sendPutWithConflictReconcile(reconciledAst, latestHostRev, retriesLeft - 1);
+            return;
+          }
+
+          if (latestHostAst) {
+            this.adoptAuthoritativeWorkspace(latestHostAst, {
+              workspaceRevision: latestHostRev,
+            });
+          }
+          this.flashStatus(
+            res.error ?? '画布版本冲突，已同步后端最新状态，请核对刚才的编辑后重试',
+          );
+          this.emit();
+          return;
+        }
+
+        if (res.ok === false) {
+          this.flashStatus(res.error ?? '画布同步后端失败，请重试保存');
+          this.emit();
+        }
+      } catch {
+        // Offline / transient network error
+      } finally {
+        this.pendingWorkspaceSyncCount = Math.max(0, this.pendingWorkspaceSyncCount - 1);
+      }
+    };
+
     this.syncTimer = setTimeout(() => {
       this.syncTimer = null;
-      const baseRevision = this.hostWorkspaceRevision > 0 ? this.hostWorkspaceRevision : undefined;
-      this.pendingWorkspaceSyncCount += 1;
-      void Promise.resolve(
-        this.transport.putWorkspace?.(
-          ast,
-          baseRevision !== undefined ? { baseRevision } : undefined,
-        ),
-      )
-        .then((res) => {
-          if (res && typeof res === 'object' && typeof res.workspaceRevision === 'number') {
-            this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, res.workspaceRevision);
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          this.pendingWorkspaceSyncCount = Math.max(0, this.pendingWorkspaceSyncCount - 1);
-        });
+      void sendPutWithConflictReconcile(ast, editBaseRevision, 1);
     }, 180);
   }
 
@@ -2446,9 +2556,11 @@ export class StudioStore {
               : [...this.customPresets, res.preset];
         }
         if (res.workspace) {
-          this.workspace = res.workspace;
-          this.compiled = compileWorkspaceAst(res.workspace);
-          this.lastSyncedUpdatedAt = res.workspace.updatedAt;
+          this.adoptAuthoritativeWorkspace(res.workspace, {
+            workspaceRevision: res.workspaceRevision,
+          });
+        } else {
+          this.recordHostRevision(res.workspaceRevision);
         }
         this.dirtyFromPreset = false;
         this.flashStatus(
@@ -2522,8 +2634,7 @@ export class StudioStore {
     this.customPresets = existing
       ? this.customPresets.map((p) => (p.presetId === targetId ? record : p))
       : [...this.customPresets, record];
-    this.workspace = stampedWs;
-    this.compiled = compileWorkspaceAst(stampedWs);
+    this.adoptAuthoritativeWorkspace(stampedWs, { markSynced: false });
     this.dirtyFromPreset = false;
     this.flashStatus(`已保存自定义模板「${labelZh}」`);
     this.emit();
@@ -2542,6 +2653,13 @@ export class StudioStore {
         this.customPresets = Array.isArray(res.customPresets)
           ? res.customPresets
           : this.customPresets.filter((p) => p.presetId !== target);
+        if (res.workspace) {
+          this.adoptAuthoritativeWorkspace(res.workspace, {
+            workspaceRevision: res.workspaceRevision,
+          });
+        } else {
+          this.recordHostRevision(res.workspaceRevision);
+        }
         this.flashStatus('已删除自定义模板');
         this.emit();
         return { ok: true };
@@ -2750,28 +2868,37 @@ export class StudioStore {
   }
 
   selectStageJob(jobId: string | null, imageIndex = 0): void {
+    const safeIdx = Math.max(0, imageIndex);
     if (
       this.selectedStageJobId === jobId &&
       this.selectedGalleryEntryId === null &&
-      this.selectedImageIndex === imageIndex
+      this.selectedImageIndex === safeIdx
     ) {
       return;
     }
     this.selectedStageJobId = jobId;
     this.selectedGalleryEntryId = null;
-    this.selectedImageIndex = Math.max(0, imageIndex);
+    this.selectedImageIndex = safeIdx;
+    this.stageSelectionVersion += 1;
     this.emit();
   }
 
   selectGalleryArtworkOnStage(entryId: string | null, imageIndex = 0): void {
-    this.selectedGalleryEntryId = entryId;
-    if (entryId) {
-      const matched = this.gallery.entries.find((e) => e.entryId === entryId);
-      if (matched) {
-        this.selectedStageJobId = matched.jobId;
-      }
+    const safeIdx = Math.max(0, imageIndex);
+    const nextJobId = entryId
+      ? (this.gallery.entries.find((e) => e.entryId === entryId)?.jobId ?? this.selectedStageJobId)
+      : this.selectedStageJobId;
+    if (
+      this.selectedGalleryEntryId === entryId &&
+      this.selectedStageJobId === nextJobId &&
+      this.selectedImageIndex === safeIdx
+    ) {
+      return;
     }
-    this.selectedImageIndex = Math.max(0, imageIndex);
+    this.selectedGalleryEntryId = entryId;
+    this.selectedStageJobId = nextJobId;
+    this.selectedImageIndex = safeIdx;
+    this.stageSelectionVersion += 1;
     this.emit();
   }
 
@@ -2779,6 +2906,7 @@ export class StudioStore {
     const safe = Math.max(0, Math.trunc(imageIndex));
     if (this.selectedImageIndex === safe) return;
     this.selectedImageIndex = safe;
+    this.stageSelectionVersion += 1;
     this.emit();
   }
 
@@ -2863,8 +2991,7 @@ export class StudioStore {
           nextWs = updateBlockParam(nextWs, samplerBlock.id, 'seed', replacementSeed);
         }
         if (nextWs !== this.workspace) {
-          this.workspace = nextWs;
-          this.compiled = compileWorkspaceAst(this.workspace);
+          this.adoptAuthoritativeWorkspace(nextWs, { markSynced: false });
         }
         this.flashStatus(
           mode === 'downgrade'
@@ -3433,9 +3560,10 @@ export class StudioStore {
             },
           ];
           this.future = [];
-          this.workspace = res.workspace;
-          this.compiled = res.compiled ?? compileWorkspaceAst(res.workspace);
-          this.lastSyncedUpdatedAt = res.workspace.updatedAt;
+          this.adoptAuthoritativeWorkspace(res.workspace, {
+            ...(res.compiled ? { compiled: res.compiled } : {}),
+            workspaceRevision: (res as { workspaceRevision?: number }).workspaceRevision,
+          });
           this.dirtyFromPreset = true;
           if (res.mountedBlockId) {
             this.selectedBlockId = res.mountedBlockId;
@@ -3510,9 +3638,9 @@ export class StudioStore {
             },
           ];
           this.future = [];
-          this.workspace = res.workspace;
-          this.compiled = compileWorkspaceAst(res.workspace);
-          this.lastSyncedUpdatedAt = res.workspace.updatedAt;
+          this.adoptAuthoritativeWorkspace(res.workspace, {
+            workspaceRevision: (res as { workspaceRevision?: number }).workspaceRevision,
+          });
           this.dirtyFromPreset = true;
           if (res.blockId) {
             this.selectedBlockId = res.blockId;
@@ -3871,8 +3999,9 @@ export class StudioStore {
         this.health = res.health;
       }
       if (res.workspace) {
-        this.workspace = res.workspace;
-        this.compiled = compileWorkspaceAst(res.workspace);
+        this.adoptAuthoritativeWorkspace(res.workspace, {
+          workspaceRevision: (res as { workspaceRevision?: number }).workspaceRevision,
+        });
       }
       this.env = {
         ...this.env,
@@ -3990,8 +4119,9 @@ export class StudioStore {
       }
       if (res.health) this.health = res.health;
       if (res.workspace) {
-        this.workspace = res.workspace;
-        this.compiled = compileWorkspaceAst(res.workspace);
+        this.adoptAuthoritativeWorkspace(res.workspace, {
+          workspaceRevision: (res as { workspaceRevision?: number }).workspaceRevision,
+        });
       }
       this.env = {
         ...this.env,
@@ -4505,8 +4635,10 @@ export class StudioStore {
       this.emit();
       return false;
     }
-    this.workspace = res.workspace;
-    this.compiled = res.compiled ?? compileWorkspaceAst(res.workspace);
+    this.adoptAuthoritativeWorkspace(res.workspace, {
+      ...(res.compiled ? { compiled: res.compiled } : {}),
+      workspaceRevision: (res as { workspaceRevision?: number }).workspaceRevision,
+    });
     this.flashStatus(`已切换当前画布底座并应用推荐采样参数`);
     this.emit();
     return true;
@@ -4723,6 +4855,7 @@ export class StudioStore {
         this.emit();
         return false;
       }
+      this.recordHostRevision((res as { workspaceRevision?: number }).workspaceRevision);
       this.commitWorkspace(res.workspace, `画廊作品送入 ${target}`, {
         syncHost: false,
         markDirty: true,
@@ -4802,6 +4935,7 @@ export class StudioStore {
       sessionId: this.inpaintSessionSeq,
       boundWorkspaceId: this.workspace.workspaceId,
       boundWorkspaceVersion: this.localWorkspaceVersion,
+      boundStageSelectionVersion: this.stageSelectionVersion,
       targetBlockId: options?.targetBlockId ?? null,
       sourceImageUrl: options?.sourceImageUrl ?? null,
       sourceFilename: options?.sourceFilename?.trim() || 'inpaint_mask.png',
@@ -5025,6 +5159,9 @@ export class StudioStore {
     const capturedWorkspaceVersion = wasModalOpen
       ? capturedModal.boundWorkspaceVersion
       : this.localWorkspaceVersion;
+    const capturedStageSelectionVersion = wasModalOpen
+      ? capturedModal.boundStageSelectionVersion
+      : this.stageSelectionVersion;
     const capturedTargetBlockId = capturedModal.targetBlockId;
     const capturedRefineContext = capturedModal.refineContext;
 
@@ -5034,12 +5171,14 @@ export class StudioStore {
         dataBase64: params.dataBase64,
       });
 
-      // W3-05: Drop stale/cancelled commits if modal was closed, reopened, or workspace changed mid-flight!
+      // W3-05 / W3R-08: Drop stale/cancelled commits if modal was closed/reopened,
+      // workspace was mutated or replaced in-place, OR stage artwork/imageIndex switched mid-flight!
       if (
         (wasModalOpen && !this.inpaintModal.open) ||
         this.inpaintModal.sessionId !== capturedSessionId ||
         this.workspace.workspaceId !== capturedWorkspaceId ||
-        this.localWorkspaceVersion !== capturedWorkspaceVersion
+        this.localWorkspaceVersion !== capturedWorkspaceVersion ||
+        this.stageSelectionVersion !== capturedStageSelectionVersion
       ) {
         return false;
       }
@@ -5870,9 +6009,10 @@ export class StudioStore {
           },
         ];
         this.future = [];
-        this.workspace = res.workspace;
-        this.compiled = res.compiled;
-        this.lastSyncedUpdatedAt = res.workspace.updatedAt;
+        this.adoptAuthoritativeWorkspace(res.workspace, {
+          compiled: res.compiled,
+          workspaceRevision: (res as { workspaceRevision?: number }).workspaceRevision,
+        });
         this.dirtyFromPreset = true;
         this.selectedBlockId = res.mountedBlockId;
         this.flashHighlight([res.mountedBlockId, res.promptBlockId].filter(Boolean));
@@ -6059,7 +6199,23 @@ export class StudioStore {
       const actionSummaryZh =
         typeof payload.actionSummaryZh === 'string' ? payload.actionSummaryZh : undefined;
 
+      // W3-04 / W3R-03: Check & advance Host revision BEFORE handling awaitingUserApproval!
+      if (incomingRev !== null && this.hostWorkspaceRevision > 0 && incomingRev < this.hostWorkspaceRevision) {
+        return;
+      }
+      if (incomingRev !== null) {
+        this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, incomingRev);
+      }
+
       if (source === 'agent_approval_request' || payload.awaitingUserApproval === true) {
+        if (
+          source !== 'agent_approval_request' &&
+          (incoming.updatedAt !== this.lastSyncedUpdatedAt || incomingRev !== null)
+        ) {
+          this.adoptAuthoritativeWorkspace(incoming, {
+            workspaceRevision: incomingRev ?? undefined,
+          });
+        }
         this.awaitingApprovalNotice = {
           summaryZh:
             actionSummaryZh ??
@@ -6072,11 +6228,6 @@ export class StudioStore {
         }
         this.flashStatus('待人工审阅：请确认高亮积木后点击「生成」');
         this.emit();
-        return;
-      }
-
-      // W3-04: Reject stale SSE workspace pushes carrying an older Host revision
-      if (incomingRev !== null && this.hostWorkspaceRevision > 0 && incomingRev < this.hostWorkspaceRevision) {
         return;
       }
 
