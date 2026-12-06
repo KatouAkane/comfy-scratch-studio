@@ -3,6 +3,7 @@ import {
   BLOCK_CATALOG,
   SCRATCH_SVG_GEOMETRY,
   inferWorkspaceChainArch,
+  type BlockKind,
   type BlockModuleCategory,
   type CompileDiagnostic,
   type HardwareTierId,
@@ -19,6 +20,8 @@ import {
 } from '../store/index.js';
 import type { PaletteTileSpec } from './BlockPalette.js';
 import { ScratchBlockCard, type SocketHoverFeedback } from './ScratchBlockCard.js';
+import { ChainGhostSlots, useLearningMode } from './LearningMode.js';
+import { computeChainGhostSuggestions } from './learning-copy.js';
 import { SlotGlyphIcon, categoryToGlyphType } from './SlotGlyphIcon.js';
 import { UiIcon } from './UiIcons.js';
 import { stripEmoji } from './display-copy.js';
@@ -68,6 +71,27 @@ export interface ScratchCanvasProps {
   readonly onStartBlockDrag: (block: ScratchBlockNode, event: React.PointerEvent) => void;
 }
 
+/** Canonical top-to-bottom pipeline order used to place ghost-slot one-click inserts. */
+const CANONICAL_CHAIN_RANK: Readonly<Record<BlockKind, number>> = {
+  hat_workflow_entry: 0,
+  macro_quick_preset: 1,
+  model_krea2_loader: 2,
+  model_illustrious_loader: 2,
+  lora_stack_item: 3,
+  prompt_positive: 4,
+  prompt_negative: 5,
+  controlnet_guidance: 6,
+  latent_canvas_size: 7,
+  image_load_img2img: 7,
+  image_load_inpaint_mask: 8,
+  sampler_single_pass: 9,
+  sampler_second_pass_expert: 10,
+  vae_unified_codec: 11,
+  detailer_face_refine: 12,
+  image_pixel_upscale: 13,
+  image_output_stage: 14,
+};
+
 function rectDistance(rect: DOMRect, x: number, y: number): number {
   const dx = x < rect.left ? rect.left - x : x > rect.right ? x - rect.right : 0;
   const dy = y < rect.top ? rect.top - y : y > rect.bottom ? y - rect.bottom : 0;
@@ -110,6 +134,19 @@ export function ScratchCanvas({
   const chainIds = useMemo(() => getActiveChainIds(workspace), [workspace]);
   const chainArch = useMemo(() => inferWorkspaceChainArch(workspace), [workspace]);
   const isSmartCompact = useMemo(() => isWorkspaceSmartCompact(workspace), [workspace]);
+  const learningMode = useLearningMode();
+  const ghostSuggestions = useMemo(
+    () =>
+      learningMode
+        ? computeChainGhostSuggestions(
+            chainIds
+              .map((id) => workspace.blocks[id]?.kind)
+              .filter((kind): kind is BlockKind => Boolean(kind)),
+            chainArch,
+          )
+        : [],
+    [learningMode, chainIds, workspace, chainArch],
+  );
 
   const diagnosticsByBlock = useMemo(() => {
     const map = new Map<string, CompileDiagnostic[]>();
@@ -300,6 +337,20 @@ export function ScratchCanvas({
           return n && BLOCK_CATALOG[n.kind].hasBottomTab;
         }) ?? workspace.rootHatId;
     store.moveBlockAfter(blockId, lastNonTerminalId);
+  };
+
+  const handleGhostAdd = (kind: BlockKind) => {
+    // Insert at the canonical pipeline position (after the last block that should precede it)
+    const targetRank = CANONICAL_CHAIN_RANK[kind];
+    const afterId =
+      [...chainIds].reverse().find((id) => {
+        const n = workspace.blocks[id];
+        return n && BLOCK_CATALOG[n.kind].hasBottomTab && CANONICAL_CHAIN_RANK[n.kind] < targetRank;
+      }) ?? workspace.rootHatId;
+    const defaultArch = BLOCK_CATALOG[kind].defaultArch;
+    store.addBlockAfter(kind, afterId, {
+      arch: defaultArch !== 'universal' ? defaultArch : chainArch,
+    });
   };
 
   return (
@@ -511,6 +562,7 @@ export function ScratchCanvas({
                 </div>
               );
             })}
+            <ChainGhostSlots suggestions={ghostSuggestions} onAdd={handleGhostAdd} />
           </div>
 
           {/* Detached Draft Tray (游离草稿积木区，不参与编译) */}

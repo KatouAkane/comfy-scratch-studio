@@ -51,6 +51,8 @@ import {
   type LoraSearchResultPayload,
   type LoraSearchSourceError,
   type LoraSourceId,
+  type LoraTrendingCategory,
+  type LoraTrendingFeedResult,
   type ModelArch,
   type ProxyProbeStatus,
   type QueueJobRecord,
@@ -76,6 +78,7 @@ import {
   autoFixGuardrailDiagnostics,
   bindPortConnection,
   detachBlockToDraft,
+  getActiveChainIds,
   insertBlockAfter,
   isWorkspaceSmartCompact,
   moveBlockAfter,
@@ -154,6 +157,24 @@ export interface LoraDrawerState {
   readonly downloadsByCandidateId: Readonly<Record<string, LoraDownloadProgressPayload>>;
   readonly lastErrorZh: string | null;
   readonly unreadAgentPushCount: number;
+  readonly trending: LoraTrendingState;
+}
+
+/** v0.2.3 Wave 2B：热门角色 / 画风榜单（仅元数据，下载仍需封面人工确认） */
+export type LoraTrendingTab = Exclude<LoraTrendingCategory, 'all'>;
+
+export interface LoraTrendingState {
+  readonly category: LoraTrendingTab;
+  readonly isLoading: boolean;
+  readonly candidates: readonly LoraCandidateCard[];
+  readonly fromCache: boolean;
+  readonly cachedAt: string | null;
+  readonly expiresAt: string | null;
+  readonly proxyRequiredNotice: boolean;
+  readonly searchedSources: readonly LoraSourceId[];
+  readonly sourceErrors: readonly LoraSearchSourceError[];
+  readonly loadedKey: string | null;
+  readonly lastErrorZh: string | null;
 }
 
 export type TrainingDrawerTab = 'dataset' | 'approval' | 'progress';
@@ -249,6 +270,151 @@ export interface InpaintMaskModalState {
   readonly sourceImageUrl: string | null;
   readonly sourceFilename: string;
   readonly sourceEntryId: string | null;
+  readonly refineContext: InpaintRefineContext | null;
+}
+
+/** 局部精修意图：修手 / 改表情 / 自由涂抹 */
+export type InpaintRefineIntent = 'hands' | 'face' | 'free';
+
+/** 从批量单格 / 画廊 / 舞台一键送入局部精修时携带的来源上下文 */
+export interface InpaintRefineContext {
+  readonly origin: 'sweep_cell' | 'gallery' | 'stage';
+  readonly labelZh: string;
+  readonly seed: number | null;
+  readonly recipeRestored: boolean;
+  readonly gateForcedReview: boolean;
+}
+
+export type InpaintRefineRequest =
+  | {
+      readonly origin: 'sweep_cell';
+      readonly cell: BatchSweepCellRuntime;
+      readonly sweepId?: string;
+    }
+  | {
+      readonly origin: 'gallery';
+      readonly entryId: string;
+      readonly imageIndex?: number;
+    }
+  | {
+      readonly origin: 'stage';
+      readonly imageUrl: string;
+      readonly filename: string;
+      readonly galleryEntryId?: string | null;
+      readonly seed?: number | null;
+    };
+
+export interface ManualEnvironmentPathsInput {
+  readonly comfyInstallDir?: string;
+  readonly comfySharedDir?: string;
+  readonly pythonExecPath?: string;
+  readonly comfyBaseUrl?: string;
+  /** 默认 true：应用手填路径的同时退出零显存沙盒、连接真实 ComfyUI */
+  readonly exitSimulator?: boolean;
+}
+
+/** 萌新学习模式偏好（本地持久化，仅影响展示层） */
+export const LEARNING_MODE_STORAGE_KEY = 'comfy-scratch.learning-mode.v1';
+
+function readLearningModePreference(): boolean {
+  try {
+    const storage = (globalThis as { localStorage?: Storage }).localStorage;
+    return typeof storage?.getItem === 'function' && storage.getItem(LEARNING_MODE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeLearningModePreference(on: boolean): void {
+  try {
+    const storage = (globalThis as { localStorage?: Storage }).localStorage;
+    if (typeof storage?.setItem === 'function') {
+      storage.setItem(LEARNING_MODE_STORAGE_KEY, on ? '1' : '0');
+    }
+  } catch {
+    // private mode / disabled storage: keep the in-memory preference only
+  }
+}
+
+const REFINE_INTENT_HINTS: Readonly<
+  Record<Exclude<InpaintRefineIntent, 'free'>, {
+    readonly labelZh: string;
+    readonly tags: readonly string[];
+    readonly negativeTags: readonly string[];
+    readonly narrative: string;
+  }>
+> = {
+  hands: {
+    labelZh: '修手',
+    tags: ['five fingers', 'natural hands'],
+    negativeTags: ['bad hands', 'extra digits', 'fused fingers', 'missing fingers'],
+    narrative: 'natural relaxed hands with five well-formed fingers',
+  },
+  face: {
+    labelZh: '改表情',
+    tags: ['detailed face', 'beautiful detailed eyes'],
+    negativeTags: ['poorly drawn face', 'bad eyes'],
+    narrative: 'a clear natural facial expression with detailed eyes',
+  },
+};
+
+function pickDownloadState(card: LoraCandidateCard): Partial<LoraCandidateCard> {
+  return {
+    ...(card.downloadState ? { downloadState: card.downloadState } : {}),
+    ...(card.installedRelPath ? { installedRelPath: card.installedRelPath } : {}),
+    ...(card.installedBlockId ? { installedBlockId: card.installedBlockId } : {}),
+  };
+}
+
+function appendUniqueTags(base: readonly string[], extra: readonly string[]): string[] {
+  const next = [...base];
+  const seen = new Set(base.map((t) => t.replace(/^\((.+):[0-9.]+\)$/, '$1').trim().toLowerCase()));
+  for (const tag of extra) {
+    if (!seen.has(tag.toLowerCase())) {
+      seen.add(tag.toLowerCase());
+      next.push(tag);
+    }
+  }
+  return next;
+}
+
+function readPromptTags(node: ScratchBlockNode): string[] {
+  if (Array.isArray(node.params.tags)) return node.params.tags.map((t) => String(t)).filter(Boolean);
+  return String(node.params.text ?? '')
+    .split(/[,，\n]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Appends intent-specific fix hints (修手 / 改表情) to the active positive/negative prompt blocks:
+ * Danbooru tags for Illustrious, a natural-language clause for Krea 2. Pure AST transform.
+ */
+export function applyInpaintRefineIntentHints(
+  ast: ScratchWorkspaceAst,
+  intent: InpaintRefineIntent,
+): ScratchWorkspaceAst {
+  if (intent === 'free') return ast;
+  const hint = REFINE_INTENT_HINTS[intent];
+  const arch = inferWorkspaceChainArch(ast);
+  let next = ast;
+  for (const id of getActiveChainIds(ast)) {
+    const node = next.blocks[id];
+    if (!node || node.disabled) continue;
+    if (node.kind === 'prompt_positive') {
+      if (arch === 'illustrious') {
+        next = updateBlockParam(next, id, 'tags', appendUniqueTags(readPromptTags(node), hint.tags));
+      } else {
+        const text = String(node.params.text ?? '').trim();
+        if (!text.toLowerCase().includes(hint.narrative)) {
+          next = updateBlockParam(next, id, 'text', text ? `${text.replace(/[.。,，\s]+$/, '')}, ${hint.narrative}` : hint.narrative);
+        }
+      }
+    } else if (node.kind === 'prompt_negative' && arch === 'illustrious') {
+      next = updateBlockParam(next, id, 'tags', appendUniqueTags(readPromptTags(node), hint.negativeTags));
+    }
+  }
+  return next;
 }
 
 export interface BatchSweepDrawerState {
@@ -301,6 +467,7 @@ export interface StudioStoreSnapshot {
   readonly stageCompare: StageCompareState;
   readonly inpaintModal: InpaintMaskModalState;
   readonly sweep: BatchSweepDrawerState;
+  readonly learningMode: boolean;
 }
 
 export interface StudioTransport {
@@ -359,6 +526,12 @@ export interface StudioTransport {
     proxyProbe?: ProxyProbeStatus;
     error?: string;
   }>;
+  readonly fetchLoraTrending?: (params: {
+    readonly arch: ModelArch;
+    readonly category: LoraTrendingCategory;
+    readonly domesticOnly: boolean;
+    readonly refresh: boolean;
+  }) => Promise<{ readonly ok: boolean; readonly error?: string } & Partial<LoraTrendingFeedResult>>;
   readonly searchLoras?: (params: {
     readonly query: string;
     readonly arch: ModelArch;
@@ -721,6 +894,8 @@ export interface CreateStudioStoreOptions {
   readonly rejectFeedbackMs?: number;
   readonly undoToastMs?: number;
   readonly transport?: StudioTransport;
+  /** Overrides the persisted 萌新学习模式 preference (tests / SSR). */
+  readonly initialLearningMode?: boolean;
 }
 
 const DEFAULT_MAX_UNDO = 50;
@@ -791,6 +966,19 @@ const DEFAULT_LORA_STATE: LoraDrawerState = {
   downloadsByCandidateId: {},
   lastErrorZh: null,
   unreadAgentPushCount: 0,
+  trending: {
+    category: 'character',
+    isLoading: false,
+    candidates: [],
+    fromCache: false,
+    cachedAt: null,
+    expiresAt: null,
+    proxyRequiredNotice: false,
+    searchedSources: [],
+    sourceErrors: [],
+    loadedKey: null,
+    lastErrorZh: null,
+  },
 };
 
 const DEFAULT_TRAINING_STATE: TrainingDrawerState = {
@@ -855,6 +1043,7 @@ const DEFAULT_INPAINT_MODAL_STATE: InpaintMaskModalState = {
   sourceImageUrl: null,
   sourceFilename: 'inpaint_mask.png',
   sourceEntryId: null,
+  refineContext: null,
 };
 
 const DEFAULT_SWEEP_STATE: BatchSweepDrawerState = {
@@ -1037,6 +1226,18 @@ export function createRelativeHostTransport(): StudioTransport {
         proxyProbe?: ProxyProbeStatus;
         error?: string;
       };
+    },
+    async fetchLoraTrending(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持读取热门榜单' };
+      const qs = new URLSearchParams({
+        arch: params.arch,
+        category: params.category,
+        domesticOnly: params.domesticOnly ? 'true' : 'false',
+        ...(params.refresh ? { refresh: 'true' } : {}),
+      });
+      const resp = await fetch(`comfy-scratch/api/lora/trending?${qs.toString()}`, { cache: 'no-store' });
+      if (!resp.ok) return { ok: false, error: `热门榜单读取失败（HTTP ${resp.status}）` };
+      return (await resp.json()) as { ok: boolean; error?: string } & Partial<LoraTrendingFeedResult>;
     },
     async searchLoras(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持搜 LoRA 请求' };
@@ -1678,6 +1879,7 @@ export class StudioStore {
   private stageCompare: StageCompareState = DEFAULT_STAGE_COMPARE_STATE;
   private inpaintModal: InpaintMaskModalState = DEFAULT_INPAINT_MODAL_STATE;
   private sweep: BatchSweepDrawerState = DEFAULT_SWEEP_STATE;
+  private learningMode: boolean;
 
   private noticeSeq = 0;
   private rejectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1697,6 +1899,7 @@ export class StudioStore {
     this.undoToastMs = options.undoToastMs ?? DEFAULT_UNDO_TOAST_MS;
     this.transport = options.transport ?? createRelativeHostTransport();
     this.customPresets = options.initialCustomPresets ? [...options.initialCustomPresets] : [];
+    this.learningMode = options.initialLearningMode ?? readLearningModePreference();
     this.workspace =
       options.initialWorkspace ??
       buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
@@ -1761,6 +1964,7 @@ export class StudioStore {
       stageCompare: this.stageCompare,
       inpaintModal: this.inpaintModal,
       sweep: this.sweep,
+      learningMode: this.learningMode,
     };
   }
 
@@ -2171,6 +2375,26 @@ export class StudioStore {
       mode === 'auto_run' ? '切换为自动直出模式' : '切换为先审积木再跑模式',
       { markDirty: true },
     );
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* v0.2.3 Wave 2B: 萌新学习模式                                              */
+  /* ------------------------------------------------------------------------ */
+
+  setLearningMode(on: boolean): void {
+    if (this.learningMode === on) return;
+    this.learningMode = on;
+    writeLearningModePreference(on);
+    this.flashStatus(
+      on
+        ? '已开启萌新学习模式：积木会用大白话介绍自己，点「?」看小百科'
+        : '已关闭萌新学习模式，恢复精简界面',
+    );
+    this.emit();
+  }
+
+  toggleLearningMode(): void {
+    this.setLearningMode(!this.learningMode);
   }
 
   updateBlockParam(blockId: string, key: string, value: BlockParamValue): void {
@@ -2590,6 +2814,117 @@ export class StudioStore {
     if (options?.autoProbe !== false && !this.lora.proxyProbe && !this.lora.isProbing) {
       void this.probeLoraConnectivity(this.lora.domesticOnly);
     }
+
+    if (this.lora.trending.loadedKey === null && !this.lora.trending.isLoading) {
+      void this.refreshLoraTrending();
+    }
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* v0.2.3 Wave 2B: 热门角色 / 画风榜单（GET /api/lora/trending）            */
+  /* ------------------------------------------------------------------------ */
+
+  setLoraTrendingCategory(category: LoraTrendingTab): void {
+    if (this.lora.trending.category === category) return;
+    this.lora = {
+      ...this.lora,
+      trending: { ...this.lora.trending, category, candidates: [], loadedKey: null, lastErrorZh: null },
+    };
+    this.emit();
+    void this.refreshLoraTrending();
+  }
+
+  async refreshLoraTrending(options?: { readonly force?: boolean }): Promise<boolean> {
+    const fetchTrending = this.transport.fetchLoraTrending;
+    if (!fetchTrending) return false;
+    const arch: ModelArch =
+      this.lora.archFilter === 'auto' ? inferWorkspaceChainArch(this.workspace) : this.lora.archFilter;
+    const { category } = this.lora.trending;
+    const domesticOnly = this.lora.domesticOnly;
+    const key = `${arch}:${category}:${domesticOnly ? 'cn' : 'all'}`;
+    if (!options?.force && this.lora.trending.loadedKey === key && this.lora.trending.candidates.length > 0) {
+      return true;
+    }
+    this.lora = {
+      ...this.lora,
+      trending: { ...this.lora.trending, isLoading: true, lastErrorZh: null },
+    };
+    this.emit();
+    try {
+      const res = await fetchTrending({ arch, category, domesticOnly, refresh: options?.force === true });
+      // Drop stale responses when the user switched tab / scope mid-flight
+      if (this.lora.trending.category !== category) return false;
+      if (!res.ok) {
+        this.lora = {
+          ...this.lora,
+          trending: {
+            ...this.lora.trending,
+            isLoading: false,
+            loadedKey: key,
+            lastErrorZh: res.error ?? '热门榜单暂时读不到，稍后点「刷新」再试',
+          },
+        };
+        this.emit();
+        return false;
+      }
+      const sourceErrors: LoraSearchSourceError[] = Object.entries(res.sourceErrors ?? {})
+        .filter((pair): pair is [string, string] => typeof pair[1] === 'string')
+        .map(([source, message]) => ({ source: source as LoraSourceId, message }));
+      this.lora = {
+        ...this.lora,
+        trending: {
+          ...this.lora.trending,
+          isLoading: false,
+          candidates: (res.candidates ?? []).filter((c) => !c.incompatibleBase),
+          fromCache: res.fromCache === true,
+          cachedAt: res.cachedAt ?? null,
+          expiresAt: res.expiresAt ?? null,
+          proxyRequiredNotice: res.proxyRequiredNotice === true,
+          searchedSources: res.searchedSources ?? [],
+          sourceErrors,
+          loadedKey: key,
+          lastErrorZh: null,
+        },
+      };
+      this.emit();
+      return true;
+    } catch {
+      this.lora = {
+        ...this.lora,
+        trending: {
+          ...this.lora.trending,
+          isLoading: false,
+          loadedKey: key,
+          lastErrorZh: '离线预览模式无法读取热门榜单',
+        },
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  /**
+   * Moves a trending card into the confirmable candidate list and opens the cover
+   * confirmation ticket — trending never bypasses manual `.safetensors` confirmation.
+   */
+  openTrendingConfirmTicket(candidateId: string): boolean {
+    const card = this.lora.trending.candidates.find((c) => c.candidateId === candidateId);
+    if (!card || !card.confirmationToken) {
+      this.lora = { ...this.lora, lastErrorZh: '这张榜单卡片的确认票据已过期，请点「刷新」后再试' };
+      this.emit();
+      return false;
+    }
+    const exists = this.lora.candidates.some((c) => c.candidateId === candidateId);
+    this.lora = {
+      ...this.lora,
+      candidates: exists
+        ? this.lora.candidates.map((c) => (c.candidateId === candidateId ? { ...card, ...pickDownloadState(c) } : c))
+        : [card, ...this.lora.candidates],
+      confirmingCandidateId: candidateId,
+      lastErrorZh: null,
+    };
+    this.emit();
+    return true;
   }
 
   closeLoraDrawer(): void {
@@ -2612,6 +2947,7 @@ export class StudioStore {
     if (this.lora.archFilter === archFilter) return;
     this.lora = { ...this.lora, archFilter };
     this.emit();
+    if (this.lora.open) void this.refreshLoraTrending();
   }
 
   setLoraDomesticOnly(domesticOnly: boolean, rerunSearch = false): void {
@@ -2620,6 +2956,7 @@ export class StudioStore {
     if (rerunSearch) {
       void this.searchLoras({ domesticOnly });
     }
+    if (this.lora.open) void this.refreshLoraTrending();
   }
 
   openLoraConfirmTicket(candidateId: string | null): void {
@@ -3268,6 +3605,99 @@ export class StudioStore {
         ...this.env,
         isApplying: false,
         lastErrorZh: err instanceof Error ? err.message : '绑定整合包请求异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  /**
+   * v0.2.3 Wave 2B: applies manually typed / pasted paths (install dir, shared assets,
+   * Python interpreter, ComfyUI base URL) through `POST /comfy-scratch/api/env/apply`.
+   */
+  async applyManualEnvironmentPaths(input: ManualEnvironmentPathsInput): Promise<boolean> {
+    if (!this.transport.applyEnvironmentConfig) return false;
+    const clean = (v: string | undefined) =>
+      typeof v === 'string' ? v.trim().replace(/^"(.*)"$/, '$1').trim() : '';
+    const comfyInstallDir = clean(input.comfyInstallDir);
+    const comfySharedDir = clean(input.comfySharedDir);
+    const pythonExecPath = clean(input.pythonExecPath);
+    const comfyBaseUrl = clean(input.comfyBaseUrl);
+    const fail = (msg: string): false => {
+      this.env = { ...this.env, lastErrorZh: msg };
+      this.emit();
+      return false;
+    };
+    if (!comfyInstallDir && !comfySharedDir && !pythonExecPath && !comfyBaseUrl) {
+      return fail('至少填一项路径或地址再应用');
+    }
+    const absolutePathRe = /^(?:[a-zA-Z]:[\\/]|\/)/;
+    for (const [label, value] of [
+      ['ComfyUI 安装目录', comfyInstallDir],
+      ['共享模型目录', comfySharedDir],
+      ['Python 解释器', pythonExecPath],
+    ] as const) {
+      if (value && !absolutePathRe.test(value)) {
+        return fail(`「${label}」需要填完整的绝对路径（以盘符开头，如 E:\\...）`);
+      }
+      if (value && /(^|[\\/])\.\.([\\/]|$)/.test(value)) {
+        return fail(`「${label}」里不能包含 .. 上级目录跳转`);
+      }
+    }
+    if (comfyBaseUrl && !/^https?:\/\/[^\s/?#]+/i.test(comfyBaseUrl)) {
+      return fail('ComfyUI 地址需要以 http:// 或 https:// 开头');
+    }
+
+    this.env = { ...this.env, isApplying: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const res = await this.transport.applyEnvironmentConfig({
+        ...(input.exitSimulator !== false ? { simulatorMode: 'disabled' as const } : {}),
+        ...(comfyInstallDir ? { comfyInstallDir } : {}),
+        ...(comfySharedDir ? { comfySharedDir } : {}),
+        ...(pythonExecPath ? { pythonExecPath } : {}),
+        ...(comfyBaseUrl ? { comfyBaseUrl: comfyBaseUrl.replace(/\/+$/, '') } : {}),
+      });
+      if (!res.ok) {
+        this.env = { ...this.env, isApplying: false, lastErrorZh: res.error ?? '应用手动路径失败' };
+        this.emit();
+        return false;
+      }
+      if (res.health) this.health = res.health;
+      if (res.workspace) {
+        this.workspace = res.workspace;
+        this.compiled = compileWorkspaceAst(res.workspace);
+      }
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        ...(res.report
+          ? {
+              report: res.report,
+              localModels: res.report.installedModelFiles,
+              curatedPacks:
+                res.curatedPacks ??
+                hydrateCuratedModelPacks({
+                  gpu: res.report.detectedGpu,
+                  installedFiles: res.report.installedModelFiles,
+                  selectedPackIds: this.env.selectedPackIds,
+                }),
+            }
+          : {}),
+      };
+      const warn = res.report && (!res.report.mainPyExists || !res.report.pythonExists);
+      this.flashStatus(
+        warn
+          ? '路径已保存，但体检发现 main.py 或 Python 解释器不存在，请核对后重新填写'
+          : '已应用手动填写的路径并完成重新体检',
+      );
+      this.emit();
+      return true;
+    } catch (err) {
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        lastErrorZh: err instanceof Error ? err.message : '应用手动路径请求异常',
       };
       this.emit();
       return false;
@@ -4035,6 +4465,7 @@ export class StudioStore {
     readonly sourceImageUrl?: string | null;
     readonly sourceFilename?: string;
     readonly sourceEntryId?: string | null;
+    readonly refineContext?: InpaintRefineContext | null;
   }): void {
     this.inpaintModal = {
       open: true,
@@ -4042,8 +4473,81 @@ export class StudioStore {
       sourceImageUrl: options?.sourceImageUrl ?? null,
       sourceFilename: options?.sourceFilename?.trim() || 'inpaint_mask.png',
       sourceEntryId: options?.sourceEntryId ?? null,
+      refineContext: options?.refineContext ?? null,
     };
     this.emit();
+  }
+
+  /**
+   * v0.2.3 Wave 2B: one-click 「局部精修」 from an N-draw / X-Y grid cell, a gallery
+   * artwork or the stage. Restores that image's exact recipe (locked seed) when known,
+   * forces 「先审积木再跑」, then opens the RGBA mask painter preloaded with the image.
+   * Nothing is queued: the user paints, mounts the inpaint block and reviews before running.
+   */
+  async sendImageToInpaintRefine(request: InpaintRefineRequest): Promise<boolean> {
+    let imageUrl: string | undefined;
+    let filename = 'refine.png';
+    let labelZh = '';
+    let seed: number | null = null;
+    let sourceEntryId: string | null = null;
+    let recipeRestored = false;
+
+    if (request.origin === 'sweep_cell') {
+      const { cell } = request;
+      if (!cell.outputImageUrl) {
+        this.sweep = { ...this.sweep, lastErrorZh: '这一格还没有成图，等它画完再来精修吧' };
+        this.emit();
+        return false;
+      }
+      const sweep = this.sweep.activeSweep;
+      recipeRestored = await this.applySweepCell(cell.cellIndex, request.sweepId ?? sweep?.sweepId);
+      if (!recipeRestored) return false;
+      imageUrl = cell.outputImageUrl;
+      seed = cell.seed;
+      sourceEntryId = cell.galleryEntryId ?? null;
+      filename = `sweep_cell${cell.cellIndex + 1}_seed_${cell.seed}.png`;
+      const scope = sweep?.mode === 'xy_grid' ? 'X/Y 网格' : `${sweep?.totalCells ?? ''} 连抽`.trim();
+      const cellLabel = cell.yLabel ? `${cell.xLabel} · ${cell.yLabel}` : cell.xLabel;
+      labelZh = `${scope}第 ${cell.cellIndex + 1} 张 · ${cellLabel}`;
+    } else if (request.origin === 'gallery') {
+      const entry = this.gallery.entries.find((e) => e.entryId === request.entryId);
+      imageUrl = entry?.imageUrls[request.imageIndex ?? 0] ?? entry?.imageUrls[0];
+      if (!entry || !imageUrl) {
+        this.gallery = { ...this.gallery, lastErrorZh: '找不到这张作品的原图，可能已被删除' };
+        this.emit();
+        return false;
+      }
+      this.closeGalleryDrawer();
+      recipeRestored = await this.restoreGalleryEntry(entry.entryId, true);
+      seed = entry.seed;
+      sourceEntryId = entry.entryId;
+      filename = `${entry.entryId}.png`;
+      labelZh = `画廊作品 #${entry.seed}`;
+    } else {
+      imageUrl = request.imageUrl;
+      filename = request.filename;
+      seed = request.seed ?? null;
+      sourceEntryId = request.galleryEntryId ?? null;
+      if (sourceEntryId) {
+        recipeRestored = await this.restoreGalleryEntry(sourceEntryId, true);
+      }
+      labelZh = seed !== null ? `舞台成图 #${seed}` : '舞台成图';
+    }
+
+    const gateForcedReview = this.workspace.gateMode === 'auto_run';
+    if (gateForcedReview) this.setGateMode('review_first');
+
+    this.openInpaintMaskModal({
+      sourceImageUrl: imageUrl,
+      sourceFilename: filename,
+      sourceEntryId,
+      refineContext: { origin: request.origin, labelZh, seed, recipeRestored, gateForcedReview },
+    });
+    this.flashStatus(
+      `${recipeRestored ? '已载入成图与原配方' : '已载入成图'}${seed !== null ? `（Seed #${seed} 已锁定）` : ''}，涂抹要修的地方后点「应用」· 不会自动出图`,
+    );
+    this.emit();
+    return true;
   }
 
   closeInpaintMaskModal(): void {
@@ -4058,6 +4562,7 @@ export class StudioStore {
     readonly filename: string;
     readonly dataBase64: string;
     readonly clientMaskAreaRatio: number;
+    readonly refineIntent?: InpaintRefineIntent;
   }): Promise<boolean> {
     if (!this.transport.uploadInputImage) {
       this.flashStatus('当前环境不支持上传手绘遮罩 PNG');
@@ -4091,15 +4596,29 @@ export class StudioStore {
         ...(res.maskFrozenPath ? { maskFrozenPath: res.maskFrozenPath } : {}),
       });
 
-      this.commitWorkspace(mounted.workspace, '应用手绘局部重绘遮罩', {
-        markDirty: true,
-        highlightBlockIds: [mounted.mountedBlockId],
-      });
+      const refineContext = this.inpaintModal.refineContext;
+      const intent: InpaintRefineIntent = params.refineIntent ?? 'free';
+      const hinted = applyInpaintRefineIntentHints(mounted.workspace, intent);
+      // Refine flows must never auto-run: keep the 「先审积木再跑」 gate on the mounted AST
+      const gated =
+        refineContext && hinted.gateMode === 'auto_run' ? setWorkspaceGateMode(hinted, 'review_first') : hinted;
+      const intentLabel = intent === 'free' ? null : REFINE_INTENT_HINTS[intent].labelZh;
+
+      this.commitWorkspace(
+        gated,
+        intentLabel ? `应用局部精修遮罩（${intentLabel}）` : '应用手绘局部重绘遮罩',
+        {
+          markDirty: true,
+          highlightBlockIds: [mounted.mountedBlockId],
+        },
+      );
       this.selectedBlockId = mounted.mountedBlockId;
       this.inpaintModal = { ...DEFAULT_INPAINT_MODAL_STATE };
       const pct = Math.round(authoritativeRatio * 100);
       this.flashStatus(
-        `手绘 RGBA 遮罩已无损导入（涂抹占比 ${pct}%），已自动挂载至局部重绘积木`,
+        refineContext
+          ? `局部精修已就绪（涂抹 ${pct}%${intentLabel ? ` · 已补「${intentLabel}」提示词` : ''}），确认积木后再点「生成」`
+          : `手绘 RGBA 遮罩已无损导入（涂抹占比 ${pct}%），已自动挂载至局部重绘积木`,
       );
       this.emit();
       return true;

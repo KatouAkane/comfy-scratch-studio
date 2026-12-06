@@ -897,6 +897,24 @@ export function BatchSweepDrawer({
                               <span>钉 A</span>
                             </button>
                           )}
+                          {cell.outputImageUrl && (
+                            <button
+                              type="button"
+                              className="cs-sweep-cell-btn cs-sweep-cell-btn--refine"
+                              title="局部精修：载入这一格的成图与参数，打开涂抹板修手 / 改表情（不自动出图）"
+                              data-sweep-cell-refine={cell.cellIndex}
+                              onClick={() =>
+                                void store.sendImageToInpaintRefine({
+                                  origin: 'sweep_cell',
+                                  cell,
+                                  sweepId: activeSweep.sweepId,
+                                })
+                              }
+                            >
+                              <UiIcon name="wand" size={11} />
+                              <span>精修</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="cs-sweep-cell-btn cs-sweep-cell-btn--apply"

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { KREA2_LARGE_MASK_RATIO_THRESHOLD } from '../../compiler/index.js';
-import type { StudioStore, StudioStoreSnapshot } from '../store/index.js';
+import type { InpaintRefineIntent, StudioStore, StudioStoreSnapshot } from '../store/index.js';
 import { UiIcon } from '../scratch/UiIcons.js';
 import {
   computeMaskAreaRatio,
@@ -18,6 +18,16 @@ export interface InpaintMaskModalProps {
 }
 
 type PaintTool = 'brush' | 'eraser';
+
+const REFINE_INTENT_OPTIONS: ReadonlyArray<{
+  readonly id: InpaintRefineIntent;
+  readonly labelZh: string;
+  readonly hintZh: string;
+}> = [
+  { id: 'hands', labelZh: '修手', hintZh: '涂满整只手再大一圈，会自动补「五根手指」等提示词' },
+  { id: 'face', labelZh: '改表情', hintZh: '涂住眼睛和嘴巴，会自动补「精细面部」提示词，表情词可在描述里改' },
+  { id: 'free', labelZh: '自由涂抹', hintZh: '只重画涂抹区域，不改动任何提示词' },
+];
 
 const MAX_UNDO_SNAPSHOTS = 24;
 const MAX_CANVAS_EDGE = 2048;
@@ -51,6 +61,8 @@ export function InpaintMaskModal({
   const isKrea2 = snapshot.compiled.arch === 'krea2';
 
   const [tool, setTool] = useState<PaintTool>('brush');
+  const [refineIntent, setRefineIntent] = useState<InpaintRefineIntent>('free');
+  const refineContext = modal.refineContext;
   const [brushSize, setBrushSize] = useState(44);
   const [maskAreaRatio, setMaskAreaRatio] = useState(0);
   const [paintedPixels, setPaintedPixels] = useState(0);
@@ -237,6 +249,7 @@ export function InpaintMaskModal({
   useEffect(() => {
     if (!isOpen) return;
     setTool('brush');
+    setRefineIntent('free');
     setErrorZh(null);
     setActiveFilename(modal.sourceFilename || 'inpaint_mask.png');
     if (modal.sourceImageUrl) {
@@ -429,6 +442,7 @@ export function InpaintMaskModal({
         filename: `${cleanStem}_mask.png`,
         dataBase64,
         clientMaskAreaRatio: maskAreaRatio,
+        refineIntent,
       });
       if (!ok) {
         setErrorZh('上传遮罩 PNG 未成功，请检查工作台提示并重试。');
@@ -580,6 +594,44 @@ export function InpaintMaskModal({
               />
             </label>
           </div>
+        </div>
+
+        {/* v0.2.3 Wave 2B: batch / gallery single-image refine context + intent presets */}
+        {refineContext && (
+          <div className="cs-inpaint-refine-banner" role="status" data-inpaint-refine-origin={refineContext.origin}>
+            <UiIcon name="wand" size={14} />
+            <div className="cs-inpaint-refine-text">
+              <strong>局部精修 · {refineContext.labelZh}</strong>
+              <span>
+                {refineContext.recipeRestored
+                  ? '已载入这张图的原配方与锁定种子'
+                  : '已载入这张图（沿用当前积木配方）'}
+                {' · '}
+                {refineContext.gateForcedReview ? '已为你切回「先审积木再跑」' : '保持「先审积木再跑」'}
+                ，应用后不会自动出图
+              </span>
+            </div>
+          </div>
+        )}
+        <div className="cs-inpaint-intent-row" role="radiogroup" aria-label="精修意图">
+          <span className="cs-inpaint-intent-label">想修哪里？</span>
+          {REFINE_INTENT_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              role="radio"
+              aria-checked={refineIntent === opt.id}
+              data-inpaint-intent={opt.id}
+              title={opt.hintZh}
+              className={`cs-inpaint-intent-chip ${refineIntent === opt.id ? 'cs-inpaint-intent-chip--active' : ''}`}
+              onClick={() => setRefineIntent(opt.id)}
+            >
+              {opt.labelZh}
+            </button>
+          ))}
+          <span className="cs-inpaint-intent-hint">
+            {REFINE_INTENT_OPTIONS.find((o) => o.id === refineIntent)?.hintZh}
+          </span>
         </div>
 
         {/* Live Redline 3 Area Guardrail Banner */}

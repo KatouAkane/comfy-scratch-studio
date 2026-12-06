@@ -23,6 +23,12 @@ import {
   type RejectedSnapFeedback,
 } from '../store/index.js';
 import { DanbooruTagEditor } from './DanbooruTagEditor.js';
+import {
+  BlockLearningStrip,
+  ParamHint,
+  ghostSocketText,
+  useLearningMode,
+} from './LearningMode.js';
 import { SlotGlyphIcon, categoryToGlyphType } from './SlotGlyphIcon.js';
 import { UiIcon } from './UiIcons.js';
 import { stripEmoji } from './display-copy.js';
@@ -170,6 +176,8 @@ export function ScratchBlockCard({
 
   const cardRef = useRef<HTMLDivElement | null>(null);
   const promptAreaRef = useRef<HTMLTextAreaElement | null>(null);
+  const learningMode = useLearningMode();
+  const [learnCardOpen, setLearnCardOpen] = useState(false);
   const [boxSize, setBoxSize] = useState<{ width: number; height: number }>({
     width: 440,
     height: block.collapsed ? 64 : 118,
@@ -432,6 +440,15 @@ export function ScratchBlockCard({
           </div>
         </div>
 
+        {/* v0.2.3 Wave 2B: Beginner learning strip + `?` encyclopedia card */}
+        {!block.collapsed && (
+          <BlockLearningStrip
+            block={block}
+            open={learnCardOpen}
+            onToggle={() => setLearnCardOpen((v) => !v)}
+          />
+        )}
+
         {/* Rejection Floating Bubble (for stack-level rejection targeting this block) */}
         {isBlockRejectedTarget && rejectedFeedback && (
           <div className="cs-reject-bubble" role="alert">
@@ -470,6 +487,7 @@ export function ScratchBlockCard({
                         'cs-typed-socket',
                         isVaePort ? 'cs-typed-socket--vae' : '',
                         boundNode ? 'cs-typed-socket--bound' : 'cs-typed-socket--empty',
+                        !boundNode && learningMode ? 'cs-typed-socket--ghost' : '',
                         isHovered && socketHover?.compatible ? 'cs-typed-socket--snap-ok' : '',
                         (isHovered && !socketHover?.compatible) || isRejectedPort
                           ? 'cs-typed-socket--snap-reject'
@@ -493,7 +511,11 @@ export function ScratchBlockCard({
                         </span>
                       ) : (
                         <span className="cs-socket-placeholder">
-                          {port.required ? '拖入兼容积木' : '可选槽口'}
+                          {learningMode
+                            ? ghostSocketText(port.slotType, port.required)
+                            : port.required
+                              ? '拖入兼容积木'
+                              : '可选槽口'}
                         </span>
                       )}
                       {isRejectedPort && rejectedFeedback && (
@@ -676,7 +698,10 @@ function renderBlockControls({
           </div>
           <div className="cs-ctrl-row">
             <label className="cs-ctrl-label">
-              <span>随机种子 Seed</span>
+              <span className="cs-ctrl-label-row">
+                随机种子 Seed
+                <ParamHint kind={block.kind} param="seed" />
+              </span>
               <input
                 id={`cs-${block.id}-seed`}
                 name={`cs-${block.id}-seed`}
@@ -913,7 +938,10 @@ function renderBlockControls({
               </datalist>
             </label>
             <label className="cs-ctrl-label cs-ctrl-label--compact">
-              <span>权重 {strengthModel.toFixed(2)}</span>
+              <span className="cs-ctrl-label-row">
+                权重 {strengthModel.toFixed(2)}
+                <ParamHint kind={block.kind} param="strengthModel" />
+              </span>
               <input
                 id={`cs-${block.id}-strengthModel`}
                 name={`cs-${block.id}-strengthModel`}
@@ -1010,7 +1038,7 @@ function renderBlockControls({
           />
           {block.kind === 'prompt_negative' && effectiveArch === 'krea2' && (
             <div className="cs-inline-note">
-              ℹ Krea 2 Turbo 锁定 cfg=1.0 时自动跳过负向引导以节省显存与算力
+              <UiIcon name="info" size={11} /> Krea 2 Turbo 锁定 cfg=1.0 时自动跳过负向引导以节省显存与算力
             </div>
           )}
         </div>
@@ -1024,7 +1052,10 @@ function renderBlockControls({
       return (
         <div className="cs-ctrl-row cs-ctrl-row--wrap">
           <label className="cs-ctrl-label cs-ctrl-label--compact">
-            <span>宽度 W</span>
+            <span className="cs-ctrl-label-row">
+              宽度 W
+              <ParamHint kind={block.kind} param="width" />
+            </span>
             <input
               id={`cs-${block.id}-width`}
               name={`cs-${block.id}-width`}
@@ -1079,7 +1110,10 @@ function renderBlockControls({
         <div className="cs-ctrl-stack">
           <div className="cs-ctrl-row cs-ctrl-row--wrap">
             <label className="cs-ctrl-label cs-ctrl-label--compact">
-              <span>步数 Steps</span>
+              <span className="cs-ctrl-label-row">
+                步数 Steps
+                <ParamHint kind={block.kind} param="steps" />
+              </span>
               <input
                 id={`cs-${block.id}-steps`}
                 name={`cs-${block.id}-steps`}
@@ -1095,6 +1129,7 @@ function renderBlockControls({
               <span className="cs-ctrl-label-row">
                 CFG
                 {isKrea2 && !cfgUnlocked && <UiIcon name="lock" size={10} />}
+                <ParamHint kind={block.kind} param="cfg" />
               </span>
               <input
                 id={`cs-${block.id}-cfg`}
@@ -1110,7 +1145,10 @@ function renderBlockControls({
               />
             </label>
             <label className="cs-ctrl-label cs-ctrl-label--compact">
-              <span>采样器</span>
+              <span className="cs-ctrl-label-row">
+                采样器
+                <ParamHint kind={block.kind} param="samplerName" />
+              </span>
               <select
                 id={`cs-${block.id}-samplerName`}
                 name={`cs-${block.id}-samplerName`}
@@ -1125,7 +1163,10 @@ function renderBlockControls({
               </select>
             </label>
             <label className="cs-ctrl-label cs-ctrl-label--compact">
-              <span>调度器</span>
+              <span className="cs-ctrl-label-row">
+                调度器
+                <ParamHint kind={block.kind} param="scheduler" />
+              </span>
               <select
                 id={`cs-${block.id}-scheduler`}
                 name={`cs-${block.id}-scheduler`}
@@ -1181,7 +1222,10 @@ function renderBlockControls({
             />
           </label>
           <label className="cs-ctrl-label cs-ctrl-label--compact">
-            <span>重绘幅度 {denoise.toFixed(2)}</span>
+            <span className="cs-ctrl-label-row">
+              重绘幅度 {denoise.toFixed(2)}
+              <ParamHint kind={block.kind} param="denoise" />
+            </span>
             <input
               id={`cs-${block.id}-denoise`}
               name={`cs-${block.id}-denoise`}

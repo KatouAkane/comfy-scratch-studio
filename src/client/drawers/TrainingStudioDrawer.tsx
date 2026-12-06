@@ -173,7 +173,7 @@ function DatasetImageCard({
       </div>
 
       {image.qualityWarningZh && (
-        <div className="cs-train-quality-warn">⚠ {image.qualityWarningZh}</div>
+        <div className="cs-train-quality-warn"><UiIcon name="alert" size={11} /> {image.qualityWarningZh}</div>
       )}
 
       <div className="cs-train-caption-box">
@@ -726,7 +726,7 @@ export function TrainingStudioDrawer({
 
               {!session.gridConfirmed && (
                 <div className="cs-train-unconfirmed-banner">
-                  <span>⚠ 图集尚未确认，确认后才能审批启动。</span>
+                  <span><UiIcon name="alert" size={12} /> 图集尚未确认，确认后才能审批启动。</span>
                   <button
                     type="button"
                     className="cs-train-mini-btn"
@@ -944,7 +944,8 @@ export function TrainingStudioDrawer({
                   <span
                     className={`cs-train-risk-pill ${localRisk?.highOomRisk ? 'cs-train-risk-pill--critical' : 'cs-train-risk-pill--elevated'}`}
                   >
-                    {localRisk?.highOomRisk ? '⚠ 显存不足风险高' : '⚠ 显存/页文件负载高'}
+                    <UiIcon name="alert" size={11} />
+                    {localRisk?.highOomRisk ? ' 显存不足风险高' : ' 显存/页文件负载高'}
                   </span>
                 </summary>
 
@@ -1114,7 +1115,7 @@ export function TrainingStudioDrawer({
                         className="cs-train-superseded-badge cs-mono"
                         data-artifact-superseded="true"
                       >
-                        ⚠ 同名模型已被新训练结果替换（已失效）
+                        <UiIcon name="alert" size={11} /> 同名模型已被新训练结果替换（已失效）
                       </span>
                     ) : (
                       <span className="cs-train-safe-badge cs-mono">
@@ -1150,7 +1151,7 @@ export function TrainingStudioDrawer({
                     onClick={() => void store.buildTrainingVerificationCanvas(0.8)}
                   >
                     {session.artifact.superseded ? (
-                      '⚠ 模型已被同名新文件替换，无法生成'
+                      '模型已被同名新文件替换，无法生成'
                     ) : training.isBuildingCanvas ? (
                       '正在组装验收画布…'
                     ) : (

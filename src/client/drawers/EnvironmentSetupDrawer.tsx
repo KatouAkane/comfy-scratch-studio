@@ -166,6 +166,22 @@ export function EnvironmentSetupDrawer({
   const [customGpuRamGb, setCustomGpuRamGb] = useState(32);
   const [customGpuPagefileGb, setCustomGpuPagefileGb] = useState(16);
   const [customGpuHipStrict, setCustomGpuHipStrict] = useState(false);
+  const [manualPathsOpen, setManualPathsOpen] = useState(false);
+  const [manualInstallDir, setManualInstallDir] = useState('');
+  const [manualSharedDir, setManualSharedDir] = useState('');
+  const [manualPythonPath, setManualPythonPath] = useState('');
+  const [manualBaseUrl, setManualBaseUrl] = useState('');
+  const [manualExitSimulator, setManualExitSimulator] = useState(true);
+
+  const fillManualPathsFromReport = (): void => {
+    const report = env.report;
+    // Sandbox reports point at simulator storage: only prefill from a real-machine report
+    if (!report || report.simulatorMode !== 'disabled') return;
+    setManualInstallDir(report.comfyCodeDir ?? '');
+    setManualSharedDir(report.primaryAssetRoot ?? '');
+    setManualPythonPath(report.pythonExecPath ?? '');
+    setManualBaseUrl(report.comfyBaseUrl ?? '');
+  };
 
   const filteredTwinProfiles: readonly TwinGpuProfileSpec[] = useMemo(() => {
     if (twinVendorFilter === 'all') return env.twinProfiles;
@@ -895,7 +911,7 @@ export function EnvironmentSetupDrawer({
                       <div className="cs-env-distro-paths cs-mono">
                         <div>源码目录：{cand.comfyCodeDir}</div>
                         <div>
-                          解释器：{cand.pythonExecPath} {cand.pythonExists ? '✓' : '⚠ 未找到'}
+                          解释器：{cand.pythonExecPath} {cand.pythonExists ? '✓' : '（未找到）'}
                         </div>
                         <div>已发现 .safetensors 权重：{cand.modelSummaryCount} 个</div>
                       </div>
@@ -903,6 +919,123 @@ export function EnvironmentSetupDrawer({
                   ))}
                 </div>
               )}
+
+              {/* v0.2.3 Wave 2B: manual path editing (POST /comfy-scratch/api/env/apply) */}
+              <section className="cs-env-manual-card" data-env-manual-paths="true" aria-label="手动填写路径">
+                <button
+                  type="button"
+                  className="cs-env-manual-toggle"
+                  data-action="toggle-manual-env-paths"
+                  aria-expanded={manualPathsOpen}
+                  onClick={() => {
+                    if (!manualPathsOpen) fillManualPathsFromReport();
+                    setManualPathsOpen((v) => !v);
+                  }}
+                >
+                  <UiIcon name="edit" size={13} />
+                  <span className="cs-env-manual-title">手动填写 / 粘贴路径</span>
+                  <span className="cs-env-manual-sub">自动扫描找不到，或想指定别的目录时用</span>
+                  <UiIcon name={manualPathsOpen ? 'chevron-up' : 'chevron-down'} size={11} />
+                </button>
+                {manualPathsOpen && (
+                  <form
+                    className="cs-env-manual-form"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void store.applyManualEnvironmentPaths({
+                        comfyInstallDir: manualInstallDir,
+                        comfySharedDir: manualSharedDir,
+                        pythonExecPath: manualPythonPath,
+                        comfyBaseUrl: manualBaseUrl,
+                        exitSimulator: manualExitSimulator,
+                      });
+                    }}
+                  >
+                    <label className="cs-env-manual-field">
+                      <span className="cs-env-manual-label">ComfyUI 安装目录</span>
+                      <input
+                        type="text"
+                        className="cs-env-input cs-mono"
+                        data-input="manual-comfy-install-dir"
+                        spellCheck={false}
+                        placeholder="如 E:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI"
+                        value={manualInstallDir}
+                        onChange={(e) => setManualInstallDir(e.target.value)}
+                      />
+                      <span className="cs-env-manual-hint">放着 main.py 的那个文件夹</span>
+                    </label>
+                    <label className="cs-env-manual-field">
+                      <span className="cs-env-manual-label">共享模型目录</span>
+                      <input
+                        type="text"
+                        className="cs-env-input cs-mono"
+                        data-input="manual-comfy-shared-dir"
+                        spellCheck={false}
+                        placeholder="如 E:\Comfy-Desktop\ComfyUI-Shared"
+                        value={manualSharedDir}
+                        onChange={(e) => setManualSharedDir(e.target.value)}
+                      />
+                      <span className="cs-env-manual-hint">里面有 models / input / output 的那一层</span>
+                    </label>
+                    <label className="cs-env-manual-field">
+                      <span className="cs-env-manual-label">Python 解释器</span>
+                      <input
+                        type="text"
+                        className="cs-env-input cs-mono"
+                        data-input="manual-python-exec-path"
+                        spellCheck={false}
+                        placeholder="如 E:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\.venv\Scripts\python.exe"
+                        value={manualPythonPath}
+                        onChange={(e) => setManualPythonPath(e.target.value)}
+                      />
+                      <span className="cs-env-manual-hint">启动 ComfyUI 用的 python.exe</span>
+                    </label>
+                    <label className="cs-env-manual-field">
+                      <span className="cs-env-manual-label">ComfyUI 地址</span>
+                      <input
+                        type="text"
+                        className="cs-env-input cs-mono"
+                        data-input="manual-comfy-base-url"
+                        spellCheck={false}
+                        inputMode="url"
+                        placeholder="http:// 或 https:// 开头，留空不改"
+                        value={manualBaseUrl}
+                        onChange={(e) => setManualBaseUrl(e.target.value)}
+                      />
+                      <span className="cs-env-manual-hint">已经在运行的 ComfyUI 网页地址，留空则保持不变</span>
+                    </label>
+                    <label className="cs-well-check cs-env-manual-check">
+                      <input
+                        type="checkbox"
+                        checked={manualExitSimulator}
+                        onChange={(e) => setManualExitSimulator(e.target.checked)}
+                      />
+                      <span>应用后连接真实 ComfyUI（退出零显存沙盒）</span>
+                    </label>
+                    <div className="cs-env-manual-actions">
+                      <button
+                        type="submit"
+                        data-action="apply-manual-env-paths"
+                        disabled={env.isApplying}
+                        className="cs-run-btn cs-run-btn--ready"
+                      >
+                        <UiIcon name="check" size={12} />
+                        {env.isApplying ? '应用中…' : '应用并重新体检'}
+                      </button>
+                      {env.report?.simulatorMode === 'disabled' && (
+                        <button
+                          type="button"
+                          className="cs-env-manual-secondary"
+                          onClick={fillManualPathsFromReport}
+                        >
+                          <UiIcon name="restore" size={12} />
+                          回填当前配置
+                        </button>
+                      )}
+                    </div>
+                  </form>
+                )}
+              </section>
             </div>
           )}
 

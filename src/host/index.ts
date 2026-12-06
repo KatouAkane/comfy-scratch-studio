@@ -1655,11 +1655,21 @@ function parseUrl(req: IncomingMessage): URL {
 function isScratchWorkspaceCandidate(raw: unknown): raw is ScratchWorkspaceAst {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
   const obj = raw as Record<string, unknown>;
+  if (
+    obj.schemaVersion !== 1 ||
+    typeof obj.workspaceId !== 'string' ||
+    typeof obj.rootHatId !== 'string' ||
+    !obj.blocks ||
+    typeof obj.blocks !== 'object' ||
+    Array.isArray(obj.blocks)
+  ) {
+    return false;
+  }
+  // Wave 2A P2-1: reject hand-edited payloads with an illegal gate or a dangling root hat
+  const rootHat = (obj.blocks as Record<string, unknown>)[obj.rootHatId];
   return (
-    obj.schemaVersion === 1 &&
-    typeof obj.workspaceId === 'string' &&
-    typeof obj.rootHatId === 'string' &&
-    Boolean(obj.blocks && typeof obj.blocks === 'object' && !Array.isArray(obj.blocks))
+    (obj.gateMode === 'review_first' || obj.gateMode === 'auto_run') &&
+    Boolean(rootHat && typeof rootHat === 'object' && !Array.isArray(rootHat))
   );
 }
 

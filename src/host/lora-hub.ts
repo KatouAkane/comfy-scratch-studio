@@ -139,6 +139,12 @@ export function expandCharacterSearchAliases(query: string): readonly string[] {
   return [term, ...(Object.hasOwn(characterAliases, term) ? characterAliases[term]! : [])];
 }
 
+/** Chinese recall keywords appended for trending tabs on domestic sources (ModelScope / LiblibAI). */
+const TRENDING_CATEGORY_ZH_ALIASES: Readonly<Record<string, string>> = {
+  character: '角色',
+  style: '画风',
+};
+
 export interface LoraHubOptions {
   readonly trendingCacheFilePath?: string;
   readonly trendingCacheTtlMs?: number;
@@ -2085,7 +2091,12 @@ export class LoraHub {
       activeSources.map(async (source) => {
         try {
           const seen = new Set<string>();
-          for (const alias of expandCharacterSearchAliases(query)) {
+          // Wave 2A P2-3: domestic sources index Chinese titles, so trending tabs also query 角色 / 画风
+          const aliases = expandCharacterSearchAliases(query);
+          const zhTrendingAlias = trending && getLoraSourceRegion(source) === 'domestic' &&
+            Object.hasOwn(TRENDING_CATEGORY_ZH_ALIASES, query) ? TRENDING_CATEGORY_ZH_ALIASES[query] : undefined;
+          for (const alias of zhTrendingAlias && !aliases.includes(zhTrendingAlias)
+            ? [...aliases, zhTrendingAlias] : aliases) {
             const items = await this.querySource(source, endpoints, policy, trustedOrigins, alias,
               arch, limitPerSource, options.signal, trending);
             succeededSet.add(source);

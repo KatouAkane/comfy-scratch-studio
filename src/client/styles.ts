@@ -1,4 +1,5 @@
 import { MODULE_THEME_PALETTE } from '../shared/index.js';
+import { COMFY_SCRATCH_WAVE2B_CSS } from './styles-wave2b.js';
 
 /**
  * Full scoped theme & Scratch SVG canvas CSS aligned with `docs/DESIGN_TOKENS.md`:
@@ -10334,4 +10335,5 @@ body[data-ds-dark-theme] .cs-sweep-cell-btn--apply {
     justify-content: center;
   }
 }
+${COMFY_SCRATCH_WAVE2B_CSS}
 `;

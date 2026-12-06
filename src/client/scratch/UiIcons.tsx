@@ -57,7 +57,12 @@ export type UiIconName =
   | 'pin'
   | 'restore'
   | 'stop'
-  | 'table';
+  | 'table'
+  | 'help'
+  | 'graduation'
+  | 'trending'
+  | 'wand'
+  | 'edit';
 
 export interface UiIconProps {
   readonly name: UiIconName;
@@ -534,6 +539,48 @@ export function UiIcon({ name, size = 14, className }: UiIconProps): React.React
         <svg {...common}>
           <rect x="2.2" y="2.6" width="11.6" height="10.8" rx="1.8" />
           <path d="M2.2 6.2h11.6M2.2 9.8h11.6M6.4 2.6v10.8M10.4 6.2v7.2" />
+        </svg>
+      );
+
+    case 'help':
+      return (
+        <svg {...common}>
+          <circle cx="8" cy="8" r="5.8" />
+          <path d="M6.3 6.3a1.8 1.8 0 0 1 3.5.5c0 1.2-1.8 1.5-1.8 2.6" />
+          <circle cx="8" cy="11.4" r="0.55" fill="currentColor" stroke="none" />
+        </svg>
+      );
+
+    case 'graduation':
+      return (
+        <svg {...common}>
+          <path d="M1.6 6.2L8 3.2l6.4 3L8 9.2 1.6 6.2Z" />
+          <path d="M4.4 7.6v3c0 .9 1.6 1.9 3.6 1.9s3.6-1 3.6-1.9v-3" />
+          <path d="M14.4 6.2v3.6" />
+        </svg>
+      );
+
+    case 'trending':
+      return (
+        <svg {...common}>
+          <path d="M1.8 11.6l4-4 2.8 2.8 5.2-5.2" />
+          <path d="M10.4 5.2h3.4v3.4" />
+        </svg>
+      );
+
+    case 'wand':
+      return (
+        <svg {...common}>
+          <path d="M2.6 13.4l7.6-7.6M9 4.6l1.2 1.2" />
+          <path d="M11.6 1.8v2.4M10.4 3h2.4M13.6 6.2v1.6M12.8 7h1.6M6.4 2.2v1.4M5.7 2.9h1.4" />
+        </svg>
+      );
+
+    case 'edit':
+      return (
+        <svg {...common}>
+          <path d="M10.6 2.6l2.8 2.8-7.6 7.6H3v-2.8l7.6-7.6Z" />
+          <path d="M9.2 4l2.8 2.8" />
         </svg>
       );
   }

@@ -2468,7 +2468,8 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           const proxyProbe = { requiresProxyNotice: feed.proxyRequiredNotice, probedAt: feed.cachedAt,
             domesticReachable: feed.searchedSources.some(s => s === 'modelscope' || s === 'liblib'),
             overseasReachable: feed.searchedSources.some(s => s === 'civitai' || s === 'huggingface'),
-            domesticOnlyFallbackAvailable: true };
+            domesticOnlyFallbackAvailable: true,
+            ...(feed.proxyRequiredNotice ? { noticeZh: '连接 Civitai / HuggingFace 需要开启代理：可在插件设置填写 proxyUrl，或改用仅国内源（ModelScope / LiblibAI）。' } : {}) };
           const payload = { ...feed, query, domesticOnly, proxyProbe, origin: 'agent_tool',
             searchedAt: feed.cachedAt, localMatches: [],
             sourceErrors: Object.entries(feed.sourceErrors).map(([source, message]) => ({ source, message })) };

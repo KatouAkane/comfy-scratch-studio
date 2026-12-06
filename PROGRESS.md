@@ -30,8 +30,9 @@
 - [x] **T018** `v0.2.2` 原版/旧版 DSH 桌面壳 `forwardWebRequest` 与纯 HTTP 局域网写安全双轨兼容 + `v0.2.1` 实测报告 `E1`～`E8` 全量闭环（`X-Comfy-Scratch-Client: 1` + `Origin/Host` 写保护兼容、ModelScope `PUT` 仓库 `.safetensors`/SHA-256 实体解析、上游 `code != 0` 源级报错、系统 `HTTPS_PROXY`/`NO_PROXY` 继承与全源对账、预设切换 `removedBlockIds` diff / `preserveCustomBlocks` / `pixelUpscale` / `workspaceId` 复位、`env_setup` 条目展开、LoRA 触发词编译可观测及画廊 `output/` 历史成图防复活回填）
 - [x] **T019** 沙盒转真机部署自动自愈、DSH Python 3.12 深度探测与双显卡笔电独显唤醒保护（PE 魔数与 `WindowsApps` 假别名校验自动清理仿真残留桩文件、冷启动 `unknown` GPU 防永久锁死缓存及非仿真激活隔离；冷态 25 套件通过）
 - [x] **T020-W1** `v0.2.3` Wave 1 后端四大底座（保护真实 `ComfyUI-Shared` 路径 + `%APPDATA%\Comfy Desktop` 与运行态 `/system_stats` `argv` 双权威模型路径合并、`last-workspace.json` `150ms` 防抖单飞原子持久化、`290` 词条中英 Danbooru 词表与 Illustrious 带权中文编译映射、`LoraHub.getTrendingFeed` 6h 元数据缓存与确认票据续签及 19 组新番/二游角色别名扩词；`npm run check` 26 套件 156 通过 + `Carbon High` 盲审 `PASS`）
+- [x] **T020-W2B** `v0.2.3` Wave 2B 前端交互与词典体验（一键「萌新学习模式」口语化外号 + `?` 积木/参数百科 + 待接插槽虚影一键补件、`644` 词条双语词典与前缀+子串联想、英文主词/中文副标胶囊与中文回车转英文、N 连抽/X-Y 单格与画廊/舞台一键「局部精修」（恢复配方锁 Seed、强制先审积木再跑、修手/改表情提示词、Krea 2 25% 红线保持）、热门角色/画风榜单（封面人工确认）与环境抽屉手动路径直改，吸收 Wave 2A 三项 P2 并清除存量系统 emoji；`npm run check` 27 套件 170 通过 + 亮/暗色与 460px 浏览器视觉验收）
 
 ## 当前指针
 
-- **最新完成**：`T020-W1` + **Wave 2A**（`v0.2.3` Wave 1 后端底座由 Codex `GPT-6.2 Astra + 高` 交付，反重力 `Gemini 4 Carbon High` 盲审 `PASS`）
-- **下一阶段（三厂商异构互审路线）**：**Wave 2B**（反重力 `Claude Opus 5.5 High` 施工「萌新学习模式」+ 500 词双语胶囊 + 批量选图局部精修 + 热门角色榜单/手动路径直改 UI，配 `Gemini 4 Neon XHigh` 浏览器视觉验收/接力）→ **Wave 3**（Codex `GPT-6.2 Astra + 高` 全仓只读红队终审）→ **Wave 4**（`Gemini 4 Neon High` 打包发版 `v0.2.3`）
+- **最新完成**：`T020-W2B`（`v0.2.3` Wave 2B 前端交互与词典体验由反重力 `Claude Opus 5.5 High` 交付，配仿真 Mock 预览台浏览器亮/暗色 + 460px 视觉验收）
+- **下一阶段（三厂商异构互审路线）**：**Wave 3**（Codex `GPT-6.2 Astra + 高` 全仓只读红队终审，重点覆盖 Wave 2B 局部精修门禁、榜单确认票据与手动路径校验）→ **Wave 4**（`Gemini 4 Neon High` 打包发版 `v0.2.3`）

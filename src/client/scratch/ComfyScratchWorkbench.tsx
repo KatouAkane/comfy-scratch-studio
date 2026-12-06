@@ -40,6 +40,7 @@ import {
   type DragSessionState,
 } from './ScratchCanvas.js';
 import { UiIcon } from './UiIcons.js';
+import { getLearningModeContext } from './LearningMode.js';
 import { stripEmoji, stripLeadingEmoji } from './display-copy.js';
 
 export interface ComfyScratchWorkbenchProps {
@@ -360,13 +361,16 @@ export function ComfyScratchWorkbench({
 
   const hasExternalFilePayload = (e: React.DragEvent): boolean =>
     Array.from(e.dataTransfer?.types ?? []).includes('Files');
+  const LearningModeContext = getLearningModeContext();
 
   return (
+    <LearningModeContext.Provider value={snapshot.learningMode}>
     <div
       className={`cs-studio-root cs-studio-root--${mode}`}
       data-cs-mode={mode}
       data-cs-arch={activeChainArch}
       data-cs-tier={activeTier}
+      data-cs-learning={snapshot.learningMode ? 'on' : 'off'}
       onDragEnter={(e) => {
         if (!hasExternalFilePayload(e) || hasModalDrawerOpen) return;
         e.preventDefault();
@@ -475,6 +479,27 @@ export function ComfyScratchWorkbench({
               );
             })}
           </div>
+
+          {/* v0.2.3 Wave 2B: one-click Beginner Learning Mode */}
+          <button
+            type="button"
+            data-action="toggle-learning-mode"
+            aria-pressed={snapshot.learningMode}
+            className={`cs-learn-toggle ${snapshot.learningMode ? 'cs-learn-toggle--on' : ''}`}
+            title={
+              snapshot.learningMode
+                ? '关闭萌新学习模式（收起大白话说明与引导虚影）'
+                : '开启萌新学习模式：每块积木用大白话介绍自己，空槽口会告诉你该接什么'
+            }
+            aria-label="萌新学习模式"
+            onClick={() => store.toggleLearningMode()}
+          >
+            <UiIcon name="graduation" size={13} />
+            <span className="cs-learn-toggle-label">萌新学习</span>
+            <span className="cs-learn-toggle-switch" aria-hidden="true">
+              <span className="cs-learn-toggle-knob" />
+            </span>
+          </button>
         </div>
 
         <div className="cs-header-right">
@@ -666,10 +691,12 @@ export function ComfyScratchWorkbench({
                 type="button"
                 data-action="fix-guardrails"
                 className="cs-run-btn cs-run-btn--blocked"
+                title={`${blockErrorCount} 项参数冲突，点击一键修复`}
                 onClick={() => store.fixGuardrails()}
               >
                 <UiIcon name="wrench" size={12} />
-                {blockErrorCount} 项参数冲突 · 一键修复
+                <span className="cs-run-blocked-count">{blockErrorCount} 项参数冲突 · </span>
+                <span>一键修复</span>
               </button>
             ) : (
               <div className="cs-run-split">
@@ -903,7 +930,7 @@ export function ComfyScratchWorkbench({
                   {isKrea ? 'KREA 2 · 自然语言' : 'ILLUSTRIOUS · TAGS'}
                 </span>
               </div>
-              <div className="cs-preset-card-desc" title={preset.summaryZh}>
+              <div className="cs-preset-card-desc" title={stripEmoji(preset.summaryZh)}>
                 {stripEmoji(preset.summaryZh)}
               </div>
             </button>
@@ -939,7 +966,7 @@ export function ComfyScratchWorkbench({
                     </span>
                   </span>
                 </div>
-                <div className="cs-preset-card-desc" title={preset.summaryZh}>
+                <div className="cs-preset-card-desc" title={stripEmoji(preset.summaryZh)}>
                 {stripEmoji(preset.summaryZh)}
               </div>
               </button>
@@ -1180,5 +1207,6 @@ export function ComfyScratchWorkbench({
       {/* T015: Non-Destructive RGBA Canvas Inpaint Mask Painter Modal */}
       <InpaintMaskModal store={store} snapshot={snapshot} />
     </div>
+    </LearningModeContext.Provider>
   );
 }

@@ -876,7 +876,7 @@ describe('T006: Multi-Source LoRA Hub, Proxy Preflight, .safetensors Security & 
     expect(drawerHtml).toContain('Kodak Vision3 500T');
     expect(drawerHtml).toContain('✓ .safetensors');
     expect(drawerHtml).toContain('kodak_500t');
-    expect(drawerHtml).toContain('⚠ 不兼容：SD 1.5');
+    expect(drawerHtml).toContain('不兼容：SD 1.5');
 
     // Open manual confirmation ticket and verify ticket markup
     store.openLoraConfirmTicket('ms_cand_1');

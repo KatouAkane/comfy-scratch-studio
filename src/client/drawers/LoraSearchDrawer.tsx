@@ -202,6 +202,14 @@ export function LoraSearchDrawer({
   const localDisplayList =
     lora.localMatches.length > 0 ? lora.localMatches : lora.allLocalLoras;
 
+  const trendingTimeLabel = (() => {
+    if (!lora.trending.cachedAt) return null;
+    const d = new Date(lora.trending.cachedAt);
+    return Number.isNaN(d.getTime())
+      ? null
+      : d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+  })();
+
   return (
     <div
       className="cs-lora-drawer-backdrop"
@@ -477,7 +485,125 @@ export function LoraSearchDrawer({
             </section>
           )}
 
-          {/* 5. Multi-Source Remote Candidates (3:4 Cover + Base + Triggers + Size + Manual Confirm) */}
+          {/* 5. v0.2.3 Wave 2B: Trending character / style feed (metadata only, manual confirm) */}
+          <section className="cs-lora-trending-section" aria-label="热门角色与画风速递" data-lora-trending="true">
+            <div className="cs-lora-section-head cs-lora-trending-head">
+              <strong>
+                <UiIcon name="trending" size={12} />
+                热门速递
+              </strong>
+              <div className="cs-lora-trending-tabs" role="tablist" aria-label="榜单分类">
+                {(
+                  [
+                    { id: 'character', label: '角色榜' },
+                    { id: 'style', label: '画风榜' },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={lora.trending.category === tab.id}
+                    data-lora-trending-tab={tab.id}
+                    className={`cs-lora-trending-tab ${lora.trending.category === tab.id ? 'cs-lora-trending-tab--active' : ''}`}
+                    onClick={() => store.setLoraTrendingCategory(tab.id)}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="cs-lora-chip-btn cs-lora-trending-refresh"
+                data-action="lora-trending-refresh"
+                disabled={lora.trending.isLoading}
+                title="重新联网拉取榜单（平时 6 小时内读缓存，不重复联网）"
+                onClick={() => void store.refreshLoraTrending({ force: true })}
+              >
+                <UiIcon name="refresh" size={12} />
+                {lora.trending.isLoading ? '拉取中…' : '刷新'}
+              </button>
+            </div>
+            <div className="cs-lora-trending-meta">
+              {trendingTimeLabel ? `${lora.trending.fromCache ? '缓存于' : '更新于'} ${trendingTimeLabel} · ` : ''}
+              只拉取封面与介绍，下载前仍需你核对封面并确认
+            </div>
+            {lora.trending.proxyRequiredNotice && (
+              <div className="cs-lora-trending-proxy" role="note">
+                <UiIcon name="globe" size={12} />
+                海外源需要开启代理，当前优先展示 ModelScope / LiblibAI 国内源榜单
+              </div>
+            )}
+            {lora.trending.lastErrorZh && (
+              <div className="cs-lora-trending-error" role="alert">
+                <UiIcon name="alert" size={12} />
+                {lora.trending.lastErrorZh}
+              </div>
+            )}
+            {lora.trending.candidates.length === 0 ? (
+              <div className="cs-lora-trending-empty">
+                {lora.trending.isLoading
+                  ? '正在拉取热门榜单…'
+                  : lora.trending.loadedKey
+                    ? '暂时没有与当前画布底座匹配的热门 LoRA，可以点「刷新」或切换底座筛选'
+                    : '打开抽屉后会自动拉取角色 / 画风热榜'}
+              </div>
+            ) : (
+              <div className="cs-lora-trending-strip" role="list">
+                {lora.trending.candidates.slice(0, 10).map((card, idx) => {
+                  const live = lora.candidates.find((c) => c.candidateId === card.candidateId);
+                  const state = live?.downloadState ?? card.downloadState ?? 'pending_confirmation';
+                  const busy = state === 'downloading' || state === 'verifying';
+                  const compatible = areArchitecturesCompatible(
+                    card.arch,
+                    ['krea2', 'illustrious', 'universal'],
+                    chainArch,
+                  );
+                  return (
+                    <article
+                      key={card.candidateId}
+                      role="listitem"
+                      className={`cs-lora-trend-card ${!compatible ? 'cs-lora-trend-card--warn' : ''}`}
+                      data-lora-trending-card={card.candidateId}
+                    >
+                      <span className="cs-lora-trend-rank cs-mono" aria-label={`第 ${idx + 1} 名`}>
+                        {idx + 1}
+                      </span>
+                      <LoraCoverThumb candidate={card} />
+                      <div className="cs-lora-trend-info">
+                        <h4 className="cs-lora-trend-title" title={card.title}>
+                          {card.title}
+                        </h4>
+                        <div className="cs-lora-trend-badges">
+                          <span className={`cs-lora-arch-badge cs-lora-arch-badge--${card.arch}`}>
+                            {card.arch === 'krea2' ? 'KREA 2' : card.arch === 'illustrious' ? 'ILLUSTRIOUS' : '通用'}
+                          </span>
+                          <span className="cs-lora-size-chip cs-mono">{formatFileSize(card.sizeBytes)}</span>
+                        </div>
+                        {card.triggerWords.length > 0 && (
+                          <div className="cs-lora-trend-triggers cs-mono" title={card.triggerWords.join(', ')}>
+                            {card.triggerWords.slice(0, 2).join(', ')}
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          className="cs-lora-trend-confirm"
+                          data-action="lora-trending-confirm"
+                          disabled={state === 'installed' || busy}
+                          onClick={() => store.openTrendingConfirmTicket(card.candidateId)}
+                        >
+                          <UiIcon name={state === 'installed' ? 'check' : 'eye-check'} size={11} />
+                          {state === 'installed' ? '已保存' : busy ? '下载中…' : '核对封面后下载'}
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* 6. Multi-Source Remote Candidates (3:4 Cover + Base + Triggers + Size + Manual Confirm) */}
           <section className="cs-lora-results-section" aria-label="多源在线候选 LoRA">
             <div className="cs-lora-section-head">
               <strong>
@@ -496,7 +622,7 @@ export function LoraSearchDrawer({
                 <div className="cs-lora-empty-icon" aria-hidden="true">
                   {lora.searchedAt &&
                   (lora.proxyProbe?.domesticReachable === false || lora.sourceErrors.length > 0)
-                    ? '⚠'
+                    ? <UiIcon name="alert" size={22} />
                     : '◈'}
                 </div>
                 <p>
@@ -566,7 +692,7 @@ export function LoraSearchDrawer({
                             className="cs-lora-arch-badge cs-lora-arch-badge--incompat"
                             title={card.incompatibleReasonZh}
                           >
-                            ⚠ 不兼容：{card.baseModelLabel ?? '其他底座'}
+                            <UiIcon name="alert" size={10} /> 不兼容：{card.baseModelLabel ?? '其他底座'}
                           </span>
                         ) : (
                           <span className={`cs-lora-arch-badge cs-lora-arch-badge--${card.arch}`}>
@@ -579,7 +705,7 @@ export function LoraSearchDrawer({
                         )}
                         {!card.incompatibleBase && !archCompatibleWithCanvas && (
                           <span className="cs-lora-arch-badge cs-lora-arch-badge--mismatch">
-                            ⚠ 与当前画布底座不同
+                            <UiIcon name="alert" size={10} /> 与当前画布底座不同
                           </span>
                         )}
                         {card.author && (
@@ -838,7 +964,7 @@ export function LoraSearchDrawer({
                 </div>
               ) : (
                 <div className="cs-lora-ticket-incompat-warn" role="alert">
-                  ⚠{' '}
+                  <UiIcon name="alert" size={12} />{' '}
                   {confirmingCandidate.incompatibleReasonZh ??
                     `底座不匹配：该 LoRA 与当前 ${chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 画布底座不同。确认后只会保存到 ComfyUI-Shared/models/loras/${confirmingCandidate.arch}/，不会改动当前积木链。`}
                 </div>

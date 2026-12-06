@@ -98,14 +98,8 @@ export function GalleryDrawer({
   };
 
   const handleOpenInpaint = (entry: GalleryArtworkRecord): void => {
-    const imgUrl = entry.imageUrls[0];
-    if (!imgUrl) return;
-    store.closeGalleryDrawer();
-    store.openInpaintMaskModal({
-      sourceImageUrl: imgUrl,
-      sourceFilename: `${entry.entryId}.png`,
-      sourceEntryId: entry.entryId,
-    });
+    if (!entry.imageUrls[0]) return;
+    void store.sendImageToInpaintRefine({ origin: 'gallery', entryId: entry.entryId });
   };
 
   return (
@@ -368,7 +362,7 @@ export function GalleryDrawer({
                           type="button"
                           className="cs-gallery-act-btn cs-gallery-act-btn--accent"
                           data-gallery-action="open-inpaint"
-                          title="载入手绘涂抹板进行局部重绘"
+                          title="局部精修：载入原图与配方并打开涂抹板（不自动出图）"
                           onClick={() => handleOpenInpaint(entry)}
                         >
                           <UiIcon name="brush" size={11} />

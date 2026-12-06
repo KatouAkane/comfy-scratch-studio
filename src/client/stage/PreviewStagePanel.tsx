@@ -271,10 +271,13 @@ export function PreviewStagePanel({
 
   const handleOpenStageInpaint = (): void => {
     if (!displayedImageUrl) return;
-    store.openInpaintMaskModal({
-      sourceImageUrl: displayedImageUrl,
-      sourceFilename: `${activeArch}_seed_${activeSeed}.png`,
-      ...(activeGalleryEntry ? { sourceEntryId: activeGalleryEntry.entryId } : {}),
+    // Wave 2B: refine flow restores the artwork recipe when known and keeps 「先审积木再跑」
+    void store.sendImageToInpaintRefine({
+      origin: 'stage',
+      imageUrl: displayedImageUrl,
+      filename: `${activeArch}_seed_${activeSeed}.png`,
+      galleryEntryId: activeGalleryEntry?.entryId ?? null,
+      seed: typeof activeSeed === 'number' ? activeSeed : null,
     });
   };
 
@@ -407,7 +410,7 @@ export function PreviewStagePanel({
                 type="button"
                 className="cs-stage-mini-btn cs-stage-mini-btn--text"
                 data-stage-action="open-inpaint-painter"
-                title="载入手绘涂抹板进行非破坏性局部重绘"
+                title="局部精修：载入这张图与原配方，涂抹要修的地方（修手 / 改表情）"
                 onClick={handleOpenStageInpaint}
               >
                 <UiIcon name="brush" size={12} />
