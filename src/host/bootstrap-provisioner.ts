@@ -127,10 +127,126 @@ interface PersistedBootstrapCheckpoint {
   readonly schemaVersion: 1;
   readonly targetRootDir: string;
   readonly hardwareProfile: HardwareBackendProfile;
+  readonly simulated?: boolean;
   readonly venvCreated: boolean;
   readonly comfyExtracted: boolean;
   readonly torchDepsInstalled: boolean;
   readonly updatedAt: string;
+}
+
+const SIMULATOR_VENV_STUB_CONTENT = '#!/usr/bin/env python3\n';
+const SIMULATOR_COMFY_MAIN_PREFIX = '# Simulated ComfyUI entrypoint';
+
+function isWindowsStorePythonAliasPath(filePath: string): boolean {
+  return filePath.replace(/\//g, '\\').toLowerCase().includes('\\microsoft\\windowsapps\\');
+}
+
+/**
+ * Verifies that `pythonPath` is a genuine executable binary (not a 23-byte simulator stub
+ * or a 0-byte Windows Store `WindowsApps\\python.exe` alias) so real-mode `spawn` never
+ * fails with `ERROR_BAD_EXE_FORMAT` (`spawn UNKNOWN`).
+ */
+export async function isValidRealVenvPythonExecutable(
+  pythonPath: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
+  if (!pythonPath || isWindowsStorePythonAliasPath(pythonPath)) {
+    return false;
+  }
+  try {
+    const st = await stat(pythonPath);
+    if (!st.isFile() || st.size <= 0) {
+      return false;
+    }
+    const probeLen = Math.min(st.size, 128);
+    const fh = await open(pythonPath, 'r');
+    const head = Buffer.alloc(probeLen);
+    try {
+      const { bytesRead } = await fh.read(head, 0, probeLen, 0);
+      if (bytesRead <= 0) return false;
+      const slice = head.subarray(0, bytesRead);
+      const ascii = slice.toString('utf8');
+      if (
+        (ascii.startsWith(SIMULATOR_VENV_STUB_CONTENT) && st.size <= 64) ||
+        ascii.includes('COMFY_SCRATCH_SIMULATOR_STUB')
+      ) {
+        return false;
+      }
+      if (platform === 'win32') {
+        return bytesRead >= 2 && slice[0] === 0x4d && slice[1] === 0x5a;
+      }
+      return true;
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function isSimulatorComfyMainStub(mainPyPath: string): Promise<boolean> {
+  try {
+    const st = await stat(mainPyPath);
+    if (!st.isFile() || st.size > 4096) return false;
+    const content = await readFile(mainPyPath, 'utf8');
+    return content.startsWith(SIMULATOR_COMFY_MAIN_PREFIX);
+  } catch {
+    return false;
+  }
+}
+
+async function isSimulatorTorchStub(
+  targetRootDir: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
+  const siteTorchDir =
+    platform === 'win32'
+      ? path.join(targetRootDir, '.venv', 'Lib', 'site-packages', 'torch')
+      : path.join(targetRootDir, '.venv', 'lib', 'python3.12', 'site-packages', 'torch');
+  const verPath = path.join(siteTorchDir, 'version.py');
+  const initPath = path.join(siteTorchDir, '__init__.py');
+  try {
+    const st = await stat(verPath);
+    if (!st.isFile() || st.size > 256) return false;
+    return !existsSync(initPath);
+  } catch {
+    return false;
+  }
+}
+
+async function isSimulatorModelWeightStub(filePath: string): Promise<boolean> {
+  try {
+    const st = await stat(filePath);
+    if (!st.isFile() || st.size > 16 * 1024) {
+      return false;
+    }
+    const lower = filePath.toLowerCase();
+    if (lower.endsWith('.safetensors')) {
+      if (st.size < 8) return true;
+      const readLen = Math.min(st.size, 4096);
+      const fh = await open(filePath, 'r');
+      const buf = Buffer.alloc(readLen);
+      try {
+        const { bytesRead } = await fh.read(buf, 0, readLen, 0);
+        if (bytesRead < 8) return true;
+        const headerLen = Number(buf.readBigUInt64LE(0));
+        if (!Number.isFinite(headerLen) || headerLen <= 0 || headerLen > 16 * 1024) {
+          return false;
+        }
+        const jsonEnd = Math.min(bytesRead, 8 + headerLen);
+        const headerJson = buf.subarray(8, jsonEnd).toString('utf8');
+        return headerJson.includes('"sim_model"');
+      } finally {
+        await fh.close();
+      }
+    }
+    if (lower.endsWith('.gguf')) {
+      return st.size < 4096;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export interface BootstrapSubprocessRunnerParams {
@@ -789,7 +905,20 @@ function defaultRunSubprocess(params: BootstrapSubprocessRunnerParams): Promise<
 
     child.on('error', (err) => {
       params.signal.removeEventListener('abort', onAbort);
-      reject(err);
+      const code = (err as NodeJS.ErrnoException)?.code ?? '';
+      const hintZh =
+        code === 'UNKNOWN' || code === 'EACCES' || code === 'EPERM'
+          ? '（可执行文件格式异常或被系统安全软件/SmartScreen 拦截，请检查杀毒软件隔离区或重新部署 .venv）'
+          : code === 'ENOENT'
+            ? '（未找到目标 Python 可执行文件）'
+            : '';
+      reject(
+        new BootstrapError(
+          'E_BOOTSTRAP_EXEC_FAILED',
+          500,
+          `启动子进程失败（${code || err.message}）：${params.command}${hintZh}`,
+        ),
+      );
     });
     child.on('exit', (code) => {
       params.signal.removeEventListener('abort', onAbort);
@@ -841,6 +970,7 @@ export interface BootstrapProvisionerOptions {
     readonly controlnetModels?: readonly string[];
   }>;
   readonly detectGpu: () => Promise<DetectedGpuHardwareInfo>;
+  readonly detectHostGpu?: () => Promise<DetectedGpuHardwareInfo>;
   readonly getDefaultTargetRoot: () => Promise<string>;
   readonly getCurrentActiveAssetRoot: () => string;
   readonly onActivateProvisionedEnv?: (params: {
@@ -849,6 +979,7 @@ export interface BootstrapProvisionerOptions {
     readonly pythonExecPath: string;
     readonly hardwareProfile: HardwareBackendProfile;
     readonly selectedPacks: readonly BootstrapModelPackId[];
+    readonly simulated?: boolean;
   }) => Promise<void>;
   readonly onProgress?: (snapshot: BootstrapJobSnapshot) => void;
   readonly simulator?: BootstrapSimulator;
@@ -1088,10 +1219,25 @@ export class BootstrapProvisioner {
       );
     }
 
+    const sim = await this.resolveActiveSimulator();
+    this.throwIfAborted(params.signal);
     const gpu = await this.opts.detectGpu();
     this.throwIfAborted(params.signal);
+    let effectiveGpu = gpu;
+    if (
+      !sim &&
+      mode === 'full_engine_and_models' &&
+      !params.hardwareProfile &&
+      this.opts.detectHostGpu
+    ) {
+      const hostGpu = await this.opts.detectHostGpu();
+      this.throwIfAborted(params.signal);
+      if (hostGpu.vendor === 'nvidia' || hostGpu.vendor === 'amd') {
+        effectiveGpu = hostGpu;
+      }
+    }
     const effectiveHardwareProfile: HardwareBackendProfile =
-      params.hardwareProfile ?? gpu.recommendedProfile;
+      params.hardwareProfile ?? effectiveGpu.recommendedProfile;
 
     let targetRootDir: string;
     let comfyCodeDir: string;
@@ -1118,14 +1264,36 @@ export class BootstrapProvisioner {
       primaryAssetRoot = path.join(targetRootDir, 'ComfyUI-Shared');
     }
 
-    const installedFiles = await this.opts.getInstalledModelFiles(primaryAssetRoot);
+    const rawInstalledFiles = await this.opts.getInstalledModelFiles(primaryAssetRoot);
+    this.throwIfAborted(params.signal);
+    const installedFiles = await this.filterOutSimulatorStubInstalledFiles(
+      primaryAssetRoot,
+      rawInstalledFiles,
+      Boolean(sim),
+    );
     this.throwIfAborted(params.signal);
     const dedupPlan = computeDeduplicatedSelectionPlan({
       selectedPackIds: selectedPacks,
       installedFiles,
     });
 
-    const checkpoint = await this.readCheckpoint(targetRootDir);
+    const rawCheckpoint = await this.readCheckpoint(targetRootDir);
+    this.throwIfAborted(params.signal);
+    const venvPythonPath =
+      process.platform === 'win32'
+        ? path.join(targetRootDir, '.venv', 'Scripts', 'python.exe')
+        : path.join(targetRootDir, '.venv', 'bin', 'python');
+    const mainPyPath = path.join(comfyCodeDir, 'main.py');
+    const checkpointReusable =
+      rawCheckpoint !== null &&
+      (sim
+        ? rawCheckpoint.simulated !== false
+        : rawCheckpoint.simulated !== true &&
+          rawCheckpoint.hardwareProfile === effectiveHardwareProfile &&
+          (!rawCheckpoint.venvCreated || (await isValidRealVenvPythonExecutable(venvPythonPath))) &&
+          (!rawCheckpoint.comfyExtracted || !(await isSimulatorComfyMainStub(mainPyPath))) &&
+          (!rawCheckpoint.torchDepsInstalled || !(await isSimulatorTorchStub(targetRootDir))));
+    const checkpoint = checkpointReusable ? rawCheckpoint : null;
     this.throwIfAborted(params.signal);
     const engineAlreadyReady =
       mode === 'models_only' ||
@@ -1175,7 +1343,7 @@ export class BootstrapProvisioner {
       comfyCodeDir,
       primaryAssetRoot,
       effectiveHardwareProfile,
-      gpuModelName: gpu.modelName,
+      gpuModelName: effectiveGpu.modelName,
       selectedPacks,
       deduplicatedFilesCount: dedupPlan.orderedUniqueFiles.length,
       engineEstimatedBytes,
@@ -1552,6 +1720,82 @@ export class BootstrapProvisioner {
     this.opts.onProgress?.(this.currentJob);
   }
 
+  private async filterOutSimulatorStubInstalledFiles(
+    assetRootDir: string,
+    installed: Awaited<ReturnType<BootstrapProvisionerOptions['getInstalledModelFiles']>>,
+    simActive: boolean,
+  ): Promise<Awaited<ReturnType<BootstrapProvisionerOptions['getInstalledModelFiles']>>> {
+    if (simActive) {
+      return installed;
+    }
+    const filterList = async (
+      subfolders: readonly string[],
+      names: readonly string[],
+    ): Promise<readonly string[]> => {
+      const kept: string[] = [];
+      for (const name of names) {
+        let isStub = false;
+        for (const sub of subfolders) {
+          if (await isSimulatorModelWeightStub(path.join(assetRootDir, 'models', sub, name))) {
+            isStub = true;
+            break;
+          }
+        }
+        if (!isStub) {
+          kept.push(name);
+        }
+      }
+      return kept;
+    };
+
+    const [checkpoints, unetModels, clipModels, vaeModels, upscaleModels, controlnetModels] =
+      await Promise.all([
+        filterList(['checkpoints'], installed.checkpoints),
+        filterList(['unet', 'diffusion_models'], installed.unetModels),
+        filterList(['clip', 'text_encoders'], installed.clipModels),
+        filterList(['vae'], installed.vaeModels),
+        filterList(['upscale_models'], installed.upscaleModels),
+        installed.controlnetModels
+          ? filterList(['controlnet'], installed.controlnetModels)
+          : Promise.resolve(undefined),
+      ]);
+
+    return {
+      checkpoints,
+      unetModels,
+      clipModels,
+      vaeModels,
+      upscaleModels,
+      ...(controlnetModels ? { controlnetModels } : {}),
+    };
+  }
+
+  private async purgeSimulatorStubWeightsForPacks(
+    assetRootDir: string,
+    packIds: readonly BootstrapModelPackId[],
+  ): Promise<number> {
+    let removedCount = 0;
+    const seen = new Set<string>();
+    for (const packId of packIds) {
+      const pack = CURATED_BASE_MODEL_PACK_MAP[packId];
+      if (!pack) continue;
+      for (const file of pack.files) {
+        const destPath = path.join(assetRootDir, 'models', file.subfolder, file.filename);
+        if (seen.has(destPath)) continue;
+        seen.add(destPath);
+        if (await isSimulatorModelWeightStub(destPath)) {
+          await rm(destPath, { force: true });
+          await rm(`${destPath}.part`, { force: true });
+          await rm(`${destPath}.part.meta.json`, { force: true });
+          await rm(`${destPath}.resume`, { force: true });
+          await rm(`${destPath}.resume.meta.json`, { force: true });
+          removedCount += 1;
+        }
+      }
+    }
+    return removedCount;
+  }
+
   private async readCheckpoint(
     targetRootDir: string,
   ): Promise<PersistedBootstrapCheckpoint | null> {
@@ -1564,6 +1808,7 @@ export class BootstrapProvisioner {
           schemaVersion: 1,
           targetRootDir,
           hardwareProfile: raw.hardwareProfile ?? 'cuda_nvidia',
+          ...(typeof raw.simulated === 'boolean' ? { simulated: raw.simulated } : {}),
           venvCreated: Boolean(raw.venvCreated),
           comfyExtracted: Boolean(raw.comfyExtracted),
           torchDepsInstalled: Boolean(raw.torchDepsInstalled),
@@ -1583,13 +1828,19 @@ export class BootstrapProvisioner {
     },
   ): Promise<PersistedBootstrapCheckpoint> {
     const prev = await this.readCheckpoint(targetRootDir);
+    const nextSimulated = patch.simulated ?? prev?.simulated ?? false;
+    const sameModeAndArch =
+      prev !== null &&
+      (prev.simulated ?? false) === nextSimulated &&
+      prev.hardwareProfile === patch.hardwareProfile;
     const next: PersistedBootstrapCheckpoint = {
       schemaVersion: 1,
       targetRootDir,
       hardwareProfile: patch.hardwareProfile,
-      venvCreated: patch.venvCreated ?? prev?.venvCreated ?? false,
-      comfyExtracted: patch.comfyExtracted ?? prev?.comfyExtracted ?? false,
-      torchDepsInstalled: patch.torchDepsInstalled ?? prev?.torchDepsInstalled ?? false,
+      simulated: nextSimulated,
+      venvCreated: patch.venvCreated ?? (sameModeAndArch ? prev.venvCreated : false),
+      comfyExtracted: patch.comfyExtracted ?? (sameModeAndArch ? prev.comfyExtracted : false),
+      torchDepsInstalled: patch.torchDepsInstalled ?? (sameModeAndArch ? prev.torchDepsInstalled : false),
       updatedAt: new Date(this.now()).toISOString(),
     };
     await mkdir(targetRootDir, { recursive: true });
@@ -1628,9 +1879,35 @@ export class BootstrapProvisioner {
 
       if (ticket.mode === 'full_engine_and_models') {
         let cp = await this.readCheckpoint(ticket.targetRootDir);
+        const mainPyTarget = path.join(ticket.comfyCodeDir, 'main.py');
+
+        if (!sim) {
+          const hasSimVenvStub =
+            existsSync(venvPythonPath) && !(await isValidRealVenvPythonExecutable(venvPythonPath));
+          const hasSimMainStub = await isSimulatorComfyMainStub(mainPyTarget);
+          const hasSimTorchStub = await isSimulatorTorchStub(ticket.targetRootDir);
+          if (cp?.simulated === true || hasSimVenvStub || hasSimMainStub || hasSimTorchStub) {
+            this.pushLog('检测到此目录残留旧版沙盒演练占位文件，正在自动清理并重建真实本地环境…');
+            if (hasSimVenvStub || hasSimTorchStub || cp?.simulated === true) {
+              await rm(path.join(ticket.targetRootDir, '.venv'), { recursive: true, force: true });
+            }
+            if (hasSimMainStub || cp?.simulated === true) {
+              await rm(ticket.comfyCodeDir, { recursive: true, force: true });
+            }
+            await rm(path.join(ticket.targetRootDir, '.bootstrap-checkpoint.json'), {
+              force: true,
+            });
+            cp = null;
+          }
+        }
 
         // Stage 2: Create isolated `.venv` using DSH bundled Python 3.12 (`cp312`)
-        if (cp?.venvCreated && existsSync(venvPythonPath)) {
+        const venvReusable =
+          Boolean(cp?.venvCreated) &&
+          (sim
+            ? cp?.simulated !== false && existsSync(venvPythonPath)
+            : await isValidRealVenvPythonExecutable(venvPythonPath));
+        if (venvReusable) {
           this.updateStage('create_venv', 'skipped', 22, {
             detailZh: '检测到已完成断点：复用已有隔离 .venv',
           });
@@ -1642,7 +1919,7 @@ export class BootstrapProvisioner {
           if (sim) {
             await new Promise((r) => setTimeout(r, sim.stepTickMs));
             await mkdir(path.dirname(venvPythonPath), { recursive: true });
-            await writeFile(venvPythonPath, '#!/usr/bin/env python3\n', 'utf8');
+            await writeFile(venvPythonPath, SIMULATOR_VENV_STUB_CONTENT, 'utf8');
             const siteTorchDir =
               process.platform === 'win32'
                 ? path.join(ticket.targetRootDir, '.venv', 'Lib', 'site-packages', 'torch')
@@ -1676,7 +1953,9 @@ export class BootstrapProvisioner {
           }
           cp = await this.saveCheckpoint(ticket.targetRootDir, {
             hardwareProfile: ticket.effectiveHardwareProfile,
+            simulated: Boolean(sim),
             venvCreated: true,
+            torchDepsInstalled: false,
           });
           this.updateStage('create_venv', 'completed', 22, {
             resumableCheckpointExists: true,
@@ -1685,8 +1964,11 @@ export class BootstrapProvisioner {
         }
 
         // Stage 3: Fetch & Safe-Extract Official ComfyUI Release ZIP (Zip-Slip Guarded)
-        const mainPyTarget = path.join(ticket.comfyCodeDir, 'main.py');
-        if (cp?.comfyExtracted && existsSync(mainPyTarget)) {
+        const comfyReusable =
+          Boolean(cp?.comfyExtracted) &&
+          existsSync(mainPyTarget) &&
+          (sim ? cp?.simulated !== false : !(await isSimulatorComfyMainStub(mainPyTarget)));
+        if (comfyReusable) {
           this.updateStage('fetch_comfy', 'skipped', 36, {
             detailZh: '检测到已完成断点：复用已解压 ComfyUI 源码',
           });
@@ -1706,6 +1988,7 @@ export class BootstrapProvisioner {
           this.pushLog(`✓ 已安全校验并解压 ComfyUI 源码（${extracted.extractedFilesCount} 个文件，零路径穿越）`);
           cp = await this.saveCheckpoint(ticket.targetRootDir, {
             hardwareProfile: ticket.effectiveHardwareProfile,
+            simulated: Boolean(sim),
             comfyExtracted: true,
           });
           this.updateStage('fetch_comfy', 'completed', 38, {
@@ -1715,7 +1998,11 @@ export class BootstrapProvisioner {
         }
 
         // Stage 4: Install GPU-matched PyTorch (CUDA cu128 vs AMD Windows ROCm cp312) + requirements.txt
-        if (cp?.torchDepsInstalled) {
+        const torchReusable =
+          Boolean(cp?.torchDepsInstalled) &&
+          cp?.hardwareProfile === ticket.effectiveHardwareProfile &&
+          (sim ? cp?.simulated !== false : !(await isSimulatorTorchStub(ticket.targetRootDir)));
+        if (torchReusable) {
           this.updateStage('install_torch_deps', 'skipped', 58, {
             detailZh: '检测到已完成断点：复用已安装的 GPU PyTorch 与依赖',
           });
@@ -1779,6 +2066,7 @@ export class BootstrapProvisioner {
           }
           await this.saveCheckpoint(ticket.targetRootDir, {
             hardwareProfile: ticket.effectiveHardwareProfile,
+            simulated: Boolean(sim),
             torchDepsInstalled: true,
           });
           this.updateStage('install_torch_deps', 'completed', 58, {
@@ -1789,7 +2077,21 @@ export class BootstrapProvisioner {
       }
 
       // Stage 5: Resumable `.safetensors` Base Model Downloads (HTTP Range 206 + Header & SHA-256 Verify)
-      const installedNow = await this.opts.getInstalledModelFiles(ticket.primaryAssetRoot);
+      if (!sim && ticket.selectedPacks.length > 0) {
+        const purgedStubs = await this.purgeSimulatorStubWeightsForPacks(
+          ticket.primaryAssetRoot,
+          ticket.selectedPacks,
+        );
+        if (purgedStubs > 0) {
+          this.pushLog(`检测到 ${purgedStubs} 个沙盒演练虚拟模型占位文件，已清理并准备拉取真实权重…`);
+        }
+      }
+      const rawInstalledNow = await this.opts.getInstalledModelFiles(ticket.primaryAssetRoot);
+      const installedNow = await this.filterOutSimulatorStubInstalledFiles(
+        ticket.primaryAssetRoot,
+        rawInstalledNow,
+        Boolean(sim),
+      );
       const dedupPlan = computeDeduplicatedSelectionPlan({
         selectedPackIds: ticket.selectedPacks,
         installedFiles: installedNow,
@@ -1905,6 +2207,7 @@ export class BootstrapProvisioner {
             pythonExecPath: venvPythonPath,
             hardwareProfile: ticket.effectiveHardwareProfile,
             selectedPacks: ticket.selectedPacks,
+            simulated: Boolean(sim),
           });
         }
       } else if (this.opts.onActivateProvisionedEnv && ticket.selectedPacks.length > 0) {
@@ -1915,6 +2218,7 @@ export class BootstrapProvisioner {
           pythonExecPath: '',
           hardwareProfile: ticket.effectiveHardwareProfile,
           selectedPacks: ticket.selectedPacks,
+          simulated: Boolean(sim),
         });
       }
 

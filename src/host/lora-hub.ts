@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, open, rm, stat } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { compileWorkspaceAst } from '../compiler/index.js';
 import {
@@ -8,6 +8,8 @@ import {
   inferWorkspaceChainArch,
   type CompileOutput,
   type LoraCandidateCard,
+  type LoraTrendingCategory,
+  type LoraTrendingFeedResult,
   type LoraDownloadProgressPayload,
   type LoraDownloadResultPayload,
   type LoraLocalScanStats,
@@ -124,7 +126,22 @@ export const DEFAULT_LORA_SOURCE_ENDPOINTS: LoraSourceEndpoints = {
   huggingfaceSearchUrl: 'https://huggingface.co/api/models',
 };
 
+const characterAliases: Readonly<Record<string, readonly string[]>> = {
+  千夏: ['chinatsu', 'remiel'], 流萤: ['firefly'], 胡桃: ['hu tao'], 芙宁娜: ['furina'],
+  雷电将军: ['raiden shogun'], 纳西妲: ['nahida'], 星见雅: ['hoshimi miyabi'],
+  朱鸢: ['zhu yuan'], 简杜: ['jane doe'], 艾莲: ['ellen joe'], 椿: ['camellya'],
+  今汐: ['jinhsi'], 守岸人: ['shorekeeper'], 遐蝶: ['castorice'], 大黑塔: ['the herta'],
+  黄泉: ['acheron'], 砂金: ['aventurine'], 初音未来: ['hatsune miku'], 芙莉莲: ['frieren'],
+};
+
+export function expandCharacterSearchAliases(query: string): readonly string[] {
+  const term = query.trim();
+  return [term, ...(Object.hasOwn(characterAliases, term) ? characterAliases[term]! : [])];
+}
+
 export interface LoraHubOptions {
+  readonly trendingCacheFilePath?: string;
+  readonly trendingCacheTtlMs?: number;
   readonly settings: LoraHubSettingsView;
   readonly resolveSharedDir?: () => Promise<string> | string;
   readonly comfyClient?: Pick<ComfyClient, 'discoverModels'>;
@@ -1259,6 +1276,10 @@ export function mountLoraIntoWorkspace(
  * - Strict `.safetensors`-only whitelist + binary header + SHA-256 + atomic `.part -> rename` into ComfyUI-Shared
  */
 export class LoraHub {
+  private readonly trendingCacheFilePath: string | undefined;
+  private readonly trendingCacheTtlMs: number;
+  private readonly trending = new Map<string, LoraTrendingFeedResult>();
+  private cacheWrites = Promise.resolve();
   private readonly settings: LoraHubSettingsView;
   private readonly resolveSharedDirFn?: () => Promise<string> | string;
   private readonly comfyClient?: Pick<ComfyClient, 'discoverModels'>;
@@ -1287,6 +1308,8 @@ export class LoraHub {
   private lastSearch: LoraSearchResultPayload | null = null;
 
   constructor(options: LoraHubOptions) {
+    this.trendingCacheFilePath = options.trendingCacheFilePath;
+    this.trendingCacheTtlMs = options.trendingCacheTtlMs ?? 6 * 60 * 60_000;
     this.settings = options.settings;
     if (options.resolveSharedDir) this.resolveSharedDirFn = options.resolveSharedDir;
     if (options.comfyClient) this.comfyClient = options.comfyClient;
@@ -1768,9 +1791,10 @@ export class LoraHub {
     arch: ModelArch,
     limit: number,
     signal?: AbortSignal,
+    trending = false,
   ): Promise<LoraCandidateCard[]> {
     const effectiveQuery =
-      query.trim() || (arch === 'krea2' ? 'krea2' : arch === 'illustrious' ? 'illustrious' : 'lora');
+      trending ? query : query.trim() || (arch === 'krea2' ? 'krea2' : arch === 'illustrious' ? 'illustrious' : 'lora');
 
     let url: string;
     let useModelScopePut = false;
@@ -1797,6 +1821,7 @@ export class LoraHub {
       case 'civitai':
         url = buildSearchUrl(endpoints.civitaiSearchUrl, {
           types: 'LORA',
+          ...(trending ? { sort: 'Most Downloaded', period: 'Week' } : {}),
           query: effectiveQuery,
           limit: String(limit),
         });
@@ -1805,6 +1830,7 @@ export class LoraHub {
         url = buildSearchUrl(endpoints.huggingfaceSearchUrl, {
           search: effectiveQuery,
           filter: 'lora',
+          ...(trending ? { sort: 'trendingScore', direction: '-1' } : {}),
           full: 'true',
           limit: String(limit),
         });
@@ -1898,6 +1924,65 @@ export class LoraHub {
     }
   }
 
+  async getTrendingFeed(options: {
+    readonly arch?: ModelArch; readonly category?: LoraTrendingCategory;
+    readonly domesticOnly?: boolean; readonly forceRefresh?: boolean; readonly signal?: AbortSignal;
+  } = {}): Promise<LoraTrendingFeedResult> {
+    throwIfAborted(options.signal);
+    const arch = options.arch ?? 'universal';
+    const category = options.category ?? 'all';
+    const domesticOnly = options.domesticOnly === true;
+    const file = this.trendingCacheFilePath;
+    const { endpoints } = await this.getActiveEndpointsAndPolicy();
+    const scope = createHash('sha256').update(JSON.stringify(endpoints)).digest('hex');
+    const key = [scope, this.settings.simulatorMode, arch, category, domesticOnly].join(':');
+    if (!options.forceRefresh) {
+      let cached = this.trending.get(key);
+      try {
+        if (!cached && file) cached = JSON.parse(await readFile(file, 'utf8'))[key];
+        if (cached && Date.parse(cached.expiresAt) > this.now() && cached.arch === arch &&
+            cached.category === category && Array.isArray(cached.candidates) &&
+            cached.candidates.every(card => isSafetensorsUrlOrName(card.downloadUrl, card.filename))) {
+          throwIfAborted(options.signal);
+          return { ...cached, fromCache: true, candidates: cached.candidates.map(card => this.issueConfirmationTicket(card)) };
+        }
+      } catch { throwIfAborted(options.signal); }
+    }
+    const result = await this.searchSources({ ...options, arch, domesticOnly,
+      query: category === 'all' ? '' : category }, true);
+    const now = this.now();
+    const feed: LoraTrendingFeedResult = {
+      candidates: result.candidates.filter(card => !card.incompatibleBase &&
+        (arch === 'universal' || card.arch === 'universal' || card.arch === arch)),
+      arch, category, fromCache: false, cachedAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + this.trendingCacheTtlMs).toISOString(),
+      searchedSources: result.searchedSources, proxyRequiredNotice: result.proxyProbe.requiresProxyNotice,
+      sourceErrors: Object.fromEntries(result.sourceErrors.map(e => [e.source, e.message])),
+    };
+    if (result.searchedSources.length) {
+      const metadata = { ...feed, candidates: feed.candidates.map(({ confirmationToken, ticketExpiresAt, ...card }) => card) };
+      this.trending.set(key, metadata);
+      if (file) {
+        this.cacheWrites = this.cacheWrites.then(async () => {
+          const temp = file + '.tmp-' + randomBytes(12).toString('hex');
+          try {
+            let entries: Record<string, LoraTrendingFeedResult> = {};
+            try { entries = JSON.parse(await readFile(file, 'utf8')) ?? {}; } catch { /* first write */ }
+            for (const [id, entry] of Object.entries(entries)) {
+              if (!(Date.parse(entry.expiresAt) > now)) delete entries[id];
+            }
+            entries[key] = metadata;
+            await mkdir(path.dirname(file), { recursive: true });
+            await writeFile(temp, JSON.stringify(entries));
+            await rename(temp, file);
+          } catch { await rm(temp, { force: true }).catch(() => {}); }
+        });
+        await this.cacheWrites;
+      }
+    }
+    return feed;
+  }
+
   private issueConfirmationTicket(candidate: LoraCandidateCard): LoraCandidateCard {
     const nowMs = this.now();
     const expiresAtMs = nowMs + this.ticketTtlMs;
@@ -1943,6 +2028,10 @@ export class LoraHub {
    * with fresh UI confirmation tickets. Never initiates any download.
    */
   async search(options: LoraSearchOptions): Promise<LoraSearchResultPayload> {
+    return this.searchSources(options, false);
+  }
+
+  private async searchSources(options: LoraSearchOptions, trending: boolean): Promise<LoraSearchResultPayload> {
     throwIfAborted(options.signal);
     const query = options.query.trim();
     const arch: ModelArch = options.arch ?? 'universal';
@@ -1995,19 +2084,16 @@ export class LoraHub {
     await Promise.all(
       activeSources.map(async (source) => {
         try {
-          const items = await this.querySource(
-            source,
-            endpoints,
-            policy,
-            trustedOrigins,
-            query,
-            arch,
-            limitPerSource,
-            options.signal,
-          );
-          succeededSet.add(source);
-          for (const item of items) {
-            collected.push(this.issueConfirmationTicket(item));
+          const seen = new Set<string>();
+          for (const alias of expandCharacterSearchAliases(query)) {
+            const items = await this.querySource(source, endpoints, policy, trustedOrigins, alias,
+              arch, limitPerSource, options.signal, trending);
+            succeededSet.add(source);
+            for (const item of items) {
+              if (seen.has(item.candidateId) || seen.size >= limitPerSource) continue;
+              seen.add(item.candidateId);
+              collected.push(this.issueConfirmationTicket(item));
+            }
           }
         } catch (err) {
           if (isAbortError(err) && options.signal?.aborted) {
@@ -2031,7 +2117,7 @@ export class LoraHub {
         Number(getLoraSourceRegion(a.source) === 'overseas') -
         Number(getLoraSourceRegion(b.source) === 'overseas');
       if (domesticDiff !== 0) return domesticDiff;
-      return a.title.localeCompare(b.title);
+      return trending ? 0 : a.title.localeCompare(b.title);
     });
 
     let remoteStatus: LoraRemoteSearchStatus;

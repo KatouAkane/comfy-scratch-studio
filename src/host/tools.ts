@@ -1011,7 +1011,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
   const workspacePatchTool: ToolDefinition = {
     name: 'comfy_workspace_patch',
     description:
-      'Atomically assemble or edit Scratch blocks (apply Krea 2 / Illustrious quick preset, switch RX 9070 XT safety tier, update positive/negative prompts, seed/steps/cfg, add compatible LoRA, remove blocks, or auto-fix redlines). Compiles immediately and NEVER starts generation or flips gateMode to auto_run.',
+      'Atomically assemble or edit Scratch blocks (apply Krea 2 / Illustrious quick preset, switch RX 9070 XT safety tier, update positive/negative prompts, seed/steps/cfg, add compatible LoRA, remove blocks, or auto-fix redlines). Compiles immediately and NEVER starts generation or flips gateMode to auto_run. For new or niche characters beyond the base model training cutoff (~2024), use comfy_lora_search with character aliases or trending to find a .safetensors LoRA for user confirmation.',
     parameters: {
       type: 'object',
       properties: {
@@ -2319,10 +2319,12 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
   const loraSearchTool: ToolDefinition = {
     name: 'comfy_lora_search',
     description:
-      'Search local ComfyUI-Shared LoRAs and probe domestic/overseas LoRA sources with proxy preflight notice. Pushes candidates for manual UI confirmation; NEVER performs silent downloads.',
+      'Search local ComfyUI-Shared LoRAs and probe domestic/overseas LoRA sources with proxy preflight notice. Pushes candidates for manual UI confirmation; NEVER performs silent downloads. For new or niche characters beyond the base model training cutoff (~2024), use comfy_lora_search with character aliases or trending to find a .safetensors LoRA for user confirmation.',
     parameters: {
       type: 'object',
       properties: {
+        mode: { type: 'string', enum: ['search', 'trending'] },
+        category: { type: 'string', enum: ['character', 'style', 'all'] },
         query: {
           type: 'string',
           description: 'Style, character, or LoRA keyword.',
@@ -2337,7 +2339,6 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           description: 'Restrict remote search to domestic sources (ModelScope / LiblibAI).',
         },
       },
-      required: ['query'],
       additionalProperties: false,
     },
     output: {
@@ -2460,6 +2461,22 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
       const domesticOnly = args.domesticOnly === true;
 
       if (controller.loraHub) {
+        if (args.mode === 'trending' || !query) {
+          const category = args.category === 'character' || args.category === 'style' ? args.category : 'all';
+          const feed = await controller.loraHub.getTrendingFeed({ arch, domesticOnly, category, signal: exec.signal });
+          throwIfAborted(exec.signal);
+          const proxyProbe = { requiresProxyNotice: feed.proxyRequiredNotice, probedAt: feed.cachedAt,
+            domesticReachable: feed.searchedSources.some(s => s === 'modelscope' || s === 'liblib'),
+            overseasReachable: feed.searchedSources.some(s => s === 'civitai' || s === 'huggingface'),
+            domesticOnlyFallbackAvailable: true };
+          const payload = { ...feed, query, domesticOnly, proxyProbe, origin: 'agent_tool',
+            searchedAt: feed.cachedAt, localMatches: [],
+            sourceErrors: Object.entries(feed.sourceErrors).map(([source, message]) => ({ source, message })) };
+          controller.broadcastSse('lora_candidates', payload);
+          return { ...payload, ok: true, candidates: controller.loraHub.sanitizeCandidatesForAgent(feed.candidates),
+            candidateCount: feed.candidates.length, confirmationRequired: true, downloadAuthorized: false,
+            allowedExtension: '.safetensors', messageZh: '热门榜单已查询，下载需用户确认。' };
+        }
         const searchResult = await controller.loraHub.search({
           query,
           arch,

@@ -28,8 +28,10 @@
 - [x] **T016** 串行安全 Seed N 连抽（2/4/8）+ X/Y 参数对比网格工坊 + 纯 Node `zlib` 零原生依赖 PNG 表头总览海报合成器 + 第 11 工具 `comfy_batch_sweep`（含 `ff758bd` 画廊并发读取互斥与 P2 收口；冷态 23 套件 144 通过 + 浏览器双轨零报错 + `dsh:fast-sync`）
 - [x] **T017** 内测预览版 `0.2.0` → `0.2.1` 全通道一键安装/更新与 GitHub OIDC 自动发版闭环（DSH 直装 `<DSH_HOME>/storages/comfy-scratch-shared` 零配置持久化回退、`icon.svg` + `PolyForm-Noncommercial-1.0.0` 防倒卖非商业协议、`dsh-index.json` 官方 `format: 1` 市场索引生成、`--tarball` 免源码挂载 + 纯 Node `zlib` 离线双击 `.zip` 打包器、GitHub Releases + npm 官方/国内镜像同步上线及 Trusted Publisher OIDC 免密钥发版）
 - [x] **T018** `v0.2.2` 原版/旧版 DSH 桌面壳 `forwardWebRequest` 与纯 HTTP 局域网写安全双轨兼容 + `v0.2.1` 实测报告 `E1`～`E8` 全量闭环（`X-Comfy-Scratch-Client: 1` + `Origin/Host` 写保护兼容、ModelScope `PUT` 仓库 `.safetensors`/SHA-256 实体解析、上游 `code != 0` 源级报错、系统 `HTTPS_PROXY`/`NO_PROXY` 继承与全源对账、预设切换 `removedBlockIds` diff / `preserveCustomBlocks` / `pixelUpscale` / `workspaceId` 复位、`env_setup` 条目展开、LoRA 触发词编译可观测及画廊 `output/` 历史成图防复活回填）
+- [x] **T019** 沙盒转真机部署自动自愈、DSH Python 3.12 深度探测与双显卡笔电独显唤醒保护（PE 魔数与 `WindowsApps` 假别名校验自动清理仿真残留桩文件、冷启动 `unknown` GPU 防永久锁死缓存及非仿真激活隔离；冷态 25 套件通过）
+- [x] **T020-W1** `v0.2.3` Wave 1 后端四大底座（保护真实 `ComfyUI-Shared` 路径 + `%APPDATA%\Comfy Desktop` 与运行态 `/system_stats` `argv` 双权威模型路径合并、`last-workspace.json` `150ms` 防抖单飞原子持久化、`290` 词条中英 Danbooru 词表与 Illustrious 带权中文编译映射、`LoraHub.getTrendingFeed` 6h 元数据缓存与确认票据续签及 19 组新番/二游角色别名扩词；`npm run check` 26 套件 156 通过 + `Carbon High` 盲审 `PASS`）
 
 ## 当前指针
 
-- **最新完成**：`T018`（`v0.2.2` 桌面壳/局域网写请求兼容热修与 `E1`～`E8` 实测反馈全量闭环）
-- **下一阶段**：持续收集 `0.2.x` 公开体验反馈并规划多端适配（MCP Server / Standalone 独立桌面版）
+- **最新完成**：`T020-W1` + **Wave 2A**（`v0.2.3` Wave 1 后端底座由 Codex `GPT-6.2 Astra + 高` 交付，反重力 `Gemini 4 Carbon High` 盲审 `PASS`）
+- **下一阶段（三厂商异构互审路线）**：**Wave 2B**（反重力 `Claude Opus 5.5 High` 施工「萌新学习模式」+ 500 词双语胶囊 + 批量选图局部精修 + 热门角色榜单/手动路径直改 UI，配 `Gemini 4 Neon XHigh` 浏览器视觉验收/接力）→ **Wave 3**（Codex `GPT-6.2 Astra + 高` 全仓只读红队终审）→ **Wave 4**（`Gemini 4 Neon High` 打包发版 `v0.2.3`）

@@ -1,7 +1,7 @@
-import { access, open, readdir } from 'node:fs/promises';
+import { access, open, readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { ComfyPromptGraph, ComfySystemStatsPayload } from '../shared/index.js';
-import type { ParsedExtraModelPaths } from './distro-detector.js';
+import { extractRuntimeModelPathsFromArgv, mergeParsedExtraModelPaths, type ParsedExtraModelPaths } from './distro-detector.js';
 
 export interface ComfyOutputImageRef {
   readonly filename: string;
@@ -603,6 +603,21 @@ export class ComfyClient {
     } finally {
       cleanup();
     }
+  }
+
+  async getRuntimeModelPaths(): Promise<ParsedExtraModelPaths | null> {
+    const stats = await this.getSystemStats();
+    const { baseDirectory, extraModelPaths } = extractRuntimeModelPathsFromArgv(stats.system.argv);
+    if (!baseDirectory) return extraModelPaths;
+    const models = path.join(baseDirectory, 'models');
+    if (!(await stat(models).catch(() => null))?.isDirectory()) return extraModelPaths;
+    const dirs = (...names: string[]) => names.map(name => path.join(models, name));
+    return mergeParsedExtraModelPaths([extraModelPaths, {
+      configPath: baseDirectory, allRoots: [models], checkpointsDirs: dirs('checkpoints'),
+      unetDirs: dirs('unet', 'diffusion_models'), clipDirs: dirs('clip', 'text_encoders'),
+      vaeDirs: dirs('vae'), lorasDirs: dirs('loras'), upscaleModelsDirs: dirs('upscale_models'),
+      controlnetDirs: dirs('controlnet'),
+    }]);
   }
 
   async getSystemStats(signal?: AbortSignal): Promise<ComfySystemStatsPayload> {

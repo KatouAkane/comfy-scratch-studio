@@ -124,6 +124,7 @@ export function parseExtraModelPathsYaml(
   yamlContent: string,
   configFilePath: string,
   checkDirExists: (dirPath: string) => boolean = safeDirExists,
+  onBasePath?: (baseDir: string, isDefault: boolean) => void,
 ): ParsedExtraModelPaths {
   const configDir = path.dirname(path.resolve(configFilePath));
   const sections = new Map<string, Record<string, string[]>>();
@@ -158,7 +159,7 @@ export function parseExtraModelPathsYaml(
     if (indent === 0 && trimmed.endsWith(':')) {
       currentSection = trimmed.slice(0, -1).trim();
       if (currentSection && !sections.has(currentSection)) {
-        sections.set(currentSection, {});
+        sections.set(currentSection, Object.create(null));
       }
       continue;
     }
@@ -198,6 +199,7 @@ export function parseExtraModelPathsYaml(
       continue;
     }
     const baseDir = rawBase ? path.resolve(configDir, rawBase) : configDir;
+    if (rawBase) onBasePath?.(baseDir, kv.is_default?.[0]?.toLowerCase() === 'true');
     if (rawBase && checkDirExists(baseDir)) {
       allRoots.add(baseDir);
     }
@@ -346,11 +348,97 @@ function buildStabilityMatrixSyntheticExtraPaths(
  * Resolves any user-provided ComfyUI directory (outer package root OR inner `ComfyUI/` code folder)
  * into normalized code dir, matched Python executable, in-place or shared asset root, and extra model paths.
  */
+export interface ComfyDesktopUserConfigInfo {
+  readonly basePath: string | null;
+  readonly installDirs: readonly string[];
+  readonly defaultSharedRoot: string | null;
+  readonly extraModelPaths: ParsedExtraModelPaths | null;
+}
+
+export function mergeParsedExtraModelPaths(
+  items: readonly (ParsedExtraModelPaths | null | undefined)[],
+): ParsedExtraModelPaths | null {
+  const paths = items.filter((item): item is ParsedExtraModelPaths => Boolean(item));
+  if (!paths[0]) return null;
+  const merge = (key: Exclude<keyof ParsedExtraModelPaths, 'configPath'>) =>
+    [...new Set(paths.flatMap(item => item[key] ?? []))];
+  return {
+    configPath: paths[0].configPath,
+    allRoots: merge('allRoots'), checkpointsDirs: merge('checkpointsDirs'),
+    unetDirs: merge('unetDirs'), clipDirs: merge('clipDirs'), vaeDirs: merge('vaeDirs'),
+    lorasDirs: merge('lorasDirs'), upscaleModelsDirs: merge('upscaleModelsDirs'),
+    controlnetDirs: merge('controlnetDirs'),
+  };
+}
+
+export function readComfyDesktopUserConfig(
+  appDataDir = process.platform === 'win32' ? process.env.APPDATA : '',
+): ComfyDesktopUserConfigInfo {
+  const root = path.join(appDataDir || '.', 'Comfy Desktop');
+  const readJson = (name: string) => {
+    try { return appDataDir ? JSON.parse(readFileSync(path.join(root, name), 'utf8')) : null; }
+    catch { return null; }
+  };
+  const local = (v: unknown): v is string =>
+    typeof v === 'string' && path.isAbsolute(v) && !isUncOrRemotePath(v);
+  const base = readJson('config.json')?.basePath;
+  const installations = readJson('installations.json');
+  const installDirs = new Set<string>();
+  function collect(value: unknown): void {
+    if (local(value)) installDirs.add(path.resolve(value));
+    else if (value && typeof value === 'object') Object.values(value).forEach(collect);
+  }
+  collect(installations);
+  const dir = path.join(root, 'instance-model-paths');
+  const extras: ParsedExtraModelPaths[] = [];
+  let defaultSharedRoot: string | null = null;
+  if (appDataDir && safeDirExists(dir)) {
+    let names: string[] = [];
+    try { names = readdirSync(dir).sort(); } catch { /* inaccessible config */ }
+    for (const name of names.filter(name => /\.ya?ml$/i.test(name))) {
+      const file = path.join(dir, name);
+      try {
+        const content = readFileSync(file, 'utf8');
+        extras.push(parseExtraModelPathsYaml(content, file, safeDirExists, (baseDir, isDefault) => {
+          const shared = path.basename(baseDir).toLowerCase() === 'models'
+            ? path.dirname(baseDir) : baseDir;
+          if ((!defaultSharedRoot || isDefault) && safeDirExists(shared)) defaultSharedRoot = shared;
+        }));
+      } catch { /* skip unreadable instance configuration */ }
+    }
+  }
+  return { basePath: local(base) ? path.resolve(base) : null, installDirs: [...installDirs],
+    defaultSharedRoot, extraModelPaths: mergeParsedExtraModelPaths(extras) };
+}
+
+export function extractRuntimeModelPathsFromArgv(
+  argv: readonly string[], checkDirExists = safeDirExists,
+  readTextFile = (file: string) => readFileSync(file, 'utf8'),
+): { readonly baseDirectory: string | null; readonly extraModelPaths: ParsedExtraModelPaths | null } {
+  let baseDirectory: string | null = null;
+  const configs: ParsedExtraModelPaths[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const match = /^(--base-directory|--extra-model-paths-config)(?:=(.*))?$/.exec(argv[i]!);
+    if (!match) continue;
+    const value = match[2] ?? argv[i + 1];
+    if (!value || value.startsWith('--') || !path.isAbsolute(value) || isUncOrRemotePath(value)) continue;
+    if (match[2] === undefined) i++;
+    if (match[1] === '--base-directory') {
+      if (checkDirExists(value)) baseDirectory = path.resolve(value);
+    } else {
+      try { configs.push(parseExtraModelPathsYaml(readTextFile(value), value, checkDirExists)); }
+      catch { /* stale runtime argument */ }
+    }
+  }
+  return { baseDirectory, extraModelPaths: mergeParsedExtraModelPaths(configs) };
+}
+
 export function resolveDistroLayout(params: {
   readonly comfyInstallDir: string;
   readonly comfySharedDir?: string;
   readonly pythonExecPath?: string;
   readonly dshHome?: string;
+  readonly appDataDir?: string;
 }): ResolvedDistroLayout {
   const rawInstall = params.comfyInstallDir.trim();
   const rawShared = (params.comfySharedDir ?? '').trim();
@@ -399,13 +487,12 @@ export function resolveDistroLayout(params: {
   const hasQiuyeLauncher =
     safeFileExists(path.join(packageRoot, '绘世启动器.exe')) ||
     safeFileExists(path.join(packageRoot, 'AIGC启动器.exe')) ||
-    safeDirExists(path.join(packageRoot, '.launcher')) ||
-    (safeFileExists(path.join(packageRoot, 'python', 'python.exe')) &&
-      path.basename(comfyCodeDir).toLowerCase() === 'comfyui');
+    safeDirExists(path.join(packageRoot, '.launcher'));
 
   const singleEmbedPy = path.join(packageRoot, 'python_embeded', 'python.exe');
   const doubleEmbedPy = path.resolve(comfyCodeDir, '..', '..', 'python_embeded', 'python.exe');
-  const hasPortableEmbed = safeFileExists(singleEmbedPy) || safeFileExists(doubleEmbedPy);
+  const hasPortableEmbed = [singleEmbedPy, doubleEmbedPy, path.join(packageRoot, 'python', 'python.exe')]
+    .some(safeFileExists);
 
   const dshBootstrapMarker =
     safeFileExists(path.join(packageRoot, '.dsh-bootstrap-manifest.json')) ||
@@ -425,23 +512,30 @@ export function resolveDistroLayout(params: {
   const desktopSharedCandidate = path.join(desktopRootCandidate, 'ComfyUI-Shared');
   const parentVenvWin = path.resolve(comfyCodeDir, '..', '.venv', 'Scripts', 'python.exe');
   const parentVenvUnix = path.resolve(comfyCodeDir, '..', '.venv', 'bin', 'python');
+  const desktopConfig = readComfyDesktopUserConfig(
+    params.appDataDir ?? (params.dshHome !== undefined ? '' : undefined),
+  );
+  const configuredShared = desktopConfig.defaultSharedRoot ??
+    (desktopConfig.basePath && safeDirExists(desktopConfig.basePath) ? desktopConfig.basePath : null);
   const hasComfyDesktop =
     !dshBootstrapMarker &&
     (/comfyui-installs/i.test(comfyCodeDir) ||
+      safeDirExists(path.join(packageRoot, 'standalone-env')) ||
+      desktopConfig.installDirs.some(dir => isPathInsideRoot(dir, comfyCodeDir, { allowEqual: true })) ||
       (safeDirExists(desktopSharedCandidate) &&
         (safeFileExists(parentVenvWin) || safeFileExists(parentVenvUnix))));
 
   let distroKind: Exclude<ComfyDistroKind, 'simulator_twin'> = 'unconfigured';
   if (hasQiuyeLauncher && mainPyExists) {
     distroKind = 'akibanzu_launcher';
+  } else if (hasComfyDesktop && mainPyExists) {
+    distroKind = 'comfy_desktop';
   } else if (hasPortableEmbed && mainPyExists) {
     distroKind = 'portable_embeded';
   } else if (dshBootstrapMarker && mainPyExists) {
     distroKind = 'dsh_managed_venv';
   } else if (hasStabilityMatrix && mainPyExists) {
     distroKind = 'stability_matrix';
-  } else if (hasComfyDesktop && mainPyExists) {
-    distroKind = 'comfy_desktop';
   } else if (mainPyExists) {
     distroKind = 'custom_venv';
   }
@@ -493,7 +587,7 @@ export function resolveDistroLayout(params: {
   // Resolve primaryAssetRoot (User Decision A2: in-place `<ComfyUI>` for Qiuye/Portable when no custom shared dir)
   const normalizedSharedLower = rawShared.replace(/\//g, '\\').toLowerCase();
   const isDefaultPlaceholderShared =
-    !rawShared || normalizedSharedLower === DEFAULT_UNMOUNTED_DESKTOP_SHARED_LOWER;
+    !rawShared || (normalizedSharedLower === DEFAULT_UNMOUNTED_DESKTOP_SHARED_LOWER && !safeDirExists(rawShared));
 
   let primaryAssetRoot: string;
   let inPlaceAssetMode = false;
@@ -504,6 +598,8 @@ export function resolveDistroLayout(params: {
       path.resolve(primaryAssetRoot).toLowerCase() === path.resolve(comfyCodeDir).toLowerCase();
   } else if (distroKind === 'comfy_desktop' && safeDirExists(desktopSharedCandidate)) {
     primaryAssetRoot = desktopSharedCandidate;
+  } else if (distroKind === 'comfy_desktop' && configuredShared) {
+    primaryAssetRoot = configuredShared;
   } else if (
     distroKind === 'dsh_managed_venv' &&
     safeDirExists(path.join(packageRoot, 'ComfyUI-Shared'))
@@ -550,6 +646,10 @@ export function resolveDistroLayout(params: {
     extraModelPaths = buildStabilityMatrixSyntheticExtraPaths(packageRoot);
   }
 
+  if (distroKind === 'comfy_desktop') {
+    extraModelPaths = mergeParsedExtraModelPaths([extraModelPaths, desktopConfig.extraModelPaths]);
+  }
+
   const torchInfo = pythonExists
     ? detectTorchRuntimeFromPython(resolvedPython)
     : { backend: 'cpu_or_unknown' as const, version: null };
@@ -570,33 +670,48 @@ export function resolveDistroLayout(params: {
   };
 }
 
+function isValidBootstrapPythonCandidate(targetPath: string): boolean {
+  if (!targetPath || targetPath.replace(/\//g, '\\').toLowerCase().includes('\\microsoft\\windowsapps\\')) {
+    return false;
+  }
+  try {
+    return existsSync(targetPath) && statSync(targetPath).isFile() && statSync(targetPath).size > 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Locates DSH NEXT's built-in official Python 3.12 (`cp312`) executable so 0-prerequisite
+ * Locates DSH / DSH NEXT's built-in official Python 3.12 (`cp312`) executable so 0-prerequisite
  * local ComfyUI deployment works even on bare Windows machines without Python/Git installed.
  */
 export function resolveDshBundledPython312(dshHome?: string): string | null {
   const baseHome = dshHome ?? process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
-  const candidates = [
-    path.join(
-      baseHome,
-      'dsh-runtimes',
-      'dsh-next-primary-runtime',
-      'dependencies',
-      'python',
-      'python.exe',
-    ),
-    path.join(
-      baseHome,
-      'dsh-runtimes',
-      'dsh-next-primary-runtime',
-      'dependencies',
-      'python',
-      'bin',
-      'python3',
-    ),
+  const runtimeDirs = [
+    path.join(baseHome, 'dsh-runtimes', 'dsh-next-primary-runtime'),
+    path.join(baseHome, 'dsh-runtimes', 'dsh-primary-runtime'),
   ];
+  if (dshHome === undefined) {
+    for (const arg of process.argv.slice(1)) {
+      if (arg && /primary-runtime/i.test(arg)) {
+        runtimeDirs.push(arg);
+      }
+    }
+    const execDir = path.dirname(process.execPath);
+    runtimeDirs.push(
+      path.join(execDir, 'resources', 'runtime', process.arch, 'primary-runtime'),
+      path.join(execDir, '..', 'runtime', process.arch, 'primary-runtime'),
+    );
+  }
+  const candidates: string[] = [];
+  for (const rtDir of runtimeDirs) {
+    candidates.push(
+      path.join(rtDir, 'dependencies', 'python', 'python.exe'),
+      path.join(rtDir, 'dependencies', 'python', 'bin', 'python3'),
+    );
+  }
   for (const cand of candidates) {
-    if (safeFileExists(cand)) {
+    if (isValidBootstrapPythonCandidate(cand)) {
       return cand;
     }
   }
@@ -670,6 +785,23 @@ function inferKnownAmdVramBytes(modelName: string, reportedBytes: number): numbe
   return Math.max(0, reportedBytes);
 }
 
+function inferKnownNvidiaVramBytes(modelName: string, reportedBytes: number): number {
+  // Win32_VideoController.AdapterRAM is uint32 and caps >=4GB cards at ~4293918720 bytes!
+  if (/\b5090\b/i.test(modelName) && !/Laptop/i.test(modelName)) return 32 * GB;
+  if (/\b(?:4090|3090)\b/i.test(modelName) && !/Laptop/i.test(modelName)) return 24 * GB;
+  if (/\b5090\b.*Laptop/i.test(modelName)) return 24 * GB;
+  if (/\b(?:5080|4080|4070\s*Ti\s*Super|5070\s*Ti|4060\s*Ti\s*16G|5060\s*Ti\s*16G)\b/i.test(modelName) && !/Laptop/i.test(modelName)) {
+    return 16 * GB;
+  }
+  if (/\b(?:4090|5080)\b.*Laptop/i.test(modelName)) return 16 * GB;
+  if (/\b(?:5070\s*Ti|4080)\b.*Laptop/i.test(modelName)) return 12 * GB;
+  if (/\b(?:5070|4070(?:\s*Super|\s*Ti)?|30[8]0\s*12G|3060\b(?!.*8G))\b/i.test(modelName) && !/Laptop/i.test(modelName)) {
+    return 12 * GB;
+  }
+  if (reportedBytes >= 4_000_000_000) return 8 * GB;
+  return Math.max(0, reportedBytes);
+}
+
 export function parseWindowsVideoControllerJson(rawJson: string): DetectedGpuHardwareInfo | null {
   try {
     const parsed = JSON.parse(rawJson.trim()) as unknown;
@@ -687,7 +819,7 @@ export function parseWindowsVideoControllerJson(rawJson: string): DetectedGpuHar
     if (nvidiaRec && typeof nvidiaRec.Name === 'string') {
       const name = nvidiaRec.Name.trim();
       const rawRam = Number(nvidiaRec.AdapterRAM ?? 0);
-      const vramBytes = rawRam >= 4_000_000_000 ? 8 * GB : Math.max(0, rawRam);
+      const vramBytes = inferKnownNvidiaVramBytes(name, Number.isFinite(rawRam) ? rawRam : 0);
       const isBlackwell = /\bRTX\s*50\d{2}/i.test(name);
       const archDetails = inferGpuArchitectureDetails({
         vendor: 'nvidia',
@@ -833,15 +965,24 @@ export function formatShortGpuBadgeLabel(gpu: DetectedGpuHardwareInfo): string {
 export async function detectLocalGpuHardware(options?: {
   readonly execRunner?: ExecCommandRunner;
   readonly platform?: NodeJS.Platform;
+  readonly nvidiaSmiTimeoutMs?: number;
+  readonly windowsCimTimeoutMs?: number;
 }): Promise<DetectedGpuHardwareInfo> {
   const runner = options?.execRunner ?? defaultExecRunner;
   const platform = options?.platform ?? process.platform;
+  // Hybrid Optimus / Advantage laptops in PCIe D3cold sleep take ~2.4-3.5s on first wake!
+  const nvidiaTimeoutMs = Math.max(500, options?.nvidiaSmiTimeoutMs ?? 6_000);
+  const cimTimeoutMs = Math.max(500, options?.windowsCimTimeoutMs ?? 6_000);
+  const nvidiaArgs = ['--query-gpu=name,memory.total,compute_cap', '--format=csv,noheader,nounits'];
 
-  const nvidiaOut = await runner(
-    'nvidia-smi',
-    ['--query-gpu=name,memory.total,compute_cap', '--format=csv,noheader,nounits'],
-    2_000,
-  );
+  let nvidiaOut = await runner('nvidia-smi', nvidiaArgs, nvidiaTimeoutMs);
+  if (!nvidiaOut && platform === 'win32' && !options?.execRunner) {
+    const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+    const explicitNvidiaSmi = path.join(sysRoot, 'System32', 'nvidia-smi.exe');
+    if (safeFileExists(explicitNvidiaSmi)) {
+      nvidiaOut = await runner(explicitNvidiaSmi, nvidiaArgs, nvidiaTimeoutMs);
+    }
+  }
   if (nvidiaOut) {
     const parsedNvidia = parseNvidiaSmiGpuOutput(nvidiaOut);
     if (parsedNvidia) {
@@ -858,7 +999,7 @@ export async function detectLocalGpuHardware(options?: {
         '-Command',
         'Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM | ConvertTo-Json -Compress',
       ],
-      2_500,
+      cimTimeoutMs,
     );
     if (cimOut) {
       const parsedWin = parseWindowsVideoControllerJson(cimOut);
@@ -926,6 +1067,7 @@ export function resolveEffectiveHardwareProfile(params: {
 
 export async function scanDiskVolumes(options?: {
   readonly dshHome?: string;
+  readonly appDataDir?: string;
   readonly platform?: NodeJS.Platform;
   readonly candidateRoots?: readonly string[];
   readonly statfsImpl?: (targetPath: string) => Promise<{ bavail: number; blocks: number; bsize: number }>;
@@ -1018,6 +1160,7 @@ export async function scanLocalComfyDistributions(options?: {
   readonly configuredSharedDir?: string;
   readonly customRootDir?: string;
   readonly dshHome?: string;
+  readonly appDataDir?: string;
   readonly extraCandidateDirs?: readonly string[];
 }): Promise<readonly DiscoveredDistroCandidate[]> {
   const dshHome = options?.dshHome ?? path.join(os.homedir(), '.dsh');
@@ -1030,6 +1173,11 @@ export async function scanLocalComfyDistributions(options?: {
     }
   };
 
+  const appDataDir = options?.appDataDir ?? (options?.dshHome !== undefined || options?.extraCandidateDirs !== undefined
+    ? '' : process.platform === 'win32' ? process.env.APPDATA ?? '' : '');
+  const desktop = readComfyDesktopUserConfig(appDataDir);
+  desktop.installDirs.forEach(pushIfNonEmpty);
+  if (desktop.basePath) pushIfNonEmpty(desktop.basePath);
   pushIfNonEmpty(options?.customRootDir);
   pushIfNonEmpty(options?.configuredInstallDir);
   pushIfNonEmpty(path.join(dshHome, 'storages', 'comfy-local'));
@@ -1039,7 +1187,7 @@ export async function scanLocalComfyDistributions(options?: {
       pushIfNonEmpty(dir);
     }
   } else if (process.platform === 'win32') {
-    const appData = process.env.APPDATA;
+    const appData = appDataDir;
     if (appData) {
       pushIfNonEmpty(path.join(appData, 'StabilityMatrix', 'Packages', 'ComfyUI'));
     }
@@ -1092,7 +1240,7 @@ export async function scanLocalComfyDistributions(options?: {
       ...(isConfiguredDir && options?.configuredSharedDir
         ? { comfySharedDir: options.configuredSharedDir }
         : {}),
-      dshHome,
+      dshHome, appDataDir,
     });
     if (!layout.mainPyExists || layout.distroKind === 'unconfigured') {
       continue;

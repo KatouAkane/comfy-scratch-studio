@@ -1,6 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { accessSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { accessSync, existsSync, mkdirSync, statSync, readFileSync } from 'node:fs';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -83,6 +84,7 @@ import {
   formatShortGpuBadgeLabel,
   getDistroKindLabelZh,
   resolveDistroLayout,
+  mergeParsedExtraModelPaths,
   resolveDshBundledPython312,
   resolveEffectiveHardwareProfile,
   scanDiskVolumes,
@@ -285,6 +287,8 @@ export interface HostRuntimeDeps {
   readonly fetchImpl?: typeof fetch;
   readonly dnsLookup?: DnsLookupFn;
   readonly allowedOutboundOrigins?: readonly string[];
+  readonly trendingCacheFilePath?: string;
+  readonly flushWorkspacePersistence?: () => Promise<void>;
   readonly loraHub?: LoraHub;
   readonly loraSimulator?: LoraHubSimulator;
   readonly loraEndpoints?: Partial<LoraSourceEndpoints>;
@@ -564,6 +568,14 @@ export function createHostRuntime(
       ...(deps.dshHome ? { dshHome: deps.dshHome } : {}),
     });
 
+  const resolveScanPaths = async (layout: ReturnType<typeof resolveDistroLayout>) => {
+    const warm = processManager.state === 'ready_idle' || processManager.state === 'executing'
+      || processManager.ownershipMode === 'external_attached';
+    const runtimePaths = settings.simulatorMode === 'disabled' && warm
+      ? await comfyClient.getRuntimeModelPaths().catch(() => null) : null;
+    return mergeParsedExtraModelPaths([layout.extraModelPaths, runtimePaths]);
+  };
+
   const resolveEffectiveSharedDir = (): string => {
     const configured = settings.comfySharedDir.trim();
     if (settings.simulatorMode !== 'rx9070xt_twin') {
@@ -778,6 +790,7 @@ export function createHostRuntime(
   const loraHub =
     deps.loraHub ??
     new LoraHub({
+      ...(deps.trendingCacheFilePath ? { trendingCacheFilePath: deps.trendingCacheFilePath } : {}),
       settings,
       resolveSharedDir: resolveEffectiveSharedDir,
       comfyClient,
@@ -902,10 +915,20 @@ export function createHostRuntime(
       });
     }
     if (!cachedGpuPromise) {
-      cachedGpuPromise = detectLocalGpuHardware().then((gpu) => {
-        cachedHostGpuSync = gpu;
-        return gpu;
-      });
+      const pending = detectLocalGpuHardware()
+        .then((gpu) => {
+          cachedHostGpuSync = gpu;
+          // Never permanently latch `unknown` if a cold-boot CPU spike caused a probe timeout.
+          if (gpu.vendor === 'unknown') {
+            cachedGpuPromise = null;
+          }
+          return gpu;
+        })
+        .catch((err) => {
+          cachedGpuPromise = null;
+          throw err;
+        });
+      cachedGpuPromise = pending;
     }
     return cachedGpuPromise;
   };
@@ -930,9 +953,14 @@ export function createHostRuntime(
   let runtimeOverridesCallback: ((patch: RuntimeEnvOverrides) => Promise<void>) | null = null;
   let ownedBootstrapSimulator: BootstrapSimulator | null = null;
   let bootstrapSimulatorStartPromise: Promise<BootstrapSimulator> | null = null;
+  // Only auto-bind `BootstrapSimulator` in synthetic test harnesses (`deps.gpuDetector` / `diskScanner` / `distroScanner` / `simulator`);
+  // in real DSH production, clicking "全新安装" from initial sandbox mode MUST deploy real ComfyUI rather than stub files!
+  const hasSyntheticEnvDeps = Boolean(
+    deps.gpuDetector || deps.diskScanner || deps.distroScanner || deps.simulator,
+  );
 
   const resolveBootstrapSimulator =
-    deps.bootstrapSimulator || deps.bootstrapSubprocessRunner
+    deps.bootstrapSimulator || deps.bootstrapSubprocessRunner || !hasSyntheticEnvDeps
       ? undefined
       : async (): Promise<BootstrapSimulator | null> => {
           if (settings.simulatorMode !== 'rx9070xt_twin') {
@@ -1108,6 +1136,7 @@ export function createHostRuntime(
     new BootstrapProvisioner({
       getProxyUrl: () => settings.proxyUrl,
       detectGpu: resolveEffectiveGpuForCatalog,
+      detectHostGpu: detectGpuCached,
       getDefaultTargetRoot: async () => {
         const vols = await scanDisksFn();
         const rec = vols.find((v) => v.recommended) ?? vols[0];
@@ -1126,7 +1155,7 @@ export function createHostRuntime(
           ...(isSameAssetRoot && settings.simulatorMode !== 'rx9070xt_twin'
             ? {
                 comfyCodeDir: layout.comfyCodeDir,
-                extraModelPaths: layout.extraModelPaths,
+                extraModelPaths: await resolveScanPaths(layout),
               }
             : {}),
         });
@@ -1140,7 +1169,11 @@ export function createHostRuntime(
         };
       },
       onActivateProvisionedEnv: async (provisioned) => {
-        if (provisioned.pythonExecPath && runtimeOverridesCallback) {
+        if (
+          provisioned.pythonExecPath &&
+          !provisioned.simulated &&
+          runtimeOverridesCallback
+        ) {
           await runtimeOverridesCallback({
             simulatorMode: 'disabled',
             comfyInstallDir: provisioned.comfyCodeDir,
@@ -1193,12 +1226,13 @@ export function createHostRuntime(
     const backendWarm =
       processManager.state === 'ready_idle' || processManager.state === 'executing';
 
+    const extraModelPaths = isSim ? null : await resolveScanPaths(layout);
     const catalog = await comfyClient.discoverModels(effectiveAssetRoot, {
       queryObjectInfo: backendWarm,
       ...(!isSim
         ? {
             comfyCodeDir: layout.comfyCodeDir,
-            extraModelPaths: layout.extraModelPaths,
+            extraModelPaths,
           }
         : {}),
     });
@@ -1252,9 +1286,9 @@ export function createHostRuntime(
       );
     }
 
-    if (layout.extraModelPaths && layout.extraModelPaths.allRoots.length > 0) {
+    if (extraModelPaths && extraModelPaths.allRoots.length > 0) {
       tipsZh.push(
-        `已合并读取 extra_model_paths.yaml 中的 ${layout.extraModelPaths.allRoots.length} 个外部共享模型目录。`,
+        `已合并读取 extra_model_paths.yaml 中的 ${extraModelPaths.allRoots.length} 个外部共享模型目录。`,
       );
     }
 
@@ -1281,8 +1315,8 @@ export function createHostRuntime(
       pythonExists: layout.pythonExists,
       primaryAssetRoot: effectiveAssetRoot,
       inPlaceAssetMode: !isSim && layout.inPlaceAssetMode,
-      extraModelPathsFile: layout.extraModelPaths?.configPath ?? null,
-      mergedExtraRoots: layout.extraModelPaths?.allRoots ?? [],
+      extraModelPathsFile: extraModelPaths?.configPath ?? null,
+      mergedExtraRoots: extraModelPaths?.allRoots ?? [],
       detectedTorchBackend: layout.detectedTorchBackend,
       detectedTorchVersion: layout.detectedTorchVersion,
       modelCounts: {
@@ -1458,6 +1492,7 @@ export function createHostRuntime(
       }
     },
     async dispose(): Promise<void> {
+      await deps.flushWorkspacePersistence?.();
       await waitForGalleryArchiveIdle().catch(() => {});
       await bootstrapProvisioner.cancelActiveBootstrap().catch(() => null);
       await customNodeManager.waitForIdle().catch(() => null);
@@ -1840,14 +1875,50 @@ export function apply(
     }
   }
 
+  const persistState = !isIsolatedTestSandbox || Boolean(runtimeDeps?.runtimeTempDir);
+  const workspaceFile = path.join(stateStorageDir, 'last-workspace.json');
+  let restoredWorkspace: ScratchWorkspaceAst | undefined;
+  try {
+    if (persistState && statSync(workspaceFile).size <= 2 * 1024 * 1024) {
+      const parsed: unknown = JSON.parse(readFileSync(workspaceFile, 'utf8'));
+      if (isScratchWorkspaceCandidate(parsed)) restoredWorkspace = parsed;
+    }
+  } catch { /* missing or malformed previous session */ }
   let activeWorkspace: ScratchWorkspaceAst = hydrateWorkspaceForInstalledKreaWeights(
-    buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
+    restoredWorkspace ?? buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
       gateMode: settings.defaultGateMode,
       tier: settings.defaultTier,
     }),
     settings.comfySharedDir,
     settings.simulatorMode,
   );
+
+  let pendingWorkspace: ScratchWorkspaceAst | undefined;
+  let persistTimer: ReturnType<typeof setTimeout> | undefined;
+  let persistChain = Promise.resolve();
+  function flushWorkspacePersistence(): Promise<void> {
+    clearTimeout(persistTimer);
+    const ws = pendingWorkspace;
+    pendingWorkspace = undefined;
+    if (ws) {
+      persistChain = persistChain.then(async () => {
+        const temp = workspaceFile + '.tmp-' + process.pid + '-' + randomUUID();
+        try {
+          await mkdir(stateStorageDir, { recursive: true });
+          await writeFile(temp, JSON.stringify(ws), 'utf8');
+          await rename(temp, workspaceFile);
+        } catch { await rm(temp, { force: true }).catch(() => {}); }
+      });
+    }
+    return persistChain;
+  }
+  function schedulePersistWorkspace(ws: ScratchWorkspaceAst): void {
+    activeWorkspace = ws;
+    if (!persistState) return;
+    pendingWorkspace = ws;
+    clearTimeout(persistTimer);
+    persistTimer = setTimeout(() => void flushWorkspacePersistence(), 150);
+  }
 
   let eventSeq = 0;
   const sseClients = new Set<ServerResponse>();
@@ -1887,6 +1958,8 @@ export function apply(
     settings,
     {
       ...runtimeDeps,
+      flushWorkspacePersistence,
+      ...(persistState ? { trendingCacheFilePath: path.join(stateStorageDir, 'lora-trending-cache.json') } : {}),
       ...(autoPersistentSharedDir ? { autoPersistentSharedDir } : {}),
       getCurrentGateMode: runtimeDeps?.getCurrentGateMode ?? (() => activeWorkspace.gateMode),
     },
@@ -1939,11 +2012,11 @@ export function apply(
     }
 
     const effShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
-    activeWorkspace = hydrateWorkspaceForInstalledKreaWeights(
+    schedulePersistWorkspace(hydrateWorkspaceForInstalledKreaWeights(
       activeWorkspace,
       effShared,
       settings.simulatorMode,
-    );
+    ));
 
     const report = await runtime.inspectEnvironment().catch(() => null);
     if (report) {
@@ -2244,11 +2317,11 @@ export function apply(
     getWorkspace: () => activeWorkspace,
     setWorkspace: (nextWorkspace, meta) => {
       const effShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
-      activeWorkspace = hydrateWorkspaceForInstalledKreaWeights(
+      schedulePersistWorkspace(hydrateWorkspaceForInstalledKreaWeights(
         nextWorkspace,
         effShared,
         settings.simulatorMode,
-      );
+      ));
       const compiled = compileWorkspaceAst(activeWorkspace);
       broadcastSse('workspace_updated', {
         workspace: activeWorkspace,
@@ -2338,7 +2411,7 @@ export function apply(
               return;
             }
             const hostCompiled = await compileWorkspaceOnHost(candidate);
-            activeWorkspace = hostCompiled.workspace;
+            schedulePersistWorkspace(hostCompiled.workspace);
             broadcastSse('workspace_updated', {
               workspace: activeWorkspace,
               compiled: hostCompiled.compiled,
@@ -2368,7 +2441,7 @@ export function apply(
                 settings.simulatorMode,
               );
               const hostCompiled = await compileWorkspaceOnHost(expanded);
-              activeWorkspace = hostCompiled.workspace;
+              schedulePersistWorkspace(hostCompiled.workspace);
               broadcastSse('workspace_updated', {
                 workspace: activeWorkspace,
                 compiled: hostCompiled.compiled,
@@ -2393,7 +2466,7 @@ export function apply(
                   settings.simulatorMode,
                 );
                 const hostCompiled = await compileWorkspaceOnHost(instantiated);
-                activeWorkspace = hostCompiled.workspace;
+                schedulePersistWorkspace(hostCompiled.workspace);
                 broadcastSse('workspace_updated', {
                   workspace: activeWorkspace,
                   compiled: hostCompiled.compiled,
@@ -2439,7 +2512,7 @@ export function apply(
             // Stamp active workspace's rootHat presetId so the newly saved card highlights immediately
             const rootHat = activeWorkspace.blocks[activeWorkspace.rootHatId];
             if (rootHat) {
-              activeWorkspace = {
+              schedulePersistWorkspace({
                 ...activeWorkspace,
                 title: saved.preset.labelZh,
                 blocks: {
@@ -2453,10 +2526,10 @@ export function apply(
                   },
                 },
                 updatedAt: new Date().toISOString(),
-              };
+              });
             }
             const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
-            activeWorkspace = hostCompiled.workspace;
+            schedulePersistWorkspace(hostCompiled.workspace);
 
             broadcastSse('presets_updated', {
               customPresets: saved.allPresets,
@@ -2482,7 +2555,7 @@ export function apply(
             const removed = await runtime.presetLibrary.deletePreset(presetId);
             const rootHat = activeWorkspace.blocks[activeWorkspace.rootHatId];
             if (rootHat && rootHat.params.presetId === removed.deleted.presetId) {
-              activeWorkspace = {
+              schedulePersistWorkspace({
                 ...activeWorkspace,
                 blocks: {
                   ...activeWorkspace.blocks,
@@ -2495,9 +2568,9 @@ export function apply(
                   },
                 },
                 updatedAt: new Date().toISOString(),
-              };
+              });
               const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
-              activeWorkspace = hostCompiled.workspace;
+              schedulePersistWorkspace(hostCompiled.workspace);
               broadcastSse('workspace_updated', {
                 workspace: activeWorkspace,
                 compiled: hostCompiled.compiled,
@@ -2589,7 +2662,7 @@ export function apply(
               forceReviewFirst: true,
             });
             const hostCompiled = await compileWorkspaceOnHost(restoredAst);
-            activeWorkspace = hostCompiled.workspace;
+            schedulePersistWorkspace(hostCompiled.workspace);
             broadcastSse('workspace_updated', {
               workspace: activeWorkspace,
               compiled: hostCompiled.compiled,
@@ -2636,7 +2709,7 @@ export function apply(
               frozenInputDir: runtime.processManager.activeFrozenInputDir,
             });
             const hostCompiled = await compileWorkspaceOnHost(sent.workspace);
-            activeWorkspace = hostCompiled.workspace;
+            schedulePersistWorkspace(hostCompiled.workspace);
             broadcastSse('workspace_updated', {
               workspace: activeWorkspace,
               compiled: hostCompiled.compiled,
@@ -2860,12 +2933,12 @@ export function apply(
               sendJson(res, 400, { ok: false, error: 'Invalid base model packId' });
               return;
             }
-            activeWorkspace = runtime.bootstrapProvisioner.applyInstalledPackToWorkspace(
+            schedulePersistWorkspace(runtime.bootstrapProvisioner.applyInstalledPackToWorkspace(
               activeWorkspace,
               body.packId,
-            );
+            ));
             const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
-            activeWorkspace = hostCompiled.workspace;
+            schedulePersistWorkspace(hostCompiled.workspace);
             broadcastSse('workspace_updated', {
               workspace: activeWorkspace,
               compiled: hostCompiled.compiled,
@@ -2922,7 +2995,7 @@ export function apply(
             });
             const nodes = await runtime.customNodeManager.listNodes();
             const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
-            activeWorkspace = hostCompiled.workspace;
+            schedulePersistWorkspace(hostCompiled.workspace);
             broadcastSse('workspace_updated', {
               workspace: activeWorkspace,
               compiled: hostCompiled.compiled,
@@ -2938,7 +3011,7 @@ export function apply(
               enabled: body.enabled === true,
             });
             const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
-            activeWorkspace = hostCompiled.workspace;
+            schedulePersistWorkspace(hostCompiled.workspace);
             broadcastSse('workspace_updated', {
               workspace: activeWorkspace,
               compiled: hostCompiled.compiled,
@@ -3039,6 +3112,19 @@ export function apply(
             return;
           }
 
+          if (method === 'GET' && pathname === API_PREFIX + '/api/lora/trending') {
+            const q = urlObj.searchParams;
+            const arch = q.get('arch');
+            const category = q.get('category');
+            const feed = await runtime.loraHub.getTrendingFeed({
+              arch: arch === 'krea2' || arch === 'illustrious' ? arch : 'universal',
+              category: category === 'character' || category === 'style' ? category : 'all',
+              domesticOnly: q.get('domesticOnly') === 'true', forceRefresh: q.get('refresh') === 'true',
+            });
+            sendJson(res, 200, { ok: true, ...feed });
+            return;
+          }
+
           if (method === 'POST' && pathname === `${API_PREFIX}/api/lora/search`) {
             const body = await readJsonBody(req);
             const query = typeof body.query === 'string' ? body.query.trim() : '';
@@ -3107,7 +3193,7 @@ export function apply(
                 ...(strengthClip !== undefined ? { strengthClip } : {}),
               });
               if (mounted.mounted) {
-                activeWorkspace = mounted.workspace;
+                schedulePersistWorkspace(mounted.workspace);
                 mountedToCanvas = true;
                 mountedBlockId = mounted.blockId;
                 updatedWorkspace = mounted.workspace;
@@ -3159,7 +3245,7 @@ export function apply(
               sendJson(res, 422, { ok: false, error: mounted.reasonZh });
               return;
             }
-            activeWorkspace = mounted.workspace;
+            schedulePersistWorkspace(mounted.workspace);
             broadcastSse('workspace_updated', {
               workspace: activeWorkspace,
               compiled: mounted.compiled,
@@ -3417,7 +3503,7 @@ export function apply(
               currentGateMode: activeWorkspace.gateMode,
               ...(strengthModel !== undefined ? { strengthModel } : {}),
             });
-            activeWorkspace = built.workspace;
+            schedulePersistWorkspace(built.workspace);
             broadcastSse('workspace_updated', {
               workspace: activeWorkspace,
               compiled: built.compiled,
@@ -3693,11 +3779,11 @@ export function apply(
               ...(sweepId ? { sweepId } : {}),
             });
             const effShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
-            activeWorkspace = hydrateWorkspaceForInstalledKreaWeights(
+            schedulePersistWorkspace(hydrateWorkspaceForInstalledKreaWeights(
               applied.workspace,
               effShared,
               settings.simulatorMode,
-            );
+            ));
             const hostCompiled = await compileWorkspaceOnHost(activeWorkspace);
             broadcastSse('workspace_updated', {
               workspace: activeWorkspace,
@@ -4116,7 +4202,7 @@ export function apply(
                 });
                 return;
               }
-              activeWorkspace = candidateWorkspace;
+              schedulePersistWorkspace(candidateWorkspace);
               compiled = candidateCompiled;
               broadcastSse('workspace_updated', {
                 workspace: activeWorkspace,
@@ -4333,7 +4419,8 @@ export function apply(
         }
       }
       sseClients.clear();
-      void batchSweepManager.dispose().finally(() => runtime.dispose());
+      void flushWorkspacePersistence();
+      return batchSweepManager.dispose().finally(() => runtime.dispose());
     };
   });
 }

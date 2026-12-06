@@ -59,6 +59,12 @@ export interface LoraHubSimulatorOptions {
 }
 
 export const DEFAULT_SIMULATED_LORA_ITEMS: readonly SimulatedLoraItem[] = [
+  ...['chinatsu', 'firefly', 'frieren'].map((name, index): SimulatedLoraItem => ({
+    id: 'ms-' + name, source: 'modelscope', title: name + ' · Character LoRA',
+    author: 'TwinStudio', arch: 'illustrious', baseModel: 'Illustrious XL',
+    filename: name + '_character.safetensors', triggerWords: [name],
+    descriptionZh: '角色造型仿真卡片', reportedSizeBytes: 64 * 1024 * 1024, seed: 40 + index,
+  })),
   {
     id: 'ms-kodak-vision3-500t',
     source: 'modelscope',
@@ -265,6 +271,8 @@ export class LoraHubSimulator {
 
   private filterItems(source: LoraSourceId, query: string): SimulatedLoraItem[] {
     const needle = query.trim().toLowerCase();
+    if (needle === 'style') return this.items.filter(item =>
+      item.source === source && !item.filename.includes('_character'));
     const rawTokens = needle
       .split(/[\s,，、·/|]+/)
       .map((t) => t.trim())

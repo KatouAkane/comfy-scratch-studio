@@ -1,4 +1,5 @@
 import {
+  translateZhInputToDanbooruTag,
   BLOCK_CATALOG,
   buildPresetWorkspaceAst,
   HARDWARE_TIER_PRESETS,
@@ -117,7 +118,7 @@ export function normalizeDanbooruTags(
   const seen = new Set<string>();
 
   const pushToken = (candidate: string): void => {
-    const cleaned = candidate.replace(/\s+/g, ' ').trim();
+    const cleaned = translateZhInputToDanbooruTag(candidate).enTag.replace(/\s+/g, ' ').trim();
     if (!cleaned) return;
     const key = cleaned.toLowerCase();
     if (seen.has(key)) return;

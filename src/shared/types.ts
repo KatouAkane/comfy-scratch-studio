@@ -1473,3 +1473,17 @@ export interface SweepUpdatedEventPayload {
   readonly sweep: BatchSweepSnapshot | null;
   readonly origin?: 'ui' | 'agent_tool';
 }
+
+export type LoraTrendingCategory = 'character' | 'style' | 'all';
+
+export interface LoraTrendingFeedResult {
+  readonly candidates: readonly LoraCandidateCard[];
+  readonly category: LoraTrendingCategory;
+  readonly arch: ModelArch;
+  readonly fromCache: boolean;
+  readonly cachedAt: string;
+  readonly expiresAt: string;
+  readonly searchedSources: readonly LoraSourceId[];
+  readonly sourceErrors: Partial<Record<LoraSourceId, string>>;
+  readonly proxyRequiredNotice: boolean;
+}
