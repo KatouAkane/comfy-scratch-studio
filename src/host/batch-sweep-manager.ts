@@ -13,6 +13,7 @@ import type {
   BatchSweepSnapshot,
   CompileDiagnostic,
   CompileOutput,
+  ExecutionGateMode,
   GalleryArtworkRecord,
   MeasuredInpaintMaskInfo,
   MeasuredInputImageInfo,
@@ -65,6 +66,7 @@ export interface BatchSweepManagerOptions {
     options?: { readonly seedOverride?: number },
   ) => Promise<HostCompiledCellBundle>;
   readonly resolveSharedDir?: () => Promise<string> | string;
+  readonly getCurrentGateMode?: () => ExecutionGateMode;
   readonly onSweepUpdated?: (
     sweep: BatchSweepSnapshot | null,
     origin: 'ui' | 'agent_tool',
@@ -139,6 +141,7 @@ export class BatchSweepManager {
   private readonly galleryLibrary?: GalleryLibrary;
   private readonly compileWorkspaceOnHost: BatchSweepManagerOptions['compileWorkspaceOnHost'];
   private readonly resolveSharedDir?: () => Promise<string> | string;
+  private readonly getCurrentGateMode?: () => ExecutionGateMode;
   private readonly onSweepUpdated?: BatchSweepManagerOptions['onSweepUpdated'];
   private readonly onGalleryUpdated?: BatchSweepManagerOptions['onGalleryUpdated'];
   private readonly randomSeedGenerator?: () => number;
@@ -162,6 +165,7 @@ export class BatchSweepManager {
     if (options.galleryLibrary) this.galleryLibrary = options.galleryLibrary;
     this.compileWorkspaceOnHost = options.compileWorkspaceOnHost;
     if (options.resolveSharedDir) this.resolveSharedDir = options.resolveSharedDir;
+    if (options.getCurrentGateMode) this.getCurrentGateMode = options.getCurrentGateMode;
     if (options.onSweepUpdated) this.onSweepUpdated = options.onSweepUpdated;
     if (options.onGalleryUpdated) this.onGalleryUpdated = options.onGalleryUpdated;
     if (options.randomSeedGenerator) this.randomSeedGenerator = options.randomSeedGenerator;
@@ -315,9 +319,14 @@ export class BatchSweepManager {
       };
     }
 
-    // Non-silent generation gate (PROJECT_RULES §4 & ARCHITECTURE §12.3)
-    const effectiveGateMode = params.baseWorkspace.gateMode;
-    if (effectiveGateMode === 'review_first' && params.userApproved !== true) {
+    // Non-silent generation gate (PROJECT_RULES §4, R1-08 & ARCHITECTURE §12.3):
+    // Require manual approval whenever live host gateMode OR target workspace gateMode is review_first.
+    const liveGateMode = this.getCurrentGateMode?.();
+    const requiresReviewApproval =
+      liveGateMode === 'review_first' ||
+      effectiveWorkspace.gateMode === 'review_first' ||
+      params.baseWorkspace.gateMode === 'review_first';
+    if (requiresReviewApproval && params.userApproved !== true) {
       const nowIso = new Date(this.now()).toISOString();
       const draftSnapshot = this.buildSnapshot({
         sweepId,

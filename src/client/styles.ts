@@ -9677,16 +9677,16 @@ body[data-ds-dark-theme] .cs-drawer-icon--sweep {
 .cs-sweep-approval-card {
   padding: 12px 14px;
   border-radius: 10px;
-  border: 1px solid rgba(217, 119, 6, 0.42);
-  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(217, 119, 6, 0.45);
+  background: #fffbeb;
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
 body[data-ds-dark-theme] .cs-sweep-approval-card {
-  background: rgba(245, 158, 11, 0.16);
-  border-color: rgba(251, 191, 36, 0.4);
+  background: #2b2110;
+  border-color: rgba(251, 191, 36, 0.45);
 }
 
 .cs-sweep-approval-head {

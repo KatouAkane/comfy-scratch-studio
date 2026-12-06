@@ -4349,7 +4349,12 @@ export class StudioStore {
 
   pinSweepCellAsAnchorA(cell: BatchSweepCellRuntime): void {
     if (!cell.outputImageUrl) return;
-    const label = cell.yLabel ? `${cell.xLabel} · ${cell.yLabel}` : `${cell.xLabel} (#${cell.seed})`;
+    const seedToken = String(cell.seed);
+    const label = cell.yLabel
+      ? `${cell.xLabel} · ${cell.yLabel}`
+      : cell.xLabel.includes(seedToken)
+        ? cell.xLabel
+        : `${cell.xLabel} (#${cell.seed})`;
     this.pinCompareAnchorA({
       sourceId: cell.galleryEntryId ?? cell.jobId ?? `sweep_cell_${cell.cellIndex}`,
       labelZh: `A · ${label}`,

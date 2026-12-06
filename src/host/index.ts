@@ -2144,6 +2144,7 @@ export function apply(
     galleryLibrary: runtime.galleryLibrary,
     compileWorkspaceOnHost,
     resolveSharedDir: () => runtime.queueScheduler.resolveEffectiveSharedDirSync(),
+    getCurrentGateMode: () => activeWorkspace.gateMode,
     onSweepUpdated: (sweep, origin) => {
       broadcastSse('sweep_updated', { sweep, origin });
     },

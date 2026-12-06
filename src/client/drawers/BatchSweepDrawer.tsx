@@ -768,6 +768,7 @@ export function BatchSweepDrawer({
                     {activeSweep.promptVariantLegend.map((item) => (
                       <span key={`${item.axis}-${item.code}`} className="cs-sweep-legend-chip">
                         <strong className="cs-mono">{item.code}</strong>
+                        <span aria-hidden="true">·</span>
                         <span>{item.text}</span>
                       </span>
                     ))}

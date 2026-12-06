@@ -1057,5 +1057,78 @@ describe('T016: Host HTTP Routes, CSRF Fence, 11th Agent Tool comfy_batch_sweep 
     );
     expect(cardHtml).toContain('连抽与 X/Y 参数对比');
     expect(cardHtml).toContain('打开连抽与 X/Y 参数对比工坊');
+
+    // P2-01: Seed-labelled cell Pin-A does NOT duplicate (#seed)
+    store.pinSweepCellAsAnchorA({
+      ...doneSweep.cells[0]!,
+      xLabel: `#${doneSweep.cells[0]!.seed}`,
+    });
+    expect(store.getSnapshot().stageCompare.pinnedAnchorA?.labelZh).toBe(
+      `A · #${doneSweep.cells[0]!.seed}`,
+    );
+
+    // P2-03: Unapproved POST /api/sweep/start cannot bypass host review_first via body workspace.gateMode='auto_run'
+    const spoofedAutoRunWs: ScratchWorkspaceAst = {
+      ...applied.workspace,
+      gateMode: 'auto_run',
+    };
+    const bypassAttempt = await invokeWebRoute(harness.getRoute(), {
+      method: 'POST',
+      url: '/comfy-scratch/api/sweep/start',
+      body: {
+        mode: 'seed_draw',
+        seedDrawCount: 2,
+        workspace: spoofedAutoRunWs,
+        userApproved: false,
+      },
+    });
+    expect(bypassAttempt.statusCode).toBe(202);
+    expect(bypassAttempt.json<{ status: string }>().status).toBe('draft_awaiting_approval');
+    const healthAfterSpoof = await invokeWebRoute(harness.getRoute(), {
+      method: 'GET',
+      url: '/comfy-scratch/api/health',
+    });
+    expect(healthAfterSpoof.json<{ queueDepth: number }>().queueDepth).toBe(0);
+
+    // P1-01: Continuous concurrent GET /api/media/view?type=gallery reads NEVER return 403 while cells & poster write to gallery/assets/
+    const cellImgUrl = new URL(doneSweep.cells[0]!.outputImageUrl!, 'http://127.0.0.1:4691');
+    const approvedId = bypassAttempt.json<{ sweep: BatchSweepSnapshot }>().sweep.sweepId;
+    const approveRace = await invokeWebRoute(harness.getRoute(), {
+      method: 'POST',
+      url: '/comfy-scratch/api/sweep/start',
+      body: { sweepId: approvedId, userApproved: true },
+    });
+    expect(approveRace.statusCode).toBe(200);
+
+    let raceSweepDone = false;
+    const pollSweepDone = (async () => {
+      await waitUntil(async () => {
+        const resp = await invokeWebRoute(harness.getRoute(), {
+          method: 'GET',
+          url: '/comfy-scratch/api/sweep/status',
+        });
+        const s = resp.json<{ sweep: BatchSweepSnapshot | null }>().sweep;
+        return s?.sweepId === approvedId && s.status === 'completed' ? s : null;
+      });
+      raceSweepDone = true;
+    })();
+
+    const mediaStatuses: number[] = [];
+    while (!raceSweepDone) {
+      const batchReads = await Promise.all(
+        Array.from({ length: 4 }, () =>
+          invokeWebRoute(harness.getRoute(), {
+            method: 'GET',
+            url: `/comfy-scratch/api/media/view${cellImgUrl.search}`,
+          }),
+        ),
+      );
+      for (const r of batchReads) {
+        mediaStatuses.push(r.statusCode);
+      }
+    }
+    await pollSweepDone;
+    expect(mediaStatuses.length).toBeGreaterThan(0);
+    expect(mediaStatuses.every((code) => code === 200)).toBe(true);
   });
 });

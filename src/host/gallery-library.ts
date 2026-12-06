@@ -927,40 +927,42 @@ export class GalleryLibrary {
       );
     }
 
-    const location = await this.getStorageLocation();
-    const identity = await this.inspectAndVerifyStorageIdentity(location);
-    if (!identity.assetsDirRealPath) {
-      return null;
-    }
-
-    const targetPath = path.join(identity.assetsDirRealPath, trimmed);
-    let read: { readonly bytes: Buffer; readonly realPath: string } | null;
-    try {
-      read = await readFileWithinRealRoot(identity.assetsDirRealPath, targetPath);
-    } catch (err) {
-      if (err instanceof PathBoundaryViolationError) {
-        throw new GalleryLibraryError('E_GALLERY_PATH_BOUNDARY', err.message, 403);
+    return await this.runExclusive(async () => {
+      const location = await this.getStorageLocation();
+      const identity = await this.inspectAndVerifyStorageIdentity(location);
+      if (!identity.assetsDirRealPath) {
+        return null;
       }
-      throw err;
-    }
-    if (!read) return null;
 
-    const sniffed = sniffSafeRasterImage(read.bytes);
-    if (!sniffed) {
-      throw new GalleryLibraryError(
-        'E_GALLERY_INVALID_IMAGE',
-        '画廊图像文件未通过安全位图魔数校验。',
-        415,
-      );
-    }
+      const targetPath = path.join(identity.assetsDirRealPath, trimmed);
+      let read: { readonly bytes: Buffer; readonly realPath: string } | null;
+      try {
+        read = await readFileWithinRealRoot(identity.assetsDirRealPath, targetPath);
+      } catch (err) {
+        if (err instanceof PathBoundaryViolationError) {
+          throw new GalleryLibraryError('E_GALLERY_PATH_BOUNDARY', err.message, 403);
+        }
+        throw err;
+      }
+      if (!read) return null;
 
-    return {
-      bytes: read.bytes,
-      mime: sniffed.mime,
-      width: sniffed.width ?? 0,
-      height: sniffed.height ?? 0,
-      realPath: read.realPath,
-    };
+      const sniffed = sniffSafeRasterImage(read.bytes);
+      if (!sniffed) {
+        throw new GalleryLibraryError(
+          'E_GALLERY_INVALID_IMAGE',
+          '画廊图像文件未通过安全位图魔数校验。',
+          415,
+        );
+      }
+
+      return {
+        bytes: read.bytes,
+        mime: sniffed.mime,
+        width: sniffed.width ?? 0,
+        height: sniffed.height ?? 0,
+        realPath: read.realPath,
+      };
+    });
   }
 
   /**
