@@ -1,7 +1,16 @@
 import { access, open, readdir, stat } from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import path from 'node:path';
 import type { ComfyPromptGraph, ComfySystemStatsPayload } from '../shared/index.js';
 import { extractRuntimeModelPathsFromArgv, mergeParsedExtraModelPaths, type ParsedExtraModelPaths } from './distro-detector.js';
+import {
+  EnvSecurityError,
+  resolveAndValidateComfyDestination,
+  type ResolvedComfyDestination,
+} from './env-security.js';
+import type { DnsLookupFn } from './network-security.js';
 
 export interface ComfyOutputImageRef {
   readonly filename: string;
@@ -105,6 +114,8 @@ export interface SharedModelsCatalog {
 
 export interface ComfyClientOptions {
   readonly getBaseUrl: () => string;
+  readonly getTrustedRemoteOrigins?: () => ReadonlySet<string>;
+  readonly dnsLookup?: DnsLookupFn;
   readonly defaultTimeoutMs?: number;
   readonly fetchImpl?: typeof fetch;
 }
@@ -564,17 +575,166 @@ function createTimeoutSignal(timeoutMs: number, externalSignal?: AbortSignal): {
   };
 }
 
+async function sendPinnedNodeComfyHttpRequest(params: {
+  readonly targetUrl: URL;
+  readonly dest: ResolvedComfyDestination;
+  readonly method: string;
+  readonly headers?: Record<string, string>;
+  readonly body?: string | Uint8Array | Buffer;
+  readonly signal?: AbortSignal;
+}): Promise<Response> {
+  if (params.signal?.aborted) {
+    throw params.signal.reason ?? new Error('Aborted');
+  }
+
+  const isHttps = params.targetUrl.protocol === 'https:';
+  const bodyBuf =
+    params.body === undefined
+      ? undefined
+      : typeof params.body === 'string'
+        ? Buffer.from(params.body, 'utf8')
+        : Buffer.from(params.body);
+
+  const reqHeaders: Record<string, string> = { ...(params.headers ?? {}) };
+  const hasHost = Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'host');
+  if (!hasHost) {
+    reqHeaders.host = params.targetUrl.host;
+  }
+  const hasContentLength = Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-length');
+  if (bodyBuf && !hasContentLength) {
+    reqHeaders['content-length'] = String(bodyBuf.byteLength);
+  }
+
+  const pinnedLookup = ((
+    _hostname: string,
+    optionsOrCb: unknown,
+    maybeCb?: (...args: unknown[]) => void,
+  ) => {
+    const cb = typeof optionsOrCb === 'function' ? (optionsOrCb as (...args: unknown[]) => void) : maybeCb;
+    const opts = typeof optionsOrCb === 'object' && optionsOrCb !== null ? (optionsOrCb as { all?: boolean }) : {};
+    if (!cb) return;
+    if (opts.all) {
+      cb(null, [{ address: params.dest.pinnedIp, family: params.dest.pinnedFamily }]);
+    } else {
+      cb(null, params.dest.pinnedIp, params.dest.pinnedFamily);
+    }
+  }) as unknown as NonNullable<http.RequestOptions['lookup']>;
+
+  const requestOpts: http.RequestOptions & { servername?: string } = {
+    protocol: params.targetUrl.protocol,
+    hostname: params.dest.hostname,
+    port: params.dest.port,
+    path: `${params.targetUrl.pathname}${params.targetUrl.search}`,
+    method: params.method,
+    headers: reqHeaders,
+    lookup: pinnedLookup,
+    ...(isHttps && net.isIP(params.dest.hostname) === 0 ? { servername: params.dest.hostname } : {}),
+  };
+
+  return await new Promise<Response>((resolve, reject) => {
+    let settled = false;
+    let req: http.ClientRequest | null = null;
+
+    const cleanup = (): void => {
+      params.signal?.removeEventListener('abort', onAbort);
+    };
+    const fail = (err: unknown): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+    const onAbort = (): void => {
+      const reason = params.signal?.reason ?? new Error('Aborted');
+      req?.destroy(reason instanceof Error ? reason : new Error(String(reason)));
+      fail(reason);
+    };
+
+    if (params.signal) {
+      if (params.signal.aborted) {
+        onAbort();
+        return;
+      }
+      params.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    req = (isHttps ? https.request : http.request)(requestOpts, (res) => {
+      const status = res.statusCode ?? 0;
+      const locationHeader = Array.isArray(res.headers.location)
+        ? res.headers.location[0]
+        : res.headers.location;
+      if (status >= 300 && status < 400) {
+        res.resume();
+        fail(
+          new EnvSecurityError(
+            'E_ENV_REDIRECT_BLOCKED',
+            403,
+            `ComfyUI 端点返回重定向（HTTP ${status} -> ${locationHeader ?? '未指定'}），已拒绝跟随。`,
+          ),
+        );
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer | string) => {
+        chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+      });
+      res.on('error', (err) => fail(err));
+      res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const headers = new Headers();
+        for (const [key, val] of Object.entries(res.headers)) {
+          if (val === undefined) continue;
+          if (Array.isArray(val)) {
+            for (const item of val) headers.append(key, item);
+          } else {
+            headers.set(key, val);
+          }
+        }
+        const nullBodyStatus = status === 101 || status === 204 || status === 205 || status === 304;
+        const payload = nullBodyStatus ? null : Buffer.concat(chunks);
+        resolve(
+          new Response(payload, {
+            status,
+            statusText: res.statusMessage ?? '',
+            headers,
+          }),
+        );
+      });
+    });
+
+    req.on('error', (err) => fail(err));
+    if (bodyBuf) {
+      req.end(bodyBuf);
+    } else {
+      req.end();
+    }
+  });
+}
+
 /**
  * Protocol-accurate HTTP + WebSocket client for ComfyUI Desktop v0.42.1 and Rx9070XtSimulator.
  */
 export class ComfyClient {
   private readonly getBaseUrlFn: () => string;
+  private readonly getTrustedRemoteOriginsFn?: () => ReadonlySet<string>;
+  private readonly dnsLookupFn?: DnsLookupFn;
   private readonly defaultTimeoutMs: number;
   private readonly fetchFn: typeof fetch;
+  private readonly hasCustomFetchImpl: boolean;
 
   constructor(options: ComfyClientOptions) {
     this.getBaseUrlFn = options.getBaseUrl;
+    if (options.getTrustedRemoteOrigins) {
+      this.getTrustedRemoteOriginsFn = options.getTrustedRemoteOrigins;
+    }
+    if (options.dnsLookup) {
+      this.dnsLookupFn = options.dnsLookup;
+    }
     this.defaultTimeoutMs = Math.max(250, options.defaultTimeoutMs ?? 10_000);
+    this.hasCustomFetchImpl = Boolean(options.fetchImpl);
     this.fetchFn = options.fetchImpl ?? fetch;
   }
 
@@ -582,10 +742,69 @@ export class ComfyClient {
     return normalizeBaseUrl(this.getBaseUrlFn());
   }
 
+  private async resolveValidatedDestination(): Promise<ResolvedComfyDestination> {
+    const trustedRemoteOrigins = this.getTrustedRemoteOriginsFn?.();
+    return await resolveAndValidateComfyDestination(this.baseUrl, {
+      ...(trustedRemoteOrigins ? { trustedRemoteOrigins } : {}),
+      ...(this.dnsLookupFn ? { dnsLookup: this.dnsLookupFn } : {}),
+    });
+  }
+
+  private async sendComfyRequest(
+    pathAndQuery: string,
+    init: {
+      readonly method: string;
+      readonly headers?: Record<string, string>;
+      readonly body?: string | Uint8Array | Buffer;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<Response> {
+    const dest = await this.resolveValidatedDestination();
+    const targetUrl = new URL(pathAndQuery, `${dest.origin}/`);
+    if (targetUrl.origin !== dest.origin) {
+      throw new EnvSecurityError(
+        'E_ENV_INVALID_BASE_URL',
+        403,
+        `ComfyUI 请求路径试图偏离已核验源（${dest.origin}），已拒绝。`,
+      );
+    }
+
+    const resp = this.hasCustomFetchImpl
+      ? await this.fetchFn(targetUrl.toString(), {
+          method: init.method,
+          ...(init.headers ? { headers: init.headers } : {}),
+          ...(init.body !== undefined ? { body: init.body as BodyInit } : {}),
+          redirect: 'manual',
+          ...(init.signal ? { signal: init.signal } : {}),
+        })
+      : await sendPinnedNodeComfyHttpRequest({
+          targetUrl,
+          dest,
+          method: init.method,
+          ...(init.headers ? { headers: init.headers } : {}),
+          ...(init.body !== undefined ? { body: init.body } : {}),
+          ...(init.signal ? { signal: init.signal } : {}),
+        });
+
+    if (
+      (resp.status >= 300 && resp.status < 400) ||
+      resp.type === 'opaqueredirect' ||
+      resp.redirected
+    ) {
+      const location = resp.headers.get('location') ?? '未指定';
+      throw new EnvSecurityError(
+        'E_ENV_REDIRECT_BLOCKED',
+        403,
+        `ComfyUI 端点返回重定向（HTTP ${resp.status} -> ${location}），出于防 SSRF 与防数据泄露安全策略已拒绝跟随。`,
+      );
+    }
+    return resp;
+  }
+
   async probeReady(timeoutMs = 1_500): Promise<boolean> {
     const { signal, cleanup } = createTimeoutSignal(Math.max(100, timeoutMs));
     try {
-      const resp = await this.fetchFn(`${this.baseUrl}/system_stats`, {
+      const resp = await this.sendComfyRequest('/system_stats', {
         method: 'GET',
         signal,
       });
@@ -623,7 +842,7 @@ export class ComfyClient {
   async getSystemStats(signal?: AbortSignal): Promise<ComfySystemStatsPayload> {
     const { signal: merged, cleanup } = createTimeoutSignal(this.defaultTimeoutMs, signal);
     try {
-      const resp = await this.fetchFn(`${this.baseUrl}/system_stats`, {
+      const resp = await this.sendComfyRequest('/system_stats', {
         method: 'GET',
         signal: merged,
       });
@@ -640,7 +859,7 @@ export class ComfyClient {
     const { signal: merged, cleanup } = createTimeoutSignal(this.defaultTimeoutMs, signal);
     try {
       const suffix = nodeClass ? `/object_info/${encodeURIComponent(nodeClass)}` : '/object_info';
-      const resp = await this.fetchFn(`${this.baseUrl}${suffix}`, {
+      const resp = await this.sendComfyRequest(suffix, {
         method: 'GET',
         signal: merged,
       });
@@ -665,7 +884,7 @@ export class ComfyClient {
     const { signal: merged, cleanup } = createTimeoutSignal(this.defaultTimeoutMs, signal);
     try {
       const suffix = `/comfy_scratch/lora_identity?name=${encodeURIComponent(loraName)}`;
-      const resp = await this.fetchFn(`${this.baseUrl}${suffix}`, {
+      const resp = await this.sendComfyRequest(suffix, {
         method: 'GET',
         signal: merged,
       });
@@ -716,7 +935,7 @@ export class ComfyClient {
       if (params.promptId) payload.prompt_id = params.promptId;
       if (params.extraData) payload.extra_data = params.extraData;
 
-      const resp = await this.fetchFn(`${this.baseUrl}/prompt`, {
+      const resp = await this.sendComfyRequest('/prompt', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
@@ -774,7 +993,7 @@ export class ComfyClient {
   }> {
     const { signal: merged, cleanup } = createTimeoutSignal(this.defaultTimeoutMs, signal);
     try {
-      const resp = await this.fetchFn(`${this.baseUrl}/queue`, {
+      const resp = await this.sendComfyRequest('/queue', {
         method: 'GET',
         signal: merged,
       });
@@ -810,8 +1029,8 @@ export class ComfyClient {
   ): Promise<ComfyPromptHistoryEntry | null> {
     const { signal: merged, cleanup } = createTimeoutSignal(this.defaultTimeoutMs, signal);
     try {
-      const resp = await this.fetchFn(
-        `${this.baseUrl}/history/${encodeURIComponent(promptId)}`,
+      const resp = await this.sendComfyRequest(
+        `/history/${encodeURIComponent(promptId)}`,
         {
           method: 'GET',
           signal: merged,
@@ -894,11 +1113,11 @@ export class ComfyClient {
   }): Promise<{ readonly bytes: Buffer; readonly contentType: string }> {
     const { signal: merged, cleanup } = createTimeoutSignal(this.defaultTimeoutMs, params.signal);
     try {
-      const url = new URL(`${this.baseUrl}/view`);
-      url.searchParams.set('filename', params.filename);
-      if (params.subfolder) url.searchParams.set('subfolder', params.subfolder);
-      url.searchParams.set('type', params.type ?? 'output');
-      const resp = await this.fetchFn(url.toString(), {
+      const paramsQs = new URLSearchParams();
+      paramsQs.set('filename', params.filename);
+      if (params.subfolder) paramsQs.set('subfolder', params.subfolder);
+      paramsQs.set('type', params.type ?? 'output');
+      const resp = await this.sendComfyRequest(`/view?${paramsQs.toString()}`, {
         method: 'GET',
         signal: merged,
       });
@@ -956,7 +1175,7 @@ export class ComfyClient {
         Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'),
       ];
 
-      const resp = await this.fetchFn(`${this.baseUrl}/upload/image`, {
+      const resp = await this.sendComfyRequest('/upload/image', {
         method: 'POST',
         headers: {
           'content-type': `multipart/form-data; boundary=${boundary}`,
@@ -991,7 +1210,7 @@ export class ComfyClient {
   }): Promise<void> {
     const { signal: merged, cleanup } = createTimeoutSignal(this.defaultTimeoutMs, options?.signal);
     try {
-      const resp = await this.fetchFn(`${this.baseUrl}/free`, {
+      const resp = await this.sendComfyRequest('/free', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -1031,7 +1250,7 @@ export class ComfyClient {
     const { signal: merged, cleanup } = createTimeoutSignal(2_500, externalSignal);
     try {
       const hasPromptId = typeof promptId === 'string' && promptId.trim().length > 0;
-      const resp = await this.fetchFn(`${this.baseUrl}/interrupt`, {
+      const resp = await this.sendComfyRequest('/interrupt', {
         method: 'POST',
         ...(hasPromptId
           ? {
@@ -1056,7 +1275,8 @@ export class ComfyClient {
     readonly onClose?: () => void;
     readonly onError?: (err: Error) => void;
   }): Promise<ComfyWsSession> {
-    const wsUrl = deriveComfyWsUrl(this.baseUrl, params.clientId);
+    const dest = await this.resolveValidatedDestination();
+    const wsUrl = deriveComfyWsUrl(dest.origin, params.clientId);
     const connectTimeoutMs = Math.max(250, params.connectTimeoutMs ?? 5_000);
     const ws = new WebSocket(wsUrl);
     ws.binaryType = 'arraybuffer';

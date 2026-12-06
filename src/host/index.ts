@@ -99,6 +99,7 @@ import {
 import {
   EnvSecurityError,
   type ExecutionTrustContext,
+  resolveAndValidateComfyDestination,
   validateComfyBaseUrl,
   validateLocalFilesystemPath,
   validateLocalFilesystemPathSync,
@@ -271,6 +272,7 @@ export interface ResolvedHostSettings {
   readonly hardwareProfile: HardwareBackendProfile;
   readonly pythonExecPath: string;
   readonly approvedRemoteComfyOrigin?: string;
+  readonly trustedRemoteComfyOrigins: ReadonlySet<string>;
   readonly defaultGateMode: ExecutionGateMode;
   readonly defaultTier: HardwareTierId;
   readonly watchdogSilentMs: number;
@@ -297,6 +299,7 @@ export interface HostRuntimeDeps {
   readonly runtimeTempDir?: string;
   readonly getSystemIdleMs?: () => Promise<number> | number;
   readonly getCurrentGateMode?: () => ExecutionGateMode;
+  readonly isEnvSwitchInProgress?: () => boolean;
   readonly cancelConfirmTimeoutMs?: number;
   readonly watchdogCheckIntervalMs?: number;
   readonly idlePollIntervalMs?: number;
@@ -322,7 +325,13 @@ export interface HostRuntimeDeps {
     readonly rm?: typeof rm;
     readonly mkdir?: typeof mkdir;
   };
+  readonly beforeEnvPersistWriteHook?: (
+    nextOverrides: Readonly<RuntimeEnvOverrides>,
+  ) => Promise<void> | void;
   readonly envApplyAfterPersistHook?: (
+    nextOverrides: Readonly<RuntimeEnvOverrides>,
+  ) => Promise<void> | void;
+  readonly afterEnvBackendStopHook?: (
     nextOverrides: Readonly<RuntimeEnvOverrides>,
   ) => Promise<void> | void;
   /** Deterministic test hook invoked inside `compileWorkspaceOnHost` to pin concurrent commit interleavings. */
@@ -497,6 +506,32 @@ export function createHostSettingsReader(
       if (typeof ov === 'string' && ov.trim()) return ov.trim();
       return undefined;
     },
+    get trustedRemoteComfyOrigins(): ReadonlySet<string> {
+      const origins = new Set<string>();
+      const rawStatic = str(raw.comfyBaseUrl, '');
+      if (rawStatic) {
+        try {
+          const parsedStatic = validateComfyBaseUrl(rawStatic, { allowRemote: true });
+          if (!parsedStatic.isLoopback) {
+            origins.add(parsedStatic.origin);
+          }
+        } catch {
+          // ignore invalid static base URL
+        }
+      }
+      const ov = options?.getOverrides?.().approvedRemoteComfyOrigin;
+      if (typeof ov === 'string' && ov.trim()) {
+        try {
+          const parsedOv = validateComfyBaseUrl(ov, { allowRemote: true });
+          if (!parsedOv.isLoopback) {
+            origins.add(parsedOv.origin);
+          }
+        } catch {
+          // ignore invalid persisted approved origin
+        }
+      }
+      return origins;
+    },
     get defaultGateMode(): ExecutionGateMode {
       const resolved = liveValue(raw.defaultGateMode);
       return resolved === 'auto_run' || resolved === 'review_first' ? resolved : 'review_first';
@@ -546,6 +581,8 @@ export function createHostRuntime(
 
   const comfyClient = new ComfyClient({
     getBaseUrl: () => (processManagerRef ? processManagerRef.activeBaseUrl : settings.comfyBaseUrl),
+    getTrustedRemoteOrigins: () => settings.trustedRemoteComfyOrigins,
+    ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
     ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
   });
 
@@ -772,6 +809,7 @@ export function createHostRuntime(
       return codeDir ? path.join(codeDir, 'custom_nodes') : null;
     },
     ...(deps.getCurrentGateMode ? { getCurrentGateMode: deps.getCurrentGateMode } : {}),
+    ...(deps.isEnvSwitchInProgress ? { isEnvSwitchInProgress: deps.isEnvSwitchInProgress } : {}),
     ...(deps.cancelConfirmTimeoutMs !== undefined
       ? { cancelConfirmTimeoutMs: deps.cancelConfirmTimeoutMs }
       : {}),
@@ -1952,11 +1990,13 @@ export function apply(
         }
         if (typeof parsed.pythonExecPath === 'string' && parsed.pythonExecPath.trim()) {
           try {
-            sanitized.pythonExecPath = validateLocalFilesystemPathSync(parsed.pythonExecPath, {
+            const validatedPy = validateLocalFilesystemPathSync(parsed.pythonExecPath, {
               labelZh: 'Python 解释器',
               requireExists: false,
               allowLeafSymlinkOnPosix: true,
-            }).realPath;
+            });
+            sanitized.pythonExecPath =
+              process.platform === 'win32' ? validatedPy.realPath : validatedPy.resolvedPath;
           } catch {
             // ignore corrupted persisted python path
           }
@@ -2198,6 +2238,7 @@ export function apply(
   };
 
   let buildSnapshotPayloadRef = null as (() => Record<string, unknown>) | null;
+  let envSwitchInProgress = false;
 
   const runtime = createHostRuntime(
     settings,
@@ -2210,6 +2251,7 @@ export function apply(
       ...(persistState ? { trendingCacheFilePath: path.join(stateStorageDir, 'lora-trending-cache.json') } : {}),
       ...(autoPersistentSharedDir ? { autoPersistentSharedDir } : {}),
       getCurrentGateMode: runtimeDeps?.getCurrentGateMode ?? (() => authoritativeGateMode),
+      isEnvSwitchInProgress: () => envSwitchInProgress,
     },
     {
       onSseBroadcast: broadcastSse,
@@ -2279,31 +2321,27 @@ export function apply(
       const nextSim = patch.simulatorMode ?? prevSim;
       const nextHw = patch.hardwareProfile ?? prevHw;
 
-      // 1. Validate `comfyBaseUrl` destination policy BEFORE mutating runtime state (W3-03)
-      const trustedRemoteOrigins = new Set<string>();
-      const rawStaticBaseUrl = liveValue(config?.comfyBaseUrl);
-      if (typeof rawStaticBaseUrl === 'string' && rawStaticBaseUrl.trim()) {
-        try {
-          trustedRemoteOrigins.add(validateComfyBaseUrl(rawStaticBaseUrl, { allowRemote: true }).origin);
-        } catch {
-          // ignore invalid static base URL
-        }
-      }
+      // 1. Validate `comfyBaseUrl` destination policy + DNS target IPs BEFORE mutating runtime state (W3-03 / W3R-05)
+      const trustedRemoteOrigins = new Set<string>(settings.trustedRemoteComfyOrigins);
       if (prevOverrides.approvedRemoteComfyOrigin) {
         trustedRemoteOrigins.add(prevOverrides.approvedRemoteComfyOrigin);
       }
 
       if (patch.comfyBaseUrl !== undefined) {
-        const validatedUrl = validateComfyBaseUrl(patch.comfyBaseUrl, {
+        const validatedUrl = await resolveAndValidateComfyDestination(patch.comfyBaseUrl, {
           allowRemote: patch.allowRemoteComfyBaseUrl === true,
           trustedRemoteOrigins,
+          ...(runtimeDeps?.dnsLookup ? { dnsLookup: runtimeDeps.dnsLookup } : {}),
         });
         candidateOverrides.comfyBaseUrl = validatedUrl.normalizedUrl;
         if (!validatedUrl.isLoopback && patch.allowRemoteComfyBaseUrl === true) {
           candidateOverrides.approvedRemoteComfyOrigin = validatedUrl.origin;
         }
       } else if (nextSim === 'disabled') {
-        validateComfyBaseUrl(prevBaseUrl, { trustedRemoteOrigins });
+        await resolveAndValidateComfyDestination(prevBaseUrl, {
+          trustedRemoteOrigins,
+          ...(runtimeDeps?.dnsLookup ? { dnsLookup: runtimeDeps.dnsLookup } : {}),
+        });
       }
 
       // 2. Validate & canonicalize `comfyInstallDir`, `comfySharedDir`, `pythonExecPath` (W3-01 / W3R-01)
@@ -2370,7 +2408,7 @@ export function apply(
         prevBaseUrl !== effectiveNextBaseUrl ||
         prevHw !== nextHw;
 
-      // 4. Reject backend switches while any queue / idle queue / active sweep / execution is in flight (W3-02)
+      // 4. Reject backend switches while any queue / idle queue / active sweep / execution is in flight (W3-02 / W3R-04)
       const activeSweep = batchSweepManagerRef?.getActiveSweep() ?? null;
       const sweepActive = Boolean(activeSweep && activeSweep.status === 'running');
       const queueBusy =
@@ -2386,21 +2424,44 @@ export function apply(
         );
       }
 
-      // 5. Snapshot existing file for rollback & atomically write new overrides (W3-02)
-      const prevOverridesFileRaw: Buffer | null = existsSync(overridesFilePath)
-        ? readFileSync(overridesFilePath)
-        : null;
-      const serializedOverrides = JSON.stringify(candidateOverrides, null, 2);
-      await writeEnvOverridesAtomically(Buffer.from(serializedOverrides, 'utf8'));
+      // W3R-04: Synchronously engage shared admission gate BEFORE any async persist/stop/inspect work
+      // so concurrent queue/sweep submissions cannot slip in during the transaction window!
+      if (backendChanged) {
+        envSwitchInProgress = true;
+      }
 
-      // 6. Apply unified backend switch + diagnostics + catalog refresh with full transactional rollback
+      const prevOwnershipMode = runtime.processManager.ownershipMode;
+      const prevProcessState = runtime.processManager.state;
+      const prevWasRunning =
+        prevProcessState === 'ready_idle' ||
+        prevProcessState === 'executing' ||
+        prevProcessState === 'starting';
+      let backendStopped = false;
+      let txWorkspaceHydrationRevision: number | null = null;
+      let prevOverridesFileRaw: Buffer | null = null;
+      let overridesPersisted = false;
+
       try {
+        await runtimeDeps?.beforeEnvPersistWriteHook?.(candidateOverrides);
+
+        // 5. Snapshot existing file for rollback & atomically write new overrides (W3-02)
+        prevOverridesFileRaw = existsSync(overridesFilePath)
+          ? readFileSync(overridesFilePath)
+          : null;
+        const serializedOverrides = JSON.stringify(candidateOverrides, null, 2);
+        await writeEnvOverridesAtomically(Buffer.from(serializedOverrides, 'utf8'));
+        overridesPersisted = true;
+
+        // 6. Apply unified backend switch + diagnostics + catalog refresh with full transactional rollback
         await runtimeDeps?.envApplyAfterPersistHook?.(candidateOverrides);
 
         if (backendChanged) {
           await runtime.processManager.stop();
+          backendStopped = true;
         }
         envOverrides = candidateOverrides;
+
+        await runtimeDeps?.afterEnvBackendStopHook?.(candidateOverrides);
 
         if (backendChanged && settings.simulatorMode === 'disabled') {
           await runtime.processManager.probeExternalAttach(700).catch(() => false);
@@ -2416,27 +2477,75 @@ export function apply(
         ]);
 
         const effShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
-        schedulePersistWorkspace(
-          hydrateWorkspaceForInstalledKreaWeights(
-            activeWorkspace,
-            effShared,
-            settings.simulatorMode,
-          ),
+        const hydratedWorkspace = hydrateWorkspaceForInstalledKreaWeights(
+          activeWorkspace,
+          effShared,
+          settings.simulatorMode,
         );
+        if (hydratedWorkspace !== activeWorkspace) {
+          workspaceRevision += 1;
+          txWorkspaceHydrationRevision = workspaceRevision;
+          schedulePersistWorkspace(hydratedWorkspace);
+        }
         cachedHasLocalDistro = report.discoveredDistrosCount > 0;
         broadcastSse('env_updated', report);
         broadcastSse('snapshot', buildSnapshotPayload());
         return { report, curatedPacks: packs };
       } catch (applyErr) {
         envOverrides = prevOverrides;
-        activeWorkspace = prevActiveWorkspace;
         cachedHasLocalDistro = prevHasLocalDistro;
-        await writeEnvOverridesAtomically(prevOverridesFileRaw).catch(() => {});
-        if (prevSim === 'disabled') {
+
+        // W3R-04: Version-aware workspace rollback — never clobber user edits committed during the env tx!
+        if (
+          txWorkspaceHydrationRevision !== null &&
+          workspaceRevision === txWorkspaceHydrationRevision
+        ) {
+          workspaceRevision += 1;
+          schedulePersistWorkspace(prevActiveWorkspace);
+        }
+
+        const rollbackFailures: string[] = [];
+        if (overridesPersisted) {
+          try {
+            await writeEnvOverridesAtomically(prevOverridesFileRaw);
+          } catch (rbErr) {
+            rollbackFailures.push(
+              `磁盘配置回写失败：${rbErr instanceof Error ? rbErr.message : String(rbErr)}`,
+            );
+          }
+        }
+
+        if (backendStopped && prevWasRunning) {
+          try {
+            if (prevOwnershipMode === 'simulator_twin' || prevOwnershipMode === 'managed_child') {
+              await runtime.processManager.ensureReady();
+            } else if (prevOwnershipMode === 'external_attached') {
+              const attached = await runtime.processManager.probeExternalAttach(700);
+              if (!attached) {
+                throw new Error(`外部 ComfyUI 实例（${prevBaseUrl}）未能重新附着`);
+              }
+            }
+          } catch (restoreErr) {
+            rollbackFailures.push(
+              `后端进程（${prevOwnershipMode}）恢复失败：${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`,
+            );
+          }
+        } else if (prevSim === 'disabled' && prevOwnershipMode === 'external_attached') {
           await runtime.processManager.probeExternalAttach(400).catch(() => false);
         }
+
         broadcastSse('snapshot', buildSnapshotPayload());
+        if (rollbackFailures.length > 0) {
+          const origMsg = applyErr instanceof Error ? applyErr.message : String(applyErr);
+          throw new EnvSecurityError(
+            'E_ENV_ROLLBACK_INCOMPLETE',
+            500,
+            `环境切换失败（${origMsg}），且回滚未完全成功（${rollbackFailures.join('；')}）。`,
+          );
+        }
         throw applyErr;
+      } finally {
+        envSwitchInProgress = false;
       }
     } finally {
       releaseLock();
@@ -2697,7 +2806,8 @@ export function apply(
     galleryLibrary: runtime.galleryLibrary,
     compileWorkspaceOnHost,
     resolveSharedDir: () => runtime.queueScheduler.resolveEffectiveSharedDirSync(),
-    getCurrentGateMode: () => activeWorkspace.gateMode,
+    getCurrentGateMode: () => authoritativeGateMode,
+    isEnvSwitchInProgress: () => envSwitchInProgress,
     onSweepUpdated: (sweep, origin) => {
       broadcastSse('sweep_updated', { sweep, origin });
     },
@@ -4301,6 +4411,13 @@ export function apply(
           }
 
           if (method === 'POST' && pathname === `${API_PREFIX}/api/queue/submit`) {
+            if (envSwitchInProgress) {
+              throw new EnvSecurityError(
+                'E_ENV_BUSY_QUEUE',
+                409,
+                'ComfyUI 环境配置正在切换中，暂时拒绝新出图入队；请等待环境切换完成后再试。',
+              );
+            }
             const body = await readJsonBody(req);
             const workspace = isScratchWorkspaceCandidate(body.workspace)
               ? body.workspace

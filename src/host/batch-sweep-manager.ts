@@ -21,6 +21,7 @@ import type {
   ScratchWorkspaceAst,
 } from '../shared/index.js';
 import type { ComfyClient, ComfyOutputImageRef } from './comfy-client.js';
+import { EnvSecurityError } from './env-security.js';
 import type { GalleryLibrary } from './gallery-library.js';
 import { readFileWithinRealRoot } from './network-security.js';
 import type { ProcessManager } from './process-manager.js';
@@ -67,6 +68,7 @@ export interface BatchSweepManagerOptions {
   ) => Promise<HostCompiledCellBundle>;
   readonly resolveSharedDir?: () => Promise<string> | string;
   readonly getCurrentGateMode?: () => ExecutionGateMode;
+  readonly isEnvSwitchInProgress?: () => boolean;
   readonly onSweepUpdated?: (
     sweep: BatchSweepSnapshot | null,
     origin: 'ui' | 'agent_tool',
@@ -142,6 +144,7 @@ export class BatchSweepManager {
   private readonly compileWorkspaceOnHost: BatchSweepManagerOptions['compileWorkspaceOnHost'];
   private readonly resolveSharedDir?: () => Promise<string> | string;
   private readonly getCurrentGateMode?: () => ExecutionGateMode;
+  private readonly isEnvSwitchInProgressFn?: () => boolean;
   private readonly onSweepUpdated?: BatchSweepManagerOptions['onSweepUpdated'];
   private readonly onGalleryUpdated?: BatchSweepManagerOptions['onGalleryUpdated'];
   private readonly randomSeedGenerator?: () => number;
@@ -166,6 +169,9 @@ export class BatchSweepManager {
     this.compileWorkspaceOnHost = options.compileWorkspaceOnHost;
     if (options.resolveSharedDir) this.resolveSharedDir = options.resolveSharedDir;
     if (options.getCurrentGateMode) this.getCurrentGateMode = options.getCurrentGateMode;
+    if (options.isEnvSwitchInProgress) {
+      this.isEnvSwitchInProgressFn = options.isEnvSwitchInProgress;
+    }
     if (options.onSweepUpdated) this.onSweepUpdated = options.onSweepUpdated;
     if (options.onGalleryUpdated) this.onGalleryUpdated = options.onGalleryUpdated;
     if (options.randomSeedGenerator) this.randomSeedGenerator = options.randomSeedGenerator;
@@ -280,6 +286,13 @@ export class BatchSweepManager {
     if (this.disposed) {
       throw new BatchSweepError('E_SWEEP_DISPOSED', '批次调度服务已释放。', 503);
     }
+    if (this.isEnvSwitchInProgressFn?.()) {
+      throw new EnvSecurityError(
+        'E_ENV_BUSY_QUEUE',
+        409,
+        'ComfyUI 环境配置正在切换中，暂时拒绝启动串行批次；请等待环境切换完成后再试。',
+      );
+    }
     if (this.isRunning()) {
       throw new BatchSweepError(
         'E_SWEEP_ALREADY_RUNNING',
@@ -354,6 +367,15 @@ export class BatchSweepManager {
         sweep: draftSnapshot,
         preview: preflight.preview,
       };
+    }
+
+    // Re-check admission gate synchronously right before activating the running sweep (W3R-04)
+    if (this.isEnvSwitchInProgressFn?.()) {
+      throw new EnvSecurityError(
+        'E_ENV_BUSY_QUEUE',
+        409,
+        'ComfyUI 环境配置正在切换中，暂时拒绝启动串行批次；请等待环境切换完成后再试。',
+      );
     }
 
     // Approved! Transition cleanly into strictly serial execution (batch_size=1, concurrency=1)

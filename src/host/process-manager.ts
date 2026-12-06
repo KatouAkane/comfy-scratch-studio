@@ -16,6 +16,7 @@ import { Rx9070XtSimulator } from '../simulator/index.js';
 import { resolveDistroLayout } from './distro-detector.js';
 import {
   type ExecutionTrustContext,
+  formatUrlOriginFromParts,
   validateComfyBaseUrl,
   validateLocalFilesystemPath,
   verifyTrustedComfyLayout,
@@ -60,6 +61,7 @@ export interface ProcessManagerSettingsView {
   readonly hardwareProfile?: HardwareBackendProfile;
   readonly pythonExecPath?: string;
   readonly approvedRemoteComfyOrigin?: string;
+  readonly trustedRemoteComfyOrigins?: ReadonlySet<string>;
 }
 
 export interface ProcessStepOutputEvent {
@@ -492,6 +494,8 @@ export class ProcessManager {
     const layout = resolveDistroLayout({
       comfyInstallDir: this.settings.comfyInstallDir,
       comfySharedDir: this.settings.comfySharedDir,
+      ...(this.settings.pythonExecPath ? { pythonExecPath: this.settings.pythonExecPath } : {}),
+      ...(this.dshHome ? { dshHome: this.dshHome } : {}),
     });
     return path.join(layout.primaryAssetRoot || this.settings.comfySharedDir, 'output');
   }
@@ -516,6 +520,8 @@ export class ProcessManager {
     const layout = resolveDistroLayout({
       comfyInstallDir: this.settings.comfyInstallDir,
       comfySharedDir: this.settings.comfySharedDir,
+      ...(this.settings.pythonExecPath ? { pythonExecPath: this.settings.pythonExecPath } : {}),
+      ...(this.dshHome ? { dshHome: this.dshHome } : {}),
     });
     return path.join(layout.primaryAssetRoot || this.settings.comfySharedDir, 'input');
   }
@@ -564,13 +570,14 @@ export class ProcessManager {
       return false;
     }
 
-    const trustedRemote = this.settings.approvedRemoteComfyOrigin
-      ? new Set([this.settings.approvedRemoteComfyOrigin])
-      : undefined;
+    const trustedRemote = new Set<string>(this.settings.trustedRemoteComfyOrigins ?? []);
+    if (this.settings.approvedRemoteComfyOrigin) {
+      trustedRemote.add(this.settings.approvedRemoteComfyOrigin);
+    }
     let validatedBaseUrl: string;
     try {
       validatedBaseUrl = validateComfyBaseUrl(this.settings.comfyBaseUrl, {
-        ...(trustedRemote ? { trustedRemoteOrigins: trustedRemote } : {}),
+        ...(trustedRemote.size > 0 ? { trustedRemoteOrigins: trustedRemote } : {}),
       }).normalizedUrl;
     } catch {
       return false;
@@ -888,11 +895,12 @@ export class ProcessManager {
       // R1-11: Always check for lingering managed child / residual PID BEFORE probing or spawning!
       this.assertNoLiveManagedProcess();
 
-      const trustedRemote = this.settings.approvedRemoteComfyOrigin
-        ? new Set([this.settings.approvedRemoteComfyOrigin])
-        : undefined;
+      const trustedRemote = new Set<string>(this.settings.trustedRemoteComfyOrigins ?? []);
+      if (this.settings.approvedRemoteComfyOrigin) {
+        trustedRemote.add(this.settings.approvedRemoteComfyOrigin);
+      }
       const validatedTarget = validateComfyBaseUrl(this.settings.comfyBaseUrl, {
-        ...(trustedRemote ? { trustedRemoteOrigins: trustedRemote } : {}),
+        ...(trustedRemote.size > 0 ? { trustedRemoteOrigins: trustedRemote } : {}),
       });
       this.resolvedBaseUrl = validatedTarget.normalizedUrl;
       if (await this.probeReadyFn(1_000)) {
@@ -944,7 +952,7 @@ export class ProcessManager {
           : {}),
       });
       this.assertNoLiveManagedProcess();
-      this.resolvedBaseUrl = `http://${spec.listenHost}:${spec.listenPort}`;
+      this.resolvedBaseUrl = formatUrlOriginFromParts('http:', spec.listenHost, spec.listenPort);
       this.managedExternalInstance = false;
 
       const pinnedImpact = await matchesPinnedImpactImplementation(path.join(spec.cwd, 'custom_nodes'));

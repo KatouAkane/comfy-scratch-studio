@@ -187,7 +187,7 @@ export function isAllowedWriteRequestHeaders(
 /* R1-03: Outbound IP / DNS SSRF Isolation                                    */
 /* -------------------------------------------------------------------------- */
 
-function parseIpv4ToUint32(ip: string): number | null {
+export function parseIpv4ToUint32(ip: string): number | null {
   const parts = ip.split('.');
   if (parts.length !== 4) return null;
   let value = 0;
@@ -221,7 +221,7 @@ function isRestrictedIpv4Uint32(addr: number): boolean {
   return false;
 }
 
-function parseIpv6ToBytes(rawIp: string): Uint8Array | null {
+export function parseIpv6ToBytes(rawIp: string): Uint8Array | null {
   let normalized = rawIp.trim().toLowerCase();
   if (normalized.startsWith('[') && normalized.endsWith(']')) {
     normalized = normalized.slice(1, -1);
@@ -280,7 +280,7 @@ function parseIpv6ToBytes(rawIp: string): Uint8Array | null {
   return bytes;
 }
 
-function bytesToUint32(bytes: Uint8Array, offset: number): number {
+export function bytesToUint32(bytes: Uint8Array, offset: number): number {
   return (
     ((bytes[offset]! << 24) |
       (bytes[offset + 1]! << 16) |

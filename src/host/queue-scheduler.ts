@@ -40,6 +40,7 @@ import {
   type ComfyWsSession,
   type ExternalLoraIdentityProof,
 } from './comfy-client.js';
+import { EnvSecurityError } from './env-security.js';
 import {
   assertSafeGgufFilename,
   verifyGgufFileWithinRealRoot,
@@ -212,6 +213,7 @@ export interface QueueSchedulerOptions {
   /** R2-25: Resolves ComfyUI `custom_nodes` dir so QueueScheduler can verify pinned Impact-Pack receipt before submitting FaceDetailer. */
   readonly resolveCustomNodesDir?: () => string | null;
   readonly getCurrentGateMode?: () => ExecutionGateMode;
+  readonly isEnvSwitchInProgress?: () => boolean;
   readonly getSystemIdleMs?: () => Promise<number> | number;
   readonly idlePollIntervalMs?: number;
   readonly cancelConfirmTimeoutMs?: number;
@@ -581,6 +583,7 @@ export class QueueScheduler {
   private readonly resolveExtraLoraDirsFn?: () => readonly string[];
   private readonly resolveCustomNodesDirFn?: () => string | null;
   private readonly getCurrentGateModeFn?: () => ExecutionGateMode;
+  private readonly isEnvSwitchInProgressFn?: () => boolean;
   private readonly getSystemIdleMs: () => Promise<number> | number;
   private readonly idlePollIntervalMs: number;
   private readonly cancelConfirmTimeoutMs: number;
@@ -668,6 +671,9 @@ export class QueueScheduler {
       this.resolveCustomNodesDirFn = options.resolveCustomNodesDir;
     }
     if (options.getCurrentGateMode) this.getCurrentGateModeFn = options.getCurrentGateMode;
+    if (options.isEnvSwitchInProgress) {
+      this.isEnvSwitchInProgressFn = options.isEnvSwitchInProgress;
+    }
     this.getSystemIdleMs = options.getSystemIdleMs ?? queryWindowsSystemIdleMs;
     this.idlePollIntervalMs = Math.max(25, options.idlePollIntervalMs ?? 5_000);
     this.cancelConfirmTimeoutMs = Math.max(100, options.cancelConfirmTimeoutMs ?? 5_000);
@@ -1641,6 +1647,13 @@ export class QueueScheduler {
   }
 
   submitWorkspace(params: SubmitWorkspaceParams): SubmitWorkspaceResult {
+    if (this.isEnvSwitchInProgressFn?.()) {
+      throw new EnvSecurityError(
+        'E_ENV_BUSY_QUEUE',
+        409,
+        'ComfyUI 环境配置正在切换中，暂时拒绝新出图入队；请等待环境切换完成后再试。',
+      );
+    }
     const targetQueue: QueueLane = params.targetQueue ?? 'normal';
     const maskCheck = this.resolveMaskMetricsForWorkspace(
       params.workspace,
@@ -1765,6 +1778,13 @@ export class QueueScheduler {
    * - Enforces the CURRENT active canvas `gateMode` (never hardcodes `userApproved: true`; R1-08).
    */
   retryDeadlockedJob(jobId: string, options?: RetryDeadlockedJobOptions): SubmitWorkspaceResult {
+    if (this.isEnvSwitchInProgressFn?.()) {
+      throw new EnvSecurityError(
+        'E_ENV_BUSY_QUEUE',
+        409,
+        'ComfyUI 环境配置正在切换中，暂时拒绝死锁任务重试入队；请等待环境切换完成后再试。',
+      );
+    }
     const entry = this.jobsById.get(jobId);
     if (!entry || entry.record.status !== 'deadlocked_terminated') {
       throw new Error(`未找到处于死锁终止态的任务: ${jobId}`);
