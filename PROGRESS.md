@@ -25,9 +25,10 @@
 - [x] **R2（R2-V1～R2-V3）** 二轮全仓异构红队盲审与终态返修收官（基线 `a462def`，闭环 `R2-01`～`R2-26` 共 10 P0 + 15 P1 + 1 P2：SSE 凭证隔离、实根非跟随原子写入、PNG/ZIP 解压预算、外部 LoRA 实体摘要证明、Preset/Profile 只读预验、断点强 ETag/最终源绑定、GGUF 原名零改写、Auto-Purge 同步共享 Promise、全入口 UTF-8 字节预算、离线 wheel 锁与固定 Impact-Pack 132 文件代码树 + `512/64` 解码边界核验；冷态 `npm run check` 20 套件 125 测试通过）
 - [x] **T014** 全谱系 Windows 显卡仿真矩阵、32 款型号快选库与物理级显存/页文件水位及步速联动（`GpuArchitectureFamily` 9 代际枚举 + 10 档内置阶梯画像向后兼容旧 5 ID + 32 款 `WINDOWS_GPU_SKU_CATALOG` + 旧持久化画像无损推导 + 代际感知 `evaluatePackGpuFit` 与动态 `TrainerHub` 风险预检 + `estimatePromptMemoryFootprint` 物理显存/页文件换出与相对步速联动 + 冷态切画像首单同步修复 + 抽屉阵营筛选与快选表单；冷态 `npm run check` 21 套件 129 测试全绿 + 亮/暗色与 460px 浏览器视觉验收零报错 + `dsh:fast-sync`）
 - [x] **T015** 持久化作品画廊 + 第 10 工具 `comfy_gallery_manage` + 舞台 A/B 卷帘拉杆对比 + 内置非破坏性 RGBA Canvas 手绘局部重绘涂抹板（`src/host/gallery-library.ts` 严格继承 R2-09 非跟随目录身份与 R2-18 原子提交后更新缓存、`MAX_GALLERY_ENTRIES=200` 星标免淘汰、`/api/media/view?type=gallery` & `/api/gallery/*` & SSE `gallery_updated` & `upload-input` 同步 `analyzePngMaskAreaRatio`、`SplitCurtainCompare` 零形变 `clip-path` + `role="slider"` 及独立预览窗同步、`InpaintMaskModal` 独立 RGB/遮罩分离直出非隔行 8-bit RGBA PNG + Krea 2 25% 红线 3 实时联动；无 `dist` 冷态 `npm run check` 22 套件 135 通过 + 亮/暗色与 460px 浏览器视觉复验零报错 + `dsh:fast-sync`）
-- [x] **T016** 串行安全 Seed N 连抽（2/4/8）+ X/Y 参数对比网格工坊 + 纯 Node `zlib` 零原生依赖 PNG 表头总览海报合成器 + 第 11 工具 `comfy_batch_sweep`（`src/compiler/sweep-expander.ts` 严格 `batch_size=1` 与 8 维受控展开、`src/host/xy-grid-compositor.ts` 纯 `zlib` 非隔行 PNG 编解码与 5×7 点阵表头拼图入画廊、`src/host/batch-sweep-manager.ts` + `QueueScheduler` `deferAutoPurge` 同底座温热续跑与尾单/取消/回电脑 R2-16 自动释放、全格 0 副作用三条红线/掩码/GGUF/禁用 Seed 预检与死锁 `partial_stopped` 安全断路、`/api/sweep/*` & SSE `sweep_updated` & 顶栏分裂菜单 + `BatchSweepDrawer` + 舞台进度条；无 `dist` 冷态 `npm run check` 23 套件 143 通过 + 亮/暗色与 460px 浏览器双轨复验零报错 + `dsh:fast-sync`）
+- [x] **T016** 串行安全 Seed N 连抽（2/4/8）+ X/Y 参数对比网格工坊 + 纯 Node `zlib` 零原生依赖 PNG 表头总览海报合成器 + 第 11 工具 `comfy_batch_sweep`（含 `ff758bd` 画廊并发读取互斥与 P2 收口；冷态 23 套件 144 通过 + 浏览器双轨零报错 + `dsh:fast-sync`）
+- [x] **T017** 内测预览版 `0.2.0` 全通道一键安装/更新与 GitHub 自动发版工程（DSH 直装 `<DSH_HOME>/storages/comfy-scratch-shared` 零配置持久化回退、`icon.svg` + MIT `LICENSE`、`dsh-index.json` 官方 `format: 1` 市场索引生成、`--tarball` 免源码挂载 + 纯 Node `zlib` 离线双击安装/更新 `.zip` 打包器与 `.github/workflows/release.yml`）
 
 ## 当前指针
 
-- **最新完成**：`T016`（串行安全 Seed N 连抽 + X/Y 参数对比网格工坊 + 纯 Node `zlib` PNG 海报合成器 + 第 11 工具 `comfy_batch_sweep`，冷态 23 套件 143 测试全绿 + 亮/暗色与 460px 浏览器双轨验收零报错 + `dsh:fast-sync`）
-- **下一阶段**：**`T017`**（GitHub 免环境双击安装包发布 `v1.0.0`）
+- **最新完成**：`T017`（`v0.2.0` Preview 全通道 DSH 内一键安装/更新、零配置持久化回退、市场索引与离线双击发行包闭环）
+- **下一阶段**：推送 GitHub 远程仓库与 `v0.2.0` 内测标签，按实测反馈迭代 `0.2.x` / `0.3.0`

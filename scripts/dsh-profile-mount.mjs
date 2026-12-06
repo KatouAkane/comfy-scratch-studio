@@ -97,7 +97,7 @@ export async function resolveDshToolchain(options = {}) {
     path.join(dshHome, 'dsh-runtimes', 'dsh-next-primary-runtime', 'dependencies'),
   );
 
-  // 3. Common Windows DSH NEXT install locations (`%LOCALAPPDATA%` on C: or D:)
+  // 3. Common Windows DSH NEXT install locations (`%LOCALAPPDATA%` & C:/D:/E: Program Files)
   if (process.env.LOCALAPPDATA) {
     runtimeCandidates.push(
       path.join(
@@ -111,6 +111,36 @@ export async function resolveDshToolchain(options = {}) {
         'dependencies',
       ),
     );
+  }
+  if (process.platform === 'win32') {
+    for (const drive of ['C:', 'D:', 'E:', 'F:']) {
+      runtimeCandidates.push(
+        path.join(
+          `${drive}\\`,
+          'Program Files',
+          'DSH NEXT',
+          'resources',
+          'runtime',
+          'x64',
+          'primary-runtime',
+          'dependencies',
+        ),
+        path.join(
+          `${drive}\\`,
+          'Users',
+          os.userInfo().username,
+          'AppData',
+          'Local',
+          'Programs',
+          'DSH NEXT',
+          'resources',
+          'runtime',
+          'x64',
+          'primary-runtime',
+          'dependencies',
+        ),
+      );
+    }
   }
 
   for (const depsRoot of runtimeCandidates) {
@@ -461,9 +491,15 @@ export async function inspectDshProfile(options = {}) {
       .sort();
   }
 
-  const pluginBuildReady =
-    (await pathExists(path.join(pluginRoot, 'dist', 'host', 'index.js'))) &&
-    (await pathExists(path.join(pluginRoot, 'dist', 'client.js')));
+  const explicitTarballPath =
+    typeof options.tarballPath === 'string' && options.tarballPath.trim()
+      ? path.resolve(options.tarballPath.trim())
+      : null;
+
+  const pluginBuildReady = explicitTarballPath
+    ? await pathExists(explicitTarballPath)
+    : (await pathExists(path.join(pluginRoot, 'dist', 'host', 'index.js'))) &&
+      (await pathExists(path.join(pluginRoot, 'dist', 'client.js')));
 
   const plannedBackend = resolveEffectiveBackendConfig(options, toolchain.dshHome);
 
@@ -751,6 +787,9 @@ export async function mountPluginToDshProfile(options = {}) {
     );
   }
   if (!statusBefore.pluginBuildReady) {
+    if (options.tarballPath) {
+      throw new Error(`未找到指定的预编译安装包（${path.resolve(options.tarballPath)}）。`);
+    }
     throw new Error(
       `插件构建产物缺失（${path.join(pluginRoot, 'dist')}），请先执行 npm run build。`,
     );
@@ -792,7 +831,24 @@ export async function mountPluginToDshProfile(options = {}) {
     await ensureSharedStorageLayout(plannedBackend.comfySharedDir);
 
     const localBundlesDir = path.join(toolchain.profileDir, '.local-bundles');
-    const tarballPath = await packTarball(pluginRoot, localBundlesDir);
+    await mkdir(localBundlesDir, { recursive: true });
+
+    let tarballPath;
+    if (typeof options.tarballPath === 'string' && options.tarballPath.trim()) {
+      const srcTgz = path.resolve(options.tarballPath.trim());
+      const srcSt = await lstat(srcTgz);
+      if (srcSt.isSymbolicLink() || !srcSt.isFile() || !/\.(?:tgz|tar\.gz)$/i.test(srcTgz)) {
+        throw new Error(`预编译安装包无效或不是普通 .tgz 文件：${srcTgz}`);
+      }
+      const destTgz = path.join(localBundlesDir, path.basename(srcTgz));
+      if (path.resolve(srcTgz) !== path.resolve(destTgz)) {
+        await copyFile(srcTgz, destTgz);
+      }
+      tarballPath = destTgz;
+    } else {
+      tarballPath = await packTarball(pluginRoot, localBundlesDir);
+    }
+
     const relTarball = path.relative(toolchain.profileDir, tarballPath).replace(/\\/g, '/');
     const fileSpec = `file:${relTarball}`;
 
@@ -803,6 +859,20 @@ export async function mountPluginToDshProfile(options = {}) {
       await options.pnpmRunner(toolchain, toolchain.profileDir, ['add', '--save-exact', fileSpec]);
     } else {
       await extractTarball(tarballPath, targetModuleDir);
+    }
+
+    // Remove superseded old version tarballs in `.local-bundles` after successful extraction
+    if (await pathExists(localBundlesDir)) {
+      const bundleEntries = await readdir(localBundlesDir);
+      for (const fname of bundleEntries) {
+        if (
+          fname.startsWith(`${PLUGIN_NAME}-`) &&
+          fname.endsWith('.tgz') &&
+          fname !== path.basename(tarballPath)
+        ) {
+          await rm(path.join(localBundlesDir, fname), { force: true }).catch(() => {});
+        }
+      }
     }
 
     const pkgPath = path.join(toolchain.profileDir, 'package.json');
@@ -830,11 +900,22 @@ export async function mountPluginToDshProfile(options = {}) {
       await writeTextAtomic(pkgPath, nextPkgRaw);
     }
 
+    const hasExplicitBackendOverride = Boolean(
+      options.mode ||
+        options.distroDir ||
+        options.comfySharedDir ||
+        options.comfyInstallDir ||
+        options.comfyBaseUrl ||
+        options.hardwareProfile ||
+        options.pythonExecPath,
+    );
     const patchPath = path.join(toolchain.profileDir, 'cordis.patch.yml');
     const existingYaml = (await pathExists(patchPath)) ? await readFile(patchPath, 'utf8') : '';
-    const updatedYaml = upsertManagedCordisPatch(existingYaml, plannedBackend);
-    if (updatedYaml !== existingYaml) {
-      await writeTextAtomic(patchPath, updatedYaml);
+    if (!statusBefore.hasCordisPatchBlock || hasExplicitBackendOverride) {
+      const updatedYaml = upsertManagedCordisPatch(existingYaml, plannedBackend);
+      if (updatedYaml !== existingYaml) {
+        await writeTextAtomic(patchPath, updatedYaml);
+      }
     }
 
     const statusAfter = await inspectDshProfile(options);
@@ -1033,6 +1114,9 @@ function parseCliArgs(argv) {
     } else if (arg === '--distro-dir' && rest[i + 1]) {
       opts.distroDir = rest[i + 1];
       i += 1;
+    } else if (arg === '--tarball' && rest[i + 1]) {
+      opts.tarballPath = rest[i + 1];
+      i += 1;
     } else {
       throw new Error(`Unknown CLI argument: ${arg}`);
     }
@@ -1053,6 +1137,8 @@ const FAST_SYNC_REQUIRED_FILES = [
 const FAST_SYNC_OPTIONAL_FILES = [
   'dist/host/index.d.ts',
   'dist/client/index.d.ts',
+  'icon.svg',
+  'LICENSE',
 ];
 
 /**

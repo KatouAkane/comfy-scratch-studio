@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { accessSync, existsSync, readFileSync } from 'node:fs';
+import { accessSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
@@ -167,7 +167,7 @@ export * from './trainer-hub.js';
 export * from './xy-grid-compositor.js';
 export * from './batch-sweep-manager.js';
 
-export const PLUGIN_VERSION = '0.1.0';
+export const PLUGIN_VERSION = '0.2.0';
 export const API_PREFIX = '/comfy-scratch';
 
 /** Cordis root plugin name — must match bare package name for dsh-client-modules. */
@@ -312,6 +312,8 @@ export interface HostRuntimeDeps {
   readonly diskScanner?: () => Promise<readonly DiskVolumeSpaceInfo[]>;
   readonly distroScanner?: (customRootDir?: string) => Promise<readonly DiscoveredDistroCandidate[]>;
   readonly dshHome?: string;
+  /** Persistent fallback shared dir (`<DSH_HOME>/storages/comfy-scratch-shared`) for zero-config DSH in-app installs. */
+  readonly autoPersistentSharedDir?: string;
   readonly maxWorkflowImportBytes?: number;
   readonly inspectWorkflow?: typeof inspectAndSanitizeWildWorkflow;
   readonly galleryLibrary?: GalleryLibrary;
@@ -575,6 +577,9 @@ export function createHostRuntime(
       accessSync(configured);
       return configured;
     } catch {
+      if (deps.autoPersistentSharedDir) {
+        return deps.autoPersistentSharedDir;
+      }
       return deps.runtimeTempDir
         ? path.join(deps.runtimeTempDir, 'ComfyUI-Shared-Twin')
         : path.join(os.tmpdir(), 'dsh-comfy-scratch-shared-twin');
@@ -603,10 +608,20 @@ export function createHostRuntime(
     const twinFallbackRoot = deps.runtimeTempDir
       ? path.resolve(deps.runtimeTempDir, 'ComfyUI-Shared-Twin')
       : path.resolve(os.tmpdir(), 'dsh-comfy-scratch-shared-twin');
+    const autoPersistentRoot = deps.autoPersistentSharedDir
+      ? path.resolve(deps.autoPersistentSharedDir)
+      : null;
     // Never silently mkdir an explicitly configured non-existent ComfyUI-Shared path on disk;
-    // only auto-create the managed temp twin fallback root when needed.
-    if (effectiveShared !== twinFallbackRoot && !existsSync(effectiveShared)) {
+    // only auto-create the managed temp twin fallback root or DSH zero-config persistent storage root.
+    if (
+      effectiveShared !== twinFallbackRoot &&
+      effectiveShared !== autoPersistentRoot &&
+      !existsSync(effectiveShared)
+    ) {
       return;
+    }
+    if (effectiveShared === autoPersistentRoot && !existsSync(effectiveShared)) {
+      await mkdir(effectiveShared, { recursive: true });
     }
 
     const outBuffers: { readonly bytes: Buffer }[] = [];
@@ -1748,9 +1763,17 @@ export function apply(
   config?: HostPluginRawConfig,
   runtimeDeps?: HostRuntimeDeps,
 ): void {
+  const resolvedDshHome =
+    runtimeDeps?.dshHome ?? process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
+  const isIsolatedTestSandbox =
+    Boolean(process.env.VITEST) && !runtimeDeps?.dshHome && !process.env.DSH_HOME;
   const stateStorageDir = runtimeDeps?.runtimeTempDir
     ? path.join(runtimeDeps.runtimeTempDir, 'plugin-state')
-    : path.join(os.homedir(), '.dsh', 'storages', 'comfy-scratch-state');
+    : path.join(resolvedDshHome, 'storages', 'comfy-scratch-state');
+  const autoPersistentSharedDir =
+    runtimeDeps?.runtimeTempDir || isIsolatedTestSandbox
+      ? undefined
+      : path.join(resolvedDshHome, 'storages', 'comfy-scratch-shared');
   const overridesFilePath = path.join(stateStorageDir, 'env-overrides.json');
 
   let envOverrides: RuntimeEnvOverrides = {};
@@ -1793,6 +1816,19 @@ export function apply(
     getDetectedGpu: () => detectedGpuSnapshot,
     ...(runtimeDeps?.dshHome ? { dshHome: runtimeDeps.dshHome } : {}),
   });
+
+  // T017: When installed directly via DSH's built-in Plugin Manager without `E:\Comfy-Desktop`,
+  // eagerly initialize `<DSH_HOME>/storages/comfy-scratch-shared` so Gallery & Templates work out-of-the-box.
+  if (autoPersistentSharedDir && settings.simulatorMode === 'rx9070xt_twin') {
+    const rawConfigured = settings.comfySharedDir.trim().replace(/\//g, '\\').toLowerCase();
+    if (rawConfigured === 'e:\\comfy-desktop\\comfyui-shared' && !existsSync(settings.comfySharedDir)) {
+      try {
+        mkdirSync(autoPersistentSharedDir, { recursive: true });
+      } catch {
+        // best-effort; individual stores handle read/write errors gracefully
+      }
+    }
+  }
 
   let activeWorkspace: ScratchWorkspaceAst = hydrateWorkspaceForInstalledKreaWeights(
     buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
@@ -1841,6 +1877,7 @@ export function apply(
     settings,
     {
       ...runtimeDeps,
+      ...(autoPersistentSharedDir ? { autoPersistentSharedDir } : {}),
       getCurrentGateMode: runtimeDeps?.getCurrentGateMode ?? (() => activeWorkspace.gateMode),
     },
     {

@@ -36,6 +36,8 @@ async function main() {
     'dist/client.js',
     'dist/client/index.d.ts',
     'cordis.patch.yml',
+    'icon.svg',
+    'LICENSE',
     'locale/zh.json',
     'locale/en.json',
   ];

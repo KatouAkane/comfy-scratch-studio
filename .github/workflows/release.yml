@@ -1,0 +1,75 @@
+name: Release Preview Package
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Gate Check, Pack Installer & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run full single-command verification gate
+        run: npm run check
+
+      - name: Build release artifacts (.tgz + dsh-index.json + Windows installer .zip)
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: npm run release:pack
+
+      - name: Publish to npm registry (optional — runs automatically when NPM_TOKEN secret is set)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "NPM_TOKEN secret is not configured; skipping npm publish (GitHub Release artifacts still published)."
+            exit 0
+          fi
+          if echo "${GITHUB_REF_NAME}" | grep -q '-'; then
+            npm publish --access public --tag beta
+          else
+            npm publish --access public
+          fi
+
+      - name: Upload artifacts to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Comfy Scratch Studio ${{ github.ref_name }} (Preview / 内测预览版)
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          body: |
+            > **⚠️ 内测预览版（Preview / Early Access）**：当前为 `0.x` 持续完善中的早期预览版本，升级插件不会影响已有画廊成图与自定义模板。
+
+            ### 🚀 三种零门槛安装 / 更新方式
+            1. **DSH 内包名一键安装与更新（已发 npm 时最推荐，国内自动走镜像免代理）**：打开 `DSH NEXT → 设置 → 插件 → 安装插件`，输入 `dsh-plugin-comfy-scratch`；后续在「已安装」页可直接点 **「更新」**。
+            2. **DSH 内直链 / 本地 `.tgz` 一键装**：在 `DSH NEXT → 设置 → 插件 → 安装插件` 粘贴下方固定直链（或下载 `dsh-plugin-comfy-scratch.tgz` 选本地文件）：
+               `https://github.com/${{ github.repository }}/releases/latest/download/dsh-plugin-comfy-scratch.tgz`
+            3. **纯离线免环境双击安装 / 更新包**：下载附件中的 `*-win-installer.zip` 完整解压后，退出 DSH NEXT 并双击 `一键安装或更新到DSH.bat`（无需电脑安装 Node.js / Git / Python）。
+          files: |
+            release-artifacts/*.tgz
+            release-artifacts/dsh-index.json
+            release-artifacts/*-win-installer.zip
+            release-artifacts/SHA256SUMS.txt

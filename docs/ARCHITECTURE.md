@@ -540,3 +540,16 @@ export interface CompileOutput {
 3. **前端交互（顶栏分裂菜单 + `BatchSweepDrawer.tsx` + 预览舞台进度胶囊）**：
    - 顶栏「生成 ▾」分裂菜单整合 **「🎲 2 连抽 / 4 连抽 / 8 连抽（串行安全）」** 与 **「📊 X/Y 参数对比网格…」**，顶栏及舞台在批次运行中实时展示 `批次 k / N` 进度与「停止剩余格」按钮；
    - `BatchSweepDrawer` 提供连抽/网格双页签、常用调参快捷模板、全格红线预检提示、交互式结果矩阵（支持单格放大、钉为舞台对比基准 A、一键采纳该格参数与 Seed 回画布）及总览对比海报预览下载，完美适配 `body[data-ds-dark-theme]`、`460px` 右栏窄态、`corner-shape: round` 与分层 `Esc` 关闭。
+
+---
+
+## 13. 内测预览版（`0.2.0`）全通道一键安装/更新与零配置存储自适应契约（`T017` 冻结）
+
+1. **内测先行版 SemVer 规范（`0.2.0`）**：
+   - 在正式进入 `1.0.0` 前采用 `0.2.0` 系列递增版本号（`0.2.0` → `0.2.1` → `0.3.0`），向用户明确传达「持续演进内测版（Preview）」定位，同时完全兼容 `@deepseek-ai/dsh-plugin-manager`（`update: 'registry'` / `'git'`）与 `@deepseek-ai/dsh-plugin-market-index` 的稳定流版本发现，确保后续版本可在 DSH 内直接触发一键检测与一键升级（失败自动回滚）。
+2. **DSH 内置插件管理器直装零配置存储自适应（`src/host/index.ts`）**：
+   - 当用户通过 `DSH → 设置 → 插件 → 安装` 直接从 `npm`、插件市场或 Release `.tgz` 安装（未运行本地挂载脚本、初始 `Config` 为默认空值）且本机不存在默认 `E:\Comfy-Desktop\ComfyUI-Shared` 时，宿主 `apply()` 自动将共享资产根目录持久化回退至 `<DSH_HOME>/storages/comfy-scratch-shared` 并按需初始化基础目录结构，使作品画廊、自定义模板、仿真显卡画像与已下载 LoRA 开箱可用且跨插件更新永久保留；`VITEST` 单测沙盒在未显式注入 `dshHome` 时保持 `os.tmpdir()` 隔离，零污染宿主 `~/.dsh`。
+3. **三通道安装与一键更新发行体系**：
+   - **通道 A（公共 `npm` + `dsh-index.json` 官方 `format: 1` 插件市场索引）**：`scripts/build-market-index.mjs` 生成内联 `< 32 KiB` SVG 图标、双语元数据与版本列表的 `dsh-index.json`，配合 `npm`（国内自动回退 `registry.npmmirror.com`）实现免 Git、免代理输入包名一键安装与已安装页一键更新；
+   - **通道 B（GitHub Release 固定名预编译包 `dsh-plugin-comfy-scratch.tgz`）**：支持在 DSH 插件页粘贴固定 `releases/latest/download/dsh-plugin-comfy-scratch.tgz` 直链或选取本地 `.tgz` 一键安装；
+   - **通道 C（免 Node/Git 离线双击安装/更新包 `win-installer.zip`）**：`scripts/dsh-profile-mount.mjs` 扩展 `--tarball <path.tgz>` 免源码挂载，`scripts/build-release-bundle.mjs`（`npm run release:pack`）使用纯 Node `zlib` 生成含 `一键安装或更新到DSH.bat` / `一键卸载回滚.bat`（自动复用朋友电脑 `DSH NEXT` 内置 `node.exe`）与 `SHA256SUMS.txt` 的完整发行产物，并由 `.github/workflows/release.yml` 在推送 `v*` 标签时自动门禁验证与发布。

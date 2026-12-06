@@ -1,9 +1,24 @@
 {
   "name": "dsh-plugin-comfy-scratch",
-  "version": "0.1.0",
-  "description": "Scratch-style modular ComfyUI studio for DeepSeek Harness tuned for AMD Radeon RX 9070 XT 16G (Krea 2 Turbo & Illustrious)",
+  "version": "0.2.0",
+  "description": "[Preview] Scratch-style modular ComfyUI studio for DeepSeek Harness (Krea 2 Turbo & Illustrious, CUDA/ROCm guardrails & zero-VRAM GPU sandbox)",
   "type": "module",
   "license": "MIT",
+  "icon": "./icon.svg",
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "comfyui",
+    "scratch",
+    "krea2",
+    "illustrious",
+    "sdxl",
+    "rocm",
+    "cuda",
+    "lora"
+  ],
   "main": "./dist/host/index.js",
   "types": "./dist/host/index.d.ts",
   "exports": {
@@ -26,12 +41,14 @@
     "dist/client/index.d.ts",
     "locale",
     "cordis.patch.yml",
+    "icon.svg",
+    "LICENSE",
     "README.md",
     "package.json"
   ],
   "engines": {
-    "node": ">=22.0.0",
-    "dsh": ">=0.2.2-rc.1 <0.3.0"
+    "node": ">=20.0.0",
+    "dsh": ">=0.2.1-rc.1 <0.3.0"
   },
   "dsh": {
     "bundle": {
@@ -47,6 +64,13 @@
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-ui-theme"
       ]
+    },
+    "compatibility": {
+      "dsh": ">=0.2.1-rc.1 <0.3.0",
+      "profiles": [
+        "desktop",
+        "web"
+      ]
     }
   },
   "scripts": {
@@ -56,10 +80,15 @@
     "verify:bundle": "node scripts/verify-bundle.mjs",
     "test:postbuild": "vitest run tests/postbuild",
     "check": "npm run typecheck && npm run test && npm run build && npm run verify:bundle && npm run test:postbuild",
+    "build:market": "node scripts/build-market-index.mjs",
+    "release:pack": "node scripts/build-release-bundle.mjs",
     "dsh:status": "node scripts/dsh-profile-mount.mjs status",
     "dsh:mount": "node scripts/dsh-profile-mount.mjs mount",
     "dsh:fast-sync": "node scripts/dsh-profile-mount.mjs fast-sync",
     "dsh:unmount": "node scripts/dsh-profile-mount.mjs unmount"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.0",

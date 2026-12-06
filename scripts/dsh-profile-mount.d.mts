@@ -37,6 +37,7 @@ export interface DshProfileMountOptions {
   readonly comfyInstallDir?: string;
   readonly comfyBaseUrl?: string;
   readonly distroDir?: string;
+  readonly tarballPath?: string;
   readonly hardwareProfile?: 'auto' | 'rocm' | 'cuda' | 'rocm_rx9070xt' | 'cuda_nvidia';
   readonly pythonExecPath?: string;
   readonly dryRun?: boolean;

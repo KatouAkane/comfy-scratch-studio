@@ -4,3 +4,5 @@ coverage/
 .vitest/
 *.tsbuildinfo
 .tmp-*/
+release-artifacts/
+*.tgz
