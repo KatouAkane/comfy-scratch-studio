@@ -502,7 +502,10 @@ export interface StudioTransport {
     readonly workspaceRevision?: number;
     readonly error?: string;
   }>;
-  readonly applyPreset?: (presetId: string, tier?: HardwareTierId) => Promise<void>;
+  readonly applyPreset?: (
+    presetId: string,
+    tier?: HardwareTierId,
+  ) => Promise<{ readonly ok?: boolean; readonly workspaceRevision?: number } | void>;
   readonly fetchPresets?: () => Promise<{
     readonly ok: boolean;
     readonly customPresets?: readonly CustomStylePresetRecord[];
@@ -1186,11 +1189,21 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async applyPreset(presetId, tier) {
       if (typeof fetch !== 'function') return;
-      await fetch('comfy-scratch/api/workspace/preset', {
+      const resp = await fetch('comfy-scratch/api/workspace/preset', {
         method: 'POST',
         headers: JSON_WRITE_HEADERS,
         body: JSON.stringify({ presetId, ...(tier ? { tier } : {}) }),
       });
+      const parsed = (await resp.json().catch(() => ({}))) as {
+        readonly ok?: boolean;
+        readonly workspaceRevision?: number;
+      };
+      return {
+        ok: resp.ok && parsed.ok !== false,
+        ...(typeof parsed.workspaceRevision === 'number'
+          ? { workspaceRevision: parsed.workspaceRevision }
+          : {}),
+      };
     },
     async fetchPresets() {
       if (typeof fetch !== 'function') return { ok: false };
@@ -2253,28 +2266,45 @@ export class StudioStore {
   }
 
   applyQuickPreset(presetId: QuickStylePresetId): void {
+    if (this.syncTimer) {
+      clearTimeout(this.syncTimer);
+      this.syncTimer = null;
+    }
     const presetMeta = QUICK_STYLE_PRESETS[presetId];
+    const cleanLabel = presetMeta.labelZh
+      .replace(/^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}{2})\uFE0F?\s*/u, '')
+      .trim();
     const shouldShowUndoToast = this.dirtyFromPreset || this.past.length > 0;
     const nextAst = applyWorkspaceQuickPreset(this.workspace, presetId);
     this.selectedBlockId = 'prompt_pos_1';
-    this.commitWorkspace(nextAst, `切换预设：${presetMeta.labelZh}`, {
+    this.commitWorkspace(nextAst, `切换预设：${cleanLabel}`, {
       syncHost: false,
       markDirty: false,
       focusPromptBlockId: 'prompt_pos_1',
       highlightBlockIds: ['hat_1', 'model_1', 'prompt_pos_1', 'vae_1'],
       ...(shouldShowUndoToast
         ? {
-            showUndoToastMessage: `已展开「${presetMeta.labelZh}」，原画布已保留至撤销栈`,
+            showUndoToastMessage: `已展开「${cleanLabel}」，原画布已保留至撤销栈`,
           }
         : {}),
     });
     this.lastSyncedUpdatedAt = nextAst.updatedAt;
-    void this.transport.applyPreset?.(presetId, presetMeta.defaultTier).catch(() => {});
+    void Promise.resolve(this.transport.applyPreset?.(presetId, presetMeta.defaultTier))
+      .then((res) => {
+        if (res && typeof res === 'object' && typeof res.workspaceRevision === 'number') {
+          this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, res.workspaceRevision);
+        }
+      })
+      .catch(() => {});
   }
 
   applyCustomPreset(presetId: string): boolean {
     const record = this.customPresets.find((item) => item.presetId === presetId);
     if (!record) return false;
+    if (this.syncTimer) {
+      clearTimeout(this.syncTimer);
+      this.syncTimer = null;
+    }
 
     const safeGate: ExecutionGateMode = this.workspace.gateMode;
     const rootId = record.workspace.rootHatId;
@@ -2315,7 +2345,13 @@ export class StudioStore {
         : {}),
     });
     this.lastSyncedUpdatedAt = nextAst.updatedAt;
-    void this.transport.applyPreset?.(record.presetId).catch(() => {});
+    void Promise.resolve(this.transport.applyPreset?.(record.presetId))
+      .then((res) => {
+        if (res && typeof res === 'object' && typeof res.workspaceRevision === 'number') {
+          this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, res.workspaceRevision);
+        }
+      })
+      .catch(() => {});
     return true;
   }
 

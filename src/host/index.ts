@@ -2873,14 +2873,16 @@ export function apply(
                 settings.simulatorMode,
               );
               const hostCompiled = await compileWorkspaceOnHost(expanded);
-              schedulePersistWorkspace(hostCompiled.workspace);
+              const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
               broadcastSse('workspace_updated', {
                 workspace: activeWorkspace,
+                workspaceRevision: nextRev,
                 compiled: hostCompiled.compiled,
               });
               sendJson(res, 200, {
                 ok: true,
                 workspace: activeWorkspace,
+                workspaceRevision: nextRev,
                 compiled: hostCompiled.compiled,
               });
               return;
@@ -2898,14 +2900,16 @@ export function apply(
                   settings.simulatorMode,
                 );
                 const hostCompiled = await compileWorkspaceOnHost(instantiated);
-                schedulePersistWorkspace(hostCompiled.workspace);
+                const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
                 broadcastSse('workspace_updated', {
                   workspace: activeWorkspace,
+                  workspaceRevision: nextRev,
                   compiled: hostCompiled.compiled,
                 });
                 sendJson(res, 200, {
                   ok: true,
                   workspace: activeWorkspace,
+                  workspaceRevision: nextRev,
                   compiled: hostCompiled.compiled,
                 });
                 return;

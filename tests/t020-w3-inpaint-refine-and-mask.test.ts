@@ -240,6 +240,41 @@ describe('W3-04 [P1]: Host-authoritative refine gate switch, stale PUT 409 rejec
     expect(store.getSnapshot().inpaintModal.open).toBe(false);
     expect(store.getSnapshot().workspace.gateMode).toBe('auto_run');
   });
+
+  it('syncs workspaceRevision on preset switch without triggering spurious 409 and emits emoji-free undo toast', async () => {
+    const host = openLiveHostWithTools('review_first');
+    const init = await host.callHttp('GET', '/comfy-scratch/api/workspace');
+    const putStatuses: number[] = [];
+    const store = new StudioStore({
+      initialWorkspace: init.json.workspace as ScratchWorkspaceAst,
+      transport: {
+        applyPreset: async (presetId, tier) => {
+          const r = await host.callHttp('POST', '/comfy-scratch/api/workspace/preset', { presetId, tier });
+          return r.json as { ok?: boolean; workspaceRevision?: number };
+        },
+        putWorkspace: async (workspace, options) => {
+          const r = await host.callHttp('PUT', '/comfy-scratch/api/workspace', {
+            workspace,
+            ...(options?.baseRevision !== undefined ? { baseRevision: options.baseRevision } : {}),
+          });
+          putStatuses.push(r.status);
+          return { ...(r.json as Record<string, unknown>), status: r.status } as {
+            ok?: boolean;
+            status?: number;
+            workspaceRevision?: number;
+          };
+        },
+      },
+    });
+    store.setGateMode('auto_run');
+    store.applyQuickPreset('break_dimension_cinema_lighting');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(store.getSnapshot().undoToast?.messageZh).toBeTruthy();
+    expect(store.getSnapshot().undoToast?.messageZh).not.toMatch(/\p{Extended_Pictographic}/u);
+    store.setGateMode('review_first');
+    await new Promise((r) => setTimeout(r, 240));
+    expect(putStatuses).toEqual([200]);
+  });
 });
 
 describe('W3-05 [P1]: Async inpaint upload cancellation when modal closes, reopens, or artwork switches', () => {
