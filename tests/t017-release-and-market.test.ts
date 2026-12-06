@@ -194,13 +194,14 @@ describe('T017: v0.2.0 Preview Zero-Config DSH In-App Storage, Format-1 Market I
         url: '/comfy-scratch/api/health',
       });
       expect(healthRes.statusCode).toBe(200);
-      expect(healthRes.json<{ version: string }>().version).toBe('0.2.0');
+      expect(hostPlugin.PLUGIN_VERSION).toBe('0.2.1');
+      expect(healthRes.json<{ version: string }>().version).toBe(hostPlugin.PLUGIN_VERSION);
 
       const saveRes = await invokeRoute(capturedRoute!, {
         method: 'POST',
         url: '/comfy-scratch/api/presets/save',
         body: {
-          labelZh: '朋友直装首存模板',
+          labelZh: '直装首存模板',
           summaryZh: '验证 DSH 内一键安装零配置落盘',
         },
       });
@@ -246,7 +247,7 @@ describe('T017: v0.2.0 Preview Zero-Config DSH In-App Storage, Format-1 Market I
     expect(npmIndex.format).toBe(1);
     expect(npmIndex.plugins).toHaveLength(1);
     expect(npmIndex.plugins[0]!.name).toBe('dsh-plugin-comfy-scratch');
-    expect(npmIndex.plugins[0]!.versions[0]!.version).toBe('0.2.0');
+    expect(npmIndex.plugins[0]!.versions[0]!.version).toBe(hostPlugin.PLUGIN_VERSION);
     expect(npmIndex.plugins[0]!.versions[0]!.source).toEqual({ type: 'npm' });
     expect(npmIndex.plugins[0]!.icon.startsWith('data:image/svg+xml;base64,')).toBe(true);
 
@@ -279,7 +280,7 @@ describe('T017: v0.2.0 Preview Zero-Config DSH In-App Storage, Format-1 Market I
       );
       expect(
         mod.marketInstallTarget(parsedNpm.plugins[0]!.name, parsedNpm.plugins[0]!.versions[0]!),
-      ).toEqual({ spec: 'dsh-plugin-comfy-scratch@0.2.0' });
+      ).toEqual({ spec: `dsh-plugin-comfy-scratch@${hostPlugin.PLUGIN_VERSION}` });
 
       const parsedGit = mod.parseMarketIndex(
         gitIndex,

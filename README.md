@@ -1,6 +1,6 @@
-# Comfy Scratch Studio · Comfy 积木工坊（内测预览版 `v0.2.0`）
+# Comfy Scratch Studio · Comfy 积木工坊（内测预览版 `v0.2.1`）
 
-> **⚠️ 内测预览版说明（Preview / Early Access `0.x`）**：本项目当前处于 `0.2.x` 早期内测与朋友体验打磨阶段（尚未进入 `1.0.0` 正式版），功能细节与交互仍在持续迭代完善中，欢迎在 [Issues](https://github.com/KatouAkane/comfy-scratch-studio/issues) 反馈问题与建议。
+> **⚠️ 内测预览版说明（Preview / Early Access `0.x`）**：本项目当前处于 `0.2.x` 早期公开测试与功能打磨阶段（尚未进入 `1.0.0` 正式版），功能细节与交互仍在持续迭代完善中，欢迎在 [Issues](https://github.com/KatouAkane/comfy-scratch-studio/issues) 反馈问题与建议。
 >
 > **🛡️ 永久免费与防倒卖声明（`PolyForm-Noncommercial-1.0.0`）**：本软件唯一官方免费发布主页为 `https://github.com/KatouAkane/comfy-scratch-studio`，仅供个人与非商业学习娱乐使用，**严禁任何形式的闲鱼/淘宝/知识星球售卖、付费整合包捆绑或收费代装**。如您通过任何付费渠道购得本安装包，请立即申请全额退款并举报卖家！
 
@@ -8,9 +8,9 @@
 
 ---
 
-## 一、给朋友的零门槛安装与一键更新指南（无需装 Node.js / Git / Python）
+## 一、零门槛安装与一键更新指南（无需装 Node.js / Git / Python）
 
-> **数据永久保留承诺**：所有历史画廊成图、自定义模板、仿真显卡设置及下载的底座/LoRA 模型均独立保存在 `~/.dsh/storages/comfy-scratch-shared`（或您接入的本地 ComfyUI 目录）中，**更新或重装插件绝不会丢失任何作品与配置**。
+> **数据永久保留与防撑爆 C 盘保护**：历史画廊成图与自定义模板独立保存在 `~/.dsh/storages/comfy-scratch-shared`（或您接入的非系统盘 ComfyUI 目录）中，**更新或重装插件绝不丢失任何作品与配置**；画廊内置 **200 张自动循环淘汰上限**（星标作品免淘汰），且一键部署几十 GB 大模型时**自动优先推荐剩余空间最大的非 C 盘（如 D:/E: 盘）并内置磁盘余量硬拦截**，绝不会静默塞爆 C 盘。
 
 ### 方式 1：在 DSH NEXT 软件内一键安装 & 一键更新（最推荐）
 
@@ -25,7 +25,7 @@
      ```text
      https://github.com/KatouAkane/comfy-scratch-studio/releases/latest/download/dsh-plugin-comfy-scratch.tgz
      ```
-   - 或在 [Releases 页面](https://github.com/KatouAkane/comfy-scratch-studio/releases/latest) 下载 `dsh-plugin-comfy-scratch-0.2.0.tgz` 选择本地文件安装。
+   - 或在 [Releases 页面](https://github.com/KatouAkane/comfy-scratch-studio/releases/latest) 下载 `dsh-plugin-comfy-scratch-0.2.1.tgz` 选择本地文件安装。
 3. **通过 DSH「发现（自定义插件市场）」卡片浏览安装**
    - 在 **`DSH NEXT → 插件 → 发现 → 管理索引源`** 中添加以下索引链接即可卡片式浏览与一键安装/更新：
      ```text
@@ -34,9 +34,9 @@
 
 ### 方式 2：纯离线双击安装 / 覆盖更新包（适合无代理或离线分享）
 
-1. 在 GitHub Releases 下载 **`dsh-plugin-comfy-scratch-v0.2.0-win-installer.zip`** 并完整解压到任意文件夹；
+1. 在 GitHub Releases 下载 **`dsh-plugin-comfy-scratch-v0.2.1-win-installer.zip`** 并完整解压到任意文件夹；
 2. 先完全退出 **DSH NEXT**（含右下角系统托盘图标）；
-3. 双击运行 **`一键安装或更新到DSH.bat`**（自动调用朋友电脑 `DSH NEXT` 自带的内置运行时并创建 SHA-256 配置快照备份）；
+3. 双击运行 **`一键安装或更新到DSH.bat`**（自动调用本机 `DSH NEXT` 自带的内置运行时并创建 SHA-256 配置快照备份）；
 4. 重新打开 **DSH NEXT**，在右侧会话伴随栏或左侧导航栏点击 **「Comfy 积木工坊」** 即可使用！
    - **覆盖更新**：日后下载新版 `.zip` 解压后再次双击 `一键安装或更新到DSH.bat` 即可无损升级；
    - **无损卸载**：退出 DSH NEXT 后双击 `一键卸载回滚.bat`（或在 DSH 插件设置页直接卸载）。

@@ -1342,7 +1342,7 @@ export class LoraHub {
     trustedOrigins: Readonly<Record<'civitai' | 'huggingface', ReadonlySet<string>>>,
   ): Record<string, string> {
     const headers: Record<string, string> = {
-      'user-agent': 'dsh-plugin-comfy-scratch/0.2.0',
+      'user-agent': 'dsh-plugin-comfy-scratch/0.2.1',
       accept,
     };
     if (
@@ -1824,7 +1824,7 @@ export class LoraHub {
         url: coverUrl,
         method: 'GET',
         headers: {
-          'user-agent': 'dsh-plugin-comfy-scratch/0.2.0',
+          'user-agent': 'dsh-plugin-comfy-scratch/0.2.1',
           accept: 'image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.8',
         },
         ...(proxyUrl ? { proxyUrl } : {}),

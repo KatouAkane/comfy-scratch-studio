@@ -26,9 +26,9 @@
 - [x] **T014** 全谱系 Windows 显卡仿真矩阵、32 款型号快选库与物理级显存/页文件水位及步速联动（`GpuArchitectureFamily` 9 代际枚举 + 10 档内置阶梯画像向后兼容旧 5 ID + 32 款 `WINDOWS_GPU_SKU_CATALOG` + 旧持久化画像无损推导 + 代际感知 `evaluatePackGpuFit` 与动态 `TrainerHub` 风险预检 + `estimatePromptMemoryFootprint` 物理显存/页文件换出与相对步速联动 + 冷态切画像首单同步修复 + 抽屉阵营筛选与快选表单；冷态 `npm run check` 21 套件 129 测试全绿 + 亮/暗色与 460px 浏览器视觉验收零报错 + `dsh:fast-sync`）
 - [x] **T015** 持久化作品画廊 + 第 10 工具 `comfy_gallery_manage` + 舞台 A/B 卷帘拉杆对比 + 内置非破坏性 RGBA Canvas 手绘局部重绘涂抹板（`src/host/gallery-library.ts` 严格继承 R2-09 非跟随目录身份与 R2-18 原子提交后更新缓存、`MAX_GALLERY_ENTRIES=200` 星标免淘汰、`/api/media/view?type=gallery` & `/api/gallery/*` & SSE `gallery_updated` & `upload-input` 同步 `analyzePngMaskAreaRatio`、`SplitCurtainCompare` 零形变 `clip-path` + `role="slider"` 及独立预览窗同步、`InpaintMaskModal` 独立 RGB/遮罩分离直出非隔行 8-bit RGBA PNG + Krea 2 25% 红线 3 实时联动；无 `dist` 冷态 `npm run check` 22 套件 135 通过 + 亮/暗色与 460px 浏览器视觉复验零报错 + `dsh:fast-sync`）
 - [x] **T016** 串行安全 Seed N 连抽（2/4/8）+ X/Y 参数对比网格工坊 + 纯 Node `zlib` 零原生依赖 PNG 表头总览海报合成器 + 第 11 工具 `comfy_batch_sweep`（含 `ff758bd` 画廊并发读取互斥与 P2 收口；冷态 23 套件 144 通过 + 浏览器双轨零报错 + `dsh:fast-sync`）
-- [x] **T017** 内测预览版 `0.2.0` 全通道一键安装/更新与 GitHub 自动发版工程（DSH 直装 `<DSH_HOME>/storages/comfy-scratch-shared` 零配置持久化回退、`icon.svg` + `PolyForm-Noncommercial-1.0.0` 防倒卖非商业协议、`dsh-index.json` 官方 `format: 1` 市场索引生成、`--tarball` 免源码挂载 + 纯 Node `zlib` 离线双击安装/更新 `.zip` 打包器与 `.github/workflows/release.yml`）
+- [x] **T017** 内测预览版 `0.2.0` → `0.2.1` 全通道一键安装/更新与 GitHub OIDC 自动发版闭环（DSH 直装 `<DSH_HOME>/storages/comfy-scratch-shared` 零配置持久化回退、`icon.svg` + `PolyForm-Noncommercial-1.0.0` 防倒卖非商业协议、`dsh-index.json` 官方 `format: 1` 市场索引生成、`--tarball` 免源码挂载 + 纯 Node `zlib` 离线双击 `.zip` 打包器、GitHub Releases + npm 官方/国内镜像同步上线及 Trusted Publisher OIDC 免密钥发版）
 
 ## 当前指针
 
-- **最新完成**：`T017`（`v0.2.0` Preview 全通道 DSH 内一键安装/更新、零配置持久化回退、市场索引与离线双击发行包闭环）
-- **下一阶段**：推送 GitHub 远程仓库与 `v0.2.0` 内测标签，按实测反馈迭代 `0.2.x` / `0.3.0`
+- **最新完成**：`T017`（`v0.2.1` Preview 全通道 GitHub + npm OIDC + `npmmirror` 一键安装/更新闭环）
+- **下一阶段**：收集 `0.2.x` 实测反馈并规划多端适配（MCP Server / Standalone 独立桌面版）
