@@ -239,6 +239,7 @@ function buildQuickStartTxt(version) {
   return [
     `Comfy 积木工坊 (dsh-plugin-comfy-scratch) v${version} [内测预览版 / Preview]`,
     '========================================================================',
+    'Required Notice: Copyright (c) 2026 KatouAkane. 本软件采用 PolyForm-Noncommercial-1.0.0 非商业协议免费发布，严禁任何闲鱼/淘宝售卖、付费整合包捆绑或收费代装。如您付费购得请立即退款举报！',
     '',
     '⚠️ 版本说明：当前为早期内测预览版（0.x），功能与交互仍在持续完善迭代中。',
     '',

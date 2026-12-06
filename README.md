@@ -1,6 +1,8 @@
 # dsh-plugin-comfy-scratch · Comfy 积木工坊（内测预览版 `v0.2.0`）
 
 > **⚠️ 内测预览版说明（Preview / Early Access `0.x`）**：本项目当前处于 `0.2.x` 早期内测与朋友体验打磨阶段（尚未进入 `1.0.0` 正式版），功能细节与交互仍在持续迭代完善中，欢迎反馈问题与建议。
+>
+> **🛡️ 永久免费与防倒卖声明（`PolyForm-Noncommercial-1.0.0`）**：本插件在 GitHub 免费公开供个人与非商业学习娱乐使用，**严禁任何形式的闲鱼/淘宝/知识星球售卖、付费整合包捆绑或收费代装**。如您通过任何付费渠道购得本安装包，请立即申请全额退款并举报卖家！
 
 面向 **DeepSeek Harness (`dsh` / `DSH NEXT`)** 的类 Scratch 模块化 ComfyUI 出图与炼丹工坊，深度适配 **NVIDIA CUDA（含 RTX 50 系 Blackwell NVFP4）** 与 **AMD Radeon RX 9070 XT（16G ROCm / Navi 48）**，双主力支持 **Krea 2 Turbo / Qwen-Image**（自然语言流）与 **Illustrious / SDXL**（Danbooru 标签流），并内置**全谱系 32 款显卡「零显存体验沙盒」**——**电脑未安装 ComfyUI、Python、Git 或 Node.js 亦可 100% 零配置开箱体验**。
 
@@ -93,6 +95,6 @@ npm run dsh:fast-sync
 npm run dsh:unmount
 ```
 
-## 五、开源协议
+## 五、使用许可协议（非商业授权 · 严禁倒卖）
 
-[MIT License](./LICENSE)
+本项目采用 **[PolyForm Noncommercial License 1.0.0](./LICENSE)**（`SPDX: PolyForm-Noncommercial-1.0.0`）非商业源码可用协议授权：允许个人与非商业机构免费下载、使用、修改与免费分享，未经作者书面许可严禁任何商业售卖、付费捆绑或商业服务变现。

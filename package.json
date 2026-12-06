@@ -3,7 +3,7 @@
   "version": "0.2.0",
   "description": "[Preview] Scratch-style modular ComfyUI studio for DeepSeek Harness (Krea 2 Turbo & Illustrious, CUDA/ROCm guardrails & zero-VRAM GPU sandbox)",
   "type": "module",
-  "license": "MIT",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "icon": "./icon.svg",
   "keywords": [
     "deepseek",
