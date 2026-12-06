@@ -817,7 +817,7 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
         };
         const resp = await fetch('./api/queue/retry-deadlock', {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: { 'content-type': 'application/json', 'x-comfy-scratch-client': '1' },
           body: JSON.stringify(body),
         });
         if (resp.ok) {
@@ -829,7 +829,11 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
       $btnRetryDowngrade.addEventListener('click', () => { void retryDeadlock('downgrade'); });
       $btnRetrySameTier.addEventListener('click', () => { void retryDeadlock('same_tier'); });
       $btnPurge.addEventListener('click', () => {
-        void fetch('./api/queue/free', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+        void fetch('./api/queue/free', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-comfy-scratch-client': '1' },
+          body: '{}',
+        });
       });
       $btnCompare.addEventListener('click', () => {
         if (state.pinnedAnchorA) {

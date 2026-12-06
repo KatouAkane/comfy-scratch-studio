@@ -6,6 +6,8 @@ import {
 } from '../../compiler/index.js';
 import {
   BUILTIN_TWIN_GPU_PROFILES,
+  COMFY_SCRATCH_CLIENT_CSRF_HEADER,
+  COMFY_SCRATCH_CLIENT_CSRF_VALUE,
   CURATED_CUSTOM_NODE_PACKS,
   HARDWARE_TIER_PRESETS,
   QUICK_STYLE_PRESETS,
@@ -751,7 +753,7 @@ function createDefaultHealth(workspace: ScratchWorkspaceAst): HealthSnapshotPayl
   return {
     ok: true,
     plugin: 'dsh-plugin-comfy-scratch',
-    version: '0.2.1',
+    version: '0.2.2',
     simulatorMode: 'rx9070xt_twin',
     backendState: 'cold_stopped',
     defaultGateMode: workspace.gateMode,
@@ -895,6 +897,11 @@ const DEFAULT_ENV_STATE: EnvDrawerState = {
  * Creates the default relative-path browser transport (PROJECT_RULES.md §1 & §6.3).
  * Never hardcodes localhost ports or assumes an `http:` origin.
  */
+const JSON_WRITE_HEADERS: Readonly<Record<string, string>> = {
+  'content-type': 'application/json',
+  [COMFY_SCRATCH_CLIENT_CSRF_HEADER]: COMFY_SCRATCH_CLIENT_CSRF_VALUE,
+};
+
 export function createRelativeHostTransport(): StudioTransport {
   return {
     async fetchWorkspace() {
@@ -907,7 +914,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return;
       await fetch('comfy-scratch/api/workspace', {
         method: 'PUT',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify({ workspace }),
       });
     },
@@ -915,7 +922,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return;
       await fetch('comfy-scratch/api/workspace/preset', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify({ presetId, ...(tier ? { tier } : {}) }),
       });
     },
@@ -932,7 +939,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持保存模板请求' };
       const resp = await fetch('comfy-scratch/api/presets/save', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as {
@@ -948,7 +955,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持删除模板请求' };
       const resp = await fetch('comfy-scratch/api/presets/delete', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify({ presetId }),
       });
       return (await resp.json()) as {
@@ -962,7 +969,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持提交请求' };
       const resp = await fetch('comfy-scratch/api/queue/submit', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as { ok: boolean; status?: string; job?: QueueJobRecord; error?: string };
@@ -971,7 +978,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持重试请求' };
       const resp = await fetch('comfy-scratch/api/queue/retry-deadlock', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as { ok: boolean; status?: string; job?: QueueJobRecord; error?: string };
@@ -980,7 +987,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持取消请求' };
       const resp = await fetch('comfy-scratch/api/queue/cancel', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify({ jobId }),
       });
       return (await resp.json()) as { ok: boolean; job?: QueueJobRecord; error?: string };
@@ -989,7 +996,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false };
       const resp = await fetch('comfy-scratch/api/queue/free', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: '{}',
       });
       return { ok: resp.ok };
@@ -998,7 +1005,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false };
       const resp = await fetch('comfy-scratch/api/queue/idle-config', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(patch),
       });
       if (!resp.ok) return { ok: false };
@@ -1035,7 +1042,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持搜 LoRA 请求' };
       const resp = await fetch('comfy-scratch/api/lora/search', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as { ok: boolean; error?: string } & Partial<LoraSearchResultPayload>;
@@ -1044,7 +1051,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持 LoRA 下载' };
       const resp = await fetch('comfy-scratch/api/lora/download', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as
@@ -1055,7 +1062,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持挂载请求' };
       const resp = await fetch('comfy-scratch/api/lora/mount', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as {
@@ -1078,7 +1085,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持炼丹会话请求' };
       const resp = await fetch('comfy-scratch/api/training/session', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as {
@@ -1091,7 +1098,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持图集导入' };
       const resp = await fetch('comfy-scratch/api/training/dataset/import', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as {
@@ -1105,7 +1112,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持图集校对' };
       const resp = await fetch('comfy-scratch/api/training/dataset/curate', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as {
@@ -1118,7 +1125,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持图集确认' };
       const resp = await fetch('comfy-scratch/api/training/dataset/confirm', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(sessionId ? { sessionId } : {}),
       });
       return (await resp.json()) as {
@@ -1131,7 +1138,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持炼丹审批' };
       const resp = await fetch('comfy-scratch/api/training/approve', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as {
@@ -1145,7 +1152,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持取消炼丹' };
       const resp = await fetch('comfy-scratch/api/training/cancel', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(sessionId ? { sessionId } : {}),
       });
       return (await resp.json()) as {
@@ -1158,7 +1165,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持生成验收画布' };
       const resp = await fetch('comfy-scratch/api/training/verify-canvas', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as
@@ -1187,7 +1194,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持扫描整合包' };
       const resp = await fetch('comfy-scratch/api/env/scan', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(customRootDir ? { customRootDir } : {}),
       });
       return (await resp.json()) as {
@@ -1200,7 +1207,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持切换环境配置' };
       const resp = await fetch('comfy-scratch/api/env/apply', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(patch),
       });
       return (await resp.json()) as {
@@ -1216,7 +1223,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持生成部署确认单' };
       const resp = await fetch('comfy-scratch/api/env/bootstrap/prepare', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as {
@@ -1230,7 +1237,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持领取部署确认凭证' };
       const resp = await fetch('comfy-scratch/api/env/bootstrap/claim', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify({ planId }),
       });
       return (await resp.json()) as {
@@ -1245,7 +1252,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持启动部署' };
       const resp = await fetch('comfy-scratch/api/env/bootstrap/start', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as {
@@ -1259,7 +1266,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持取消部署' };
       const resp = await fetch('comfy-scratch/api/env/bootstrap/cancel', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: '{}',
       });
       return (await resp.json()) as {
@@ -1272,7 +1279,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持切换底座' };
       const resp = await fetch('comfy-scratch/api/env/bootstrap/use-pack', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify({ packId }),
       });
       return (await resp.json()) as {
@@ -1286,7 +1293,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持上传参考图' };
       const resp = await fetch('comfy-scratch/api/media/upload-input', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as {
@@ -1306,7 +1313,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持生成扩展节点确认单' };
       const resp = await fetch('comfy-scratch/api/env/nodes/prepare', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify({ selectedNodes }),
       });
       return (await resp.json()) as {
@@ -1319,7 +1326,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持领取扩展确认凭证' };
       const resp = await fetch('comfy-scratch/api/env/nodes/claim', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify({ ticketId }),
       });
       return (await resp.json()) as {
@@ -1334,7 +1341,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持安装扩展节点' };
       const resp = await fetch('comfy-scratch/api/env/nodes/install', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as {
@@ -1349,7 +1356,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持切换扩展节点状态' };
       const resp = await fetch('comfy-scratch/api/env/nodes/toggle', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as {
@@ -1363,7 +1370,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持切换仿真显卡画像' };
       const resp = await fetch('comfy-scratch/api/env/twin-profiles/select', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify({ profileId }),
       });
       return (await resp.json()) as {
@@ -1380,7 +1387,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持保存自定义仿真显卡' };
       const resp = await fetch('comfy-scratch/api/env/twin-profiles/save', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(input),
       });
       return (await resp.json()) as {
@@ -1398,7 +1405,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持删除自定义仿真显卡' };
       const resp = await fetch('comfy-scratch/api/env/twin-profiles/delete', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify({ profileId }),
       });
       return (await resp.json()) as {
@@ -1414,7 +1421,7 @@ export function createRelativeHostTransport(): StudioTransport {
     async inspectWorkflow(params) {
       const resp = await fetch('comfy-scratch/api/workflow/inspect', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as {
@@ -1443,7 +1450,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持星标操作' };
       const resp = await fetch('comfy-scratch/api/gallery/star', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as {
@@ -1457,7 +1464,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持删除作品' };
       const resp = await fetch('comfy-scratch/api/gallery/delete', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify({ entryId }),
       });
       return (await resp.json()) as {
@@ -1471,7 +1478,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持恢复配方' };
       const resp = await fetch('comfy-scratch/api/gallery/restore', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as {
@@ -1486,7 +1493,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持送入参考图' };
       const resp = await fetch('comfy-scratch/api/gallery/send-to-input', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as {
@@ -1512,7 +1519,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持批次预检' };
       const resp = await fetch('comfy-scratch/api/sweep/preview', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(request),
       });
       return (await resp.json()) as {
@@ -1535,7 +1542,7 @@ export function createRelativeHostTransport(): StudioTransport {
           };
       const resp = await fetch('comfy-scratch/api/sweep/start', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(bodyPayload),
       });
       return (await resp.json()) as {
@@ -1550,7 +1557,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持停止批次' };
       const resp = await fetch('comfy-scratch/api/sweep/cancel', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(sweepId ? { sweepId } : {}),
       });
       return (await resp.json()) as {
@@ -1563,7 +1570,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持采纳网格参数' };
       const resp = await fetch('comfy-scratch/api/sweep/apply-cell', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: JSON_WRITE_HEADERS,
         body: JSON.stringify(params),
       });
       return (await resp.json()) as {

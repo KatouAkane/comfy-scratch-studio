@@ -1,16 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, realpath, unlink } from 'node:fs/promises';
+import { lstat, readdir, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import {
   applyLockedSeedToWorkspace,
   compileWorkspaceAst,
   extractWorkspaceReferenceInputPath,
+  inspectAndSanitizeWildWorkflow,
   mountInputImageIntoWorkspace,
   resolveHardwareTierId,
   stripTransientWorkspaceFields,
   walkActiveStackIds,
 } from '../compiler/index.js';
 import {
+  buildPresetWorkspaceAst,
   inferWorkspaceChainArch,
   type ExecutionGateMode,
   type GalleryArtworkRecord,
@@ -61,6 +63,7 @@ interface StoredGalleryIndexFileV1 {
   readonly schemaVersion: 1;
   readonly updatedAt: string;
   readonly entries: readonly GalleryArtworkRecord[];
+  readonly seenLegacyOutputFiles?: readonly string[];
 }
 
 export class GalleryLibraryError extends Error {
@@ -280,6 +283,7 @@ export class GalleryLibrary {
   ) => Promise<{ readonly canonicalPath: string; readonly realRoot: string }>;
   private loadedIdentity: GalleryStorageIdentitySnapshot | null = null;
   private entries: GalleryArtworkRecord[] = [];
+  private seenLegacyOutputFiles = new Set<string>();
   private mutexChain: Promise<void> = Promise.resolve();
 
   constructor(options: GalleryLibraryOptions) {
@@ -525,16 +529,27 @@ export class GalleryLibrary {
       return location;
     }
 
+    let shouldRunInitialBackfill = false;
     try {
       const read = await readFileWithinRealRoot(location.sharedDir, location.indexPath);
       if (!read) {
         this.entries = [];
+        this.seenLegacyOutputFiles = new Set();
+        shouldRunInitialBackfill = true;
       } else {
         const parsed = JSON.parse(read.bytes.toString('utf8')) as Partial<StoredGalleryIndexFileV1>;
         if (Array.isArray(parsed.entries)) {
           this.entries = parsed.entries.filter(isValidGalleryRecord);
         } else {
           this.entries = [];
+        }
+        if (Array.isArray(parsed.seenLegacyOutputFiles)) {
+          this.seenLegacyOutputFiles = new Set(
+            parsed.seenLegacyOutputFiles.filter((f): f is string => typeof f === 'string' && f.length > 0),
+          );
+        } else {
+          this.seenLegacyOutputFiles = new Set();
+          shouldRunInitialBackfill = true;
         }
       }
     } catch (err) {
@@ -543,10 +558,186 @@ export class GalleryLibrary {
         throw new GalleryLibraryError('E_GALLERY_PATH_BOUNDARY', err.message, 403);
       }
       this.entries = [];
+      this.seenLegacyOutputFiles = new Set();
+    }
+
+    if (shouldRunInitialBackfill) {
+      await this.backfillUnseenLegacyOutputsUnlocked(location);
     }
 
     this.loadedIdentity = await this.inspectAndVerifyStorageIdentity(location);
     return location;
+  }
+
+  private async backfillUnseenLegacyOutputsUnlocked(location: {
+    readonly sharedDir: string;
+    readonly galleryDir: string;
+    readonly assetsDir: string;
+    readonly indexPath: string;
+  }): Promise<number> {
+    const outputDir = path.join(location.sharedDir, 'output');
+    let realRoot: string;
+    let realOutputDir: string;
+    try {
+      const outStat = await lstat(outputDir);
+      if (outStat.isSymbolicLink() || !outStat.isDirectory()) return 0;
+      realRoot = await realpath(location.sharedDir);
+      realOutputDir = await realpath(outputDir);
+      if (!isPathInsideRoot(realRoot, realOutputDir, { allowEqual: false })) return 0;
+    } catch {
+      return 0;
+    }
+
+    let names: string[];
+    try {
+      names = await readdir(realOutputDir);
+    } catch {
+      return 0;
+    }
+
+    const existingJobIds = new Set(this.entries.map((e) => e.jobId));
+    const candidates: Array<{ name: string; mtimeMs: number }> = [];
+    for (const name of names) {
+      if (!/^ComfyScratch_.*\.(png|webp|jpe?g)$/i.test(name)) continue;
+      if (!isSafeSingleAssetFilename(name)) continue;
+      if (this.seenLegacyOutputFiles.has(name)) continue;
+      if (existingJobIds.has(`legacy_output_${name}`)) continue;
+      try {
+        const st = await lstat(path.join(realOutputDir, name));
+        if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > 32 * 1024 * 1024) {
+          continue;
+        }
+        candidates.push({ name, mtimeMs: st.mtimeMs });
+      } catch {
+        continue;
+      }
+    }
+
+    if (candidates.length === 0) return 0;
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const capped = candidates.slice(0, Math.min(50, this.maxEntries));
+
+    const importedRecords: GalleryArtworkRecord[] = [];
+    const writtenAssets: string[] = [];
+    const nextSeen = new Set(this.seenLegacyOutputFiles);
+
+    try {
+      for (const item of capped) {
+        const read = await readFileWithinRealRoot(
+          location.sharedDir,
+          path.join(outputDir, item.name),
+        );
+        if (!read) continue;
+        const sniffed = sniffSafeRasterImage(read.bytes);
+        if (!sniffed) continue;
+        const ext = MIME_TO_CANONICAL_EXT[sniffed.mime] ?? '.png';
+        const shortHash = createHash('sha256').update(item.name).digest('hex').slice(0, 10);
+        const entryId = `gal_legacy_${shortHash}`;
+        const assetFilename = `${entryId}_0${ext}`;
+
+        await this.persistFileAtomicallyFn({
+          rootDir: location.sharedDir,
+          targetPath: path.join(location.assetsDir, assetFilename),
+          data: read.bytes,
+        });
+        writtenAssets.push(assetFilename);
+
+        let recoveredWs: ScratchWorkspaceAst | null = null;
+        try {
+          const inspected = inspectAndSanitizeWildWorkflow({
+            kind: 'bytes',
+            filename: item.name,
+            bytes: read.bytes,
+          });
+          if (inspected.compileVerifiedOk && inspected.sanitizedWorkspace) {
+            recoveredWs = inspected.sanitizedWorkspace;
+          }
+        } catch {
+          recoveredWs = null;
+        }
+
+        const fallbackPreset = item.name.toLowerCase().includes('illustrious')
+          ? 'delicate_brush_anime_wallpaper'
+          : 'break_dimension_cinema_lighting';
+        const effectiveWs = stripTransientWorkspaceFields(
+          recoveredWs ?? buildPresetWorkspaceAst(fallbackPreset),
+          {
+            forceReviewFirst: true,
+            updatedAt: new Date(item.mtimeMs || this.now()).toISOString(),
+          },
+        );
+        const compiled = compileWorkspaceAst(effectiveWs);
+        const syntheticJob: QueueJobRecord = {
+          jobId: `legacy_output_${item.name}`,
+          workspaceId: effectiveWs.workspaceId,
+          status: 'succeeded',
+          arch: compiled.arch,
+          tier: resolveHardwareTierId(effectiveWs.blocks[effectiveWs.rootHatId]?.params.tier),
+          seed: compiled.seed,
+          progressStep: 12,
+          totalSteps: 12,
+          outputImageUrls: [buildGalleryAssetViewUrl(assetFilename)],
+          retryForbiddenSameSeed: false,
+          createdAt: new Date(item.mtimeMs || this.now()).toISOString(),
+          finishedAt: new Date(item.mtimeMs || this.now()).toISOString(),
+        };
+        const meta = extractArtworkMetadataFromWorkspace(effectiveWs, syntheticJob);
+
+        importedRecords.push({
+          entryId,
+          jobId: syntheticJob.jobId,
+          createdAt: syntheticJob.finishedAt!,
+          starred: false,
+          titleZh: recoveredWs
+            ? meta.titleZh
+            : `历史成图 · ${item.name.replace(/\.[^.]+$/, '').slice(0, 36)}`,
+          arch: meta.arch,
+          tier: meta.tier,
+          seed: syntheticJob.seed,
+          totalSteps: syntheticJob.totalSteps,
+          positivePromptPreview: recoveredWs ? meta.positivePromptPreview : `回填自 output/${item.name}`,
+          baseModelName: meta.baseModelName,
+          loraNames: meta.loraNames,
+          imageUrls: [buildGalleryAssetViewUrl(assetFilename)],
+          workspaceSnapshot: effectiveWs,
+        });
+        nextSeen.add(item.name);
+      }
+
+      if (importedRecords.length === 0) return 0;
+
+      const merged = [...this.entries, ...importedRecords].sort((a, b) =>
+        b.createdAt.localeCompare(a.createdAt),
+      );
+      const cappedMerged = merged.slice(0, this.maxEntries);
+      await this.persistIndexUnlocked(location, cappedMerged, [...nextSeen]);
+      this.entries = cappedMerged;
+      this.seenLegacyOutputFiles = nextSeen;
+      return importedRecords.length;
+    } catch (err) {
+      await this.safeUnlinkAssetsUnlocked(location, writtenAssets);
+      if (err instanceof PathBoundaryViolationError) {
+        throw new GalleryLibraryError('E_GALLERY_PATH_BOUNDARY', err.message, 403);
+      }
+      return 0;
+    }
+  }
+
+  async syncLegacyOutputs(): Promise<{
+    readonly importedCount: number;
+    readonly allEntries: readonly GalleryArtworkRecord[];
+  }> {
+    return await this.runExclusive(async () => {
+      const location = await this.ensureLoadedUnlocked();
+      const importedCount = await this.backfillUnseenLegacyOutputsUnlocked(location);
+      if (importedCount > 0) {
+        this.loadedIdentity = await this.inspectAndVerifyStorageIdentity(location);
+      }
+      return {
+        importedCount,
+        allEntries: [...this.entries],
+      };
+    });
   }
 
   private async persistIndexUnlocked(
@@ -557,11 +748,14 @@ export class GalleryLibrary {
       readonly indexPath: string;
     },
     candidateEntries: readonly GalleryArtworkRecord[],
+    seenLegacyOverride?: readonly string[],
   ): Promise<void> {
+    const seenList = seenLegacyOverride ?? [...this.seenLegacyOutputFiles];
     const payload: StoredGalleryIndexFileV1 = {
       schemaVersion: 1,
       updatedAt: new Date(this.now()).toISOString(),
       entries: candidateEntries,
+      ...(seenList.length > 0 ? { seenLegacyOutputFiles: seenList } : {}),
     };
     try {
       await this.persistFileAtomicallyFn({

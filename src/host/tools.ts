@@ -376,7 +376,38 @@ function summarizeWorkspaceForModel(ast: ScratchWorkspaceAst, compiled: CompileO
       ? samplerNode.params.scheduler
       : tierDefaults.scheduler;
 
-  const comfyNodes = Object.entries(compiled.comfyPrompt ?? {}).map(([nodeId, node]) => ({
+  const injectedTriggers: string[] = [];
+  for (const b of chain) {
+    if (b.kind !== 'lora_stack_item' || b.disabled) continue;
+    if (b.params.autoInjectTriggers === false || !Array.isArray(b.params.triggerWords)) continue;
+    for (const rawTrig of b.params.triggerWords) {
+      if (typeof rawTrig === 'string' && rawTrig.trim()) {
+        injectedTriggers.push(rawTrig.trim());
+      }
+    }
+  }
+
+  const promptGraph = compiled.comfyPrompt ?? {};
+  let compiledPositivePrompt = positivePrompt;
+  const ksamplerEntry = Object.values(promptGraph).find((n) => n.class_type === 'KSampler');
+  if (ksamplerEntry) {
+    let cursorRef = ksamplerEntry.inputs.positive;
+    for (let depth = 0; depth < 6 && Array.isArray(cursorRef); depth += 1) {
+      const refNode = promptGraph[String(cursorRef[0])];
+      if (!refNode) break;
+      if (refNode.class_type === 'CLIPTextEncode' && typeof refNode.inputs.text === 'string') {
+        compiledPositivePrompt = refNode.inputs.text;
+        break;
+      }
+      cursorRef = refNode.inputs.positive;
+    }
+  }
+
+  const outputFilenamePrefixes = Object.values(promptGraph)
+    .filter((n) => n.class_type === 'SaveImage' && typeof n.inputs.filename_prefix === 'string')
+    .map((n) => String(n.inputs.filename_prefix));
+
+  const comfyNodes = Object.entries(promptGraph).map(([nodeId, node]) => ({
     nodeId,
     classType: node.class_type,
   }));
@@ -398,8 +429,12 @@ function summarizeWorkspaceForModel(ast: ScratchWorkspaceAst, compiled: CompileO
     scheduler,
     positivePrompt,
     positivePromptLength: positivePrompt.length,
+    compiledPositivePrompt,
+    compiledPositivePromptLength: compiledPositivePrompt.length,
+    injectedTriggers,
     negativePrompt,
     negativePromptLength: negativePrompt.length,
+    outputFilenamePrefixes,
     steps,
     cfg,
     vaeTiledLock: `${RX9070XT_LOCKED_VAE_TILE_SIZE}/${RX9070XT_LOCKED_VAE_OVERLAP}`,
@@ -424,6 +459,94 @@ function summarizeWorkspaceForModel(ast: ScratchWorkspaceAst, compiled: CompileO
       messageZh: d.messageZh,
       remediationZh: d.remediationZh,
     })),
+  };
+}
+
+function resolveBuiltInWorkspaceId(currentWorkspaceId: string): string {
+  return currentWorkspaceId.startsWith('ws_custom_') ? 'ws_default' : currentWorkspaceId;
+}
+
+function applyPresetWithDiffAndOptionalPreservation(
+  beforeWs: ScratchWorkspaceAst,
+  targetWs: ScratchWorkspaceAst,
+  preserveCustomBlocks: boolean,
+): {
+  readonly workspace: ScratchWorkspaceAst;
+  readonly changedBlockIds: string[];
+  readonly removedBlockIds: string[];
+  readonly preservedBlockIds: string[];
+} {
+  const beforeChain = getOrderedActiveChain(beforeWs);
+  let mergedWs = targetWs;
+  const preservedBlockIds: string[] = [];
+
+  if (preserveCustomBlocks) {
+    const blocksCopy: Record<string, ScratchBlockNode> = { ...mergedWs.blocks };
+    const extraPostBlocks = beforeChain.filter(
+      (b) =>
+        !b.disabled &&
+        (b.kind === 'image_pixel_upscale' || b.kind === 'detailer_face_refine') &&
+        !Object.values(blocksCopy).some((nb) => nb.kind === b.kind && !nb.disabled),
+    );
+    for (const extra of extraPostBlocks) {
+      const saveNode = Object.values(blocksCopy).find((nb) => nb.kind === 'image_output_stage');
+      const prevNode = saveNode
+        ? Object.values(blocksCopy).find((nb) => nb.nextId === saveNode.id)
+        : Object.values(blocksCopy).find((nb) => nb.kind === 'vae_unified_codec');
+      if (!prevNode) continue;
+      const newId = blocksCopy[extra.id]
+        ? generateUniqueBlockId({ ...mergedWs, blocks: blocksCopy }, extra.kind)
+        : extra.id;
+      const prevNextId = prevNode.nextId;
+      blocksCopy[newId] = {
+        ...extra,
+        id: newId,
+        inputs: { image_in: prevNode.id },
+        ...(prevNextId ? { nextId: prevNextId } : {}),
+      };
+      blocksCopy[prevNode.id] = { ...prevNode, nextId: newId };
+      if (prevNextId && blocksCopy[prevNextId]) {
+        const downstream = blocksCopy[prevNextId]!;
+        blocksCopy[prevNextId] = {
+          ...downstream,
+          inputs: { ...downstream.inputs, image_in: newId },
+        };
+      }
+      preservedBlockIds.push(newId);
+    }
+    if (preservedBlockIds.length > 0) {
+      mergedWs = { ...mergedWs, blocks: blocksCopy };
+    }
+  }
+
+  const afterChain = getOrderedActiveChain(mergedWs);
+  const afterIds = new Set(afterChain.map((b) => b.id));
+  const removedBlockIds = beforeChain
+    .map((b) => b.id)
+    .filter((id) => !afterIds.has(id));
+
+  const changedBlockIds: string[] = [];
+  for (const afterBlock of afterChain) {
+    const prevBlock = beforeWs.blocks[afterBlock.id];
+    if (
+      !prevBlock ||
+      prevBlock.kind !== afterBlock.kind ||
+      Boolean(prevBlock.disabled) !== Boolean(afterBlock.disabled) ||
+      JSON.stringify(prevBlock.params) !== JSON.stringify(afterBlock.params) ||
+      JSON.stringify(prevBlock.inputs) !== JSON.stringify(afterBlock.inputs)
+    ) {
+      changedBlockIds.push(afterBlock.id);
+    }
+  }
+  if (changedBlockIds.length === 0 && removedBlockIds.length > 0) {
+    changedBlockIds.push(mergedWs.rootHatId);
+  }
+
+  return {
+    workspace: mergedWs,
+    changedBlockIds,
+    removedBlockIds,
+    preservedBlockIds,
   };
 }
 
@@ -752,9 +875,18 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           ? (summary.comfyNodes as Array<Record<string, unknown>>)
           : [];
 
+        const injectedTriggers = Array.isArray(summary.injectedTriggers)
+          ? (summary.injectedTriggers as string[])
+          : [];
+        const outputPrefixes = Array.isArray(summary.outputFilenamePrefixes)
+          ? (summary.outputFilenamePrefixes as string[])
+          : [];
+        const includeFullRaw = args.includeRawAst === true;
+
         const lines = [
           `Workspace: ${sanitizeAngleBracketsForToolText(String(summary.title ?? ''))} (${String(summary.workspaceId ?? '')})`,
-          `Arch: ${String(summary.arch ?? '')} | Tier: ${String(summary.tierLabelZh ?? summary.tier ?? '')} | Resolution: ${resText} | Steps: ${String(summary.steps ?? '')} | CFG: ${String(summary.cfg ?? '')} | Gate: ${String(summary.gateMode ?? '')}`,
+          `Arch: ${String(summary.arch ?? '')} | Tier: ${String(summary.tierLabelZh ?? summary.tier ?? '')} | Resolution: ${resText} | Steps: ${String(summary.steps ?? '')} | CFG: ${String(summary.cfg ?? '')} | Sampler: ${String(summary.samplerName ?? '')}/${String(summary.scheduler ?? '')} | Seed: ${String(summary.seed ?? '')} | Gate: ${String(summary.gateMode ?? '')}`,
+          ...(outputPrefixes.length > 0 ? [`Output Filename Prefix: ${outputPrefixes.join(', ')}`] : []),
           `Compile: ${summary.compileOk === true ? 'OK' : 'BLOCKED'} — ${sanitizeAngleBracketsForToolText(String(summary.compileSummaryZh ?? ''))}`,
           `Backend: ${formatBackendTruthLine(value.backendInfo, String(value.backendState ?? ''))} | Queue: ${String(value.queueDepth ?? 0)} | IdleQueue: ${String(value.idleQueueDepth ?? 0)}`,
         ];
@@ -776,18 +908,26 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         }
 
         if (typeof summary.positivePrompt === 'string' && summary.positivePrompt.trim()) {
-          const posText =
-            args.includeRawAst === true
-              ? sanitizeAngleBracketsForToolText(summary.positivePrompt)
-              : formatPromptPreviewForRender(summary.positivePrompt, 260);
-          lines.push(`Positive Prompt (len=${summary.positivePrompt.length} chars): ${posText}`);
+          const posText = includeFullRaw
+            ? sanitizeAngleBracketsForToolText(summary.positivePrompt)
+            : formatPromptPreviewForRender(summary.positivePrompt, 260);
+          lines.push(
+            `Positive Prompt (len=${summary.positivePrompt.length} chars, rawPromptIncluded=${String(includeFullRaw)}): ${posText}`,
+          );
+        }
+        if (injectedTriggers.length > 0) {
+          const compiledPos = String(summary.compiledPositivePrompt ?? summary.positivePrompt ?? '');
+          lines.push(
+            `Injected LoRA Triggers (${injectedTriggers.length}): ${sanitizeAngleBracketsForToolText(injectedTriggers.join(', '))} -> Compiled Positive (len=${compiledPos.length} chars): ${formatPromptPreviewForRender(compiledPos, 260)}`,
+          );
         }
         if (typeof summary.negativePrompt === 'string' && summary.negativePrompt.trim()) {
-          const negText =
-            args.includeRawAst === true
-              ? sanitizeAngleBracketsForToolText(summary.negativePrompt)
-              : formatPromptPreviewForRender(summary.negativePrompt, 180);
-          lines.push(`Negative Prompt (len=${summary.negativePrompt.length} chars): ${negText}`);
+          const negText = includeFullRaw
+            ? sanitizeAngleBracketsForToolText(summary.negativePrompt)
+            : formatPromptPreviewForRender(summary.negativePrompt, 180);
+          lines.push(
+            `Negative Prompt (len=${summary.negativePrompt.length} chars, rawPromptIncluded=${String(includeFullRaw)}): ${negText}`,
+          );
         }
 
         if (value.models && typeof value.models === 'object' && !Array.isArray(value.models)) {
@@ -972,6 +1112,30 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           },
           additionalProperties: false,
         },
+        pixelUpscale: {
+          type: 'object',
+          properties: {
+            enabled: {
+              type: 'boolean',
+              description: 'Enable or remove pure pixel post-upscale block (no second KSampler).',
+            },
+            scaleBy: {
+              type: 'number',
+              description: 'Upscale multiplier (e.g. 1.5 for 1536x864 -> 2304x1296).',
+            },
+            upscaleMethod: {
+              type: 'string',
+              enum: ['lanczos', 'bicubic', 'bilinear', 'nearest-exact', 'area'],
+            },
+          },
+          required: ['enabled'],
+          additionalProperties: false,
+        },
+        preserveCustomBlocks: {
+          type: 'boolean',
+          description:
+            'When applying presetId, set true to preserve compatible user-added post-processing blocks (e.g. image_pixel_upscale / detailer_face_refine) instead of replacing them.',
+        },
         removeBlockIds: {
           type: 'array',
           items: { type: 'string' },
@@ -997,6 +1161,8 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           presetStatus: { type: 'string' },
           actionSummaryZh: { type: 'string' },
           changedBlockIds: { type: 'array', items: { type: 'string' } },
+          removedBlockIds: { type: 'array', items: { type: 'string' } },
+          preservedBlockIds: { type: 'array', items: { type: 'string' } },
           rejectedReasonZh: { oneOf: [{ type: 'string' }, { type: 'null' }] },
           summary: { type: 'object' },
           submittedToQueue: { type: 'boolean' },
@@ -1008,6 +1174,15 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         const summary = asRecord(value.summary);
         const changedIds = Array.isArray(value.changedBlockIds)
           ? (value.changedBlockIds as string[])
+          : [];
+        const removedIds = Array.isArray(value.removedBlockIds)
+          ? (value.removedBlockIds as string[])
+          : [];
+        const injectedTriggers = Array.isArray(summary.injectedTriggers)
+          ? (summary.injectedTriggers as string[])
+          : [];
+        const outputPrefixes = Array.isArray(summary.outputFilenamePrefixes)
+          ? (summary.outputFilenamePrefixes as string[])
           : [];
         const baseW = Number(summary.baseWidth ?? 0);
         const baseH = Number(summary.baseHeight ?? 0);
@@ -1027,17 +1202,29 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         const lines = [
           `Patch ${value.applied === true ? 'applied' : 'rejected'}${presetTag}: ${sanitizeAngleBracketsForToolText(String(value.actionSummaryZh ?? ''))}`,
           `Changed Blocks (${changedIds.length}): ${changedIds.length > 0 ? changedIds.join(', ') : '(none — idempotent no-op)'}`,
-          `Arch: ${String(summary.arch ?? '')} | Tier: ${String(summary.tierLabelZh ?? '')} | Resolution: ${resText} | Steps: ${String(summary.steps ?? '')} | CFG: ${String(summary.cfg ?? '')} | Gate: ${String(summary.gateMode ?? '')}`,
+          ...(removedIds.length > 0
+            ? [
+                `Removed Blocks (${removedIds.length}): ${removedIds.join(', ')} (可传 preserveCustomBlocks=true 保留自定义放大/精修积木，或用 pixelUpscale 重建)`,
+              ]
+            : []),
+          `Arch: ${String(summary.arch ?? '')} | Tier: ${String(summary.tierLabelZh ?? '')} | Resolution: ${resText} | Steps: ${String(summary.steps ?? '')} | CFG: ${String(summary.cfg ?? '')} | Sampler: ${String(summary.samplerName ?? '')}/${String(summary.scheduler ?? '')} | Seed: ${String(summary.seed ?? '')} | Gate: ${String(summary.gateMode ?? '')}`,
+          ...(outputPrefixes.length > 0 ? [`Output Filename Prefix: ${outputPrefixes.join(', ')}`] : []),
           `Compile: ${summary.compileOk === true ? 'PASS' : 'BLOCK'} — ${sanitizeAngleBracketsForToolText(String(summary.compileSummaryZh ?? ''))}`,
         ];
         if (typeof summary.positivePrompt === 'string' && summary.positivePrompt.trim()) {
           lines.push(
-            `Positive Prompt (len=${summary.positivePrompt.length} chars): ${formatPromptPreviewForRender(summary.positivePrompt, 260)}`,
+            `Positive Prompt (len=${summary.positivePrompt.length} chars, rawPromptIncluded=false): ${formatPromptPreviewForRender(summary.positivePrompt, 260)}`,
+          );
+        }
+        if (injectedTriggers.length > 0) {
+          const compiledPos = String(summary.compiledPositivePrompt ?? summary.positivePrompt ?? '');
+          lines.push(
+            `Injected LoRA Triggers (${injectedTriggers.length}): ${sanitizeAngleBracketsForToolText(injectedTriggers.join(', '))} -> Compiled Positive (len=${compiledPos.length} chars): ${formatPromptPreviewForRender(compiledPos, 260)}`,
           );
         }
         if (typeof summary.negativePrompt === 'string' && summary.negativePrompt.trim()) {
           lines.push(
-            `Negative Prompt (len=${summary.negativePrompt.length} chars): ${formatPromptPreviewForRender(summary.negativePrompt, 180)}`,
+            `Negative Prompt (len=${summary.negativePrompt.length} chars, rawPromptIncluded=false): ${formatPromptPreviewForRender(summary.negativePrompt, 180)}`,
           );
         }
         if (typeof value.rejectedReasonZh === 'string' && value.rejectedReasonZh) {
@@ -1074,9 +1261,12 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
       const args = asRecord(rawArgs);
       let working: ScratchWorkspaceAst = controller.getWorkspace();
       const changedIds = new Set<string>();
+      const removedIds = new Set<string>();
+      const preservedIds = new Set<string>();
       const actions: string[] = [];
       let presetStatus: 'newly_applied' | 'already_active' | 'not_found' | 'not_requested' =
         'not_requested';
+      const preserveCustomBlocks = args.preserveCustomBlocks === true;
 
       // 1. Optional quick or custom style preset (preserves user's current gateMode — never silently enables auto_run)
       if (isQuickStylePresetId(args.presetId)) {
@@ -1085,18 +1275,21 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           ? args.tier
           : QUICK_STYLE_PRESETS[presetId].defaultTier;
         const beforeSummary = summarizeWorkspaceForModel(working, compileWorkspaceAst(working));
+        const cleanWsId = resolveBuiltInWorkspaceId(working.workspaceId);
         const expanded = buildPresetWorkspaceAst(presetId, {
-          workspaceId: working.workspaceId,
+          workspaceId: cleanWsId,
           gateMode: working.gateMode,
           tier: targetTier,
         });
         const expandedSummary = summarizeWorkspaceForModel(expanded, compileWorkspaceAst(expanded));
         const alreadySamePreset =
+          working.workspaceId === cleanWsId &&
           working.title === expanded.title &&
           beforeSummary.arch === expandedSummary.arch &&
           beforeSummary.tier === expandedSummary.tier &&
           beforeSummary.positivePrompt === expandedSummary.positivePrompt &&
           beforeSummary.negativePrompt === expandedSummary.negativePrompt &&
+          beforeSummary.upscaleFactor === expandedSummary.upscaleFactor &&
           JSON.stringify(beforeSummary.loraNames) === JSON.stringify(expandedSummary.loraNames);
 
         if (alreadySamePreset) {
@@ -1104,12 +1297,24 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           actions.push(`预设「${QUICK_STYLE_PRESETS[presetId].labelZh}」已处于当前激活状态（幂等无变更）`);
         } else {
           presetStatus = 'newly_applied';
-          working = expanded;
-          changedIds.add(working.rootHatId);
-          changedIds.add('model_1');
-          changedIds.add('prompt_pos_1');
-          changedIds.add('vae_1');
-          actions.push(`展开预设「${QUICK_STYLE_PRESETS[presetId].labelZh}」`);
+          const diffed = applyPresetWithDiffAndOptionalPreservation(
+            working,
+            expanded,
+            preserveCustomBlocks,
+          );
+          working = diffed.workspace;
+          for (const id of diffed.changedBlockIds) changedIds.add(id);
+          for (const id of diffed.removedBlockIds) removedIds.add(id);
+          for (const id of diffed.preservedBlockIds) preservedIds.add(id);
+          actions.push(
+            `展开预设「${QUICK_STYLE_PRESETS[presetId].labelZh}」${
+              diffed.removedBlockIds.length > 0
+                ? `（移除旧画布附加积木: ${diffed.removedBlockIds.join(', ')}）`
+                : diffed.preservedBlockIds.length > 0
+                  ? `（已保留附加积木: ${diffed.preservedBlockIds.join(', ')}）`
+                  : ''
+            }`,
+          );
         }
       } else if (typeof args.presetId === 'string' && args.presetId.trim()) {
         const requestedPreset = args.presetId.trim();
@@ -1125,6 +1330,8 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
             presetStatus: 'not_found',
             actionSummaryZh: `未找到预设模板「${requestedPreset}」`,
             changedBlockIds: [],
+            removedBlockIds: [],
+            preservedBlockIds: [],
             rejectedReasonZh: `未找到预设模板「${requestedPreset}」（可先调用 comfy_preset_manage action="list" 查看内置与自定义模板）。`,
             summary: summarizeWorkspaceForModel(working, fallbackCompiled),
             submittedToQueue: false,
@@ -1142,6 +1349,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           beforeSummary.tier === expandedSummary.tier &&
           beforeSummary.positivePrompt === expandedSummary.positivePrompt &&
           beforeSummary.negativePrompt === expandedSummary.negativePrompt &&
+          beforeSummary.upscaleFactor === expandedSummary.upscaleFactor &&
           JSON.stringify(beforeSummary.loraNames) === JSON.stringify(expandedSummary.loraNames);
 
         if (alreadySamePreset) {
@@ -1149,11 +1357,24 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           actions.push(`自定义模板「${customRecord.labelZh}」已处于当前激活状态（幂等无变更）`);
         } else {
           presetStatus = 'newly_applied';
-          working = expanded;
-          for (const key of [working.rootHatId, 'model_1', 'prompt_pos_1', 'vae_1']) {
-            if (working.blocks[key]) changedIds.add(key);
-          }
-          actions.push(`展开自定义模板「${customRecord.labelZh}」(${customRecord.presetId})`);
+          const diffed = applyPresetWithDiffAndOptionalPreservation(
+            working,
+            expanded,
+            preserveCustomBlocks,
+          );
+          working = diffed.workspace;
+          for (const id of diffed.changedBlockIds) changedIds.add(id);
+          for (const id of diffed.removedBlockIds) removedIds.add(id);
+          for (const id of diffed.preservedBlockIds) preservedIds.add(id);
+          actions.push(
+            `展开自定义模板「${customRecord.labelZh}」(${customRecord.presetId})${
+              diffed.removedBlockIds.length > 0
+                ? `（移除旧画布附加积木: ${diffed.removedBlockIds.join(', ')}）`
+                : diffed.preservedBlockIds.length > 0
+                  ? `（已保留附加积木: ${diffed.preservedBlockIds.join(', ')}）`
+                  : ''
+            }`,
+          );
         }
       } else if (isHardwareTierId(args.tier)) {
         const beforeTier = resolveHardwareTierId(working.blocks[working.rootHatId]?.params.tier);
@@ -1553,6 +1774,97 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         actions.push(`启用面部与焦点精修（${engineMode}）`);
       }
 
+      if (args.pixelUpscale && typeof args.pixelUpscale === 'object') {
+        const spec = asRecord(args.pixelUpscale);
+        const enabled = spec.enabled !== false;
+        const existingUpscale = Object.values(blocksCopy).find(
+          (b) => b.kind === 'image_pixel_upscale',
+        );
+        if (!enabled) {
+          if (existingUpscale) {
+            const upstream = Object.values(blocksCopy).find(
+              (b) => b.nextId === existingUpscale.id,
+            );
+            if (upstream) {
+              const { nextId: _omit, ...rest } = upstream;
+              blocksCopy[upstream.id] = existingUpscale.nextId
+                ? { ...rest, nextId: existingUpscale.nextId }
+                : rest;
+              if (existingUpscale.nextId && blocksCopy[existingUpscale.nextId]) {
+                const down = blocksCopy[existingUpscale.nextId]!;
+                blocksCopy[down.id] = {
+                  ...down,
+                  inputs: { ...down.inputs, image_in: upstream.id },
+                };
+              }
+            }
+            delete blocksCopy[existingUpscale.id];
+            removedIds.add(existingUpscale.id);
+            changedIds.add(upstream?.id ?? working.rootHatId);
+            actions.push('移除后期纯像素放大积木');
+          }
+        } else {
+          const scaleBy =
+            typeof spec.scaleBy === 'number' && Number.isFinite(spec.scaleBy)
+              ? Math.max(1.1, Math.min(4, spec.scaleBy))
+              : 1.5;
+          const upscaleMethod =
+            typeof spec.upscaleMethod === 'string' ? spec.upscaleMethod : 'lanczos';
+          if (existingUpscale) {
+            blocksCopy[existingUpscale.id] = {
+              ...existingUpscale,
+              disabled: false,
+              params: {
+                ...existingUpscale.params,
+                upscaleFactor: scaleBy,
+                scaleBy,
+                upscaleMethod,
+              },
+            };
+            changedIds.add(existingUpscale.id);
+          } else {
+            const saveNode = Object.values(blocksCopy).find(
+              (b) => b.kind === 'image_output_stage',
+            );
+            const anchorNode = saveNode
+              ? Object.values(blocksCopy).find((b) => b.nextId === saveNode.id)
+              : Object.values(blocksCopy).find((b) => b.kind === 'vae_unified_codec');
+            if (anchorNode) {
+              const upId = blocksCopy.upscale_tier_auto
+                ? generateUniqueBlockId({ ...working, blocks: blocksCopy }, 'upscale')
+                : 'upscale_tier_auto';
+              const prevNextId = anchorNode.nextId;
+              blocksCopy[upId] = {
+                id: upId,
+                kind: 'image_pixel_upscale',
+                category: 'image_io',
+                arch: 'universal',
+                params: {
+                  ...BLOCK_CATALOG.image_pixel_upscale.defaultParams,
+                  upscaleFactor: scaleBy,
+                  scaleBy,
+                  upscaleMethod,
+                },
+                inputs: {
+                  image_in: anchorNode.id,
+                },
+                ...(prevNextId ? { nextId: prevNextId } : {}),
+              };
+              blocksCopy[anchorNode.id] = { ...anchorNode, nextId: upId };
+              if (prevNextId && blocksCopy[prevNextId]) {
+                const downstream = blocksCopy[prevNextId]!;
+                blocksCopy[prevNextId] = {
+                  ...downstream,
+                  inputs: { ...downstream.inputs, image_in: upId },
+                };
+              }
+              changedIds.add(upId);
+            }
+          }
+          actions.push(`启用后期纯像素放大（${scaleBy}x，零第二 KSampler）`);
+        }
+      }
+
       working = { ...working, blocks: blocksCopy, updatedAt: new Date().toISOString() };
 
       // 5. Optional automatic redline repair
@@ -1584,6 +1896,8 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         presetStatus,
         actionSummaryZh,
         changedBlockIds: [...changedIds],
+        removedBlockIds: [...removedIds],
+        preservedBlockIds: [...preservedIds],
         rejectedReasonZh: null,
         summary: summarizeWorkspaceForModel(working, compiled),
         submittedToQueue: false,
@@ -2573,6 +2887,11 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           enum: ['safe_720p', 'balanced_864p', 'high_1080p'],
           description: 'Optional safety tier override when action="apply".',
         },
+        preserveCustomBlocks: {
+          type: 'boolean',
+          description:
+            'Optional when action="apply": set true to keep user-added post-processing blocks (e.g. image_pixel_upscale / detailer_face_refine) on the newly applied preset.',
+        },
       },
       required: ['action'],
       additionalProperties: false,
@@ -2585,6 +2904,9 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           action: { type: 'string' },
           messageZh: { type: 'string' },
           activePresetId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+          changedBlockIds: { type: 'array', items: { type: 'string' } },
+          removedBlockIds: { type: 'array', items: { type: 'string' } },
+          preservedBlockIds: { type: 'array', items: { type: 'string' } },
           builtInPresets: { type: 'array', items: { type: 'object' } },
           customPresets: { type: 'array', items: { type: 'object' } },
           savedPreset: { oneOf: [{ type: 'object' }, { type: 'null' }] },
@@ -2607,9 +2929,23 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         const value = asRecord(rawValue);
         const builtIns = Array.isArray(value.builtInPresets) ? value.builtInPresets : [];
         const customs = Array.isArray(value.customPresets) ? value.customPresets : [];
+        const removedIds = Array.isArray(value.removedBlockIds)
+          ? (value.removedBlockIds as string[])
+          : [];
+        const preservedIds = Array.isArray(value.preservedBlockIds)
+          ? (value.preservedBlockIds as string[])
+          : [];
         const lines: string[] = [
           `Preset Library [${String(value.action ?? '')}] (${value.ok === true ? 'OK' : 'REJECTED'}): ${sanitizeAngleBracketsForToolText(String(value.messageZh ?? ''))}`,
           `Active Preset: ${typeof value.activePresetId === 'string' && value.activePresetId ? value.activePresetId : '(none / customized)'} | Built-in: ${builtIns.length} | Custom: ${customs.length}`,
+          ...(removedIds.length > 0
+            ? [
+                `Removed Blocks (${removedIds.length}): ${removedIds.join(', ')} (可传 preserveCustomBlocks=true 保留自定义放大/精修积木)`,
+              ]
+            : []),
+          ...(preservedIds.length > 0
+            ? [`Preserved Custom Blocks (${preservedIds.length}): ${preservedIds.join(', ')}`]
+            : []),
         ];
         for (const rawItem of builtIns) {
           const p = asRecord(rawItem);
@@ -2758,27 +3094,41 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
 
           const currentWs = controller.getWorkspace();
           const tierOverride = isHardwareTierId(args.tier) ? args.tier : undefined;
+          const preserveCustomBlocks = args.preserveCustomBlocks === true;
 
           if (isQuickStylePresetId(target)) {
             const builtInMeta = QUICK_STYLE_PRESETS[target];
-            const expanded = buildPresetWorkspaceAst(target, {
-              workspaceId: currentWs.workspaceId,
+            const cleanWsId = resolveBuiltInWorkspaceId(currentWs.workspaceId);
+            const rawExpanded = buildPresetWorkspaceAst(target, {
+              workspaceId: cleanWsId,
               gateMode: currentWs.gateMode,
               tier: tierOverride ?? builtInMeta.defaultTier,
             });
-            controller.setWorkspace(expanded, {
+            const diffed = applyPresetWithDiffAndOptionalPreservation(
+              currentWs,
+              rawExpanded,
+              preserveCustomBlocks,
+            );
+            controller.setWorkspace(diffed.workspace, {
               source: 'agent_tool',
-              changedBlockIds: [expanded.rootHatId, 'model_1', 'prompt_pos_1', 'vae_1'].filter(
-                (id) => Boolean(expanded.blocks[id]),
-              ),
+              changedBlockIds: diffed.changedBlockIds,
               actionSummaryZh: `切换至内置预设「${builtInMeta.labelZh}」`,
             });
             const list = await controller.presetLibrary.listPresets();
+            const removedNote =
+              diffed.removedBlockIds.length > 0
+                ? `；已移除旧画布附加积木: ${diffed.removedBlockIds.join(', ')}`
+                : diffed.preservedBlockIds.length > 0
+                  ? `；已保留附加积木: ${diffed.preservedBlockIds.join(', ')}`
+                  : '';
             return {
               ok: true,
               action: 'apply',
-              messageZh: `已展开内置预设「${builtInMeta.labelZh}」（保留门禁模式 ${currentWs.gateMode}，未自动入队生图）。`,
+              messageZh: `已展开内置预设「${builtInMeta.labelZh}」（保留门禁模式 ${currentWs.gateMode}，未自动入队生图${removedNote}）。`,
               activePresetId: target,
+              changedBlockIds: diffed.changedBlockIds,
+              removedBlockIds: diffed.removedBlockIds,
+              preservedBlockIds: diffed.preservedBlockIds,
               builtInPresets,
               customPresets: list.map(serializeCustomPresetSummary),
               savedPreset: null,
@@ -2796,6 +3146,9 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
               action: 'apply',
               messageZh: `未找到模板「${target}」。`,
               activePresetId: readActivePresetId(currentWs),
+              changedBlockIds: [],
+              removedBlockIds: [],
+              preservedBlockIds: [],
               builtInPresets,
               customPresets: list.map(serializeCustomPresetSummary),
               savedPreset: null,
@@ -2804,23 +3157,35 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
             };
           }
 
-          const instantiated = controller.presetLibrary.instantiateWorkspace(customRecord, {
+          const rawInstantiated = controller.presetLibrary.instantiateWorkspace(customRecord, {
             currentGateMode: currentWs.gateMode,
             ...(tierOverride ? { tierOverride } : {}),
           });
-          controller.setWorkspace(instantiated, {
+          const diffed = applyPresetWithDiffAndOptionalPreservation(
+            currentWs,
+            rawInstantiated,
+            preserveCustomBlocks,
+          );
+          controller.setWorkspace(diffed.workspace, {
             source: 'agent_tool',
-            changedBlockIds: [instantiated.rootHatId, 'model_1', 'prompt_pos_1', 'vae_1'].filter(
-              (id) => Boolean(instantiated.blocks[id]),
-            ),
+            changedBlockIds: diffed.changedBlockIds,
             actionSummaryZh: `展开自定义模板「${customRecord.labelZh}」`,
           });
           const list = await controller.presetLibrary.listPresets();
+          const removedNote =
+            diffed.removedBlockIds.length > 0
+              ? `；已移除旧画布附加积木: ${diffed.removedBlockIds.join(', ')}`
+              : diffed.preservedBlockIds.length > 0
+                ? `；已保留附加积木: ${diffed.preservedBlockIds.join(', ')}`
+                : '';
           return {
             ok: true,
             action: 'apply',
-            messageZh: `已展开自定义模板「${customRecord.labelZh}」（保留门禁模式 ${currentWs.gateMode}，未自动入队生图）。`,
+            messageZh: `已展开自定义模板「${customRecord.labelZh}」（保留门禁模式 ${currentWs.gateMode}，未自动入队生图${removedNote}）。`,
             activePresetId: customRecord.presetId,
+            changedBlockIds: diffed.changedBlockIds,
+            removedBlockIds: diffed.removedBlockIds,
+            preservedBlockIds: diffed.preservedBlockIds,
             builtInPresets,
             customPresets: list.map(serializeCustomPresetSummary),
             savedPreset: serializeCustomPresetSummary(customRecord),
@@ -2838,20 +3203,29 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           });
           const currentWs = controller.getWorkspace();
           const rootHat = currentWs.blocks[currentWs.rootHatId];
-          if (rootHat && rootHat.params.presetId === removed.deleted.presetId) {
+          const matchesDeletedPreset = Boolean(
+            rootHat && rootHat.params.presetId === removed.deleted.presetId,
+          );
+          const matchesDeletedWsId =
+            currentWs.workspaceId === `ws_${removed.deleted.presetId}`;
+          if (matchesDeletedPreset || matchesDeletedWsId) {
             controller.setWorkspace(
               {
                 ...currentWs,
-                blocks: {
-                  ...currentWs.blocks,
-                  [currentWs.rootHatId]: {
-                    ...rootHat,
-                    params: {
-                      ...rootHat.params,
-                      presetId: '',
-                    },
-                  },
-                },
+                ...(matchesDeletedWsId ? { workspaceId: 'ws_default' } : {}),
+                blocks:
+                  matchesDeletedPreset && rootHat
+                    ? {
+                        ...currentWs.blocks,
+                        [currentWs.rootHatId]: {
+                          ...rootHat,
+                          params: {
+                            ...rootHat.params,
+                            presetId: '',
+                          },
+                        },
+                      }
+                    : currentWs.blocks,
                 updatedAt: new Date().toISOString(),
               },
               {
@@ -3024,7 +3398,25 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
         }
         const distros = Array.isArray(r.discoveredDistros) ? r.discoveredDistros : [];
         if (distros.length > 0) {
-          lines.push(`Discovered Local Distros: ${distros.length}`);
+          lines.push(`Discovered Local Distros (${distros.length}):`);
+          for (const rawD of distros) {
+            const d = asRecord(rawD);
+            lines.push(
+              `  - ${sanitizeAngleBracketsForToolText(String(d.labelZh ?? d.distroKind ?? 'distro'))} [${String(d.distroKind ?? 'unknown')}, torch=${String(d.detectedTorchBackend ?? 'unknown')}, models=${String(d.modelSummaryCount ?? 0)}] :: root=${String(d.rootDir ?? '')} | assets=${String(d.primaryAssetRoot ?? '')}`,
+            );
+          }
+        }
+        const customNodes = Array.isArray(r.customNodes) ? r.customNodes : [];
+        if (customNodes.length > 0) {
+          lines.push(`Curated Custom Nodes (${customNodes.length}):`);
+          for (const rawN of customNodes) {
+            const n = asRecord(rawN);
+            const pathPart =
+              typeof n.installedPath === 'string' && n.installedPath ? ` :: ${n.installedPath}` : '';
+            lines.push(
+              `  - ${String(n.nodeId ?? '')} [${String(n.state ?? 'not_installed')}] — ${sanitizeAngleBracketsForToolText(String(n.titleZh ?? ''))} (tag=${String(n.pinnedTag ?? '')})${pathPart}`,
+            );
+          }
         }
         const pending = asRecord(r.pendingBootstrapJob);
         if (Object.keys(pending).length > 0) {
@@ -3558,6 +3950,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           type: 'string',
           enum: [
             'list',
+            'sync_outputs',
             'star',
             'restore',
             'send_to_img2img',
@@ -3566,7 +3959,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
             'delete',
           ],
           description:
-            'list=筛选列出画廊作品；star=设置/取消星标；restore=恢复原工作流配方（不自动出图）；send_to_img2img/send_to_controlnet/send_to_inpaint=将作品送入画布对应输入积木（自动解决互斥冲突且不自动出图）；delete=删除记录并回收无引用资产。',
+            'list=筛选列出画廊作品（首次打开自动只读回填 output/ 下历史 ComfyScratch_* 成图）；sync_outputs=手动增量扫描回填 output/ 目录历史成图；star=设置/取消星标；restore=恢复原工作流配方（不自动出图）；send_to_img2img/send_to_controlnet/send_to_inpaint=将作品送入画布对应输入积木（自动解决互斥冲突且不自动出图）；delete=删除记录并回收无引用资产。',
         },
         entryId: {
           type: 'string',
@@ -3696,6 +4089,41 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
               filtered.length === 0
                 ? '作品画廊暂无匹配的持久化成图记录。'
                 : `共找到 ${filtered.length} 件持久化作品（展示前 ${sliced.length} 件）。`,
+          };
+        }
+
+        if (action === 'sync_outputs') {
+          const synced = await gallery.syncLegacyOutputs();
+          throwIfAborted(runCtx.signal);
+          if (synced.importedCount > 0) {
+            controller.broadcastSse('gallery_updated', {
+              entries: synced.allEntries,
+              latestEntry: synced.allEntries[0] ?? null,
+            });
+          }
+          const sliced = synced.allEntries.slice(0, 12).map((e) => ({
+            entryId: e.entryId,
+            jobId: e.jobId,
+            titleZh: e.titleZh,
+            arch: e.arch,
+            tier: e.tier,
+            seed: e.seed,
+            starred: e.starred,
+            baseModelName: e.baseModelName,
+            loraNames: e.loraNames,
+            createdAt: e.createdAt,
+            imageUrls: e.imageUrls,
+          }));
+          return {
+            ok: true,
+            action: 'sync_outputs',
+            totalCount: synced.allEntries.length,
+            entries: sliced,
+            outputImageUrls: sliced.slice(0, 4).flatMap((e) => e.imageUrls.slice(0, 1)),
+            summaryZh:
+              synced.importedCount > 0
+                ? `已从 output/ 目录只读回填 ${synced.importedCount} 张历史成图至画廊（当前共 ${synced.allEntries.length} 件）。`
+                : `output/ 目录暂无未收录的新历史成图（当前画廊共 ${synced.allEntries.length} 件）。`,
           };
         }
 

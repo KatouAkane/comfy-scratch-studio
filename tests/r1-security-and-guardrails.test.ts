@@ -1512,6 +1512,54 @@ describe('R1 Security & Guardrails Regression Suite (R1-01..R1-07)', () => {
       { 'x-test-auth': 'valid', 'sec-fetch-site': 'none' },
     );
     expect(delNoneRes.statusCode).not.toBe(403);
+
+    // v0.2.2: Legacy DSH Desktop `forwardWebRequest` (strips Sec-Fetch-Site & Origin, preserves X-Comfy-Scratch-Client: 1)
+    // and plain-HTTP LAN (`Origin === Host` + `X-Comfy-Scratch-Client: 1`) pass, while cross-origin Origin or forged cross-site still 403!
+    const legacyDesktopRes = await harness.request(
+      'POST',
+      '/comfy-scratch/api/workspace/compile',
+      {},
+      { 'x-test-auth': 'valid', 'x-comfy-scratch-client': '1' },
+    );
+    expect(legacyDesktopRes.statusCode).toBe(200);
+
+    const lanSameOriginRes = await harness.request(
+      'POST',
+      '/comfy-scratch/api/workspace/compile',
+      {},
+      {
+        'x-test-auth': 'valid',
+        host: '192.168.1.50:9991',
+        origin: 'http://192.168.1.50:9991',
+        'x-comfy-scratch-client': '1',
+      },
+    );
+    expect(lanSameOriginRes.statusCode).toBe(200);
+
+    const lanCrossOriginRes = await harness.request(
+      'POST',
+      '/comfy-scratch/api/workspace/compile',
+      {},
+      {
+        'x-test-auth': 'valid',
+        host: '192.168.1.50:9991',
+        origin: 'http://evil.example:9991',
+        'x-comfy-scratch-client': '1',
+      },
+    );
+    expect(lanCrossOriginRes.statusCode).toBe(403);
+
+    const crossSiteWithCustomHeaderRes = await harness.request(
+      'POST',
+      '/comfy-scratch/api/workspace/compile',
+      {},
+      {
+        'x-test-auth': 'valid',
+        'sec-fetch-site': 'cross-site',
+        'x-comfy-scratch-client': '1',
+      },
+    );
+    expect(crossSiteWithCustomHeaderRes.statusCode).toBe(403);
   });
 
   it('R1-07: defaults inpaint maskAreaKnown to false, measures real ComfyUI-Shared/input PNG alpha coverage + SHA-256 fingerprint, and blocks forged/changed/missing masks', async () => {

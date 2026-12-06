@@ -43,8 +43,8 @@ import {
   type OutboundPolicy,
 } from './network-security.js';
 
-export const DEFAULT_PROXY_PROBE_TIMEOUT_MS = 1_500;
-export const DEFAULT_LORA_SEARCH_TIMEOUT_MS = 6_000;
+export const DEFAULT_PROXY_PROBE_TIMEOUT_MS = 2_500;
+export const DEFAULT_LORA_SEARCH_TIMEOUT_MS = 8_000;
 export const DEFAULT_LORA_DOWNLOAD_TIMEOUT_MS = 180_000;
 export const DEFAULT_CONFIRMATION_TICKET_TTL_MS = 30 * 60_000;
 export const ALLOWED_LORA_EXTENSION = '.safetensors' as const;
@@ -146,8 +146,72 @@ export interface LoraHubOptions {
   readonly trustedCredentialOrigins?: Partial<Record<'civitai' | 'huggingface', readonly string[]>>;
   /** Optional atomic replace FS hooks for deterministic failure/rollback testing (R1-18). */
   readonly fileOps?: AtomicReplaceFsOps;
+  /** Optional environment proxy fallback resolver (e.g. HTTPS_PROXY / HTTP_PROXY on real_comfyui host; E2). */
+  readonly resolveEnvProxy?: (targetUrl?: string) => string | undefined;
   readonly onDownloadProgress?: (event: LoraDownloadProgressPayload) => void;
   readonly now?: () => number;
+}
+
+/**
+ * Resolves outbound HTTP(S) proxy from process environment (`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`),
+ * honoring `NO_PROXY` / `no_proxy` host & suffix exclusions (E2).
+ */
+export function resolveSystemEnvProxyUrl(
+  targetUrl?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  let targetHost = '';
+  let isHttpsTarget = true;
+  if (targetUrl) {
+    try {
+      const parsedTarget = new URL(targetUrl);
+      targetHost = parsedTarget.hostname.toLowerCase();
+      isHttpsTarget = parsedTarget.protocol === 'https:';
+      if (targetHost === '127.0.0.1' || targetHost === 'localhost' || targetHost === '::1') {
+        return undefined;
+      }
+    } catch {
+      // ignore URL parse error
+    }
+  }
+
+  const noProxyRaw = (env.NO_PROXY ?? env.no_proxy ?? '').trim();
+  if (noProxyRaw && targetHost) {
+    const rules = noProxyRaw
+      .split(',')
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean);
+    for (const rule of rules) {
+      if (rule === '*') return undefined;
+      const cleanRule = rule.replace(/:\d+$/, '');
+      if (!cleanRule) continue;
+      if (cleanRule.startsWith('.')) {
+        if (targetHost === cleanRule.slice(1) || targetHost.endsWith(cleanRule)) {
+          return undefined;
+        }
+      } else if (targetHost === cleanRule || targetHost.endsWith(`.${cleanRule}`)) {
+        return undefined;
+      }
+    }
+  }
+
+  const candidates = isHttpsTarget
+    ? [env.HTTPS_PROXY, env.https_proxy, env.HTTP_PROXY, env.http_proxy, env.ALL_PROXY, env.all_proxy]
+    : [env.HTTP_PROXY, env.http_proxy, env.HTTPS_PROXY, env.https_proxy, env.ALL_PROXY, env.all_proxy];
+
+  for (const raw of candidates) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.href;
+      }
+    } catch {
+      // skip non-HTTP(S) schemes such as socks5:// unsupported by CONNECT client
+    }
+  }
+  return undefined;
 }
 
 export interface LoraSearchOptions {
@@ -618,7 +682,7 @@ export function classifyLoraBaseModel(
   let detectedArch: ModelArch | 'unsupported' = 'universal';
   let label = rawBaseModel?.trim() || '';
 
-  if (/\bkrea\s*2\b|\bkrea2\b|\bqwen[_ -]?image\b/.test(combined)) {
+  if (/(?:^|[^a-z0-9])krea[\s_-]*2(?:[^a-z0-9]|$)|\bkrea2\b|\bqwen[\s_-]*image\b/.test(combined)) {
     detectedArch = 'krea2';
     label = label || 'Krea 2 Turbo';
   } else if (/\billustrious\b|\bnoobai\b|\bpony\b|\bsdxl\b/.test(combined)) {
@@ -712,16 +776,32 @@ function makeCandidateId(source: LoraSourceId, rawId: string, filename: string):
   return `${source}_${digest}`;
 }
 
-function parseGenericOrDomesticItems(
-  source: 'modelscope' | 'liblib',
-  json: unknown,
-  requestedArch: ModelArch,
-  limit: number,
-): LoraCandidateCard[] {
+function assertUpstreamApiPayloadOk(json: unknown): void {
+  if (Array.isArray(json) || typeof json !== 'object' || json === null) return;
+  const root = json as Record<string, unknown>;
+  const code =
+    typeof root.code === 'number'
+      ? root.code
+      : typeof root.Code === 'number'
+        ? root.Code
+        : undefined;
+  if (
+    (code !== undefined && code !== 0 && code !== 200) ||
+    root.Success === false ||
+    root.success === false
+  ) {
+    const msg = String(
+      root.msg ?? root.message ?? root.Message ?? 'upstream service exception',
+    ).trim();
+    throw new Error(`API code ${code ?? 'ERR'}: ${msg}`);
+  }
+}
+
+function extractRawDomesticModelEntries(json: unknown): unknown[] {
   const root = asRecord(json);
   const dataObj = asRecord(root.Data ?? root.data);
   const modelObj = asRecord(dataObj.Model ?? dataObj.model);
-  const rawList: unknown[] = Array.isArray(root.items)
+  return Array.isArray(root.items)
     ? root.items
     : Array.isArray(dataObj.data)
       ? dataObj.data
@@ -734,12 +814,21 @@ function parseGenericOrDomesticItems(
             : Array.isArray(json)
               ? json
               : [];
+}
+
+function parseGenericOrDomesticItems(
+  source: 'modelscope' | 'liblib',
+  json: unknown,
+  requestedArch: ModelArch,
+  limit: number,
+): LoraCandidateCard[] {
+  const rawList = extractRawDomesticModelEntries(json);
 
   const cards: LoraCandidateCard[] = [];
   for (const entry of rawList) {
     if (cards.length >= limit) break;
     const item = asRecord(entry);
-    const title = String(item.title ?? item.Name ?? item.name ?? item.chineseName ?? '').trim();
+    const title = String(item.title ?? item.ChineseName ?? item.Name ?? item.name ?? item.chineseName ?? '').trim();
     const rawDownloadUrl = String(
       item.downloadUrl ?? item.DownloadUrl ?? item.safetensorsUrl ?? item.fileUrl ?? '',
     ).trim();
@@ -762,10 +851,16 @@ function parseGenericOrDomesticItems(
       ? item.baseModel
       : typeof item.BaseModel === 'string'
         ? item.BaseModel
-        : typeof item.arch === 'string'
-          ? item.arch
-          : undefined;
-    const tags = Array.isArray(item.tags) ? item.tags.map(String) : [];
+        : Array.isArray(item.BaseModel) && item.BaseModel.length > 0
+          ? item.BaseModel.map(String).join(' ')
+          : typeof item.arch === 'string'
+            ? item.arch
+            : undefined;
+    const tags = Array.isArray(item.tags)
+      ? item.tags.map(String)
+      : Array.isArray(item.Tags)
+        ? item.Tags.map(String)
+        : [];
     const classified = classifyLoraBaseModel(baseModelStr, [title, safeFilename, ...tags], requestedArch);
     const triggerWords = parseTriggerWords(
       item.triggerWords ?? item.trainedWords ?? item.triggers,
@@ -1182,6 +1277,7 @@ export class LoraHub {
   private readonly explicitAllowedOrigins: ReadonlySet<string>;
   private readonly explicitTrustedCredentials?: Partial<Record<'civitai' | 'huggingface', readonly string[]>>;
   private readonly fileOps?: AtomicReplaceFsOps;
+  private readonly resolveEnvProxyFn?: (targetUrl?: string) => string | undefined;
   private readonly onDownloadProgress?: (event: LoraDownloadProgressPayload) => void;
   private readonly now: () => number;
 
@@ -1228,6 +1324,7 @@ export class LoraHub {
       this.explicitTrustedCredentials = options.trustedCredentialOrigins;
     }
     if (options.fileOps) this.fileOps = options.fileOps;
+    if (options.resolveEnvProxy) this.resolveEnvProxyFn = options.resolveEnvProxy;
     if (options.onDownloadProgress) this.onDownloadProgress = options.onDownloadProgress;
     this.now = options.now ?? (() => Date.now());
   }
@@ -1327,7 +1424,8 @@ export class LoraHub {
       }
     }
     const raw = this.settings.proxyUrl.trim();
-    return raw.length > 0 ? raw : undefined;
+    if (raw.length > 0) return raw;
+    return this.resolveEnvProxyFn?.(targetUrl);
   }
 
   /**
@@ -1342,7 +1440,7 @@ export class LoraHub {
     trustedOrigins: Readonly<Record<'civitai' | 'huggingface', ReadonlySet<string>>>,
   ): Record<string, string> {
     const headers: Record<string, string> = {
-      'user-agent': 'dsh-plugin-comfy-scratch/0.2.1',
+      'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) dsh-plugin-comfy-scratch/0.2.2',
       accept,
     };
     if (
@@ -1424,8 +1522,13 @@ export class LoraHub {
   }): Promise<ProxyProbeStatus> {
     throwIfAborted(options?.signal);
     const domesticOnly = options?.domesticOnly === true;
-    const proxyConfigured = this.settings.proxyUrl.trim().length > 0;
+    const explicitProxy = this.settings.proxyUrl.trim();
     const { endpoints, policy, trustedOrigins } = await this.getActiveEndpointsAndPolicy();
+    const envProxy = explicitProxy
+      ? undefined
+      : this.resolveEnvProxyFn?.(endpoints.huggingfaceProbeUrl) ??
+        this.resolveEnvProxyFn?.(endpoints.civitaiProbeUrl);
+    const proxyConfigured = explicitProxy.length > 0 || Boolean(envProxy);
 
     const probeTargets: Array<{ source: LoraSourceId; url: string }> = [
       { source: 'modelscope', url: endpoints.modelscopeProbeUrl },
@@ -1452,8 +1555,8 @@ export class LoraHub {
 
     const noticeZh = requiresProxyNotice
       ? proxyConfigured
-        ? `已配置代理但 ${this.probeTimeoutMs}ms 内未能连通 Civitai / HuggingFace，请检查代理服务状态，或一键切换「仅搜国内源（ModelScope / LiblibAI）」。`
-        : `连接 Civitai / HuggingFace 需要开启代理（${this.probeTimeoutMs}ms 探测未连通，可在插件设置填入 proxyUrl），或一键切换「仅搜国内源（ModelScope / LiblibAI）」。`
+        ? `已检测到代理配置但 ${this.probeTimeoutMs}ms 内未能连通 Civitai / HuggingFace，请检查代理服务状态，或一键切换「仅搜国内源（ModelScope / LiblibAI）」。`
+        : `连接 Civitai / HuggingFace 需要开启代理（${this.probeTimeoutMs}ms 探测未连通，可开启系统代理或填入 proxyUrl），或一键切换「仅搜国内源（ModelScope / LiblibAI）」。`
       : undefined;
 
     const status: ProxyProbeStatus = {
@@ -1530,6 +1633,132 @@ export class LoraHub {
     };
   }
 
+  private async hydrateModelScopeLiveItems(
+    json: unknown,
+    modelscopeSearchUrl: string,
+    policy: OutboundPolicy,
+    trustedOrigins: Readonly<Record<'civitai' | 'huggingface', ReadonlySet<string>>>,
+    requestedArch: ModelArch,
+    limit: number,
+    signal?: AbortSignal,
+  ): Promise<LoraCandidateCard[]> {
+    const rawEntries = extractRawDomesticModelEntries(json);
+    const msOrigin = extractOriginSafe(modelscopeSearchUrl) ?? 'https://www.modelscope.cn';
+    const pendingModels: Array<{ owner: string; repoName: string; item: Record<string, unknown> }> = [];
+
+    for (const rawEntry of rawEntries) {
+      if (pendingModels.length >= Math.min(limit, 6)) break;
+      const item = asRecord(rawEntry);
+      const owner = typeof item.Path === 'string' ? item.Path.trim() : '';
+      const repoName = typeof item.Name === 'string' ? item.Name.trim() : '';
+      const hasDirectUrl = Boolean(
+        item.downloadUrl ?? item.DownloadUrl ?? item.safetensorsUrl ?? item.fileUrl,
+      );
+      if (owner && repoName && !hasDirectUrl) {
+        pendingModels.push({ owner, repoName, item });
+      }
+    }
+    if (pendingModels.length === 0) return [];
+
+    const hydratedItems: Array<Record<string, unknown>> = [];
+    await Promise.all(
+      pendingModels.map(async ({ owner, repoName, item }) => {
+        try {
+          const filesUrl = `${msOrigin}/api/v1/models/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/repo/files?Root=&Revision=master`;
+          const filesResp = await performSafeHttpRequest({
+            url: filesUrl,
+            method: 'GET',
+            resolveHeaders: (hopUrl) =>
+              this.buildHeadersForHop('modelscope', hopUrl, 'application/json', trustedOrigins),
+            timeoutMs: Math.min(this.searchTimeoutMs, 4_500),
+            ...(signal ? { signal } : {}),
+            ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+            policy,
+          });
+          if (filesResp.status < 200 || filesResp.status >= 300) {
+            filesResp.bodyStream.destroy();
+            filesResp.dispose();
+            return;
+          }
+          const filesBuf = await readSafeStreamToBuffer(filesResp, 2 * 1024 * 1024, {
+            totalTimeoutMs: Math.min(this.searchTimeoutMs, 4_500),
+            ...(signal ? { signal } : {}),
+          });
+          const filesJson = asRecord(JSON.parse(filesBuf.toString('utf8')) as unknown);
+          const filesData = asRecord(filesJson.Data ?? filesJson.data);
+          const filesArr = Array.isArray(filesData.Files) ? filesData.Files : [];
+          const sfEntry = filesArr
+            .map((f) => asRecord(f))
+            .find((f) => {
+              const name = typeof f.Name === 'string' ? f.Name.trim() : '';
+              const fType = typeof f.Type === 'string' ? f.Type.toLowerCase() : 'blob';
+              return fType === 'blob' && name.toLowerCase().endsWith('.safetensors');
+            });
+          if (!sfEntry) return;
+
+          const fileRelPath = String(sfEntry.Path ?? sfEntry.Name ?? '').trim();
+          const fileName = String(sfEntry.Name ?? extractFilenameFromUrl(fileRelPath)).trim();
+          if (!fileRelPath || !fileName) return;
+
+          const encodedFilePath = fileRelPath
+            .split('/')
+            .filter(Boolean)
+            .map((seg) => encodeURIComponent(seg))
+            .join('/');
+          const downloadUrl = `${msOrigin}/models/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}/resolve/master/${encodedFilePath}`;
+
+          let aigcSubFoundation = '';
+          let aigcTriggers: unknown;
+          if (typeof item.AigcAttributes === 'string' && item.AigcAttributes.trim().startsWith('{')) {
+            try {
+              const parsedAttr = asRecord(JSON.parse(item.AigcAttributes) as unknown);
+              if (typeof parsedAttr.SubVisionFoundation === 'string') {
+                aigcSubFoundation = parsedAttr.SubVisionFoundation;
+              }
+              aigcTriggers = parsedAttr.TriggerWords ?? parsedAttr.triggerWords ?? parsedAttr.trigger_words;
+            } catch {
+              // ignore malformed AigcAttributes JSON
+            }
+          }
+
+          const baseModelParts: string[] = [];
+          if (Array.isArray(item.BaseModel)) {
+            baseModelParts.push(...item.BaseModel.map(String));
+          } else if (typeof item.BaseModel === 'string') {
+            baseModelParts.push(item.BaseModel);
+          }
+          if (aigcSubFoundation) baseModelParts.push(aigcSubFoundation);
+
+          const coverImages = Array.isArray(item.CoverImages) ? item.CoverImages : [];
+          const firstCover =
+            typeof coverImages[0] === 'string'
+              ? coverImages[0]
+              : typeof asRecord(coverImages[0]).url === 'string'
+                ? String(asRecord(coverImages[0]).url)
+                : '';
+
+          hydratedItems.push({
+            id: `${owner}/${repoName}`,
+            title: String(item.ChineseName || item.Name || repoName).trim(),
+            downloadUrl,
+            filename: fileName,
+            sizeBytes: typeof sfEntry.Size === 'number' ? sfEntry.Size : 0,
+            ...(typeof sfEntry.Sha256 === 'string' ? { sha256: sfEntry.Sha256 } : {}),
+            baseModel: baseModelParts.join(' ').trim() || undefined,
+            triggerWords: item.TriggerWords ?? aigcTriggers,
+            coverUrl: (firstCover || String(item.Avatar ?? '')).trim(),
+            author: String(item.CreatedBy ?? owner).trim(),
+            homepageUrl: `${msOrigin}/models/${owner}/${repoName}`,
+          });
+        } catch (err) {
+          if (isAbortError(err) && signal?.aborted) throw err;
+        }
+      }),
+    );
+
+    return parseGenericOrDomesticItems('modelscope', { items: hydratedItems }, requestedArch, limit);
+  }
+
   private async querySource(
     source: LoraSourceId,
     endpoints: LoraSourceEndpoints,
@@ -1544,14 +1773,18 @@ export class LoraHub {
       query.trim() || (arch === 'krea2' ? 'krea2' : arch === 'illustrious' ? 'illustrious' : 'lora');
 
     let url: string;
+    let useModelScopePut = false;
     switch (source) {
       case 'modelscope':
-        url = buildSearchUrl(endpoints.modelscopeSearchUrl, {
-          Name: effectiveQuery,
-          PageSize: String(limit),
-          PageNumber: '1',
-          ...(arch !== 'universal' ? { Arch: arch } : {}),
-        });
+        useModelScopePut = /\/api\/v1\/dolphin\/models\/?$/i.test(endpoints.modelscopeSearchUrl);
+        url = useModelScopePut
+          ? endpoints.modelscopeSearchUrl
+          : buildSearchUrl(endpoints.modelscopeSearchUrl, {
+              Name: effectiveQuery,
+              PageSize: String(limit),
+              PageNumber: '1',
+              ...(arch !== 'universal' ? { Arch: arch } : {}),
+            });
         break;
       case 'liblib':
         url = buildSearchUrl(endpoints.liblibSearchUrl, {
@@ -1579,17 +1812,55 @@ export class LoraHub {
     }
 
     const proxyUrl = this.getProxyForSource(source, url);
-    const resp = await performSafeHttpRequest({
+    let resp = await performSafeHttpRequest({
       url,
-      method: 'GET',
-      resolveHeaders: (hopUrl) =>
-        this.buildHeadersForHop(source, hopUrl, 'application/json', trustedOrigins),
+      method: useModelScopePut ? 'PUT' : 'GET',
+      resolveHeaders: (hopUrl) => {
+        const base = this.buildHeadersForHop(source, hopUrl, 'application/json', trustedOrigins);
+        return useModelScopePut ? { ...base, 'content-type': 'application/json' } : base;
+      },
+      ...(useModelScopePut
+        ? {
+            body: JSON.stringify({
+              PageSize: limit,
+              PageNumber: 1,
+              SortBy: 'Default',
+              Name: effectiveQuery,
+              SingleCriterion: [
+                { category: 'aigc_type', predicate: 'contains', values: ['Lora'] },
+              ],
+            }),
+          }
+        : {}),
       ...(proxyUrl ? { proxyUrl } : {}),
       timeoutMs: this.searchTimeoutMs,
       ...(signal ? { signal } : {}),
       ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
       policy,
     });
+
+    // Backward-compatible fallback if an injected test mock mounted /api/v1/dolphin/models as GET-only
+    if (useModelScopePut && (resp.status === 404 || resp.status === 405)) {
+      resp.bodyStream.destroy();
+      resp.dispose();
+      const fallbackGetUrl = buildSearchUrl(endpoints.modelscopeSearchUrl, {
+        Name: effectiveQuery,
+        PageSize: String(limit),
+        PageNumber: '1',
+        ...(arch !== 'universal' ? { Arch: arch } : {}),
+      });
+      resp = await performSafeHttpRequest({
+        url: fallbackGetUrl,
+        method: 'GET',
+        resolveHeaders: (hopUrl) =>
+          this.buildHeadersForHop(source, hopUrl, 'application/json', trustedOrigins),
+        ...(proxyUrl ? { proxyUrl } : {}),
+        timeoutMs: this.searchTimeoutMs,
+        ...(signal ? { signal } : {}),
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        policy,
+      });
+    }
 
     if (resp.status < 200 || resp.status >= 300) {
       resp.bodyStream.destroy();
@@ -1602,11 +1873,24 @@ export class LoraHub {
       ...(signal ? { signal } : {}),
     });
     const json = JSON.parse(buf.toString('utf8')) as unknown;
+    assertUpstreamApiPayloadOk(json);
 
     switch (source) {
-      case 'modelscope':
+      case 'modelscope': {
+        const direct = parseGenericOrDomesticItems('modelscope', json, arch, limit);
+        if (direct.length > 0) return direct;
+        return await this.hydrateModelScopeLiveItems(
+          json,
+          endpoints.modelscopeSearchUrl,
+          policy,
+          trustedOrigins,
+          arch,
+          limit,
+          signal,
+        );
+      }
       case 'liblib':
-        return parseGenericOrDomesticItems(source, json, arch, limit);
+        return parseGenericOrDomesticItems('liblib', json, arch, limit);
       case 'civitai':
         return parseCivitaiItems(json, arch, limit);
       case 'huggingface':
@@ -1695,17 +1979,17 @@ export class LoraHub {
         const detail = probeMap.get(src);
         if (detail?.reachable) {
           activeSources.push(src);
-        } else if (activeSources.length === 0 && detail) {
+        } else if (detail) {
           sourceErrors.push({
             source: src,
-            message: `preflight probe unreachable: ${detail.error ?? 'connection failed'}`,
+            message: `preflight probe unreachable: ${detail.error ?? 'connection failed'}${!proxyProbe.proxyConfigured ? ' (no proxyUrl or HTTPS_PROXY configured)' : ''}`,
           });
         }
       }
     }
 
     const collected: LoraCandidateCard[] = [];
-    let queryErrorCount = 0;
+    const succeededSet = new Set<LoraSourceId>();
 
     const { endpoints, policy, trustedOrigins } = await this.getActiveEndpointsAndPolicy();
     await Promise.all(
@@ -1721,6 +2005,7 @@ export class LoraHub {
             limitPerSource,
             options.signal,
           );
+          succeededSet.add(source);
           for (const item of items) {
             collected.push(this.issueConfirmationTicket(item));
           }
@@ -1728,7 +2013,6 @@ export class LoraHub {
           if (isAbortError(err) && options.signal?.aborted) {
             throw err;
           }
-          queryErrorCount += 1;
           sourceErrors.push({
             source,
             message: err instanceof Error ? err.message : String(err),
@@ -1736,6 +2020,8 @@ export class LoraHub {
         }
       }),
     );
+
+    const succeededSources = activeSources.filter((src) => succeededSet.has(src));
 
     // Sort compatible candidates first, then domestic sources for faster download UX
     const sortedCandidates = [...collected].sort((a, b) => {
@@ -1748,9 +2034,8 @@ export class LoraHub {
       return a.title.localeCompare(b.title);
     });
 
-    const successfulSourceQueries = activeSources.length - queryErrorCount;
     let remoteStatus: LoraRemoteSearchStatus;
-    if (successfulSourceQueries <= 0) {
+    if (succeededSources.length <= 0) {
       remoteStatus = 'UNREACHABLE';
     } else if (sortedCandidates.length > 0) {
       remoteStatus = sourceErrors.length > 0 ? 'PARTIAL_ERROR' : 'OK';
@@ -1765,7 +2050,7 @@ export class LoraHub {
       query,
       arch,
       domesticOnly,
-      searchedSources: activeSources,
+      searchedSources: succeededSources,
       localMatches,
       candidates: sortedCandidates,
       proxyProbe,
@@ -1824,7 +2109,7 @@ export class LoraHub {
         url: coverUrl,
         method: 'GET',
         headers: {
-          'user-agent': 'dsh-plugin-comfy-scratch/0.2.1',
+          'user-agent': 'dsh-plugin-comfy-scratch/0.2.2',
           accept: 'image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.8',
         },
         ...(proxyUrl ? { proxyUrl } : {}),

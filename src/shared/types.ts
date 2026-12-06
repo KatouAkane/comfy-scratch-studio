@@ -3,6 +3,15 @@
  * Upstream ground truth: docs/ARCHITECTURE.md §3–§9 & PROJECT_RULES.md.
  */
 
+/**
+ * Non-CORS-safelisted custom header attached by Client & `/stage` write `fetch()` calls.
+ * Preserved by all DSH Desktop `forwardWebRequest` shells (including older builds that strip
+ * `Sec-Fetch-Site` & `Origin`) and plain-HTTP LAN browsers, while impossible to forge via
+ * cross-site HTML `<form>` / `sendBeacon` / `no-cors` requests without failing CORS preflight.
+ */
+export const COMFY_SCRATCH_CLIENT_CSRF_HEADER = 'x-comfy-scratch-client' as const;
+export const COMFY_SCRATCH_CLIENT_CSRF_VALUE = '1' as const;
+
 /** 模型架构域：严格隔离 Krea 2 自然语言流与 Illustrious (SDXL) Danbooru 标签流 */
 export type ModelArch = 'krea2' | 'illustrious' | 'universal';
 

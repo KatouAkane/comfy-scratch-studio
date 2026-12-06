@@ -102,6 +102,7 @@ import {
   LoraHub,
   LoraHubError,
   mountLoraIntoWorkspace,
+  resolveSystemEnvProxyUrl,
   type LoraSourceEndpoints,
 } from './lora-hub.js';
 import {
@@ -112,6 +113,7 @@ import {
   measureWorkspaceInputImages,
 } from './mask-inspector.js';
 import {
+  isAllowedWriteRequestHeaders,
   isAllowedWriteSecFetchSite,
   isPathInsideRoot,
   MAX_WORKFLOW_IMPORT_BYTES,
@@ -167,7 +169,7 @@ export * from './trainer-hub.js';
 export * from './xy-grid-compositor.js';
 export * from './batch-sweep-manager.js';
 
-export const PLUGIN_VERSION = '0.2.1';
+export const PLUGIN_VERSION = '0.2.2';
 export const API_PREFIX = '/comfy-scratch';
 
 /** Cordis root plugin name — must match bare package name for dsh-client-modules. */
@@ -799,6 +801,14 @@ export function createHostRuntime(
       ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
       ...(deps.allowedOutboundOrigins ? { allowedOutboundOrigins: deps.allowedOutboundOrigins } : {}),
       ...(deps.loraFileOps ? { fileOps: deps.loraFileOps } : {}),
+      ...(!deps.loraEndpoints && !deps.loraFetchImpl && !deps.dnsLookup && !injectedLoraSim
+        ? {
+            resolveEnvProxy: (targetUrl?: string) =>
+              settings.simulatorMode === 'rx9070xt_twin'
+                ? undefined
+                : resolveSystemEnvProxyUrl(targetUrl),
+          }
+        : {}),
       ...(deps.now ? { now: deps.now } : {}),
       onDownloadProgress: (event) => {
         callbacks?.onSseBroadcast?.('lora_download_progress', event);
@@ -2272,10 +2282,11 @@ export function apply(
           return;
         }
 
-        // R1-06: Strict single-value `sec-fetch-site` ('same-origin' or 'none') required on ALL write methods
+        // R1-06 + v0.2.2 Desktop/LAN compatibility: enforce Sec-Fetch-Site when present,
+        // or X-Comfy-Scratch-Client + Origin/Host fence when stripped by legacy DSH Desktop / plain-HTTP LAN
         const method = (req.method ?? 'GET').toUpperCase();
         if (WRITE_METHODS.has(method)) {
-          if (!isAllowedWriteSecFetchSite(req.headers['sec-fetch-site'])) {
+          if (!isAllowedWriteRequestHeaders(req.headers)) {
             sendJson(res, 403, {
               ok: false,
               error: 'Forbidden cross-site or missing Sec-Fetch-Site write request',

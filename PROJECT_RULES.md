@@ -78,7 +78,7 @@
    - `cordis.patch.yml` 插入行的 `name` **必须精确等于裸包名 `'dsh-plugin-comfy-scratch'`**（子路径 specifier 无法挂载浏览器 `./client` 半片）。
    - `dist/client.js` 必须打包为 `window.__ModuleLoader__.load({ id: "dsh-plugin-comfy-scratch", factory: (require) => ... })` 懒加载 CJS 格式；`react`、`react-dom`、`react/jsx-runtime`、`@deepseek-ai/cordis`、`@deepseek-ai/dsh-client-ui-primitives`、`@deepseek-ai/dsh-client-ui-slots` 必须作为宿主平台 external 由 `require(...)` 解析，严禁重复打入 bundle；CSS 注入必须在 `factory` / `ctx.effect` 内完成并随卸载清理。
 3. **Host 路由鉴权、SSE 实时流与 Agent Tools 硬约束**：
-   - HTTP/SSE 统一通过 `ctx.webServer.register({ kind: 'prefix', path: '/comfy-scratch', handler })` 挂载；**`WebServer` 不替插件做鉴权**，handler 首行必须执行 `ctx.connection.requestRejection({ headers: req.headers })` 拒绝未授权请求，并对写操作校验 `sec-fetch-site`（仅放行 `'same-origin'` 与 `'none'`）。
+   - HTTP/SSE 统一通过 `ctx.webServer.register({ kind: 'prefix', path: '/comfy-scratch', handler })` 挂载；**`WebServer` 不替插件做鉴权**，handler 首行必须执行 `ctx.connection.requestRejection({ headers: req.headers })` 拒绝未授权请求，并对写操作执行双轨防跨站校验（存在 `sec-fetch-site` 时严格仅放行单值 `'same-origin'` 或 `'none'`；旧版 DSH 桌面壳 `forwardWebRequest` 或纯 HTTP 局域网缺失 `sec-fetch-site` 时要求单值 `x-comfy-scratch-client: 1` 且若带 `origin` 必须与 `host` 严格同源）。
    - 因 Electron `dsh-app://app` 通过 `forwardWebRequest` 原生转发相对路径 HTTP/流式响应且自动附带渲染器令牌（而裸 `new WebSocket` 在 `dsh-app:` 或关闭浏览器访问时会失败/403），Client 一律使用相对路径 `comfy-scratch/api/...` + **SSE (`GET /comfy-scratch/api/events`, `Cache-Control: no-store, no-transform`)** 作为主推送通道。
    - 热配置统一使用 `@deepseek-ai/schemastery` 的 `.volatile()`（敏感密钥加 `.role('secret')`）；Agent Tools 统一通过 `@deepseek-ai/dsh-tools` 的 `defineTool` 注册，返回符合 `output.schema` 的纯 JSON 并遵守 `exec.signal` 取消。
 4. **Client 槽位、主题变量与独立预览窗硬约束**：

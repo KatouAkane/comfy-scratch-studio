@@ -1,4 +1,4 @@
-# Comfy Scratch Studio · Comfy 积木工坊（内测预览版 `v0.2.1`）
+# Comfy Scratch Studio · Comfy 积木工坊（内测预览版 `v0.2.2`）
 
 > **⚠️ 内测预览版说明（Preview / Early Access `0.x`）**：本项目当前处于 `0.2.x` 早期公开测试与功能打磨阶段（尚未进入 `1.0.0` 正式版），功能细节与交互仍在持续迭代完善中，欢迎在 [Issues](https://github.com/KatouAkane/comfy-scratch-studio/issues) 反馈问题与建议。
 >
@@ -25,7 +25,7 @@
      ```text
      https://github.com/KatouAkane/comfy-scratch-studio/releases/latest/download/dsh-plugin-comfy-scratch.tgz
      ```
-   - 或在 [Releases 页面](https://github.com/KatouAkane/comfy-scratch-studio/releases/latest) 下载 `dsh-plugin-comfy-scratch-0.2.1.tgz` 选择本地文件安装。
+   - 或在 [Releases 页面](https://github.com/KatouAkane/comfy-scratch-studio/releases/latest) 下载 `dsh-plugin-comfy-scratch-0.2.2.tgz` 选择本地文件安装。
 3. **通过 DSH「发现（自定义插件市场）」卡片浏览安装**
    - 在 **`DSH NEXT → 插件 → 发现 → 管理索引源`** 中添加以下索引链接即可卡片式浏览与一键安装/更新：
      ```text
@@ -34,7 +34,7 @@
 
 ### 方式 2：纯离线双击安装 / 覆盖更新包（适合无代理或离线分享）
 
-1. 在 GitHub Releases 下载 **`dsh-plugin-comfy-scratch-v0.2.1-win-installer.zip`** 并完整解压到任意文件夹；
+1. 在 GitHub Releases 下载 **`dsh-plugin-comfy-scratch-v0.2.2-win-installer.zip`** 并完整解压到任意文件夹；
 2. 先完全退出 **DSH NEXT**（含右下角系统托盘图标）；
 3. 双击运行 **`一键安装或更新到DSH.bat`**（自动调用本机 `DSH NEXT` 自带的内置运行时并创建 SHA-256 配置快照备份）；
 4. 重新打开 **DSH NEXT**，在右侧会话伴随栏或左侧导航栏点击 **「Comfy 积木工坊」** 即可使用！

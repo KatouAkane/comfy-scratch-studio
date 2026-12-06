@@ -12,6 +12,10 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import tls from 'node:tls';
 import { inflateSync } from 'node:zlib';
+import {
+  COMFY_SCRATCH_CLIENT_CSRF_HEADER,
+  COMFY_SCRATCH_CLIENT_CSRF_VALUE,
+} from '../shared/types.js';
 
 export const DEFAULT_MAX_MODEL_DOWNLOAD_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB
 export const MAX_WORKFLOW_IMPORT_BYTES = 25 * 1024 * 1024; // 25 MiB shared HTTP & Tool ceiling (R2-17)
@@ -87,24 +91,89 @@ export class DownloadTimeoutError extends Error {
   }
 }
 
+function extractSingleHeaderToken(
+  header: string | readonly string[] | undefined,
+): string | null {
+  if (header === undefined) return null;
+  const rawList = Array.isArray(header) ? header : [header];
+  if (rawList.length !== 1) return null;
+  const single = rawList[0];
+  if (typeof single !== 'string') return null;
+  const parts = single.split(',').map((part) => part.trim());
+  if (parts.length !== 1 || parts[0] === '') return null;
+  return parts[0]!;
+}
+
 /**
- * Enforces PROJECT_RULES.md §6.3 strict CSRF write fence:
- * - Header MUST be present
+ * Enforces strict single-value `Sec-Fetch-Site` validation when the header is present:
  * - Header MUST NOT be multi-valued (neither repeated array headers nor comma-separated values)
  * - Single trimmed lowercase value MUST be `'same-origin'` or `'none'`
  */
 export function isAllowedWriteSecFetchSite(
   header: string | readonly string[] | undefined,
 ): boolean {
-  if (header === undefined) return false;
-  const rawList = Array.isArray(header) ? header : [header];
-  if (rawList.length !== 1) return false;
-  const single = rawList[0];
-  if (typeof single !== 'string') return false;
-  const parts = single.split(',').map((part) => part.trim().toLowerCase());
-  if (parts.length !== 1) return false;
-  const val = parts[0];
+  const token = extractSingleHeaderToken(header);
+  if (token === null) return false;
+  const val = token.toLowerCase();
   return val === 'same-origin' || val === 'none';
+}
+
+/**
+ * Verifies that a single-valued `Origin` header belongs to the exact same host[:port] authority
+ * as the request's `Host` header (normalizing default ports under `Origin`'s HTTP/HTTPS scheme).
+ */
+export function isSameAuthorityWriteOrigin(
+  originHeader: string | readonly string[] | undefined,
+  hostHeader: string | readonly string[] | undefined,
+): boolean {
+  const origin = extractSingleHeaderToken(originHeader);
+  const host = extractSingleHeaderToken(hostHeader);
+  if (origin === null || host === null) return false;
+  let originUrl: URL;
+  try {
+    originUrl = new URL(origin);
+  } catch {
+    return false;
+  }
+  const scheme =
+    originUrl.protocol === 'https:'
+      ? 'https:'
+      : originUrl.protocol === 'http:'
+        ? 'http:'
+        : null;
+  if (scheme === null) return false;
+  let hostUrl: URL;
+  try {
+    hostUrl = new URL(`${scheme}//${host}`);
+  } catch {
+    return false;
+  }
+  return hostUrl.hostname !== '' && originUrl.host === hostUrl.host;
+}
+
+/**
+ * Enforces CSRF write fence across modern browsers (`Sec-Fetch-Site`), official/older DSH Desktop
+ * Electron shells (`forwardWebRequest` stripping `Sec-Fetch-Site` & `Origin`), and plain-HTTP LAN
+ * `dsh web` sessions (`window.isSecureContext === false` omitting `Sec-Fetch-Site`):
+ * 1. If `Origin` is present, it MUST be single-valued and match `Host` authority.
+ * 2. If `Sec-Fetch-Site` is present, it MUST pass `isAllowedWriteSecFetchSite` (`'same-origin'` or `'none'`).
+ * 3. If `Sec-Fetch-Site` is absent (`undefined`), the request MUST carry single-valued
+ *    `X-Comfy-Scratch-Client: 1` (non-CORS-safelisted custom header).
+ */
+export function isAllowedWriteRequestHeaders(
+  headers: Readonly<Record<string, string | readonly string[] | undefined>>,
+): boolean {
+  if (headers['origin'] !== undefined) {
+    if (!isSameAuthorityWriteOrigin(headers['origin'], headers['host'])) {
+      return false;
+    }
+  }
+  const secFetchSite = headers['sec-fetch-site'];
+  if (secFetchSite !== undefined) {
+    return isAllowedWriteSecFetchSite(secFetchSite);
+  }
+  const csrfToken = extractSingleHeaderToken(headers[COMFY_SCRATCH_CLIENT_CSRF_HEADER]);
+  return csrfToken === COMFY_SCRATCH_CLIENT_CSRF_VALUE;
 }
 
 /* -------------------------------------------------------------------------- */
