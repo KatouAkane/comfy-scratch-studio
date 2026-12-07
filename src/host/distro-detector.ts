@@ -269,15 +269,162 @@ export function auditImplicitComfyExtraModelPathsYaml(
 
   const reasons: string[] = [];
   const sections = new Map<string, Record<string, string[]>>();
+  const seenKeysBySection = new Map<string, Set<string>>();
   let currentSection: string | null = null;
+  let currentSectionKeyIndent: number | null = null;
   let multilineKey: string | null = null;
   let multilineIndent = 0;
+  let multilineContentIndent: number | null = null;
+
+  const stripYamlCommentOutsideQuotes = (text: string): string => {
+    let inSingle = false;
+    let inDouble = false;
+    for (let idx = 0; idx < text.length; idx += 1) {
+      const ch = text[idx]!;
+      if (inSingle) {
+        if (ch === "'") inSingle = false;
+        continue;
+      }
+      if (inDouble) {
+        if (ch === '\\' && idx + 1 < text.length) {
+          idx += 1;
+          continue;
+        }
+        if (ch === '"') inDouble = false;
+        continue;
+      }
+      if (ch === "'") {
+        inSingle = true;
+      } else if (ch === '"') {
+        inDouble = true;
+      } else if (ch === '#' && (idx === 0 || /\s/.test(text[idx - 1]!))) {
+        return text.slice(0, idx);
+      }
+    }
+    return text;
+  };
+
+  const parseStrictYamlScalar = (
+    raw: string,
+    lineNo: number,
+    kindLabel: string,
+  ): string | null => {
+    const trimmedVal = raw.trim();
+    if (!trimmedVal) {
+      reasons.push(`第 ${lineNo} 行 ${kindLabel} 值为空，存在与 PyYAML 语义歧义`);
+      return null;
+    }
+    if (trimmedVal.startsWith('"')) {
+      if (trimmedVal.length < 2 || !trimmedVal.endsWith('"')) {
+        reasons.push(`第 ${lineNo} 行 ${kindLabel} 双引号未闭合或存在尾随内容`);
+        return null;
+      }
+      const inner = trimmedVal.slice(1, -1);
+      let out = '';
+      for (let k = 0; k < inner.length; k += 1) {
+        const ch = inner[k]!;
+        if (ch === '"') {
+          reasons.push(`第 ${lineNo} 行 ${kindLabel} 双引号包含未转义引号`);
+          return null;
+        }
+        if (ch === '\\') {
+          const next = inner[k + 1];
+          // Reject PyYAML escape sequences (\x2e, \u002e, \n, \r, \t, \0, etc.) that diverge from literal paths!
+          if (next === '\\') {
+            out += '\\';
+            k += 1;
+            continue;
+          }
+          reasons.push(`第 ${lineNo} 行 ${kindLabel} 双引号包含可能改变路径语义的转义序列（\\${next ?? ''}）`);
+          return null;
+        }
+        out += ch;
+      }
+      if (!out.trim()) {
+        reasons.push(`第 ${lineNo} 行 ${kindLabel} 双引号内容为空`);
+        return null;
+      }
+      return out.trim();
+    }
+    if (trimmedVal.startsWith("'")) {
+      if (trimmedVal.length < 2 || !trimmedVal.endsWith("'")) {
+        reasons.push(`第 ${lineNo} 行 ${kindLabel} 单引号未闭合或存在尾随内容`);
+        return null;
+      }
+      const inner = trimmedVal.slice(1, -1);
+      if (inner.includes("'")) {
+        reasons.push(`第 ${lineNo} 行 ${kindLabel} 单引号包含嵌套引号转义，已拒绝`);
+        return null;
+      }
+      if (!inner.trim()) {
+        reasons.push(`第 ${lineNo} 行 ${kindLabel} 单引号内容为空`);
+        return null;
+      }
+      return inner.trim();
+    }
+    if (/['"]/.test(trimmedVal)) {
+      reasons.push(`第 ${lineNo} 行 ${kindLabel} 包含未成对引号：${trimmedVal}`);
+      return null;
+    }
+    if (/^(?:~|null)$/i.test(trimmedVal)) {
+      reasons.push(`第 ${lineNo} 行 ${kindLabel} 为 YAML 空值（${trimmedVal}），已拒绝`);
+      return null;
+    }
+    return trimmedVal;
+  };
+
+  const hasShellOrEnvExpansion = (p: string): boolean => {
+    return /^~(?:[\\/]|$)/.test(p) || /\$\{?[A-Za-z_]/.test(p) || /%[^%]+%/.test(p);
+  };
+
+  const hasDriveRelativeWindowsPath = (p: string): boolean => {
+    return platform === 'win32' && /^[a-zA-Z]:(?![\\/])/.test(p);
+  };
 
   const lines = content.split(/\r?\n/);
   for (let i = 0; i < lines.length; i += 1) {
     const lineNo = i + 1;
     const rawLine = lines[i]!;
-    const withoutComment = rawLine.replace(/\s+#.*$/, '').replace(/^#.*$/, '');
+
+    // Reject tab indentation anywhere (PyYAML rejects or behaves ambiguously with tabs)
+    if (/^\s*\t/.test(rawLine)) {
+      reasons.push(`第 ${lineNo} 行包含 Tab 缩进，无法保证与后端 PyYAML 解析一致`);
+      continue;
+    }
+
+    const indentMatch = /^(\s*)/.exec(rawLine);
+    const indent = indentMatch ? indentMatch[1]!.length : 0;
+
+    // Handle literal block scalar (`|` / `|-`) BEFORE stripping `#` comments, because inside a
+    // PyYAML literal block scalar `#` and quotes are literal path characters!
+    if (multilineKey && currentSection) {
+      if (!rawLine.trim()) {
+        continue;
+      }
+      if (indent > multilineIndent) {
+        if (multilineContentIndent === null) {
+          multilineContentIndent = indent;
+        } else if (indent !== multilineContentIndent) {
+          reasons.push(`第 ${lineNo} 行块标量缩进不一致，存在与 PyYAML 语义歧义`);
+          continue;
+        }
+        const rawBlockContent = rawLine.slice(multilineContentIndent);
+        if (rawBlockContent.includes('#') || /['"]/.test(rawBlockContent)) {
+          reasons.push(`第 ${lineNo} 行块标量路径包含引号或 # 字符，存在与 PyYAML 语义歧义`);
+          continue;
+        }
+        const cleanedVal = rawBlockContent.trim();
+        if (cleanedVal) {
+          const bucket = sections.get(currentSection)!;
+          bucket[multilineKey] = [...(bucket[multilineKey] ?? []), cleanedVal];
+        }
+        continue;
+      }
+      multilineKey = null;
+      multilineContentIndent = null;
+    }
+
+    const withoutComment = stripYamlCommentOutsideQuotes(rawLine);
     if (!withoutComment.trim()) continue;
 
     const trimmed = withoutComment.trim();
@@ -286,54 +433,83 @@ export function auditImplicitComfyExtraModelPathsYaml(
       trimmed === '...' ||
       /(?:^|\s)[&*!][^\s]+/.test(trimmed) ||
       /(?:^|\s)<<\s*:/.test(trimmed) ||
-      /[{}[\]]/.test(trimmed)
+      /[{}[\]]/.test(trimmed) ||
+      /^-\s/.test(trimmed) ||
+      trimmed === '-' ||
+      /^\?\s/.test(trimmed) ||
+      trimmed === '?'
     ) {
-      reasons.push(`第 ${lineNo} 行包含高级 YAML 语法（锚点/标签/流式结构），无法保证与后端 PyYAML 解析一致`);
+      reasons.push(`第 ${lineNo} 行包含高级或歧义 YAML 语法（锚点/标签/流式/列表/文档分隔），无法保证与后端 PyYAML 解析一致`);
       continue;
     }
 
-    const indentMatch = /^(\s*)/.exec(withoutComment);
-    const indent = indentMatch ? indentMatch[1]!.length : 0;
-
-    if (multilineKey && currentSection && indent > multilineIndent) {
-      const cleanedVal = trimmed.replace(/^['"]|['"]$/g, '').trim();
-      if (cleanedVal) {
-        const bucket = sections.get(currentSection)!;
-        bucket[multilineKey] = [...(bucket[multilineKey] ?? []), cleanedVal];
-      }
-      continue;
-    }
-    multilineKey = null;
-
-    if (indent === 0 && trimmed.endsWith(':')) {
-      currentSection = trimmed.slice(0, -1).trim();
-      if (!currentSection) {
-        reasons.push(`第 ${lineNo} 行存在空配置段名`);
+    if (indent === 0) {
+      const secMatch = /^(.+?):\s*$/.exec(trimmed);
+      if (!secMatch) {
+        reasons.push(`第 ${lineNo} 行顶层 YAML 语法非法或存在歧义：${trimmed}`);
         continue;
       }
-      if (!sections.has(currentSection)) {
-        sections.set(currentSection, Object.create(null));
+      const sectionName = parseStrictYamlScalar(secMatch[1]!, lineNo, '配置段名');
+      if (!sectionName) continue;
+      if (/[:\s]/.test(sectionName)) {
+        reasons.push(`第 ${lineNo} 行配置段名包含空白或冒号：${sectionName}`);
+        continue;
       }
+      // W3R-07: Reject duplicate section names (PyYAML overwrites earlier section with later one!)
+      if (sections.has(sectionName)) {
+        reasons.push(`第 ${lineNo} 行存在重复配置段名「${sectionName}」，后端 PyYAML 后值覆盖将导致语义不一致`);
+        continue;
+      }
+      currentSection = sectionName;
+      currentSectionKeyIndent = null;
+      sections.set(sectionName, Object.create(null));
+      seenKeysBySection.set(sectionName, new Set<string>());
       continue;
     }
 
     if (currentSection && indent > 0) {
-      const colonIdx = trimmed.indexOf(':');
-      if (colonIdx <= 0) {
+      if (currentSectionKeyIndent === null) {
+        currentSectionKeyIndent = indent;
+      } else if (indent !== currentSectionKeyIndent) {
+        reasons.push(`第 ${lineNo} 行配置段「${currentSection}」键缩进不一致（疑似嵌套映射或多行续行），已拒绝`);
+        continue;
+      }
+      const kvMatch = /^([^:]+?):(?:\s+(.*)|\s*)$/.exec(trimmed);
+      if (!kvMatch) {
         reasons.push(`第 ${lineNo} 行 YAML 键值对语法无法严格核验：${trimmed}`);
         continue;
       }
-      const key = trimmed.slice(0, colonIdx).trim();
-      const rawVal = trimmed.slice(colonIdx + 1).trim();
+      const key = parseStrictYamlScalar(kvMatch[1]!, lineNo, '配置键');
+      if (!key) continue;
+      if (/[:\s]/.test(key)) {
+        reasons.push(`第 ${lineNo} 行配置键「${key}」包含非法空白或冒号`);
+        continue;
+      }
+      const seenKeys = seenKeysBySection.get(currentSection)!;
+      // W3R-07: Reject duplicate keys within the same section (PyYAML last-key-wins diverges from first-value-wins!)
+      if (seenKeys.has(key)) {
+        reasons.push(`第 ${lineNo} 行配置段「${currentSection}」存在重复键「${key}」，后端 PyYAML 后值覆盖将导致语义不一致`);
+        continue;
+      }
+      seenKeys.add(key);
+
+      const rawVal = (kvMatch[2] ?? '').trim();
       const bucket = sections.get(currentSection)!;
-      if (rawVal === '|' || rawVal === '>' || rawVal === '|-' || rawVal === '>-') {
+      if (rawVal === '|' || rawVal === '|-') {
+        if (key === 'base_path' || key === 'is_default') {
+          reasons.push(`第 ${lineNo} 行配置键「${key}」不允许使用多行块标量`);
+          continue;
+        }
         multilineKey = key;
         multilineIndent = indent;
-        bucket[key] = bucket[key] ?? [];
+        multilineContentIndent = null;
+        bucket[key] = [];
+      } else if (/^[|>][+-]?\d*$/.test(rawVal)) {
+        reasons.push(`第 ${lineNo} 行配置键「${key}」使用了歧义块标量语法（${rawVal}），已拒绝`);
       } else {
-        const unquoted = rawVal.replace(/^['"]|['"]$/g, '').trim();
-        if (unquoted) {
-          bucket[key] = [...(bucket[key] ?? []), unquoted];
+        const parsedVal = parseStrictYamlScalar(rawVal, lineNo, `键「${key}」`);
+        if (parsedVal !== null) {
+          bucket[key] = [parsedVal];
         }
       }
       continue;
@@ -346,8 +522,13 @@ export function auditImplicitComfyExtraModelPathsYaml(
     const rawBase = kv.base_path?.[0]?.trim() ?? '';
     let baseDir = realCodeDir;
     if (rawBase) {
-      if (isUncOrRemotePath(rawBase) || hasParentTraversalSegment(rawBase)) {
-        reasons.push(`段「${sectionName}」的 base_path 非法（UNC 或父目录穿越）：${rawBase}`);
+      if (
+        isUncOrRemotePath(rawBase) ||
+        hasParentTraversalSegment(rawBase) ||
+        hasShellOrEnvExpansion(rawBase) ||
+        hasDriveRelativeWindowsPath(rawBase)
+      ) {
+        reasons.push(`段「${sectionName}」的 base_path 非法（UNC/穿越/环境变量展开/盘符相对路径）：${rawBase}`);
         continue;
       }
       if (path.isAbsolute(rawBase)) {
@@ -376,7 +557,7 @@ export function auditImplicitComfyExtraModelPathsYaml(
       if (key === 'base_path') continue;
       if (key === 'is_default') {
         const flagVal = (values[0] ?? '').toLowerCase();
-        if (flagVal && flagVal !== 'true' && flagVal !== 'false') {
+        if (flagVal !== 'true' && flagVal !== 'false') {
           reasons.push(`段「${sectionName}」的 is_default 值非法：${flagVal}`);
         }
         continue;
@@ -385,12 +566,21 @@ export function auditImplicitComfyExtraModelPathsYaml(
         reasons.push(`段「${sectionName}」包含禁止隐式加载的配置键「${key}」`);
         continue;
       }
+      if (values.length === 0) {
+        reasons.push(`段「${sectionName}」键「${key}」未包含任何有效路径条目`);
+        continue;
+      }
       for (const rawEntry of values) {
         for (const sub of rawEntry.split(/\r?\n/)) {
           const cleaned = sub.trim();
           if (!cleaned) continue;
-          if (isUncOrRemotePath(cleaned) || hasParentTraversalSegment(cleaned)) {
-            reasons.push(`段「${sectionName}」键「${key}」含 UNC/父目录穿越条目：${cleaned}`);
+          if (
+            isUncOrRemotePath(cleaned) ||
+            hasParentTraversalSegment(cleaned) ||
+            hasShellOrEnvExpansion(cleaned) ||
+            hasDriveRelativeWindowsPath(cleaned)
+          ) {
+            reasons.push(`段「${sectionName}」键「${key}」含 UNC/穿越/环境变量展开/盘符相对条目：${cleaned}`);
             continue;
           }
           if (path.isAbsolute(cleaned)) {

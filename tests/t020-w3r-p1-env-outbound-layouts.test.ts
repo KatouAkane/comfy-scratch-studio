@@ -1078,6 +1078,147 @@ describe('W3R-05 [P1]: Binary IPv4/IPv6 classification, DNS pinning & strict red
       code: 'E_ENV_REDIRECT_BLOCKED',
     });
   });
+
+  it('W3R-05 (HTTP/HTTPS connection reuse bound to approved IP): consecutive requests for same hostname:port resolving to different approved IPs reach the newly approved endpoint instead of reusing keep-alive pool', async () => {
+    // 1. Two distinct local HTTP servers listening on the EXACT SAME PORT on 127.0.0.1 vs 127.0.0.2,
+    //    both advertising persistent keep-alive connections!
+    let ep1Hits = 0;
+    let ep2Hits = 0;
+    let ep1Host = '';
+    let ep2Host = '';
+    let ep2LocalAddr = '';
+
+    const ep1 = http.createServer((req, res) => {
+      ep1Hits += 1;
+      ep1Host = req.headers.host ?? '';
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        connection: 'keep-alive',
+        'keep-alive': 'timeout=60, max=100',
+      });
+      res.end(JSON.stringify({ system: { os: 'endpoint_1', argv: [] }, devices: [] }));
+    });
+    ep1.keepAliveTimeout = 60_000;
+    await new Promise<void>((resolve) => ep1.listen(0, '127.0.0.1', () => resolve()));
+    const sharedPort = (ep1.address() as AddressInfo).port;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          ep1.closeAllConnections?.();
+          ep1.close(() => resolve());
+        }),
+    );
+
+    const ep2 = http.createServer((req, res) => {
+      ep2Hits += 1;
+      ep2Host = req.headers.host ?? '';
+      ep2LocalAddr = req.socket.localAddress ?? '';
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        connection: 'keep-alive',
+        'keep-alive': 'timeout=60, max=100',
+      });
+      res.end(JSON.stringify({ system: { os: 'endpoint_2', argv: [] }, devices: [] }));
+    });
+    ep2.keepAliveTimeout = 60_000;
+    await new Promise<void>((resolve) => ep2.listen(sharedPort, '127.0.0.2', () => resolve()));
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          ep2.closeAllConnections?.();
+          ep2.close(() => resolve());
+        }),
+    );
+
+    const sharedOrigin = `http://pool-rebind.lan.test:${sharedPort}`;
+    let currentApprovedIp = '127.0.0.1';
+    const httpClient = new ComfyClient({
+      getBaseUrl: () => sharedOrigin,
+      getTrustedRemoteOrigins: () => new Set([sharedOrigin]),
+      dnsLookup: async () => [currentApprovedIp],
+    });
+
+    const stats1 = await httpClient.getSystemStats();
+    expect(stats1.system.os).toBe('endpoint_1');
+    expect(ep1Hits).toBe(1);
+    expect(ep2Hits).toBe(0);
+    expect(ep1Host).toBe(`pool-rebind.lan.test:${sharedPort}`);
+
+    // Immediately switch approved IP for the EXACT same hostname:port while endpoint 1's keep-alive socket would be idle!
+    currentApprovedIp = '127.0.0.2';
+    const stats2 = await httpClient.getSystemStats();
+    expect(stats2.system.os).toBe('endpoint_2');
+    expect(ep1Hits).toBe(1);
+    expect(ep2Hits).toBe(1);
+    expect(ep2LocalAddr).toBe('127.0.0.2');
+    expect(ep2Host).toBe(`pool-rebind.lan.test:${sharedPort}`);
+
+    // 2. Repeat on HTTPS with TLS SNI & certificate verification across 127.0.0.1 vs 127.0.0.2 on the same port!
+    const { keyPem, certPem } = generateSelfSignedTlsCertForDns('pool-tls-rebind.lan.test');
+    let tlsEp1Hits = 0;
+    let tlsEp2Hits = 0;
+    let tlsEp2Sni = '';
+    let tlsEp2LocalAddr = '';
+    let tlsEp2Host = '';
+
+    const tlsEp1 = https.createServer({ key: keyPem, cert: certPem }, (_req, res) => {
+      tlsEp1Hits += 1;
+      res.writeHead(200, { 'content-type': 'application/json', connection: 'keep-alive' });
+      res.end(JSON.stringify({ system: { os: 'tls_ep_1', argv: [] }, devices: [] }));
+    });
+    tlsEp1.keepAliveTimeout = 60_000;
+    await new Promise<void>((resolve) => tlsEp1.listen(0, '127.0.0.1', () => resolve()));
+    const sharedTlsPort = (tlsEp1.address() as AddressInfo).port;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          tlsEp1.closeAllConnections?.();
+          tlsEp1.close(() => resolve());
+        }),
+    );
+
+    const tlsEp2 = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
+      tlsEp2Hits += 1;
+      const sock = req.socket as TLSSocket;
+      tlsEp2Sni = typeof sock.servername === 'string' ? sock.servername : '';
+      tlsEp2LocalAddr = sock.localAddress ?? '';
+      tlsEp2Host = req.headers.host ?? '';
+      res.writeHead(200, { 'content-type': 'application/json', connection: 'keep-alive' });
+      res.end(JSON.stringify({ system: { os: 'tls_ep_2', argv: [] }, devices: [] }));
+    });
+    tlsEp2.keepAliveTimeout = 60_000;
+    await new Promise<void>((resolve) => tlsEp2.listen(sharedTlsPort, '127.0.0.2', () => resolve()));
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          tlsEp2.closeAllConnections?.();
+          tlsEp2.close(() => resolve());
+        }),
+    );
+
+    const sharedTlsOrigin = `https://pool-tls-rebind.lan.test:${sharedTlsPort}`;
+    let currentTlsIp = '127.0.0.1';
+    const httpsClient = new ComfyClient({
+      getBaseUrl: () => sharedTlsOrigin,
+      getTrustedRemoteOrigins: () => new Set([sharedTlsOrigin]),
+      dnsLookup: async () => [currentTlsIp],
+      tlsCa: certPem,
+    });
+
+    const tlsStats1 = await httpsClient.getSystemStats();
+    expect(tlsStats1.system.os).toBe('tls_ep_1');
+    expect(tlsEp1Hits).toBe(1);
+    expect(tlsEp2Hits).toBe(0);
+
+    currentTlsIp = '127.0.0.2';
+    const tlsStats2 = await httpsClient.getSystemStats();
+    expect(tlsStats2.system.os).toBe('tls_ep_2');
+    expect(tlsEp1Hits).toBe(1);
+    expect(tlsEp2Hits).toBe(1);
+    expect(tlsEp2LocalAddr).toBe('127.0.0.2');
+    expect(tlsEp2Sni).toBe('pool-tls-rebind.lan.test');
+    expect(tlsEp2Host).toBe(`pool-tls-rebind.lan.test:${sharedTlsPort}`);
+  });
 });
 
 describe('W3R-11 [P1]: Legitimate launch configs (IPv6 loopback, static remote origin, DSH CustomNodeManager layout)', () => {

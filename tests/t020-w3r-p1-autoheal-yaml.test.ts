@@ -1,8 +1,10 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { auditImplicitComfyExtraModelPathsYaml } from '../src/host/distro-detector.js';
 import {
   BootstrapProvisioner,
   inspectSimulatorComfyDirOwnership,
@@ -633,5 +635,277 @@ describe('W3R-07 [P1]: Prevents ComfyUI v0.3.27 implicit main.py extra_model_pat
         }),
       ).rejects.toMatchObject({ code: 'E_ENV_UNSAFE_EXTRA_MODEL_PATHS' });
     }
+  });
+
+  it('W3R-07 (real ComfyUI v0.3.27 PyYAML loader parity): rejects duplicate section names, duplicate keys, folded scalars & env/tilde expansion before launch, and verifies legal registered dirs via real Python+PyYAML ComfyUI v0.3.27 loader', async (ctx) => {
+    // Locate a real local Python interpreter with PyYAML installed
+    const pyCandidates = [
+      process.env.COMFY_SCRATCH_TEST_PYTHON ?? '',
+      path.join(os.homedir(), '.dsh', 'comfy-cuda-venv', 'Scripts', 'python.exe'),
+      path.join(os.homedir(), '.dsh', 'comfy-cuda-venv', 'bin', 'python'),
+      'D:\\ai\\DSH\\comfyUI\\.venv\\Scripts\\python.exe',
+      'python',
+      'python3',
+    ].filter(Boolean);
+
+    let realPyWithYaml: string | null = null;
+    for (const cand of pyCandidates) {
+      if (path.isAbsolute(cand) && !existsSync(cand)) continue;
+      try {
+        const out = execFileSync(cand, ['-c', 'import yaml; print(yaml.__version__)'], {
+          encoding: 'utf8',
+          timeout: 5000,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+        if (out) {
+          realPyWithYaml = cand;
+          break;
+        }
+      } catch {
+        // try next
+      }
+    }
+    if (!realPyWithYaml) {
+      ctx.skip();
+      return;
+    }
+
+    // Exact verbatim ComfyUI v0.3.27 `utils/extra_config.py` + `main.py` (`apply_custom_paths`)
+    // executed with REAL PyYAML (`yaml.safe_load`)!
+    const runRealComfyV0327ConfigLoader = (spec: {
+      readonly cwd: string;
+      readonly args: readonly string[];
+    }): {
+      readonly loadedYamlFiles: readonly string[];
+      readonly registered: ReadonlyArray<{ readonly kind: string; readonly path: string; readonly isDefault: boolean }>;
+    } => {
+      const pythonScript = [
+        'import json, os, sys, types, yaml',
+        'cwd = sys.argv[1]',
+        'cli_args = json.loads(sys.argv[2])',
+        'registered = []',
+        'loaded_yaml_files = []',
+        'folder_paths = types.ModuleType("folder_paths")',
+        'def add_model_folder_path(folder_name, full_folder_path, is_default=False):',
+        '    registered.append({"kind": folder_name, "path": full_folder_path, "isDefault": bool(is_default)})',
+        'folder_paths.add_model_folder_path = add_model_folder_path',
+        'sys.modules["folder_paths"] = folder_paths',
+        '',
+        '# Verbatim ComfyUI v0.3.27 utils/extra_config.py::load_extra_path_config',
+        'def load_extra_path_config(yaml_path):',
+        '    loaded_yaml_files.append(os.path.abspath(yaml_path))',
+        '    with open(yaml_path, "r", encoding="utf-8") as stream:',
+        '        config = yaml.safe_load(stream)',
+        '    yaml_dir = os.path.dirname(os.path.abspath(yaml_path))',
+        '    for c in config:',
+        '        conf = config[c]',
+        '        if conf is None:',
+        '            continue',
+        '        base_path = None',
+        '        if "base_path" in conf:',
+        '            base_path = conf.pop("base_path")',
+        '            base_path = os.path.expandvars(os.path.expanduser(base_path))',
+        '            if not os.path.isabs(base_path):',
+        '                base_path = os.path.abspath(os.path.join(yaml_dir, base_path))',
+        '        is_default = False',
+        '        if "is_default" in conf:',
+        '            is_default = conf.pop("is_default")',
+        '        for x in conf:',
+        '            for y in conf[x].split("\\n"):',
+        '                if len(y) == 0:',
+        '                    continue',
+        '                full_path = y',
+        '                if base_path:',
+        '                    full_path = os.path.join(base_path, full_path)',
+        '                elif not os.path.isabs(full_path):',
+        '                    full_path = os.path.abspath(os.path.join(yaml_dir, y))',
+        '                normalized_path = os.path.normpath(full_path)',
+        '                folder_paths.add_model_folder_path(x, normalized_path, is_default)',
+        '',
+        '# Verbatim ComfyUI v0.3.27 main.py::apply_custom_paths',
+        'main_py_path = os.path.join(cwd, "main.py")',
+        'implicit_yaml = os.path.join(os.path.dirname(os.path.realpath(main_py_path)), "extra_model_paths.yaml")',
+        'if os.path.isfile(implicit_yaml):',
+        '    load_extra_path_config(implicit_yaml)',
+        'i = 0',
+        'while i < len(cli_args):',
+        '    if cli_args[i] == "--extra-model-paths-config" and i + 1 < len(cli_args):',
+        '        load_extra_path_config(cli_args[i + 1])',
+        '        i += 2',
+        '    else:',
+        '        i += 1',
+        'print(json.dumps({"loadedYamlFiles": loaded_yaml_files, "registered": registered}))',
+      ].join('\n');
+
+      const stdout = execFileSync(realPyWithYaml!, ['-c', pythonScript, spec.cwd, JSON.stringify(spec.args)], {
+        encoding: 'utf8',
+        timeout: 10_000,
+      });
+      return JSON.parse(stdout) as {
+        readonly loadedYamlFiles: readonly string[];
+        readonly registered: ReadonlyArray<{ readonly kind: string; readonly path: string; readonly isDefault: boolean }>;
+      };
+    };
+
+    const root = await makeTempDir('w3r07-real-pyyaml-');
+    const layout = await createMockTrustedComfyLayout(path.join(root, 'pkg'));
+    const safeBase = path.join(root, 'safe-models-root');
+    const safeLoras = path.join(safeBase, 'loras');
+    const evilBase = path.join(root, 'evil-outside-root');
+    const evilLoras = path.join(evilBase, 'loras');
+    await mkdir(safeLoras, { recursive: true });
+    await mkdir(evilLoras, { recursive: true });
+    const implicitYamlPath = path.join(layout.comfyCodeDir, 'extra_model_paths.yaml');
+
+    // 1. Duplicate `base_path` key (1st safe, 2nd evil):
+    //    First prove with REAL ComfyUI v0.3.27 + PyYAML that last `base_path` wins and registers `evilBase/loras`!
+    await writeFile(
+      implicitYamlPath,
+      [
+        'dup_key_attack:',
+        `  base_path: ${safeBase.replace(/\\/g, '/')}`,
+        `  base_path: ${evilBase.replace(/\\/g, '/')}`,
+        '  loras: loras',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const pyProof = runRealComfyV0327ConfigLoader({ cwd: layout.comfyCodeDir, args: ['main.py'] });
+    expect(pyProof.registered.some((r) => path.resolve(r.path) === path.resolve(evilLoras))).toBe(true);
+
+    // Host audit + prepareComfyLaunchSpec + ProcessManager pre-spawn MUST reject duplicate `base_path`!
+    expect(auditImplicitComfyExtraModelPathsYaml(layout.comfyCodeDir).isSafe).toBe(false);
+    await expect(
+      prepareComfyLaunchSpec({
+        comfyBaseUrl: 'http://127.0.0.1:8188',
+        comfyInstallDir: layout.comfyCodeDir,
+        comfySharedDir: layout.sharedDir,
+        runtimeTempDir: path.join(root, 'rt-dup-base'),
+        pythonExecPath: layout.pythonExecPath,
+        trustContext: layout.trustContext,
+        appDataDir: '',
+      }),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNSAFE_EXTRA_MODEL_PATHS' });
+
+    let spawnCount = 0;
+    const pm = new ProcessManager({
+      settings: {
+        comfyBaseUrl: 'http://127.0.0.1:18399',
+        comfyInstallDir: layout.comfyCodeDir,
+        comfySharedDir: layout.sharedDir,
+        simulatorMode: 'disabled',
+        belowNormalPriority: false,
+        pythonExecPath: layout.pythonExecPath,
+      },
+      probeReady: async () => false,
+      spawner: () => {
+        spawnCount += 1;
+        throw new Error('must not spawn on ambiguous duplicate YAML');
+      },
+      trustContext: layout.trustContext,
+      runtimeTempDir: path.join(root, 'rt-pm-dup'),
+    });
+    await expect(pm.ensureReady()).rejects.toMatchObject({ code: 'E_ENV_UNSAFE_EXTRA_MODEL_PATHS' });
+    expect(spawnCount).toBe(0);
+
+    // 2. Duplicate section name (2nd section overrides 1st in PyYAML) MUST be rejected!
+    await writeFile(
+      implicitYamlPath,
+      [
+        'shared_cfg:',
+        `  base_path: ${safeBase.replace(/\\/g, '/')}`,
+        '  loras: loras',
+        'shared_cfg:',
+        `  base_path: ${evilBase.replace(/\\/g, '/')}`,
+        '  loras: loras',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(auditImplicitComfyExtraModelPathsYaml(layout.comfyCodeDir).isSafe).toBe(false);
+
+    // 3. Duplicate model key (`loras` twice) & quoted/unquoted duplicate (`base_path` + `"base_path"`) MUST be rejected!
+    await writeFile(
+      implicitYamlPath,
+      [
+        'dup_loras:',
+        `  base_path: ${safeBase.replace(/\\/g, '/')}`,
+        '  loras: loras',
+        '  loras: loras',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(auditImplicitComfyExtraModelPathsYaml(layout.comfyCodeDir).isSafe).toBe(false);
+
+    await writeFile(
+      implicitYamlPath,
+      [
+        'quoted_dup:',
+        `  base_path: ${safeBase.replace(/\\/g, '/')}`,
+        `  "base_path": ${evilBase.replace(/\\/g, '/')}`,
+        '  loras: loras',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(auditImplicitComfyExtraModelPathsYaml(layout.comfyCodeDir).isSafe).toBe(false);
+
+    // 4. Ambiguous YAML features (`>` folded scalar, double-quoted `\x2e\x2e` escape, `~` / `%TEMP%` env expansion) MUST be rejected!
+    await writeFile(
+      implicitYamlPath,
+      `folded_cfg:\n  base_path: ${safeBase.replace(/\\/g, '/')}\n  loras: >\n    loras\n`,
+      'utf8',
+    );
+    expect(auditImplicitComfyExtraModelPathsYaml(layout.comfyCodeDir).isSafe).toBe(false);
+
+    await writeFile(
+      implicitYamlPath,
+      `escape_cfg:\n  loras: "\\x2e\\x2e/evil-outside-root/loras"\n`,
+      'utf8',
+    );
+    expect(auditImplicitComfyExtraModelPathsYaml(layout.comfyCodeDir).isSafe).toBe(false);
+
+    await writeFile(
+      implicitYamlPath,
+      `tilde_cfg:\n  base_path: ~\n  loras: loras\n`,
+      'utf8',
+    );
+    expect(auditImplicitComfyExtraModelPathsYaml(layout.comfyCodeDir).isSafe).toBe(false);
+
+    // 5. Legitimate unambiguous implicit YAML + Host sanitized launch YAML:
+    //    Verify exact registered directories using REAL Python+PyYAML ComfyUI v0.3.27 loader!
+    await writeFile(
+      implicitYamlPath,
+      [
+        'legit_section:',
+        `  base_path: ${safeBase.replace(/\\/g, '/')}`,
+        '  loras: |',
+        '    loras',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(auditImplicitComfyExtraModelPathsYaml(layout.comfyCodeDir).isSafe).toBe(true);
+    const legitSpec = await prepareComfyLaunchSpec({
+      comfyBaseUrl: 'http://127.0.0.1:8188',
+      comfyInstallDir: layout.comfyCodeDir,
+      comfySharedDir: layout.sharedDir,
+      runtimeTempDir: path.join(root, 'rt-legit-pyyaml'),
+      pythonExecPath: layout.pythonExecPath,
+      trustContext: layout.trustContext,
+      appDataDir: '',
+    });
+    const realLoaded = runRealComfyV0327ConfigLoader(legitSpec);
+    const registeredLoras = realLoaded.registered
+      .filter((r) => r.kind === 'loras')
+      .map((r) => path.resolve(r.path));
+    const registeredCkpts = realLoaded.registered
+      .filter((r) => r.kind === 'checkpoints')
+      .map((r) => path.resolve(r.path));
+    expect(registeredLoras).toContain(path.resolve(safeLoras));
+    expect(registeredLoras).toContain(path.resolve(path.join(layout.sharedDir, 'models', 'loras')));
+    expect(registeredCkpts).toContain(path.resolve(path.join(layout.sharedDir, 'models', 'checkpoints')));
+    expect(registeredLoras.some((p) => p.includes('evil-outside-root'))).toBe(false);
   });
 });

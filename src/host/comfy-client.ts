@@ -932,6 +932,9 @@ async function sendPinnedNodeComfyHttpRequest(params: {
     path: `${params.targetUrl.pathname}${params.targetUrl.search}`,
     method: params.method,
     headers: reqHeaders,
+    // W3R-05: Disable shared globalAgent keep-alive pooling so consecutive requests for the same
+    // authority can NEVER reuse an idle socket bound to a previously approved IP address!
+    agent: false,
     lookup: buildPinnedLookupFn(params.dest),
     ...(isHttps
       ? {
