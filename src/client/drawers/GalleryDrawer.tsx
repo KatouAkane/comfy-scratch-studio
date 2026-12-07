@@ -227,7 +227,7 @@ export function GalleryDrawer({
           ) : (
             <div className="cs-gallery-grid" data-gallery-grid="true">
               {filteredEntries.map((entry) => {
-                const thumbUrl = entry.imageUrls[0] ?? '';
+                const thumbUrl = store.resolveAssetUrl(entry.imageUrls[0] ?? '');
                 const isPinnedA = snapshot.stageCompare.pinnedAnchorA?.sourceId === entry.entryId;
                 const tierInfo = HARDWARE_TIER_PRESETS[entry.tier];
                 return (

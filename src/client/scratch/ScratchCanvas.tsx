@@ -529,6 +529,7 @@ export function ScratchCanvas({
                         ...(sourceFilename ? { sourceFilename } : {}),
                       })
                     }
+                    resolveAssetUrl={(rawUrl) => store.resolveAssetUrl(rawUrl)}
                   />
 
                   {/* Magnetic Stack Drop Zone below each block */}
@@ -624,6 +625,7 @@ export function ScratchCanvas({
                           ...(category ? { categoryFilter: category } : {}),
                         })
                       }
+                      resolveAssetUrl={(rawUrl) => store.resolveAssetUrl(rawUrl)}
                       onOpenCustomNodesDrawer={() => store.openEnvDrawer({ tab: 'nodes' })}
                       onUploadReferenceImage={(id, file) =>
                         store.uploadReferenceImageForBlock(id, file)

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { KREA2_LARGE_MASK_RATIO_THRESHOLD } from '../../compiler/index.js';
+import { buildRuntimeFetchHeaders } from '../runtime-bridge.js';
 import type { InpaintRefineIntent, StudioStore, StudioStoreSnapshot } from '../store/index.js';
 import { UiIcon } from '../scratch/UiIcons.js';
 import {
@@ -176,8 +177,11 @@ export function InpaintMaskModal({
       let objectUrlToRevoke: string | null = null;
       try {
         let rawBytes: Uint8Array | null = params.bytes ?? null;
-        if (!rawBytes && params.url) {
-          const resp = await fetch(params.url);
+        const resolvedUrl = params.url ? store.resolveAssetUrl(params.url) : '';
+        if (!rawBytes && resolvedUrl) {
+          const bridgeHeaders = buildRuntimeFetchHeaders(store.getRuntimeBridge());
+          const hasHeaders = Object.keys(bridgeHeaders).length > 0;
+          const resp = await fetch(resolvedUrl, hasHeaders ? { headers: bridgeHeaders } : undefined);
           if (!resp.ok) {
             throw new Error(`无法加载参考底图（HTTP ${resp.status}）`);
           }
@@ -201,7 +205,7 @@ export function InpaintMaskModal({
           }
         }
 
-        let imgSrc = params.url ?? '';
+        let imgSrc = resolvedUrl;
         if (rawBytes) {
           const copy = new Uint8Array(rawBytes.byteLength);
           copy.set(rawBytes);

@@ -8,6 +8,7 @@ import { getSharedStudioStore } from './store/index.js';
 import { COMFY_SCRATCH_BASE_CSS } from './styles.js';
 
 export { COMFY_SCRATCH_BASE_CSS } from './styles.js';
+export * from './runtime-bridge.js';
 export * from './store/index.js';
 export * from './scratch/index.js';
 export * from './stage/index.js';

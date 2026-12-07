@@ -1,6 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import type { ToolCallViewProps } from '../../dsh-ambient.js';
 import { HARDWARE_TIER_PRESETS, type HardwareTierId } from '../../shared/index.js';
+import {
+  getDefaultClientRuntimeBridge,
+  resolveRuntimeAssetUrl,
+} from '../runtime-bridge.js';
 import { UiIcon, type UiIconName } from '../scratch/UiIcons.js';
 
 export type ComfyToolViewCardProps = ToolCallViewProps & {
@@ -456,25 +460,28 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
       {/* Rendered output thumbnails for settled image generation calls */}
       {card.outputImageUrls.length > 0 && (
         <div className="cs-tv-gallery" data-toolview-gallery="true">
-          {card.outputImageUrls.map((url, idx) => (
-            <a
-              key={`${url}-${idx}`}
-              href={url}
-              target="_blank"
-              rel="noreferrer"
-              className="cs-tv-thumb-link"
-              title={`查看成图 #${idx + 1}`}
-            >
-              <img
-                className="cs-tv-thumb"
-                src={url}
-                alt={`ComfyUI 生成结果 #${idx + 1}`}
-              />
-              <span className="cs-tv-thumb-caption cs-mono">
-                VAE 512/64 {card.seed !== null ? `· #${card.seed}` : ''}
-              </span>
-            </a>
-          ))}
+          {card.outputImageUrls.map((url, idx) => {
+            const resolvedUrl = resolveRuntimeAssetUrl(getDefaultClientRuntimeBridge(), url);
+            return (
+              <a
+                key={`${url}-${idx}`}
+                href={resolvedUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="cs-tv-thumb-link"
+                title={`查看成图 #${idx + 1}`}
+              >
+                <img
+                  className="cs-tv-thumb"
+                  src={resolvedUrl}
+                  alt={`ComfyUI 生成结果 #${idx + 1}`}
+                />
+                <span className="cs-tv-thumb-caption cs-mono">
+                  VAE 512/64 {card.seed !== null ? `· #${card.seed}` : ''}
+                </span>
+              </a>
+            );
+          })}
         </div>
       )}
 

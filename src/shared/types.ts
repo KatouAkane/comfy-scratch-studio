@@ -12,6 +12,84 @@
 export const COMFY_SCRATCH_CLIENT_CSRF_HEADER = 'x-comfy-scratch-client' as const;
 export const COMFY_SCRATCH_CLIENT_CSRF_VALUE = '1' as const;
 
+/**
+ * Per-session authentication header used by non-same-origin loopback hosts
+ * (Antigravity MCP App sandbox, standalone desktop, generic MCP hosts).
+ */
+export const COMFY_SCRATCH_AUTH_TOKEN_HEADER = 'x-comfy-scratch-token' as const;
+
+export type HostPlatformKind = 'dsh' | 'agy_mcp' | 'standalone_desktop' | 'generic_mcp';
+
+export interface HostCapabilities {
+  readonly platform: HostPlatformKind;
+  readonly showBuiltinSettingsTab: boolean;
+  readonly supportsNativeFloat: boolean;
+  readonly supportsBrowserPopout: boolean;
+  readonly supportsChatBridge: boolean;
+}
+
+export const DEFAULT_DSH_HOST_CAPABILITIES: HostCapabilities = {
+  platform: 'dsh',
+  showBuiltinSettingsTab: false,
+  supportsNativeFloat: true,
+  supportsBrowserPopout: true,
+  supportsChatBridge: false,
+};
+
+export type ComfyScratchSecretKey = 'civitaiApiKey' | 'hfToken' | 'cloudTrainerApiKey';
+
+export const COMFY_SCRATCH_SECRET_KEYS: readonly ComfyScratchSecretKey[] = [
+  'civitaiApiKey',
+  'hfToken',
+  'cloudTrainerApiKey',
+];
+
+export interface ComfyScratchSecretsConfigured {
+  readonly civitaiApiKey: boolean;
+  readonly hfToken: boolean;
+  readonly cloudTrainerApiKey: boolean;
+}
+
+/**
+ * Sanitized public settings view exposed by `GET/POST /comfy-scratch/api/settings`.
+ * NEVER includes plaintext secret values; sensitive credentials appear strictly as booleans.
+ */
+export interface ComfyScratchPublicSettings {
+  readonly comfyBaseUrl: string;
+  readonly comfyInstallDir: string;
+  readonly comfySharedDir: string;
+  readonly simulatorMode: SimulatorMode;
+  readonly hardwareProfile: HardwareProfileSetting;
+  readonly pythonExecPath: string;
+  readonly defaultGateMode: ExecutionGateMode;
+  readonly defaultTier: HardwareTierId;
+  readonly watchdogSilentMs: number;
+  readonly autoPurgeIdleMs: number;
+  readonly belowNormalPriority: boolean;
+  readonly proxyUrl: string;
+  readonly cloudTrainerBaseUrl: string;
+  readonly secretsConfigured: ComfyScratchSecretsConfigured;
+  readonly hostCapabilities: HostCapabilities;
+}
+
+export interface ComfyScratchSettingsPatchRequest {
+  readonly comfyBaseUrl?: string;
+  readonly allowRemoteComfyBaseUrl?: boolean;
+  readonly defaultGateMode?: ExecutionGateMode;
+  readonly defaultTier?: HardwareTierId;
+  readonly watchdogSilentMs?: number;
+  readonly autoPurgeIdleMs?: number;
+  readonly belowNormalPriority?: boolean;
+  readonly proxyUrl?: string;
+  readonly cloudTrainerBaseUrl?: string;
+  readonly secrets?: Partial<Record<ComfyScratchSecretKey, string>>;
+  readonly clearSecrets?: readonly ComfyScratchSecretKey[];
+}
+
+export interface SettingsUpdatedEventPayload {
+  readonly settings: ComfyScratchPublicSettings;
+}
+
 /** 模型架构域：严格隔离 Krea 2 自然语言流与 Illustrious (SDXL) Danbooru 标签流 */
 export type ModelArch = 'krea2' | 'illustrious' | 'universal';
 
@@ -665,7 +743,8 @@ export type SseEventType =
   | 'env_updated'
   | 'workflow_inspected'
   | 'gallery_updated'
-  | 'sweep_updated';
+  | 'sweep_updated'
+  | 'settings_updated';
 
 export interface SseEventEnvelope<TPayload = unknown> {
   readonly seq: number;
@@ -693,6 +772,7 @@ export interface HealthSnapshotPayload {
   readonly activeWorkspaceId: string;
   readonly queueDepth: number;
   readonly idleQueueDepth: number;
+  readonly hostCapabilities?: HostCapabilities;
 }
 
 export type ComfyAgentToolName =

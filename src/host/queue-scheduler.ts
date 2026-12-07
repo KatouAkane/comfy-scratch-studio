@@ -2555,6 +2555,14 @@ export class QueueScheduler {
     }, delayMs);
   }
 
+  /**
+   * Re-arms any pending idle auto-purge timer after a hot settings update
+   * (`autoPurgeIdleMs` changed via `POST /api/settings` or host volatile config).
+   */
+  rescheduleAutoPurge(): void {
+    this.scheduleAutoPurgeIfIdle();
+  }
+
   private dequeueNextRunnable(): InternalJobEntry | null {
     if (this.normalQueue.length > 0) {
       return this.normalQueue.shift() ?? null;

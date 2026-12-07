@@ -264,7 +264,7 @@ export function PreviewStagePanel({
   const handleDownload = (): void => {
     if (!displayedImageUrl || typeof document === 'undefined') return;
     const anchor = document.createElement('a');
-    anchor.href = displayedImageUrl;
+    anchor.href = store.resolveAssetUrl(displayedImageUrl);
     anchor.download = `comfy-scratch-${activeArch}-seed-${activeSeed}.png`;
     anchor.click();
   };
@@ -591,8 +591,8 @@ export function PreviewStagePanel({
 
           {activeComparePair ? (
             <SplitCurtainCompare
-              imageAUrl={activeComparePair.imageAUrl}
-              imageBUrl={activeComparePair.imageBUrl}
+              imageAUrl={store.resolveAssetUrl(activeComparePair.imageAUrl)}
+              imageBUrl={store.resolveAssetUrl(activeComparePair.imageBUrl)}
               labelA={activeComparePair.labelA}
               labelB={activeComparePair.labelB}
               splitPct={snapshot.stageCompare.splitPct}
@@ -601,7 +601,7 @@ export function PreviewStagePanel({
           ) : displayedImageUrl ? (
             <img
               className={`cs-stage-img ${isLiveRunning ? 'cs-stage-img--denoising' : ''}`}
-              src={displayedImageUrl}
+              src={store.resolveAssetUrl(displayedImageUrl)}
               alt={
                 activeJob || activeGalleryEntry
                   ? `${activeArch} Seed ${activeSeed} 去噪预览`
@@ -741,7 +741,11 @@ export function PreviewStagePanel({
                   >
                     <div className="cs-filmstrip-thumb-box">
                       {item.thumbUrl ? (
-                        <img src={item.thumbUrl} alt={`Seed ${item.seed}`} className="cs-filmstrip-thumb" />
+                        <img
+                          src={store.resolveAssetUrl(item.thumbUrl)}
+                          alt={`Seed ${item.seed}`}
+                          className="cs-filmstrip-thumb"
+                        />
                       ) : (
                         <span className="cs-filmstrip-placeholder">
                           {item.status === 'deadlocked_terminated' ? (

@@ -636,6 +636,24 @@ export function ComfyScratchWorkbench({
                       </span>
                     </div>
                   </button>
+                  {snapshot.hostCapabilities.showBuiltinSettingsTab && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-action="open-builtin-settings"
+                      className="cs-compute-pop-item"
+                      onClick={() => {
+                        setComputeMenuOpen(false);
+                        store.openEnvDrawer({ tab: 'settings' });
+                      }}
+                    >
+                      <UiIcon name="wrench" size={14} />
+                      <div className="cs-compute-pop-text">
+                        <strong>连接、代理与密钥设置</strong>
+                        <span>配置 ComfyUI 地址、代理、看门狗与脱敏 API 密钥</span>
+                      </div>
+                    </button>
+                  )}
                 </div>
               )}
             </div>

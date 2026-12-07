@@ -6,8 +6,6 @@ import {
 } from '../../compiler/index.js';
 import {
   BUILTIN_TWIN_GPU_PROFILES,
-  COMFY_SCRATCH_CLIENT_CSRF_HEADER,
-  COMFY_SCRATCH_CLIENT_CSRF_VALUE,
   CURATED_CUSTOM_NODE_PACKS,
   HARDWARE_TIER_PRESETS,
   normalizeDanbooruBareTagKey,
@@ -29,6 +27,9 @@ import {
   type BootstrapJobSnapshot,
   type BootstrapModelCategory,
   type BootstrapModelPackId,
+  type ComfyScratchPublicSettings,
+  type ComfyScratchSecretKey,
+  type ComfyScratchSettingsPatchRequest,
   type CompileOutput,
   type CuratedCustomNodeId,
   type CustomNodeJobSnapshot,
@@ -44,6 +45,7 @@ import {
   type HardwareProfileSetting,
   type HardwareTierId,
   type HealthSnapshotPayload,
+  type HostCapabilities,
   type HydratedModelPackCard,
   type InstalledCustomNodeStatus,
   type LoraCandidateCard,
@@ -73,6 +75,14 @@ import {
   type TwinGpuProfileSpec,
   type WorkflowInspectionReport,
 } from '../../shared/index.js';
+import {
+  buildRuntimeApiUrl,
+  buildRuntimeEventStreamUrl,
+  buildRuntimeFetchHeaders,
+  getDefaultClientRuntimeBridge,
+  resolveRuntimeAssetUrl,
+  type ClientRuntimeBridge,
+} from '../runtime-bridge.js';
 import {
   encodeNonInterlacedRgbaPng,
   synthesizeNonDestructiveRgba,
@@ -197,7 +207,15 @@ export interface TrainingDrawerState {
   readonly unreadAgentDraftCount: number;
 }
 
-export type EnvDrawerTab = 'bootstrap' | 'existing' | 'nodes' | 'inspect';
+export type EnvDrawerTab = 'bootstrap' | 'existing' | 'nodes' | 'inspect' | 'settings';
+
+export interface HostSettingsDrawerState {
+  readonly data: ComfyScratchPublicSettings | null;
+  readonly isLoading: boolean;
+  readonly isSaving: boolean;
+  readonly lastErrorZh: string | null;
+  readonly lastSavedAt: string | null;
+}
 
 export type EnvModelCategoryFilter =
   | BootstrapModelCategory
@@ -723,6 +741,8 @@ export interface StudioStoreSnapshot {
   readonly inpaintModal: InpaintMaskModalState;
   readonly sweep: BatchSweepDrawerState;
   readonly learningMode: boolean;
+  readonly hostCapabilities: HostCapabilities;
+  readonly hostSettings: HostSettingsDrawerState;
 }
 
 export interface StudioTransport {
@@ -1189,6 +1209,20 @@ export interface StudioTransport {
     readonly compiled?: CompileOutput;
     readonly error?: string;
   }>;
+  readonly fetchHostSettings?: () => Promise<{
+    readonly ok: boolean;
+    readonly settings?: ComfyScratchPublicSettings;
+    readonly error?: string;
+  }>;
+  readonly updateHostSettings?: (patch: ComfyScratchSettingsPatchRequest) => Promise<{
+    readonly ok: boolean;
+    readonly settings?: ComfyScratchPublicSettings;
+    readonly health?: HealthSnapshotPayload;
+    readonly updatedSecretKeys?: readonly ComfyScratchSecretKey[];
+    readonly clearedSecretKeys?: readonly ComfyScratchSecretKey[];
+    readonly code?: string;
+    readonly error?: string;
+  }>;
   readonly openEventStream?: (
     onEvent: (envelope: SseEventEnvelope) => void,
     onStatus: (status: SseConnectionState) => void,
@@ -1201,6 +1235,7 @@ export interface CreateStudioStoreOptions {
   readonly maxUndoHistory?: number;
   readonly rejectFeedbackMs?: number;
   readonly undoToastMs?: number;
+  readonly runtimeBridge?: ClientRuntimeBridge;
   readonly transport?: StudioTransport;
   /** Overrides the persisted 萌新学习模式 preference (tests / SSR). */
   readonly initialLearningMode?: boolean;
@@ -1396,20 +1431,46 @@ const DEFAULT_ENV_STATE: EnvDrawerState = {
   localModels: EMPTY_INSTALLED_MODELS,
 };
 
-/**
- * Creates the default relative-path browser transport (PROJECT_RULES.md §1 & §6.3).
- * Never hardcodes localhost ports or assumes an `http:` origin.
- */
-const JSON_WRITE_HEADERS: Readonly<Record<string, string>> = {
-  'content-type': 'application/json',
-  [COMFY_SCRATCH_CLIENT_CSRF_HEADER]: COMFY_SCRATCH_CLIENT_CSRF_VALUE,
+const DEFAULT_HOST_SETTINGS_STATE: HostSettingsDrawerState = {
+  data: null,
+  isLoading: false,
+  isSaving: false,
+  lastErrorZh: null,
+  lastSavedAt: null,
 };
 
-export function createRelativeHostTransport(): StudioTransport {
+/**
+ * Creates the host-agnostic browser transport driven by `ClientRuntimeBridge` (T021-A).
+ * Under DSH default bridge: uses relative `'comfy-scratch/api/...'` paths with zero hardcoded ports.
+ * Under AGY / Standalone bridge: uses injected loopback `apiBaseUrl` + `X-Comfy-Scratch-Token` / `?token=`.
+ */
+export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTransport {
+  const resolvedBridge = bridge ?? getDefaultClientRuntimeBridge();
+  const readHeaders = buildRuntimeFetchHeaders(resolvedBridge);
+  const hasReadHeaders = Object.keys(readHeaders).length > 0;
+  const writeHeaders = buildRuntimeFetchHeaders(resolvedBridge, { isWrite: true, json: true });
+
+  const fetchGet = (subPath: string): Promise<Response> =>
+    fetch(
+      buildRuntimeApiUrl(resolvedBridge, subPath),
+      hasReadHeaders ? { cache: 'no-store', headers: readHeaders } : { cache: 'no-store' },
+    );
+
+  const fetchWrite = (
+    subPath: string,
+    method: 'POST' | 'PUT',
+    body: string,
+  ): Promise<Response> =>
+    fetch(buildRuntimeApiUrl(resolvedBridge, subPath), {
+      method,
+      headers: writeHeaders,
+      body,
+    });
+
   return {
     async fetchWorkspace() {
       if (typeof fetch !== 'function') return null;
-      const resp = await fetch('comfy-scratch/api/workspace', { cache: 'no-store' });
+      const resp = await fetchGet('api/workspace');
       if (!resp.ok) return null;
       return (await resp.json()) as {
         readonly workspace?: ScratchWorkspaceAst;
@@ -1418,14 +1479,14 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async putWorkspace(workspace, options) {
       if (typeof fetch !== 'function') return;
-      const resp = await fetch('comfy-scratch/api/workspace', {
-        method: 'PUT',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify({
+      const resp = await fetchWrite(
+        'api/workspace',
+        'PUT',
+        JSON.stringify({
           workspace,
           ...(options?.baseRevision !== undefined ? { baseRevision: options.baseRevision } : {}),
         }),
-      });
+      );
       const parsed = (await resp.json().catch(() => ({}))) as {
         readonly ok?: boolean;
         readonly code?: string;
@@ -1441,11 +1502,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async setWorkspaceGateMode(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持切换安全门禁' };
-      const resp = await fetch('comfy-scratch/api/workspace/gate-mode', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/workspace/gate-mode', 'POST', JSON.stringify(params));
       const parsed = (await resp.json().catch(() => ({}))) as {
         readonly ok?: boolean;
         readonly code?: string;
@@ -1472,15 +1529,15 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async applyPreset(presetId, tier, options) {
       if (typeof fetch !== 'function') return;
-      const resp = await fetch('comfy-scratch/api/workspace/preset', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify({
+      const resp = await fetchWrite(
+        'api/workspace/preset',
+        'POST',
+        JSON.stringify({
           presetId,
           ...(tier ? { tier } : {}),
           ...(options?.baseRevision !== undefined ? { baseRevision: options.baseRevision } : {}),
         }),
-      });
+      );
       const parsed = (await resp.json().catch(() => ({}))) as {
         readonly ok?: boolean;
         readonly code?: string;
@@ -1497,7 +1554,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async fetchPresets() {
       if (typeof fetch !== 'function') return { ok: false };
-      const resp = await fetch('comfy-scratch/api/presets', { cache: 'no-store' });
+      const resp = await fetchGet('api/presets');
       if (!resp.ok) return { ok: false };
       return (await resp.json()) as {
         readonly ok: boolean;
@@ -1506,11 +1563,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async saveCustomPreset(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持保存模板请求' };
-      const resp = await fetch('comfy-scratch/api/presets/save', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/presets/save', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly created?: boolean;
@@ -1522,11 +1575,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async deleteCustomPreset(presetId) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持删除模板请求' };
-      const resp = await fetch('comfy-scratch/api/presets/delete', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify({ presetId }),
-      });
+      const resp = await fetchWrite('api/presets/delete', 'POST', JSON.stringify({ presetId }));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly deletedPresetId?: string;
@@ -1536,59 +1585,39 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async submitQueue(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持提交请求' };
-      const resp = await fetch('comfy-scratch/api/queue/submit', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/queue/submit', 'POST', JSON.stringify(params));
       return (await resp.json()) as { ok: boolean; status?: string; job?: QueueJobRecord; error?: string };
     },
     async retryDeadlockedJob(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持重试请求' };
-      const resp = await fetch('comfy-scratch/api/queue/retry-deadlock', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/queue/retry-deadlock', 'POST', JSON.stringify(params));
       return (await resp.json()) as { ok: boolean; status?: string; job?: QueueJobRecord; error?: string };
     },
     async cancelJob(jobId) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持取消请求' };
-      const resp = await fetch('comfy-scratch/api/queue/cancel', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify({ jobId }),
-      });
+      const resp = await fetchWrite('api/queue/cancel', 'POST', JSON.stringify({ jobId }));
       return (await resp.json()) as { ok: boolean; job?: QueueJobRecord; error?: string };
     },
     async purgeVram() {
       if (typeof fetch !== 'function') return { ok: false };
-      const resp = await fetch('comfy-scratch/api/queue/free', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: '{}',
-      });
+      const resp = await fetchWrite('api/queue/free', 'POST', '{}');
       return { ok: resp.ok };
     },
     async updateIdlePolicy(patch) {
       if (typeof fetch !== 'function') return { ok: false };
-      const resp = await fetch('comfy-scratch/api/queue/idle-config', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(patch),
-      });
+      const resp = await fetchWrite('api/queue/idle-config', 'POST', JSON.stringify(patch));
       if (!resp.ok) return { ok: false };
       return (await resp.json()) as { ok: boolean; idleState?: Partial<IdlePolicyView> };
     },
     async fetchPopoutInfo() {
       if (typeof fetch !== 'function') return null;
-      const resp = await fetch('comfy-scratch/api/stage/popout-info', { cache: 'no-store' });
+      const resp = await fetchGet('api/stage/popout-info');
       if (!resp.ok) return null;
       return (await resp.json()) as StagePopoutInfoPayload;
     },
     async fetchLocalModels() {
       if (typeof fetch !== 'function') return { ok: false };
-      const resp = await fetch('comfy-scratch/api/models', { cache: 'no-store' });
+      const resp = await fetchGet('api/models');
       if (!resp.ok) return { ok: false };
       return (await resp.json()) as {
         ok: boolean;
@@ -1597,10 +1626,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async probeLoraConnectivity(domesticOnly = false) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持连通性探测' };
-      const resp = await fetch(
-        `comfy-scratch/api/lora/probe?domesticOnly=${domesticOnly ? 'true' : 'false'}`,
-        { cache: 'no-store' },
-      );
+      const resp = await fetchGet(`api/lora/probe?domesticOnly=${domesticOnly ? 'true' : 'false'}`);
       return (await resp.json()) as {
         ok: boolean;
         proxyProbe?: ProxyProbeStatus;
@@ -1615,37 +1641,25 @@ export function createRelativeHostTransport(): StudioTransport {
         domesticOnly: params.domesticOnly ? 'true' : 'false',
         ...(params.refresh ? { refresh: 'true' } : {}),
       });
-      const resp = await fetch(`comfy-scratch/api/lora/trending?${qs.toString()}`, { cache: 'no-store' });
+      const resp = await fetchGet(`api/lora/trending?${qs.toString()}`);
       if (!resp.ok) return { ok: false, error: `热门榜单读取失败（HTTP ${resp.status}）` };
       return (await resp.json()) as { ok: boolean; error?: string } & Partial<LoraTrendingFeedResult>;
     },
     async searchLoras(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持搜 LoRA 请求' };
-      const resp = await fetch('comfy-scratch/api/lora/search', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/lora/search', 'POST', JSON.stringify(params));
       return (await resp.json()) as { ok: boolean; error?: string } & Partial<LoraSearchResultPayload>;
     },
     async confirmDownloadLora(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持 LoRA 下载' };
-      const resp = await fetch('comfy-scratch/api/lora/download', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/lora/download', 'POST', JSON.stringify(params));
       return (await resp.json()) as
         | LoraDownloadResultPayload
         | { readonly ok: false; readonly code?: string; readonly error?: string };
     },
     async mountLocalLora(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持挂载请求' };
-      const resp = await fetch('comfy-scratch/api/lora/mount', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/lora/mount', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly blockId?: string;
@@ -1655,7 +1669,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async fetchTrainingState() {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持获取炼丹状态' };
-      const resp = await fetch('comfy-scratch/api/training/state', { cache: 'no-store' });
+      const resp = await fetchGet('api/training/state');
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly session?: TrainingSessionSnapshot | null;
@@ -1664,11 +1678,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async upsertTrainingSession(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持炼丹会话请求' };
-      const resp = await fetch('comfy-scratch/api/training/session', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/training/session', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly session?: TrainingSessionSnapshot;
@@ -1677,11 +1687,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async importTrainingDataset(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持图集导入' };
-      const resp = await fetch('comfy-scratch/api/training/dataset/import', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/training/dataset/import', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly session?: TrainingSessionSnapshot;
@@ -1691,11 +1697,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async curateTrainingDataset(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持图集校对' };
-      const resp = await fetch('comfy-scratch/api/training/dataset/curate', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/training/dataset/curate', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly session?: TrainingSessionSnapshot;
@@ -1704,11 +1706,11 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async confirmTrainingGrid(sessionId) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持图集确认' };
-      const resp = await fetch('comfy-scratch/api/training/dataset/confirm', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(sessionId ? { sessionId } : {}),
-      });
+      const resp = await fetchWrite(
+        'api/training/dataset/confirm',
+        'POST',
+        JSON.stringify(sessionId ? { sessionId } : {}),
+      );
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly session?: TrainingSessionSnapshot;
@@ -1717,11 +1719,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async approveTraining(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持炼丹审批' };
-      const resp = await fetch('comfy-scratch/api/training/approve', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/training/approve', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly session?: TrainingSessionSnapshot;
@@ -1731,11 +1729,11 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async cancelTraining(sessionId) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持取消炼丹' };
-      const resp = await fetch('comfy-scratch/api/training/cancel', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(sessionId ? { sessionId } : {}),
-      });
+      const resp = await fetchWrite(
+        'api/training/cancel',
+        'POST',
+        JSON.stringify(sessionId ? { sessionId } : {}),
+      );
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly session?: TrainingSessionSnapshot;
@@ -1744,18 +1742,14 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async buildTrainingVerificationCanvas(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持生成验收画布' };
-      const resp = await fetch('comfy-scratch/api/training/verify-canvas', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/training/verify-canvas', 'POST', JSON.stringify(params));
       return (await resp.json()) as
         | (TrainingVerifyCanvasResultPayload & { readonly session?: TrainingSessionSnapshot })
         | { readonly ok: false; readonly error?: string };
     },
     async inspectEnvironment() {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持环境体检' };
-      const resp = await fetch('comfy-scratch/api/env/inspect', { cache: 'no-store' });
+      const resp = await fetchGet('api/env/inspect');
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly report?: EnvironmentDiagnosticReport;
@@ -1773,11 +1767,11 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async scanExistingDistros(customRootDir) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持扫描整合包' };
-      const resp = await fetch('comfy-scratch/api/env/scan', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(customRootDir ? { customRootDir } : {}),
-      });
+      const resp = await fetchWrite(
+        'api/env/scan',
+        'POST',
+        JSON.stringify(customRootDir ? { customRootDir } : {}),
+      );
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly candidates?: readonly DiscoveredDistroCandidate[];
@@ -1786,11 +1780,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async applyEnvironmentConfig(patch) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持切换环境配置' };
-      const resp = await fetch('comfy-scratch/api/env/apply', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(patch),
-      });
+      const resp = await fetchWrite('api/env/apply', 'POST', JSON.stringify(patch));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly report?: EnvironmentDiagnosticReport;
@@ -1802,11 +1792,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async prepareBootstrapPlan(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持生成部署确认单' };
-      const resp = await fetch('comfy-scratch/api/env/bootstrap/prepare', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/env/bootstrap/prepare', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly job?: BootstrapJobSnapshot;
@@ -1816,11 +1802,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async claimBootstrapToken(planId) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持领取部署确认凭证' };
-      const resp = await fetch('comfy-scratch/api/env/bootstrap/claim', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify({ planId }),
-      });
+      const resp = await fetchWrite('api/env/bootstrap/claim', 'POST', JSON.stringify({ planId }));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly planId?: string;
@@ -1831,11 +1813,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async startApprovedBootstrap(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持启动部署' };
-      const resp = await fetch('comfy-scratch/api/env/bootstrap/start', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/env/bootstrap/start', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly job?: BootstrapJobSnapshot;
@@ -1845,11 +1823,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async cancelBootstrap() {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持取消部署' };
-      const resp = await fetch('comfy-scratch/api/env/bootstrap/cancel', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: '{}',
-      });
+      const resp = await fetchWrite('api/env/bootstrap/cancel', 'POST', '{}');
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly job?: BootstrapJobSnapshot | null;
@@ -1858,11 +1832,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async useInstalledBasePack(packId) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持切换底座' };
-      const resp = await fetch('comfy-scratch/api/env/bootstrap/use-pack', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify({ packId }),
-      });
+      const resp = await fetchWrite('api/env/bootstrap/use-pack', 'POST', JSON.stringify({ packId }));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly workspace?: ScratchWorkspaceAst;
@@ -1872,11 +1842,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async uploadInputImage(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持上传参考图' };
-      const resp = await fetch('comfy-scratch/api/media/upload-input', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/media/upload-input', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly filename?: string;
@@ -1892,11 +1858,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async prepareCustomNodes(selectedNodes) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持生成扩展节点确认单' };
-      const resp = await fetch('comfy-scratch/api/env/nodes/prepare', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify({ selectedNodes }),
-      });
+      const resp = await fetchWrite('api/env/nodes/prepare', 'POST', JSON.stringify({ selectedNodes }));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly job?: CustomNodeJobSnapshot;
@@ -1905,11 +1867,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async claimCustomNodeToken(ticketId) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持领取扩展确认凭证' };
-      const resp = await fetch('comfy-scratch/api/env/nodes/claim', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify({ ticketId }),
-      });
+      const resp = await fetchWrite('api/env/nodes/claim', 'POST', JSON.stringify({ ticketId }));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly ticketId?: string;
@@ -1920,11 +1878,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async startApprovedCustomNodes(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持安装扩展节点' };
-      const resp = await fetch('comfy-scratch/api/env/nodes/install', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/env/nodes/install', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly job?: CustomNodeJobSnapshot;
@@ -1934,18 +1888,12 @@ export function createRelativeHostTransport(): StudioTransport {
       };
     },
     async recoverCustomNode(jobId) {
-      const resp = await fetch('comfy-scratch/api/env/nodes/recover', {
-        method: 'POST', headers: JSON_WRITE_HEADERS, body: JSON.stringify({ jobId }),
-      });
+      const resp = await fetchWrite('api/env/nodes/recover', 'POST', JSON.stringify({ jobId }));
       return await resp.json();
     },
     async toggleCustomNode(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持切换扩展节点状态' };
-      const resp = await fetch('comfy-scratch/api/env/nodes/toggle', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/env/nodes/toggle', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly nodes?: readonly InstalledCustomNodeStatus[];
@@ -1955,11 +1903,11 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async selectTwinProfile(profileId) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持切换仿真显卡画像' };
-      const resp = await fetch('comfy-scratch/api/env/twin-profiles/select', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify({ profileId }),
-      });
+      const resp = await fetchWrite(
+        'api/env/twin-profiles/select',
+        'POST',
+        JSON.stringify({ profileId }),
+      );
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly activeProfileId?: TwinGpuProfileId;
@@ -1972,11 +1920,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async saveCustomTwinProfile(input) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持保存自定义仿真显卡' };
-      const resp = await fetch('comfy-scratch/api/env/twin-profiles/save', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(input),
-      });
+      const resp = await fetchWrite('api/env/twin-profiles/save', 'POST', JSON.stringify(input));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly created?: TwinGpuProfileSpec;
@@ -1990,11 +1934,11 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async deleteCustomTwinProfile(profileId) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持删除自定义仿真显卡' };
-      const resp = await fetch('comfy-scratch/api/env/twin-profiles/delete', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify({ profileId }),
-      });
+      const resp = await fetchWrite(
+        'api/env/twin-profiles/delete',
+        'POST',
+        JSON.stringify({ profileId }),
+      );
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly activeProfileId?: TwinGpuProfileId;
@@ -2006,11 +1950,7 @@ export function createRelativeHostTransport(): StudioTransport {
       };
     },
     async inspectWorkflow(params) {
-      const resp = await fetch('comfy-scratch/api/workflow/inspect', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/workflow/inspect', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly report?: WorkflowInspectionReport;
@@ -2026,7 +1966,7 @@ export function createRelativeHostTransport(): StudioTransport {
       if (filter?.arch && filter.arch !== 'all') qs.set('arch', filter.arch);
       if (filter?.starredOnly) qs.set('starredOnly', 'true');
       const suffix = qs.toString() ? `?${qs.toString()}` : '';
-      const resp = await fetch(`comfy-scratch/api/gallery/list${suffix}`);
+      const resp = await fetchGet(`api/gallery/list${suffix}`);
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly entries?: readonly GalleryArtworkRecord[];
@@ -2035,11 +1975,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async starGalleryEntry(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持星标操作' };
-      const resp = await fetch('comfy-scratch/api/gallery/star', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/gallery/star', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly entry?: GalleryArtworkRecord;
@@ -2049,11 +1985,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async deleteGalleryEntry(entryId) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持删除作品' };
-      const resp = await fetch('comfy-scratch/api/gallery/delete', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify({ entryId }),
-      });
+      const resp = await fetchWrite('api/gallery/delete', 'POST', JSON.stringify({ entryId }));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly deletedEntryId?: string;
@@ -2063,11 +1995,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async restoreGalleryEntry(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持恢复配方' };
-      const resp = await fetch('comfy-scratch/api/gallery/restore', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/gallery/restore', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly entry?: GalleryArtworkRecord;
@@ -2078,11 +2006,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async sendGalleryToInput(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持送入参考图' };
-      const resp = await fetch('comfy-scratch/api/gallery/send-to-input', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/gallery/send-to-input', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly relativePath?: string;
@@ -2095,7 +2019,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async fetchSweepStatus() {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持读取批次状态' };
-      const resp = await fetch('comfy-scratch/api/sweep/status', { method: 'GET' });
+      const resp = await fetchGet('api/sweep/status');
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly sweep?: BatchSweepSnapshot | null;
@@ -2104,11 +2028,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async previewBatchSweep(request) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持批次预检' };
-      const resp = await fetch('comfy-scratch/api/sweep/preview', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(request),
-      });
+      const resp = await fetchWrite('api/sweep/preview', 'POST', JSON.stringify(request));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly preview?: BatchSweepPreviewResult;
@@ -2127,11 +2047,7 @@ export function createRelativeHostTransport(): StudioTransport {
             ...(params.sweepId ? { sweepId: params.sweepId } : {}),
             userApproved: params.userApproved,
           };
-      const resp = await fetch('comfy-scratch/api/sweep/start', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(bodyPayload),
-      });
+      const resp = await fetchWrite('api/sweep/start', 'POST', JSON.stringify(bodyPayload));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly status?: string;
@@ -2142,11 +2058,11 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async cancelBatchSweep(sweepId) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持停止批次' };
-      const resp = await fetch('comfy-scratch/api/sweep/cancel', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(sweepId ? { sweepId } : {}),
-      });
+      const resp = await fetchWrite(
+        'api/sweep/cancel',
+        'POST',
+        JSON.stringify(sweepId ? { sweepId } : {}),
+      );
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly sweep?: BatchSweepSnapshot | null;
@@ -2155,11 +2071,7 @@ export function createRelativeHostTransport(): StudioTransport {
     },
     async applySweepCell(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持采纳网格参数' };
-      const resp = await fetch('comfy-scratch/api/sweep/apply-cell', {
-        method: 'POST',
-        headers: JSON_WRITE_HEADERS,
-        body: JSON.stringify(params),
-      });
+      const resp = await fetchWrite('api/sweep/apply-cell', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
         readonly ok: boolean;
         readonly cellIndex?: number;
@@ -2169,13 +2081,49 @@ export function createRelativeHostTransport(): StudioTransport {
         readonly error?: string;
       };
     },
+    async fetchHostSettings() {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持读取宿主设置' };
+      const resp = await fetchGet('api/settings');
+      const parsed = (await resp.json().catch(() => ({}))) as {
+        readonly ok?: boolean;
+        readonly settings?: ComfyScratchPublicSettings;
+        readonly error?: string;
+      };
+      return {
+        ok: resp.ok && parsed.ok === true,
+        ...(parsed.settings ? { settings: parsed.settings } : {}),
+        ...(parsed.error ? { error: parsed.error } : {}),
+      };
+    },
+    async updateHostSettings(patch) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持保存宿主设置' };
+      const resp = await fetchWrite('api/settings', 'POST', JSON.stringify(patch));
+      const parsed = (await resp.json().catch(() => ({}))) as {
+        readonly ok?: boolean;
+        readonly settings?: ComfyScratchPublicSettings;
+        readonly health?: HealthSnapshotPayload;
+        readonly updatedSecretKeys?: readonly ComfyScratchSecretKey[];
+        readonly clearedSecretKeys?: readonly ComfyScratchSecretKey[];
+        readonly code?: string;
+        readonly error?: string;
+      };
+      return {
+        ok: resp.ok && parsed.ok === true,
+        ...(parsed.settings ? { settings: parsed.settings } : {}),
+        ...(parsed.health ? { health: parsed.health } : {}),
+        ...(parsed.updatedSecretKeys ? { updatedSecretKeys: parsed.updatedSecretKeys } : {}),
+        ...(parsed.clearedSecretKeys ? { clearedSecretKeys: parsed.clearedSecretKeys } : {}),
+        ...(parsed.code ? { code: parsed.code } : {}),
+        ...(parsed.error ? { error: parsed.error } : {}),
+      };
+    },
     openEventStream(onEvent, onStatus) {
       if (typeof EventSource !== 'function') {
         onStatus('offline');
         return () => {};
       }
       onStatus('connecting');
-      const es = new EventSource('comfy-scratch/api/events');
+      const es = new EventSource(buildRuntimeEventStreamUrl(resolvedBridge));
       const eventTypes: readonly SseEventEnvelope['type'][] = [
         'snapshot',
         'workspace_updated',
@@ -2193,6 +2141,7 @@ export function createRelativeHostTransport(): StudioTransport {
         'workflow_inspected',
         'gallery_updated',
         'sweep_updated',
+        'settings_updated',
       ];
       const handleMessage = (raw: Event) => {
         const msg = raw as MessageEvent<string>;
@@ -2223,11 +2172,15 @@ export function createRelativeHostTransport(): StudioTransport {
   };
 }
 
+/** Backwards-compatible alias for `createHostTransport`. */
+export const createRelativeHostTransport = createHostTransport;
+
 export class StudioStore {
   private readonly listeners = new Set<() => void>();
   private readonly maxUndo: number;
   private readonly rejectFeedbackMs: number;
   private readonly undoToastMs: number;
+  private readonly runtimeBridge: ClientRuntimeBridge;
   private readonly transport: StudioTransport;
   private readonly now: () => number;
   private loraTrendingReqSeq = 0;
@@ -2268,6 +2221,8 @@ export class StudioStore {
   private inpaintModal: InpaintMaskModalState = DEFAULT_INPAINT_MODAL_STATE;
   private sweep: BatchSweepDrawerState = DEFAULT_SWEEP_STATE;
   private learningMode: boolean;
+  private hostCapabilities: HostCapabilities;
+  private hostSettings: HostSettingsDrawerState = DEFAULT_HOST_SETTINGS_STATE;
 
   private noticeSeq = 0;
   private rejectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2311,7 +2266,9 @@ export class StudioStore {
     this.maxUndo = options.maxUndoHistory ?? DEFAULT_MAX_UNDO;
     this.rejectFeedbackMs = options.rejectFeedbackMs ?? DEFAULT_REJECT_MS;
     this.undoToastMs = options.undoToastMs ?? DEFAULT_UNDO_TOAST_MS;
-    this.transport = options.transport ?? createRelativeHostTransport();
+    this.runtimeBridge = options.runtimeBridge ?? getDefaultClientRuntimeBridge();
+    this.hostCapabilities = { ...this.runtimeBridge.capabilities };
+    this.transport = options.transport ?? createHostTransport(this.runtimeBridge);
     this.now = options.now ?? (() => Date.now());
     this.customPresets = options.initialCustomPresets ? [...options.initialCustomPresets] : [];
     this.learningMode = options.initialLearningMode ?? readLearningModePreference();
@@ -2325,6 +2282,14 @@ export class StudioStore {
     this.compiled = compileWorkspaceAst(this.workspace);
     this.health = createDefaultHealth(this.workspace);
     this.cachedSnapshot = this.buildSnapshot();
+  }
+
+  getRuntimeBridge(): ClientRuntimeBridge {
+    return this.runtimeBridge;
+  }
+
+  resolveAssetUrl(rawUrl: string | null | undefined): string {
+    return resolveRuntimeAssetUrl(this.runtimeBridge, rawUrl);
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -2385,6 +2350,8 @@ export class StudioStore {
       inpaintModal: this.inpaintModal,
       sweep: this.sweep,
       learningMode: this.learningMode,
+      hostCapabilities: this.hostCapabilities,
+      hostSettings: this.hostSettings,
     };
   }
 
@@ -4927,6 +4894,9 @@ export class StudioStore {
     };
     this.emit();
     void this.refreshEnvironmentInspection();
+    if (inferredTab === 'settings' || this.hostCapabilities.showBuiltinSettingsTab) {
+      void this.refreshHostSettings();
+    }
   }
 
   closeEnvDrawer(): void {
@@ -4955,6 +4925,92 @@ export class StudioStore {
       lastErrorZh: null,
     };
     this.emit();
+    if (tab === 'settings') {
+      void this.refreshHostSettings();
+    }
+  }
+
+  async refreshHostSettings(): Promise<ComfyScratchPublicSettings | null> {
+    if (!this.transport.fetchHostSettings) return this.hostSettings.data;
+    this.hostSettings = {
+      ...this.hostSettings,
+      isLoading: true,
+      lastErrorZh: null,
+    };
+    this.emit();
+    try {
+      const res = await this.transport.fetchHostSettings();
+      if (res.ok && res.settings) {
+        this.hostCapabilities = { ...res.settings.hostCapabilities };
+        this.hostSettings = {
+          ...this.hostSettings,
+          data: res.settings,
+          isLoading: false,
+          lastErrorZh: null,
+        };
+        this.emit();
+        return res.settings;
+      }
+      this.hostSettings = {
+        ...this.hostSettings,
+        isLoading: false,
+        lastErrorZh: res.error ?? '读取运行设置失败',
+      };
+      this.emit();
+      return null;
+    } catch {
+      this.hostSettings = {
+        ...this.hostSettings,
+        isLoading: false,
+        lastErrorZh: '无法连接宿主读取运行设置',
+      };
+      this.emit();
+      return null;
+    }
+  }
+
+  async saveHostSettings(patch: ComfyScratchSettingsPatchRequest): Promise<boolean> {
+    if (!this.transport.updateHostSettings) return false;
+    this.hostSettings = {
+      ...this.hostSettings,
+      isSaving: true,
+      lastErrorZh: null,
+    };
+    this.emit();
+    try {
+      const res = await this.transport.updateHostSettings(patch);
+      if (res.ok && res.settings) {
+        if (res.health) {
+          this.health = res.health;
+        }
+        this.hostCapabilities = { ...res.settings.hostCapabilities };
+        this.hostSettings = {
+          data: res.settings,
+          isLoading: false,
+          isSaving: false,
+          lastErrorZh: null,
+          lastSavedAt: new Date(this.now()).toISOString(),
+        };
+        this.flashStatus('运行设置已保存并热生效');
+        this.emit();
+        return true;
+      }
+      this.hostSettings = {
+        ...this.hostSettings,
+        isSaving: false,
+        lastErrorZh: res.error ?? '保存设置失败，请检查输入项',
+      };
+      this.emit();
+      return false;
+    } catch {
+      this.hostSettings = {
+        ...this.hostSettings,
+        isSaving: false,
+        lastErrorZh: '保存设置请求异常',
+      };
+      this.emit();
+      return false;
+    }
   }
 
   setEnvCategoryFilter(categoryFilter: EnvModelCategoryFilter): void {
@@ -7956,7 +8012,21 @@ export class StudioStore {
 
     if (envelope.type === 'snapshot') {
       if (payload.health && typeof payload.health === 'object') {
-        this.health = payload.health as HealthSnapshotPayload;
+        const nextHealth = payload.health as HealthSnapshotPayload;
+        this.health = nextHealth;
+        if (nextHealth.hostCapabilities) {
+          this.hostCapabilities = { ...nextHealth.hostCapabilities };
+        }
+      }
+      if (payload.publicSettings && typeof payload.publicSettings === 'object') {
+        const incomingSettings = payload.publicSettings as ComfyScratchPublicSettings;
+        if (incomingSettings.hostCapabilities) {
+          this.hostCapabilities = { ...incomingSettings.hostCapabilities };
+        }
+        this.hostSettings = {
+          ...this.hostSettings,
+          data: incomingSettings,
+        };
       }
       if (Array.isArray(payload.jobs)) {
         this.jobs = payload.jobs as QueueJobRecord[];
@@ -8543,6 +8613,22 @@ export class StudioStore {
             `DeepSeek 已规划「${incoming.titleZh}」（${incoming.totalCells} 格），待您打开工坊确认启动`,
           );
         }
+        this.emit();
+      }
+      return;
+    }
+
+    if (envelope.type === 'settings_updated') {
+      const rawObj = payload as { readonly settings?: ComfyScratchPublicSettings };
+      if (rawObj?.settings && typeof rawObj.settings === 'object') {
+        if (rawObj.settings.hostCapabilities) {
+          this.hostCapabilities = { ...rawObj.settings.hostCapabilities };
+        }
+        this.hostSettings = {
+          ...this.hostSettings,
+          data: rawObj.settings,
+          lastErrorZh: null,
+        };
         this.emit();
       }
     }

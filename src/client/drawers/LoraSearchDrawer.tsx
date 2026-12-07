@@ -35,27 +35,35 @@ function formatFileSize(bytes: number): string {
   return `${bytes} B`;
 }
 
-function resolveCoverSrc(candidate: LoraCandidateCard): string | null {
+function resolveCoverSrc(
+  candidate: LoraCandidateCard,
+  resolveUrl: (rawUrl: string) => string,
+): string | null {
   const raw = candidate.coverUrl.trim();
   if (!raw) return null;
-  if (raw.startsWith('data:') || raw.startsWith('blob:') || raw.startsWith('comfy-scratch/') || raw.startsWith('/')) {
+  if (raw.startsWith('data:') || raw.startsWith('blob:')) {
     return raw;
   }
+  if (raw.startsWith('comfy-scratch/') || raw.startsWith('/')) {
+    return resolveUrl(raw);
+  }
   if (/^https?:\/\//i.test(raw)) {
-    return `comfy-scratch/api/lora/cover?candidateId=${encodeURIComponent(candidate.candidateId)}`;
+    return resolveUrl(`comfy-scratch/api/lora/cover?candidateId=${encodeURIComponent(candidate.candidateId)}`);
   }
   return null;
 }
 
 function LoraCoverThumb({
   candidate,
+  resolveUrl,
   large = false,
 }: {
   readonly candidate: LoraCandidateCard;
+  readonly resolveUrl: (rawUrl: string) => string;
   readonly large?: boolean;
 }): React.ReactElement {
   const [failed, setFailed] = useState(false);
-  const src = useMemo(() => resolveCoverSrc(candidate), [candidate]);
+  const src = useMemo(() => resolveCoverSrc(candidate, resolveUrl), [candidate, resolveUrl]);
 
   useEffect(() => {
     setFailed(false);
@@ -569,7 +577,7 @@ export function LoraSearchDrawer({
                       <span className="cs-lora-trend-rank cs-mono" aria-label={`第 ${idx + 1} 名`}>
                         {idx + 1}
                       </span>
-                      <LoraCoverThumb candidate={card} />
+                      <LoraCoverThumb candidate={card} resolveUrl={(u) => store.resolveAssetUrl(u)} />
                       <div className="cs-lora-trend-info">
                         <h4 className="cs-lora-trend-title" title={card.title}>
                           {card.title}
@@ -674,7 +682,7 @@ export function LoraSearchDrawer({
                     data-lora-state={state}
                     className={`cs-lora-card ${!archCompatibleWithCanvas ? 'cs-lora-card--warn' : ''}`}
                   >
-                    <LoraCoverThumb candidate={card} />
+                    <LoraCoverThumb candidate={card} resolveUrl={(u) => store.resolveAssetUrl(u)} />
 
                     <div className="cs-lora-card-info">
                       <div className="cs-lora-card-top">
@@ -865,7 +873,7 @@ export function LoraSearchDrawer({
               </div>
 
               <div className="cs-lora-ticket-preview">
-                <LoraCoverThumb candidate={confirmingCandidate} large />
+                <LoraCoverThumb candidate={confirmingCandidate} resolveUrl={(u) => store.resolveAssetUrl(u)} large />
                 <div className="cs-lora-ticket-grid">
                   <div className="cs-lora-ticket-cell">
                     <span className="cs-lora-ticket-label">来源站点</span>

@@ -959,4 +959,166 @@ body[data-ds-dark-theme] .cs-lora-trending-error {
     margin: 0 10px;
   }
 }
+
+/* ---------------- T021-A · 内置脱敏设置标签页 ---------------- */
+.cs-settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cs-settings-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--cs-border-subtle);
+  border-radius: 10px;
+  background: var(--cs-surface-card);
+}
+
+.cs-settings-card-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--cs-text-primary);
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--cs-border-subtle);
+}
+
+.cs-settings-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.cs-settings-secret-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 6px;
+}
+
+.cs-settings-secret-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cs-settings-secret-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  corner-shape: round;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--cs-border-subtle);
+}
+
+.cs-settings-secret-pill--ok {
+  color: var(--cs-state-ok);
+  border-color: rgba(5, 150, 105, 0.32);
+  background: rgba(5, 150, 105, 0.1);
+}
+
+.cs-settings-secret-pill--pending {
+  color: var(--cs-accent-primary);
+  border-color: rgba(59, 91, 219, 0.32);
+  background: rgba(59, 91, 219, 0.1);
+}
+
+.cs-settings-secret-pill--clear {
+  color: var(--cs-state-error);
+  border-color: rgba(220, 38, 38, 0.32);
+  background: rgba(220, 38, 38, 0.1);
+}
+
+.cs-settings-secret-pill--empty {
+  color: var(--cs-text-tertiary);
+  background: var(--cs-surface-elevated);
+}
+
+.cs-settings-secret-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cs-settings-secret-controls .cs-env-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cs-settings-clear-btn {
+  flex: 0 0 auto;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--cs-border-subtle);
+  border-radius: 7px;
+  background: var(--cs-surface-elevated);
+  color: var(--cs-text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cs-settings-clear-btn:hover:not(:disabled) {
+  border-color: rgba(220, 38, 38, 0.4);
+  color: var(--cs-state-error);
+}
+
+.cs-settings-clear-btn--armed {
+  border-color: rgba(220, 38, 38, 0.45);
+  background: rgba(220, 38, 38, 0.1);
+  color: var(--cs-state-error);
+}
+
+.cs-settings-clear-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.cs-settings-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.cs-settings-saved-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--cs-state-ok);
+}
+
+@container (max-width: 560px) {
+  .cs-settings-grid-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@container (max-width: 520px) {
+  .cs-drawer-tabs--five {
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 6px 8px;
+  }
+
+  .cs-drawer-tabs--five .cs-drawer-tab {
+    flex: 0 1 auto;
+    padding: 5px 8px;
+    font-size: 11px;
+    overflow: visible;
+    text-overflow: clip;
+  }
+}
 `;

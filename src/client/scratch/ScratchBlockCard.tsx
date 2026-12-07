@@ -22,6 +22,10 @@ import {
   getArchBadgeText,
   type RejectedSnapFeedback,
 } from '../store/index.js';
+import {
+  getDefaultClientRuntimeBridge,
+  resolveRuntimeAssetUrl,
+} from '../runtime-bridge.js';
 import { DanbooruTagEditor } from './DanbooruTagEditor.js';
 import {
   BlockLearningStrip,
@@ -91,6 +95,7 @@ export interface ScratchBlockCardProps {
     sourceImageUrl?: string | null,
     sourceFilename?: string,
   ) => void;
+  readonly resolveAssetUrl?: (rawUrl: string) => string;
 }
 
 const SAMPLE_LORA_SUGGESTIONS: Readonly<Record<ModelArch, readonly string[]>> = {
@@ -168,7 +173,12 @@ export function ScratchBlockCard({
   onOpenCustomNodesDrawer,
   onUploadReferenceImage,
   onOpenInpaintMaskModal,
+  resolveAssetUrl,
 }: ScratchBlockCardProps): React.ReactElement {
+  const resolveUrl = (raw: string): string =>
+    resolveAssetUrl
+      ? resolveAssetUrl(raw)
+      : resolveRuntimeAssetUrl(getDefaultClientRuntimeBridge(), raw);
   const spec = BLOCK_CATALOG[block.kind];
   const variant = getBlockShapeVariant(block.kind);
   const insets = getBlockInteriorInsets(variant);
@@ -549,6 +559,7 @@ export function ScratchBlockCard({
               ...(onOpenCustomNodesDrawer ? { onOpenCustomNodesDrawer } : {}),
               ...(onUploadReferenceImage ? { onUploadReferenceImage } : {}),
               ...(onOpenInpaintMaskModal ? { onOpenInpaintMaskModal } : {}),
+              resolveUrl,
             })}
 
             {/* Typed Output Port Pills */}
@@ -634,6 +645,7 @@ interface RenderControlsArgs {
     sourceImageUrl?: string | null,
     sourceFilename?: string,
   ) => void;
+  readonly resolveUrl: (rawUrl: string) => string;
 }
 
 function readLocalFileAsBase64(file: File): Promise<string> {
@@ -667,6 +679,7 @@ function renderBlockControls({
   onOpenCustomNodesDrawer,
   onUploadReferenceImage,
   onOpenInpaintMaskModal,
+  resolveUrl,
 }: RenderControlsArgs): React.ReactElement | null {
   switch (block.kind) {
     case 'hat_workflow_entry': {
@@ -1264,7 +1277,7 @@ function renderBlockControls({
       const sourceForPaint = (imagePath || maskPath).trim();
       const hasSafeExt = /\.(png|jpe?g|webp|gif|avif)$/i.test(sourceForPaint);
       const sourceViewUrl = hasSafeExt
-        ? `comfy-scratch/api/media/view?type=input&filename=${encodeURIComponent(sourceForPaint)}`
+        ? resolveUrl(`comfy-scratch/api/media/view?type=input&filename=${encodeURIComponent(sourceForPaint)}`)
         : null;
       return (
         <div className="cs-ctrl-stack">
@@ -1360,7 +1373,7 @@ function renderBlockControls({
       const hasSafeImageExt = /\.(png|jpe?g|webp|gif|avif)$/i.test(imagePath.trim());
       const previewUrl =
         imageFrozenPath && hasSafeImageExt
-          ? `comfy-scratch/api/media/view?type=input&filename=${encodeURIComponent(imagePath.trim())}`
+          ? resolveUrl(`comfy-scratch/api/media/view?type=input&filename=${encodeURIComponent(imagePath.trim())}`)
           : null;
       return (
         <div className="cs-ctrl-stack">
@@ -1491,7 +1504,7 @@ function renderBlockControls({
       const hasSafeImageExt = /\.(png|jpe?g|webp|gif|avif)$/i.test(imagePath.trim());
       const previewUrl =
         imageFrozenPath && hasSafeImageExt
-          ? `comfy-scratch/api/media/view?type=input&filename=${encodeURIComponent(imagePath.trim())}`
+          ? resolveUrl(`comfy-scratch/api/media/view?type=input&filename=${encodeURIComponent(imagePath.trim())}`)
           : null;
 
       return (

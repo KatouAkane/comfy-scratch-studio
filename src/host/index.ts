@@ -23,6 +23,7 @@ import type { LiveConfigValue } from '../dsh-ambient.js';
 import {
   buildCustomTwinGpuProfile,
   buildTwinEnvSnapshotManifest,
+  DEFAULT_DSH_HOST_CAPABILITIES,
   findTwinGpuProfileById,
   isBootstrapModelPackId,
   isGpuArchitectureFamily,
@@ -33,6 +34,7 @@ import {
   type BatchSweepPlanRequest,
   type BootstrapJobSnapshot,
   type BootstrapModelPackId,
+  type ComfyScratchPublicSettings,
   type CustomStylePresetRecord,
   type CustomTwinGpuProfileInput,
   type CustomNodeJobSnapshot,
@@ -45,6 +47,7 @@ import {
   type HardwareProfileSetting,
   type HardwareTierId,
   type HealthSnapshotPayload,
+  type HostCapabilities,
   type HydratedModelPackCard,
   type ModelArch,
   type QuickStylePresetId,
@@ -58,6 +61,15 @@ import {
   type TwinGpuProfileId,
   type TwinGpuProfileSpec,
 } from '../shared/index.js';
+import {
+  createFileBackedHostStorageAdapter,
+  redactHostSettingsForPublic,
+  SettingsValidationError,
+  validateAndNormalizeSettingsPatch,
+  type ComfyAgentToolDefinition,
+  type ComfyHostAdapter,
+  type ComfyScratchSettings,
+} from '../core/index.js';
 import {
   BootstrapSimulator,
   CustomNodeSimulator,
@@ -154,7 +166,7 @@ import {
   type QueueLane,
 } from './queue-scheduler.js';
 import { renderStandaloneStageHtml } from './stage-page.js';
-import { registerComfyAgentTools } from './tools.js';
+import { createComfyAgentTools } from './tools.js';
 import {
   evaluateLocalHardwareRiskPrecheck,
   TrainerHub,
@@ -165,6 +177,7 @@ import {
 } from './trainer-hub.js';
 import { SilentDeadlockWatchdog } from './watchdog.js';
 
+export * from '../core/index.js';
 export * from './comfy-client.js';
 export * from './distro-detector.js';
 export * from './env-security.js';
@@ -383,6 +396,20 @@ export interface HostRuntimeDeps {
   readonly maxWorkflowImportBytes?: number;
   readonly inspectWorkflow?: typeof inspectAndSanitizeWildWorkflow;
   readonly galleryLibrary?: GalleryLibrary;
+  /** Optional host capability override (primarily for tests or preview harnesses). */
+  readonly hostCapabilities?: HostCapabilities;
+  /** Static host-configured ComfyUI base URL trusted for remote origin checks (never sourced from mutable settings overrides). */
+  readonly trustedStaticComfyBaseUrl?: string;
+}
+
+export interface MountedComfyScratchHost {
+  readonly capabilities: HostCapabilities;
+  readonly settings: ResolvedHostSettings;
+  readonly runtime: HostRuntimeInstance;
+  readonly tools: readonly ComfyAgentToolDefinition[];
+  readonly getPublicSettings: () => ComfyScratchPublicSettings;
+  readonly getHealthSnapshot: () => HealthSnapshotPayload;
+  readonly dispose: () => Promise<void>;
 }
 
 export interface HostRuntimeInstance {
@@ -445,6 +472,8 @@ export function createHostSettingsReader(
     readonly getOverrides?: () => RuntimeEnvOverrides;
     readonly getDetectedGpu?: () => DetectedGpuHardwareInfo | null;
     readonly dshHome?: string;
+    readonly readStorageSettings?: () => ComfyScratchSettings;
+    readonly trustedStaticComfyBaseUrl?: string;
   },
 ): ResolvedHostSettings {
   const raw = config ?? {};
@@ -460,32 +489,38 @@ export function createHostSettingsReader(
     const resolved = liveValue(v);
     return typeof resolved === 'boolean' ? resolved : fallback;
   };
+  const readStorage = options?.readStorageSettings;
 
   return {
     get comfyBaseUrl() {
       const ov = options?.getOverrides?.().comfyBaseUrl;
       if (typeof ov === 'string' && ov.trim()) return ov.trim();
+      if (readStorage) return readStorage().comfyBaseUrl;
       return str(raw.comfyBaseUrl, 'http://127.0.0.1:8188');
     },
     get comfyInstallDir() {
       const ov = options?.getOverrides?.().comfyInstallDir;
       if (typeof ov === 'string' && ov.trim()) return ov.trim();
+      if (readStorage) return readStorage().comfyInstallDir;
       return str(raw.comfyInstallDir, 'E:\\Comfy-Desktop\\ComfyUI-Installs\\ComfyUI\\ComfyUI');
     },
     get comfySharedDir() {
       const ov = options?.getOverrides?.().comfySharedDir;
       if (typeof ov === 'string' && ov.trim()) return ov.trim();
+      if (readStorage) return readStorage().comfySharedDir;
       return str(raw.comfySharedDir, 'E:\\Comfy-Desktop\\ComfyUI-Shared');
     },
     get simulatorMode(): SimulatorMode {
       const ov = options?.getOverrides?.().simulatorMode;
       if (ov === 'disabled' || ov === 'rx9070xt_twin') return ov;
+      if (readStorage) return readStorage().simulatorMode;
       const resolved = liveValue(raw.simulatorMode);
       return resolved === 'disabled' || resolved === 'rx9070xt_twin' ? resolved : 'rx9070xt_twin';
     },
     get configuredHardwareProfile(): HardwareProfileSetting {
       const ov = options?.getOverrides?.().hardwareProfile;
       if (ov === 'auto' || ov === 'cuda_nvidia' || ov === 'rocm_rx9070xt') return ov;
+      if (readStorage) return readStorage().hardwareProfile;
       const resolved = liveValue(raw.hardwareProfile);
       return resolved === 'auto' || resolved === 'cuda_nvidia' || resolved === 'rocm_rx9070xt'
         ? resolved
@@ -511,6 +546,7 @@ export function createHostSettingsReader(
     get pythonExecPath() {
       const ov = options?.getOverrides?.().pythonExecPath;
       if (typeof ov === 'string') return ov.trim();
+      if (readStorage) return readStorage().pythonExecPath;
       return str(raw.pythonExecPath, '');
     },
     get approvedRemoteComfyOrigin() {
@@ -520,7 +556,7 @@ export function createHostSettingsReader(
     },
     get trustedRemoteComfyOrigins(): ReadonlySet<string> {
       const origins = new Set<string>();
-      const rawStatic = str(raw.comfyBaseUrl, '');
+      const rawStatic = options?.trustedStaticComfyBaseUrl ?? str(raw.comfyBaseUrl, '');
       if (rawStatic) {
         try {
           const parsedStatic = validateComfyBaseUrl(rawStatic, { allowRemote: true });
@@ -545,37 +581,47 @@ export function createHostSettingsReader(
       return origins;
     },
     get defaultGateMode(): ExecutionGateMode {
+      if (readStorage) return readStorage().defaultGateMode;
       const resolved = liveValue(raw.defaultGateMode);
       return resolved === 'auto_run' || resolved === 'review_first' ? resolved : 'review_first';
     },
     get defaultTier(): HardwareTierId {
+      if (readStorage) return readStorage().defaultTier;
       const resolved = liveValue(raw.defaultTier);
       return resolved === 'safe_720p' || resolved === 'balanced_864p' || resolved === 'high_1080p'
         ? resolved
         : 'balanced_864p';
     },
     get watchdogSilentMs() {
+      if (readStorage) return Math.max(50, readStorage().watchdogSilentMs);
       return Math.max(50, num(raw.watchdogSilentMs, 600_000));
     },
     get autoPurgeIdleMs() {
+      if (readStorage) return Math.max(0, readStorage().autoPurgeIdleMs);
       return Math.max(0, num(raw.autoPurgeIdleMs, 15_000));
     },
     get belowNormalPriority() {
+      if (readStorage) return readStorage().belowNormalPriority;
       return bool(raw.belowNormalPriority, true);
     },
     get proxyUrl() {
+      if (readStorage) return readStorage().proxyUrl;
       return str(raw.proxyUrl, '');
     },
     get civitaiApiKey() {
+      if (readStorage) return readStorage().civitaiApiKey;
       return str(raw.civitaiApiKey, '');
     },
     get hfToken() {
+      if (readStorage) return readStorage().hfToken;
       return str(raw.hfToken, '');
     },
     get cloudTrainerBaseUrl() {
+      if (readStorage) return readStorage().cloudTrainerBaseUrl;
       return str(raw.cloudTrainerBaseUrl, '');
     },
     get cloudTrainerApiKey() {
+      if (readStorage) return readStorage().cloudTrainerApiKey;
       return str(raw.cloudTrainerApiKey, '');
     },
   };
@@ -1988,22 +2034,20 @@ function formatDetectedNvidiaGpuLabel(rawLine: string): string | null {
   return `${shortName} (CUDA)`;
 }
 
-export function apply(
-  ctx: Context,
-  config?: HostPluginRawConfig,
+/**
+ * Host-agnostic Comfy Scratch Studio runtime & HTTP/SSE/Tools mountpoint (T021-A).
+ * Zero dependency on `@deepseek-ai/cordis` or `@deepseek-ai/schemastery`: works identically
+ * across DSH, Antigravity MCP App, generic MCP hosts, and standalone desktop hosts.
+ */
+export function mountComfyScratchHost(
+  adapter: ComfyHostAdapter,
   runtimeDeps?: HostRuntimeDeps,
-): void {
-  const resolvedDshHome =
-    runtimeDeps?.dshHome ?? process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
-  const isIsolatedTestSandbox =
-    Boolean(process.env.VITEST) && !runtimeDeps?.dshHome && !process.env.DSH_HOME;
-  const stateStorageDir = runtimeDeps?.runtimeTempDir
-    ? path.join(runtimeDeps.runtimeTempDir, 'plugin-state')
-    : path.join(resolvedDshHome, 'storages', 'comfy-scratch-state');
-  const autoPersistentSharedDir =
-    runtimeDeps?.runtimeTempDir || isIsolatedTestSandbox
-      ? undefined
-      : path.join(resolvedDshHome, 'storages', 'comfy-scratch-shared');
+): MountedComfyScratchHost {
+  const stateStorageDir = adapter.storage.stateDir;
+  const autoPersistentSharedDir = adapter.storage.fallbackSharedDir.trim()
+    ? adapter.storage.fallbackSharedDir.trim()
+    : undefined;
+  const persistState = adapter.storage.persistState !== false;
   const overridesFilePath = path.join(stateStorageDir, 'env-overrides.json');
 
   let envOverrides: RuntimeEnvOverrides = {};
@@ -2088,14 +2132,18 @@ export function apply(
   let detectedCudaGpuLabel: string | null = null;
   let cachedHasLocalDistro = false;
 
-  const settings = createHostSettingsReader(config, {
+  const settings = createHostSettingsReader(undefined, {
     getOverrides: () => envOverrides,
     getDetectedGpu: () => detectedGpuSnapshot,
+    readStorageSettings: () => adapter.storage.readSettings(),
     ...(runtimeDeps?.dshHome ? { dshHome: runtimeDeps.dshHome } : {}),
+    ...(runtimeDeps?.trustedStaticComfyBaseUrl
+      ? { trustedStaticComfyBaseUrl: runtimeDeps.trustedStaticComfyBaseUrl }
+      : {}),
   });
 
-  // T017: When installed directly via DSH's built-in Plugin Manager without `E:\Comfy-Desktop`,
-  // eagerly initialize `<DSH_HOME>/storages/comfy-scratch-shared` so Gallery & Templates work out-of-the-box.
+  // T017: When installed without `E:\Comfy-Desktop`, eagerly initialize fallback persistent shared dir
+  // so Gallery & Templates work out-of-the-box across DSH, AGY, and Standalone hosts.
   if (autoPersistentSharedDir && settings.simulatorMode === 'rx9070xt_twin') {
     const rawConfigured = settings.comfySharedDir.trim().replace(/\//g, '\\').toLowerCase();
     if (rawConfigured === 'e:\\comfy-desktop\\comfyui-shared' && !existsSync(settings.comfySharedDir)) {
@@ -2107,7 +2155,6 @@ export function apply(
     }
   }
 
-  const persistState = !isIsolatedTestSandbox || Boolean(runtimeDeps?.runtimeTempDir);
   const workspaceFile = path.join(stateStorageDir, 'last-workspace.json');
   let restoredWorkspace: ScratchWorkspaceAst | undefined;
   try {
@@ -2275,19 +2322,10 @@ export function apply(
     }
   };
 
-  const rawStaticInstallDir = liveValue(config?.comfyInstallDir);
-  const rawStaticPythonPath = liveValue(config?.pythonExecPath);
-  const effectiveHostDshHome =
-    runtimeDeps?.dshHome ?? (!isIsolatedTestSandbox ? resolvedDshHome : undefined);
+  const effectiveHostDshHome = runtimeDeps?.dshHome;
   const effectiveExecutionTrustContext: ExecutionTrustContext = {
     ...(effectiveHostDshHome ? { dshHome: effectiveHostDshHome } : {}),
     hostStateDir: stateStorageDir,
-    ...(typeof rawStaticInstallDir === 'string' && rawStaticInstallDir.trim()
-      ? { hostConfiguredInstallDir: rawStaticInstallDir.trim() }
-      : {}),
-    ...(typeof rawStaticPythonPath === 'string' && rawStaticPythonPath.trim()
-      ? { hostConfiguredPythonPath: rawStaticPythonPath.trim() }
-      : {}),
     ...runtimeDeps?.executionTrustContext,
   };
 
@@ -2412,7 +2450,7 @@ export function apply(
           effectiveNextInstall = verifiedLayout.comfyCodeDir;
         } else {
           delete candidateOverrides.comfyInstallDir;
-          effectiveNextInstall = liveValue(config?.comfyInstallDir) ?? prevInstall;
+          effectiveNextInstall = adapter.storage.readSettings().comfyInstallDir || prevInstall;
         }
       }
 
@@ -2429,7 +2467,7 @@ export function apply(
           effectiveNextShared = validatedShared.realPath;
         } else {
           delete candidateOverrides.comfySharedDir;
-          effectiveNextShared = liveValue(config?.comfySharedDir) ?? prevShared;
+          effectiveNextShared = adapter.storage.readSettings().comfySharedDir || prevShared;
         }
       }
 
@@ -2864,6 +2902,7 @@ export function apply(
       activeWorkspaceId: activeWorkspace.workspaceId,
       queueDepth: runtime.queueScheduler.getQueueDepth(),
       idleQueueDepth: runtime.queueScheduler.getIdleQueueDepth(),
+      hostCapabilities: { ...adapter.capabilities },
       ...(lastWorkspacePersistError
         ? { lastWorkspacePersistError: lastWorkspacePersistError.message }
         : {}),
@@ -2907,8 +2946,12 @@ export function apply(
   });
   batchSweepManagerRef = batchSweepManager;
 
+  const getPublicSettings = (): ComfyScratchPublicSettings =>
+    redactHostSettingsForPublic(settings, adapter.capabilities);
+
   const buildSnapshotPayload = (): Record<string, unknown> => ({
     health: buildHealthSnapshot(),
+    publicSettings: getPublicSettings(),
     workspace: activeWorkspace,
     workspaceRevision,
     customPresets: runtime.presetLibrary.getCachedList(),
@@ -2930,7 +2973,7 @@ export function apply(
   });
   buildSnapshotPayloadRef = buildSnapshotPayload;
 
-  registerComfyAgentTools(ctx, {
+  const toolDefinitions: readonly ComfyAgentToolDefinition[] = createComfyAgentTools({
     settings,
     comfyClient: runtime.comfyClient,
     processManager: runtime.processManager,
@@ -2995,54 +3038,121 @@ export function apply(
     },
     broadcastSse,
   });
+  const unregisterTools = adapter.registerAgentTools(toolDefinitions);
 
-  ctx.on('loader/volatile-update', () => {
+  const unsubscribeExternalSettings = adapter.onExternalSettingsChange?.(() => {
     void runtime.processManager.syncPriorityPolicy().catch(() => {});
+    runtime.queueScheduler.rescheduleAutoPurge();
+    broadcastSse('settings_updated', { settings: getPublicSettings() });
     broadcastSse('snapshot', buildSnapshotPayload());
   });
 
-  ctx.effect(() => {
-    const unregisterRoute = ctx.webServer.register({
-      kind: 'prefix',
-      path: API_PREFIX,
-      handler: async (req, res) => {
-        // Mandatory DSH security fence (PROJECT_RULES.md §6.3)
-        const rejection = ctx.connection.requestRejection({ headers: req.headers });
-        if (rejection !== undefined) {
-          sendJson(res, rejection, { ok: false, error: 'Unauthorized' });
+  const routeHandler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    // Mandatory host-adapter authorization fence (DSH requestRejection / AGY timing-safe bearer token)
+    const auth = adapter.authorizeRequest(req);
+    if (!auth.ok) {
+      sendJson(res, auth.status ?? 401, { ok: false, error: auth.reason ?? 'Unauthorized' });
+      return;
+    }
+
+    // R1-06 + v0.2.2 Desktop/LAN compatibility: enforce Sec-Fetch-Site when present,
+    // or X-Comfy-Scratch-Client + Origin/Host fence when stripped by legacy DSH Desktop / plain-HTTP LAN.
+    // Non-cookie per-session token auth (AGY/Standalone loopback bridge) validates auth via token + CORS.
+    const method = (req.method ?? 'GET').toUpperCase();
+    if (WRITE_METHODS.has(method) && !auth.tokenAuthenticated) {
+      const requestProtocol: 'http:' | 'https:' =
+        (req.socket as { readonly encrypted?: boolean } | undefined)?.encrypted === true
+          ? 'https:'
+          : 'http:';
+      if (!isAllowedWriteRequestHeaders(req.headers, { protocol: requestProtocol })) {
+        sendJson(res, 403, {
+          ok: false,
+          error: 'Forbidden cross-site or missing Sec-Fetch-Site write request',
+        });
+        return;
+      }
+    }
+
+    const urlObj = parseUrl(req);
+    const pathname = urlObj.pathname;
+
+    try {
+      if (method === 'GET' && pathname === `${API_PREFIX}/api/health`) {
+        sendJson(res, 200, buildHealthSnapshot());
+        return;
+      }
+
+      if (method === 'GET' && pathname === `${API_PREFIX}/api/settings`) {
+        sendJson(res, 200, {
+          ok: true,
+          settings: getPublicSettings(),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === `${API_PREFIX}/api/settings`) {
+        const body = await readJsonBody(req);
+        const normalized = validateAndNormalizeSettingsPatch(body);
+
+        let envUpdated = false;
+        if (normalized.comfyBaseUrlChange) {
+          const currentNormalizedUrl = settings.comfyBaseUrl.trim().replace(/\/+$/, '');
+          const candidateNormalizedUrl = normalized.comfyBaseUrlChange.comfyBaseUrl
+            .trim()
+            .replace(/\/+$/, '');
+          if (candidateNormalizedUrl !== currentNormalizedUrl) {
+            await persistAndApplyEnvOverrides({
+              comfyBaseUrl: normalized.comfyBaseUrlChange.comfyBaseUrl,
+              ...(normalized.comfyBaseUrlChange.allowRemoteComfyBaseUrl
+                ? { allowRemoteComfyBaseUrl: true }
+                : {}),
+            });
+            envUpdated = true;
+          }
+        }
+
+        if (Object.keys(normalized.storagePatch).length > 0) {
+          await adapter.storage.writeSettingsPatch(normalized.storagePatch);
+        }
+
+        // Trigger immediate live runtime policy hot-reload (Watchdog & Proxy read live getters from `settings`)
+        await runtime.processManager.syncPriorityPolicy().catch(() => {});
+        runtime.queueScheduler.rescheduleAutoPurge();
+
+        const publicSettings = getPublicSettings();
+        broadcastSse('settings_updated', { settings: publicSettings });
+        if (!envUpdated) {
+          broadcastSse('snapshot', buildSnapshotPayload());
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          settings: publicSettings,
+          health: buildHealthSnapshot(),
+          updatedSecretKeys: normalized.updatedSecretKeys,
+          clearedSecretKeys: normalized.clearedSecretKeys,
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === `${API_PREFIX}/api/stage/popout-info`) {
+        const resolved = adapter.buildPopoutStageUrl(req);
+        if (resolved.payload) {
+          sendJson(res, 200, resolved.payload);
           return;
         }
-
-        // R1-06 + v0.2.2 Desktop/LAN compatibility: enforce Sec-Fetch-Site when present,
-        // or X-Comfy-Scratch-Client + Origin/Host fence when stripped by legacy DSH Desktop / plain-HTTP LAN
-        const method = (req.method ?? 'GET').toUpperCase();
-        if (WRITE_METHODS.has(method)) {
-          const requestProtocol: 'http:' | 'https:' =
-            (req.socket as { readonly encrypted?: boolean } | undefined)?.encrypted === true
-              ? 'https:'
-              : 'http:';
-          if (!isAllowedWriteRequestHeaders(req.headers, { protocol: requestProtocol })) {
-            sendJson(res, 403, {
-              ok: false,
-              error: 'Forbidden cross-site or missing Sec-Fetch-Site write request',
-            });
-            return;
-          }
-        }
-
-        const urlObj = parseUrl(req);
-        const pathname = urlObj.pathname;
-
-        try {
-          if (method === 'GET' && pathname === `${API_PREFIX}/api/health`) {
-            sendJson(res, 200, buildHealthSnapshot());
-            return;
-          }
-
-          if (method === 'GET' && pathname === `${API_PREFIX}/api/stage/popout-info`) {
-            sendJson(res, 200, buildStagePopoutInfo(ctx, req));
-            return;
-          }
+        sendJson(res, 200, {
+          ok: true,
+          mode: resolved.url ? 'same_origin' : 'native_float_only',
+          browserAccessEnabled: Boolean(resolved.url),
+          relativeStagePath: 'comfy-scratch/stage',
+          ...(resolved.url ? { stageUrl: resolved.url } : {}),
+          hintZh:
+            resolved.reason ??
+            (resolved.url ? '已就绪独立预览窗。' : '当前宿主环境仅支持窗口内画中画悬浮舞台。'),
+        } satisfies StagePopoutInfoPayload);
+        return;
+      }
 
           if (method === 'GET' && (pathname === `${API_PREFIX}/stage` || pathname === `${API_PREFIX}/stage/`)) {
             const themeParam = urlObj.searchParams.get('theme');
@@ -5649,6 +5759,14 @@ export function apply(
             });
             return;
           }
+          if (err instanceof SettingsValidationError) {
+            sendJson(res, err.httpStatus, {
+              ok: false,
+              code: err.code,
+              error: err.message,
+            });
+            return;
+          }
           const status =
             typeof err === 'object' && err !== null && 'status' in err && typeof err.status === 'number'
               ? err.status
@@ -5658,18 +5776,189 @@ export function apply(
             error: err instanceof Error ? err.message : 'Invalid request payload',
           });
         }
-      },
-    });
+  };
 
-    return () => {
-      unregisterRoute();
-      for (const clientRes of sseClients) {
-        if (!clientRes.writableEnded) {
-          clientRes.end();
-        }
+  const unregisterRoute = adapter.registerHttpPrefix(API_PREFIX, routeHandler);
+
+  let disposed = false;
+  const dispose = (): Promise<void> => {
+    if (disposed) return Promise.resolve();
+    disposed = true;
+    unregisterRoute();
+    unregisterTools();
+    unsubscribeExternalSettings?.();
+    for (const clientRes of sseClients) {
+      if (!clientRes.writableEnded) {
+        clientRes.end();
       }
-      sseClients.clear();
-      return batchSweepManager.dispose().finally(() => runtime.dispose());
+    }
+    sseClients.clear();
+    return batchSweepManager.dispose().finally(() => runtime.dispose());
+  };
+
+  adapter.onDispose(dispose);
+
+  return {
+    capabilities: adapter.capabilities,
+    settings,
+    runtime,
+    tools: toolDefinitions,
+    getPublicSettings,
+    getHealthSnapshot: buildHealthSnapshot,
+    dispose,
+  };
+}
+
+/**
+ * Thin DeepSeek Harness (Cordis + Schemastery) adapter implementing `ComfyHostAdapter`.
+ * Keeps DSH native `.volatile()` settings, `requestRejection`, BrowserAuth popout, and `ctx.tools`
+ * 100% backwards-compatible while sharing the single host-agnostic engine.
+ */
+export function createDshHostAdapter(
+  ctx: Context,
+  config?: HostPluginRawConfig,
+  runtimeDeps?: HostRuntimeDeps,
+): ComfyHostAdapter {
+  const resolvedDshHome =
+    runtimeDeps?.dshHome ?? process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
+  const isIsolatedTestSandbox =
+    Boolean(process.env.VITEST) && !runtimeDeps?.dshHome && !process.env.DSH_HOME;
+  const stateStorageDir = runtimeDeps?.runtimeTempDir
+    ? path.join(runtimeDeps.runtimeTempDir, 'plugin-state')
+    : path.join(resolvedDshHome, 'storages', 'comfy-scratch-state');
+  const autoPersistentSharedDir =
+    runtimeDeps?.runtimeTempDir || isIsolatedTestSandbox
+      ? ''
+      : path.join(resolvedDshHome, 'storages', 'comfy-scratch-shared');
+  const persistState = !isIsolatedTestSandbox || Boolean(runtimeDeps?.runtimeTempDir);
+
+  const readBaseSettings = (): Partial<ComfyScratchSettings> => {
+    const raw = config ?? {};
+    const out: Record<string, unknown> = {};
+    const setStr = (key: keyof ComfyScratchSettings, v: LiveConfigValue<string> | undefined) => {
+      const resolved = liveValue(v);
+      if (typeof resolved === 'string') out[key] = resolved;
     };
+    const setNum = (key: keyof ComfyScratchSettings, v: LiveConfigValue<number> | undefined) => {
+      const resolved = liveValue(v);
+      if (typeof resolved === 'number' && Number.isFinite(resolved)) out[key] = resolved;
+    };
+    const setBool = (key: keyof ComfyScratchSettings, v: LiveConfigValue<boolean> | undefined) => {
+      const resolved = liveValue(v);
+      if (typeof resolved === 'boolean') out[key] = resolved;
+    };
+
+    setStr('comfyBaseUrl', raw.comfyBaseUrl);
+    setStr('comfyInstallDir', raw.comfyInstallDir);
+    setStr('comfySharedDir', raw.comfySharedDir);
+    const sim = liveValue(raw.simulatorMode);
+    if (sim === 'disabled' || sim === 'rx9070xt_twin') out.simulatorMode = sim;
+    const hw = liveValue(raw.hardwareProfile);
+    if (hw === 'auto' || hw === 'cuda_nvidia' || hw === 'rocm_rx9070xt') out.hardwareProfile = hw;
+    setStr('pythonExecPath', raw.pythonExecPath);
+    const gate = liveValue(raw.defaultGateMode);
+    if (gate === 'review_first' || gate === 'auto_run') out.defaultGateMode = gate;
+    const tier = liveValue(raw.defaultTier);
+    if (tier === 'safe_720p' || tier === 'balanced_864p' || tier === 'high_1080p') {
+      out.defaultTier = tier;
+    }
+    setNum('watchdogSilentMs', raw.watchdogSilentMs);
+    setNum('autoPurgeIdleMs', raw.autoPurgeIdleMs);
+    setBool('belowNormalPriority', raw.belowNormalPriority);
+    setStr('proxyUrl', raw.proxyUrl);
+    setStr('civitaiApiKey', raw.civitaiApiKey);
+    setStr('hfToken', raw.hfToken);
+    setStr('cloudTrainerBaseUrl', raw.cloudTrainerBaseUrl);
+    setStr('cloudTrainerApiKey', raw.cloudTrainerApiKey);
+    return out as Partial<ComfyScratchSettings>;
+  };
+
+  const storage = createFileBackedHostStorageAdapter({
+    stateDir: stateStorageDir,
+    fallbackSharedDir: autoPersistentSharedDir,
+    persistState,
+    readBaseSettings,
+  });
+
+  const capabilities: HostCapabilities = runtimeDeps?.hostCapabilities ?? DEFAULT_DSH_HOST_CAPABILITIES;
+
+  return {
+    capabilities,
+    storage,
+    registerHttpPrefix(prefix, handler) {
+      return ctx.webServer.register({
+        kind: 'prefix',
+        path: prefix,
+        handler,
+      });
+    },
+    registerAgentTools(definitions) {
+      const disposers = definitions.map((def) => ctx.tools.register(def));
+      return () => {
+        for (const dispose of disposers) {
+          dispose();
+        }
+      };
+    },
+    authorizeRequest(req) {
+      const rejection = ctx.connection.requestRejection({ headers: req.headers });
+      if (rejection !== undefined) {
+        return { ok: false, status: rejection, reason: 'Unauthorized' };
+      }
+      return { ok: true };
+    },
+    buildPopoutStageUrl(req) {
+      const payload = buildStagePopoutInfo(ctx, req);
+      return {
+        url: payload.stageUrl ?? null,
+        reason: payload.hintZh,
+        payload,
+      };
+    },
+    onExternalSettingsChange(listener) {
+      return ctx.on('loader/volatile-update', listener);
+    },
+    onDispose(fn) {
+      ctx.effect(() => () => fn());
+    },
+  };
+}
+
+export function apply(
+  ctx: Context,
+  config?: HostPluginRawConfig,
+  runtimeDeps?: HostRuntimeDeps,
+): void {
+  const resolvedDshHome =
+    runtimeDeps?.dshHome ?? process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
+  const isIsolatedTestSandbox =
+    Boolean(process.env.VITEST) && !runtimeDeps?.dshHome && !process.env.DSH_HOME;
+  const effectiveHostDshHome =
+    runtimeDeps?.dshHome ?? (!isIsolatedTestSandbox ? resolvedDshHome : undefined);
+  const rawStaticInstallDir = liveValue(config?.comfyInstallDir);
+  const rawStaticPythonPath = liveValue(config?.pythonExecPath);
+  const rawStaticBaseUrl = liveValue(config?.comfyBaseUrl);
+
+  const adapter = createDshHostAdapter(ctx, config, runtimeDeps);
+
+  const dshExecutionTrustContext: ExecutionTrustContext = {
+    ...(effectiveHostDshHome ? { dshHome: effectiveHostDshHome } : {}),
+    hostStateDir: adapter.storage.stateDir,
+    ...(typeof rawStaticInstallDir === 'string' && rawStaticInstallDir.trim()
+      ? { hostConfiguredInstallDir: rawStaticInstallDir.trim() }
+      : {}),
+    ...(typeof rawStaticPythonPath === 'string' && rawStaticPythonPath.trim()
+      ? { hostConfiguredPythonPath: rawStaticPythonPath.trim() }
+      : {}),
+    ...runtimeDeps?.executionTrustContext,
+  };
+
+  mountComfyScratchHost(adapter, {
+    ...runtimeDeps,
+    ...(effectiveHostDshHome ? { dshHome: effectiveHostDshHome } : {}),
+    executionTrustContext: dshExecutionTrustContext,
+    ...(typeof rawStaticBaseUrl === 'string' && rawStaticBaseUrl.trim()
+      ? { trustedStaticComfyBaseUrl: rawStaticBaseUrl.trim() }
+      : {}),
   });
 }

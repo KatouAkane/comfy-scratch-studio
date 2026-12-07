@@ -250,7 +250,7 @@ export function BatchSweepDrawer({
   const handleDownloadPoster = (): void => {
     if (!activeSweep?.posterImageUrl || typeof document === 'undefined') return;
     const anchor = document.createElement('a');
-    anchor.href = activeSweep.posterImageUrl;
+    anchor.href = store.resolveAssetUrl(activeSweep.posterImageUrl);
     anchor.download = `comfy-scratch-${activeSweep.mode}-${activeSweep.sweepId}.png`;
     anchor.click();
   };
@@ -811,7 +811,7 @@ export function BatchSweepDrawer({
                   </div>
                   <img
                     className="cs-sweep-poster-img"
-                    src={activeSweep.posterImageUrl}
+                    src={store.resolveAssetUrl(activeSweep.posterImageUrl)}
                     alt={`${activeSweep.titleZh} 总览对比海报`}
                   />
                 </div>
@@ -857,7 +857,7 @@ export function BatchSweepDrawer({
                           >
                             <img
                               className="cs-sweep-cell-img"
-                              src={cell.outputImageUrl}
+                              src={store.resolveAssetUrl(cell.outputImageUrl)}
                               alt={cell.summaryZh}
                             />
                           </button>

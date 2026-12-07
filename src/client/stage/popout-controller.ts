@@ -1,4 +1,8 @@
 import type { StagePopoutInfoPayload } from '../../shared/index.js';
+import {
+  buildRuntimeStageUrl,
+  type ClientRuntimeBridge,
+} from '../runtime-bridge.js';
 import type { StudioStore } from '../store/index.js';
 
 export const STAGE_BROADCAST_CHANNEL = 'dsh-comfy-scratch-stage';
@@ -10,6 +14,7 @@ export type StagePopoutOutcome =
 
 export interface OpenPopoutStageOptions {
   readonly store: StudioStore;
+  readonly runtimeBridge?: ClientRuntimeBridge;
   readonly onNativeFloat?: () => void;
   readonly windowObj?: Pick<Window, 'location' | 'open'>;
   readonly isDarkTheme?: () => boolean;
@@ -26,7 +31,9 @@ export function detectCurrentDarkTheme(): boolean {
 }
 
 /**
- * Option B (Zero-Extra-Port) Pop-out Stage Orchestrator (PROJECT_RULES.md §6.4):
+ * Option B (Zero-Extra-Port) Pop-out Stage Orchestrator (PROJECT_RULES.md §6.4 & T021-A):
+ * - In non-DSH hosts (AGY MCP App / Standalone Desktop): builds authenticated stage URL via
+ *   `ClientRuntimeBridge` and opens via `bridge.openExternalUrl` or `window.open`.
  * - In `dsh web` (`http:` / `https:`): opens same-origin `comfy-scratch/stage` popup
  *   synchronized via SSE + BroadcastChannel.
  * - In `DSH NEXT` desktop (`dsh-app:`): NEVER opens sidecar ports; queries official
@@ -39,9 +46,41 @@ export async function openPopoutStage(
   options: OpenPopoutStageOptions,
 ): Promise<StagePopoutOutcome> {
   const { store, onNativeFloat } = options;
+  const bridge = options.runtimeBridge ?? store.getRuntimeBridge();
   const win = options.windowObj ?? (typeof window !== 'undefined' ? window : undefined);
   const dark = options.isDarkTheme ? options.isDarkTheme() : detectCurrentDarkTheme();
   const themeQuery = dark ? 'theme=dark' : 'theme=light';
+
+  // Non-DSH host (e.g. Antigravity MCP App / Standalone Desktop): prefer host external browser link
+  if (bridge.capabilities.platform !== 'dsh') {
+    const popoutInfo = bridge.capabilities.supportsBrowserPopout
+      ? await store.fetchStagePopoutInfo().catch(() => null)
+      : null;
+    const rawExternalUrl = popoutInfo?.stageUrl
+      ? `${popoutInfo.stageUrl}${popoutInfo.stageUrl.includes('?') ? '&' : '?'}${themeQuery}`
+      : buildRuntimeStageUrl(bridge, { dark });
+
+    if (bridge.capabilities.supportsBrowserPopout && typeof bridge.openExternalUrl === 'function') {
+      await bridge.openExternalUrl(rawExternalUrl);
+      store.setPopoutGuideNotice(null);
+      return { opened: 'browser_auth', url: rawExternalUrl };
+    }
+    if (bridge.capabilities.supportsBrowserPopout && win?.open) {
+      const opened = win.open(
+        rawExternalUrl,
+        'dsh-comfy-stage',
+        'popup=yes,width=980,height=680,resizable=yes',
+      );
+      if (opened) {
+        store.setPopoutGuideNotice(null);
+        return { opened: 'popup', url: rawExternalUrl };
+      }
+    }
+    const hint = '已展开窗口内画中画悬浮舞台（可随时拖动缩放）。';
+    store.setPipStageOpen(true);
+    store.setPopoutGuideNotice(hint);
+    return { opened: 'native_pip', reasonZh: hint };
+  }
 
   if (!win) {
     store.setPipStageOpen(true);
@@ -53,7 +92,7 @@ export async function openPopoutStage(
 
   // 1. Standard `dsh web` browser mode -> same-origin popup window
   if (!isDshDesktopProtocol(win)) {
-    const popupUrl = `comfy-scratch/stage?${themeQuery}`;
+    const popupUrl = buildRuntimeStageUrl(bridge, { dark });
     const opened = win.open?.(
       popupUrl,
       'dsh-comfy-stage',

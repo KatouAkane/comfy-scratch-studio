@@ -88,6 +88,7 @@ function DatasetImageCard({
   image,
   baseArch,
   disabled,
+  resolveUrl,
   onToggleInclude,
   onSaveCaption,
   onRemove,
@@ -95,6 +96,7 @@ function DatasetImageCard({
   readonly image: TrainingDatasetImage;
   readonly baseArch: Exclude<ModelArch, 'universal'>;
   readonly disabled: boolean;
+  readonly resolveUrl: (rawUrl: string) => string;
   readonly onToggleInclude: (imageId: string, included: boolean) => void;
   readonly onSaveCaption: (imageId: string, caption: string) => void;
   readonly onRemove: (imageId: string) => void;
@@ -117,7 +119,7 @@ function DatasetImageCard({
       <div className="cs-train-img-thumb-wrap">
         {!imgFailed ? (
           <img
-            src={image.previewUrl}
+            src={resolveUrl(image.previewUrl)}
             alt={image.filename}
             className="cs-train-img-thumb"
             loading="lazy"
@@ -683,6 +685,7 @@ export function TrainingStudioDrawer({
                       image={img}
                       baseArch={session.baseArch}
                       disabled={isRunning}
+                      resolveUrl={(u) => store.resolveAssetUrl(u)}
                       onToggleInclude={(imageId, included) =>
                         void store.curateTrainingDataset({
                           action: 'toggle_include',
