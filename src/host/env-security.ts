@@ -2101,13 +2101,21 @@ export async function collectExecutableSourceManifestForDirectory(
         continue;
       }
 
-      const validFile = await validateLocalFilesystemPath(fullPath, {
-        labelZh: `${labelZh} ${relPosix}`,
-        requireExists: true,
-        expectKind: 'file',
-        platform,
-      });
-      if (!isPathInsideRoot(rootReal, validFile.realPath)) {
+      // Ancestor directories from `rootReal` down to `dirPath` were already verified non-symlink via
+      // `validateLocalFilesystemPath(rootDir)` and per-directory `entry.isSymbolicLink()` checks.
+      // Verify the leaf directly with `lstat` + `realpath` + boundary check without re-lstat-ing every
+      // volume-root ancestor prefix per file.
+      const leafLstat = await lstat(fullPath);
+      if (leafLstat.isSymbolicLink() || !leafLstat.isFile()) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_ENTRYPOINT',
+          400,
+          `${labelZh}文件「${relPosix}」为符号链接或非常规文件，已拒绝。`,
+        );
+      }
+      const leafRealPath = await realpath(fullPath);
+      assertRealMatchesLocalVolume(fullPath, leafRealPath, `${labelZh} ${relPosix}`, platform);
+      if (!isPathInsideRoot(rootReal, leafRealPath)) {
         throw new EnvSecurityError(
           'E_ENV_UNTRUSTED_ENTRYPOINT',
           400,
@@ -2123,7 +2131,7 @@ export async function collectExecutableSourceManifestForDirectory(
         );
       }
       seenNormalizedKeys.add(normKey);
-      digests[relPosix] = await computeFileSha256Hex(validFile.realPath);
+      digests[relPosix] = await computeFileSha256Hex(leafRealPath);
     }
   };
 

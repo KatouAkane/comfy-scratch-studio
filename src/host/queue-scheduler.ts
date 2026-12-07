@@ -611,6 +611,7 @@ export class QueueScheduler {
   private readonly recoveryOffers = new Map<string, DeadlockRecoveryOffer>();
 
   private activeRun: ActiveRunControl | null = null;
+  private activePinWorkPromise: Promise<unknown> | null = null;
   private pumpInFlight = false;
   private deadlockRecoveryBarrier: Promise<void> | null = null;
   private resolveDeadlockBarrier: (() => void) | null = null;
@@ -2468,6 +2469,9 @@ export class QueueScheduler {
       this.activeRun.wsSession?.close();
       this.activeRun.finish('cancelled');
     }
+    if (this.activePinWorkPromise) {
+      await this.activePinWorkPromise.catch(() => {});
+    }
   }
 
   private handleReturnWhileIdleQueueActive(): void {
@@ -2760,7 +2764,16 @@ export class QueueScheduler {
         return;
       }
 
-      const pinnedLoras = await this.verifyAndPinLoraWeightsAsync(entry.workspaceSnapshot);
+      const pinPromise = this.verifyAndPinLoraWeightsAsync(entry.workspaceSnapshot);
+      this.activePinWorkPromise = pinPromise;
+      let pinnedLoras: Awaited<typeof pinPromise>;
+      try {
+        pinnedLoras = await pinPromise;
+      } finally {
+        if (this.activePinWorkPromise === pinPromise) {
+          this.activePinWorkPromise = null;
+        }
+      }
       if (pinnedLoras.error) {
         runControl.finish('failed', pinnedLoras.error);
         return;

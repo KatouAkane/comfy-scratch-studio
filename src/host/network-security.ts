@@ -3141,7 +3141,9 @@ function sameIdentity(a: DirectoryIdentity, b: DirectoryIdentity): boolean {
 
 // Hold native directory handles without write/delete sharing from the volume down.
 // Pin each component before inspecting its attributes or creating its child.
-const windowsPinScript = `
+// Compiles `DirectoryPin` once per pooled worker process and explicitly disposes every
+// SafeFileHandle on `release` before acknowledging so temp-dir cleanup never hits ENOTEMPTY.
+const windowsPinWorkerScript = `
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @"
 using System.Runtime.InteropServices;
@@ -3153,6 +3155,12 @@ public static class DirectoryPin {
 }
 "@
 $held = [Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]]::new()
+function Release-Held {
+  for ($i = $held.Count - 1; $i -ge 0; $i--) {
+    try { $held[$i].Dispose() } catch {}
+  }
+  $held.Clear()
+}
 function Hold-Directory([string]$name) {
   # FILE_READ_ATTRIBUTES, FILE_SHARE_READ, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT
   $h = [DirectoryPin]::CreateFileW($name, 128, 1, [IntPtr]::Zero, 3, 0x02200000, [IntPtr]::Zero)
@@ -3162,38 +3170,223 @@ function Hold-Directory([string]$name) {
   if (!$attributes.HasFlag([IO.FileAttributes]::Directory) -or
       $attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw 'Invalid directory' }
 }
-$chain = [Collections.Generic.Stack[string]]::new()
-$parent = [IO.DirectoryInfo]::new($env:DSH_PIN_PARENT)
-while ($parent.Parent) {
-  $chain.Push($parent.FullName)
-  $parent = $parent.Parent
-}
-foreach ($name in $chain) { Hold-Directory $name }
-[Console]::WriteLine('parent')
-if ([Console]::ReadLine() -ne 'bind') { exit }
-$dir = [IO.Path]::Combine($env:DSH_PIN_PARENT, '_pinned')
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-if (![IO.Directory]::Exists($dir)) {
-  $acl = New-Object Security.AccessControl.DirectorySecurity
-  $acl.SetOwner($sid)
-  $acl.SetAccessRuleProtection($true, $false)
-  $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-    $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-  [IO.Directory]::CreateDirectory($dir, $acl) | Out-Null
-}
-Hold-Directory $dir
-$acl = [IO.Directory]::GetAccessControl($dir)
 $trusted = @($sid.Value, 'S-1-5-18', 'S-1-5-32-544')
-$descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
-if ($null -eq $descriptor.DiscretionaryAcl) { exit 1 }
-if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) { exit 1 }
-foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
-  if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin $trusted -and
-      (([int]$ace.FileSystemRights -band 0x500D0156) -ne 0)) { exit 1 }
+[Console]::WriteLine('ready')
+[Console]::Out.Flush()
+$currentParent = $null
+while ($true) {
+  $cmd = [Console]::ReadLine()
+  if ($null -eq $cmd -or $cmd -eq 'quit') {
+    Release-Held
+    break
+  }
+  if ($cmd.StartsWith('hold ')) {
+    Release-Held
+    $currentParent = $null
+    try {
+      $b64 = $cmd.Substring(5)
+      $parentPath = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($b64))
+      $chain = [Collections.Generic.Stack[string]]::new()
+      $cur = [IO.DirectoryInfo]::new($parentPath)
+      while ($cur.Parent) {
+        $chain.Push($cur.FullName)
+        $cur = $cur.Parent
+      }
+      foreach ($name in $chain) { Hold-Directory $name }
+      $currentParent = $parentPath
+      [Console]::WriteLine('parent')
+    } catch {
+      Release-Held
+      [Console]::WriteLine('err')
+    }
+    [Console]::Out.Flush()
+    continue
+  }
+  if ($cmd -eq 'bind') {
+    try {
+      if ([string]::IsNullOrEmpty($currentParent)) { throw 'No held parent' }
+      $dir = [IO.Path]::Combine($currentParent, '_pinned')
+      if (![IO.Directory]::Exists($dir)) {
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $acl.SetOwner($sid)
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+          $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+        [IO.Directory]::CreateDirectory($dir, $acl) | Out-Null
+      }
+      Hold-Directory $dir
+      $acl = [IO.Directory]::GetAccessControl($dir)
+      $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+      if ($null -eq $descriptor.DiscretionaryAcl) { throw 'Null DACL' }
+      if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) { throw 'Untrusted owner' }
+      foreach ($ace in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin $trusted -and
+            (([int]$ace.FileSystemRights -band 0x500D0156) -ne 0)) { throw 'Untrusted write ACE' }
+      }
+      [Console]::WriteLine('bound')
+    } catch {
+      Release-Held
+      $currentParent = $null
+      [Console]::WriteLine('err')
+    }
+    [Console]::Out.Flush()
+    continue
+  }
+  if ($cmd -eq 'release') {
+    Release-Held
+    $currentParent = $null
+    [Console]::WriteLine('released')
+    [Console]::Out.Flush()
+    continue
+  }
 }
-[Console]::WriteLine('bound')
-[Console]::ReadLine() | Out-Null
 `;
+
+interface WindowsPinWorker {
+  readonly child: ReturnType<typeof spawn>;
+  readonly lines: ReturnType<typeof createInterface>;
+  readonly reader: AsyncIterator<string>;
+  readonly closed: Promise<void>;
+  dead: boolean;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+}
+
+const MAX_IDLE_WIN_PIN_WORKERS = 2;
+const WIN_PIN_WORKER_IDLE_MS = 4_000;
+const idleWindowsPinWorkers: WindowsPinWorker[] = [];
+const allWindowsPinWorkers = new Set<WindowsPinWorker>();
+let winPinExitHookRegistered = false;
+
+function setStreamUnref(stream: unknown, unref: boolean): void {
+  const s = stream as { unref?: () => void; ref?: () => void } | null | undefined;
+  if (!s) return;
+  if (unref) s.unref?.();
+  else s.ref?.();
+}
+
+function setWindowsPinWorkerIdle(worker: WindowsPinWorker, idle: boolean): void {
+  if (worker.idleTimer) {
+    clearTimeout(worker.idleTimer);
+    worker.idleTimer = null;
+  }
+  if (idle) {
+    worker.child.unref?.();
+    setStreamUnref(worker.child.stdin, true);
+    setStreamUnref(worker.child.stdout, true);
+    setStreamUnref(worker.child.stderr, true);
+    worker.idleTimer = setTimeout(() => {
+      const idx = idleWindowsPinWorkers.indexOf(worker);
+      if (idx >= 0) idleWindowsPinWorkers.splice(idx, 1);
+      void destroyWindowsPinWorker(worker);
+    }, WIN_PIN_WORKER_IDLE_MS);
+    worker.idleTimer.unref?.();
+  } else {
+    worker.child.ref?.();
+    setStreamUnref(worker.child.stdin, false);
+    setStreamUnref(worker.child.stdout, false);
+    setStreamUnref(worker.child.stderr, false);
+  }
+}
+
+async function destroyWindowsPinWorker(worker: WindowsPinWorker): Promise<void> {
+  if (worker.idleTimer) {
+    clearTimeout(worker.idleTimer);
+    worker.idleTimer = null;
+  }
+  const idx = idleWindowsPinWorkers.indexOf(worker);
+  if (idx >= 0) idleWindowsPinWorkers.splice(idx, 1);
+  allWindowsPinWorkers.delete(worker);
+  if (!worker.dead) {
+    worker.dead = true;
+    try {
+      worker.child.stdin?.end('quit\n');
+    } catch {
+      // ignore broken pipe
+    }
+    try {
+      worker.child.kill();
+    } catch {
+      // ignore already exited
+    }
+  }
+  await worker.closed;
+  worker.lines.close();
+}
+
+function registerWinPinExitHooks(): void {
+  if (winPinExitHookRegistered) return;
+  winPinExitHookRegistered = true;
+  const killAllSync = (): void => {
+    for (const w of [...allWindowsPinWorkers]) {
+      if (w.idleTimer) {
+        clearTimeout(w.idleTimer);
+        w.idleTimer = null;
+      }
+      w.dead = true;
+      try {
+        w.child.kill();
+      } catch {
+        // ignore
+      }
+    }
+    idleWindowsPinWorkers.length = 0;
+    allWindowsPinWorkers.clear();
+  };
+  process.once('beforeExit', killAllSync);
+  process.once('exit', killAllSync);
+}
+
+async function acquireWindowsPinWorker(): Promise<WindowsPinWorker> {
+  registerWinPinExitHooks();
+  while (idleWindowsPinWorkers.length > 0) {
+    const candidate = idleWindowsPinWorkers.pop()!;
+    if (!candidate.dead && candidate.child.exitCode === null && !candidate.child.killed) {
+      setWindowsPinWorkerIdle(candidate, false);
+      return candidate;
+    }
+    await destroyWindowsPinWorker(candidate);
+  }
+
+  const child = spawn(
+    path.win32.join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(windowsPinWorkerScript, 'utf16le').toString('base64')],
+    {
+      env: { ...process.env },
+      cwd: process.env.SystemRoot!,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    },
+  );
+  const lines = createInterface({ input: child.stdout!, crlfDelay: Infinity });
+  const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
+  const worker: WindowsPinWorker = {
+    child,
+    lines,
+    reader: lines[Symbol.asyncIterator](),
+    closed,
+    dead: false,
+    idleTimer: null,
+  };
+  allWindowsPinWorkers.add(worker);
+  child.once('close', () => {
+    worker.dead = true;
+    allWindowsPinWorkers.delete(worker);
+    const idx = idleWindowsPinWorkers.indexOf(worker);
+    if (idx >= 0) idleWindowsPinWorkers.splice(idx, 1);
+  });
+  child.once('error', () => {
+    worker.dead = true;
+    lines.close();
+  });
+
+  const readyLine = await worker.reader.next();
+  if (readyLine.done || readyLine.value !== 'ready') {
+    await destroyWindowsPinWorker(worker);
+    throw new Error('无法初始化 Windows 目录固化助手。');
+  }
+  return worker;
+}
 
 async function withControlledPinDirectory<T>(
   parent: string,
@@ -3202,26 +3395,62 @@ async function withControlledPinDirectory<T>(
   run: (dir: string) => Promise<T>,
 ): Promise<T> {
   if (process.platform === 'win32') {
-    const child = spawn(path.win32.join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell',
-      'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand',
-      Buffer.from(windowsPinScript, 'utf16le').toString('base64')], {
-      env: { ...process.env, DSH_PIN_PARENT: parent }, cwd: process.env.SystemRoot!,
-      windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
-    });
-    const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
-    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    child.once('error', () => lines.close());
-    const reader = lines[Symbol.asyncIterator]();
+    const worker = await acquireWindowsPinWorker();
+    let workerHealthy = false;
     try {
-      if ((await reader.next()).value !== 'parent') throw new Error('无法固定权重父目录。');
-      await verifyParent();
-      child.stdin.write('bind\n');
-      if ((await reader.next()).value !== 'bound') throw new Error('固化目录必须由宿主独占写入。');
-      return await run(path.join(parent, '_pinned'));
+      const sendReleaseAndCheckHealthy = async (): Promise<boolean> => {
+        try {
+          worker.child.stdin!.write('release\n');
+          const relResp = await worker.reader.next();
+          return !relResp.done && relResp.value === 'released';
+        } catch {
+          return false;
+        }
+      };
+
+      const encodedParent = Buffer.from(parent, 'utf16le').toString('base64');
+      worker.child.stdin!.write(`hold ${encodedParent}\n`);
+      const parentResp = await worker.reader.next();
+      if (parentResp.done || parentResp.value !== 'parent') {
+        if (!parentResp.done && parentResp.value === 'err') {
+          workerHealthy = true;
+        }
+        throw new Error('无法固定权重父目录。');
+      }
+      try {
+        await verifyParent();
+      } catch (verifyErr) {
+        workerHealthy = await sendReleaseAndCheckHealthy();
+        throw verifyErr;
+      }
+      worker.child.stdin!.write('bind\n');
+      const boundResp = await worker.reader.next();
+      if (boundResp.done || boundResp.value !== 'bound') {
+        if (!boundResp.done && boundResp.value === 'err') {
+          workerHealthy = true;
+        }
+        throw new Error('固化目录必须由宿主独占写入。');
+      }
+      try {
+        const result = await run(path.join(parent, '_pinned'));
+        workerHealthy = await sendReleaseAndCheckHealthy();
+        return result;
+      } catch (runErr) {
+        workerHealthy = await sendReleaseAndCheckHealthy();
+        throw runErr;
+      }
     } finally {
-      child.stdin.end();
-      await closed;
-      lines.close();
+      if (
+        workerHealthy &&
+        !worker.dead &&
+        worker.child.exitCode === null &&
+        idleWindowsPinWorkers.length < MAX_IDLE_WIN_PIN_WORKERS
+      ) {
+        setWindowsPinWorkerIdle(worker, true);
+        idleWindowsPinWorkers.push(worker);
+      } else {
+        await destroyWindowsPinWorker(worker);
+      }
     }
   }
 

@@ -1103,7 +1103,6 @@ export function createHostRuntime(
     if (settings.simulatorMode !== 'rx9070xt_twin') return;
     const sim = targetSim ?? processManager.activeSimulator;
     if (!sim) return;
-    const hostGpu = await detectGpuCached().catch(() => undefined);
     const activeProfile = findTwinGpuProfileById(activeTwinProfileId, customTwinProfiles);
     const enabledNodes = await customNodeManager.getEnabledNodeIds().catch(() => []);
     if (
@@ -1113,6 +1112,10 @@ export function createHostRuntime(
     ) {
       return;
     }
+    const hostGpu =
+      activeProfile.profileId === 'mirror_host_gpu'
+        ? await detectGpuCached().catch(() => undefined)
+        : undefined;
     const nextManifest = buildTwinEnvSnapshotManifest({
       profile: activeProfile,
       baseSnapshot: deps.simulator ? sim.getEnvSnapshot() : DEFAULT_RX9070XT_ENV_SNAPSHOT,
