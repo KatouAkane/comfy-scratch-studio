@@ -543,4 +543,101 @@ describe('W3R-02 [P0]: Unified Host gate, workspace commit & revision protocol u
       .filter((e) => e.event === 'workspace_updated');
     expect(outOfOrderSse).toHaveLength(0);
   });
+
+  it('W3R-02 [P0]: rejects stale-baseline, unversioned, and in-flight auto_run downgrade after review_first confirmed with zero revoking SSE, holding Agent generate at awaiting_user_approval & queue depths 0', async () => {
+    const autoEnteredCompile = createDeferred<void>();
+    const releaseAutoCompile = createDeferred<void>();
+    let holdNextAutoCompile = false;
+
+    const host = mountHostWithToolsAndSse(
+      { defaultGateMode: 'auto_run' },
+      {
+        beforeWorkspaceCompileHook: async ({ route, workspace }) => {
+          if (route === 'gate_mode' && workspace.gateMode === 'auto_run' && holdNextAutoCompile) {
+            holdNextAutoCompile = false;
+            autoEnteredCompile.resolve();
+            await releaseAutoCompile.promise;
+          }
+        },
+      },
+    );
+
+    const initWs = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const rev0 = initWs.json.workspaceRevision as number;
+    const initAst = initWs.json.workspace as ScratchWorkspaceAst;
+    expect(initAst.gateMode).toBe('auto_run');
+
+    // 1. Start an in-flight auto_run gate-mode request at rev0 and hold it inside compile barrier
+    holdNextAutoCompile = true;
+    const inflightAutoPromise = host.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/workspace/gate-mode',
+      body: { gateMode: 'auto_run', baseRevision: rev0, workspace: initAst },
+    });
+    await autoEnteredCompile.promise;
+
+    // 2. Confirm review_first on Host!
+    const confirmReviewRes = await host.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/workspace/gate-mode',
+      body: { gateMode: 'review_first', reason: 'inpaint_refine' },
+    });
+    expect(confirmReviewRes.status).toBe(200);
+    expect(confirmReviewRes.json.gateMode).toBe('review_first');
+    const confirmedRev = confirmReviewRes.json.workspaceRevision as number;
+    expect(confirmedRev).toBeGreaterThan(rev0);
+
+    const sseAfterReview = host.sseEvents.length;
+
+    // 3a. Release the in-flight auto_run request -> MUST reject 409 without modifying gate or emitting revoking SSE!
+    releaseAutoCompile.resolve();
+    const inflightAutoRes = await inflightAutoPromise;
+    expect(inflightAutoRes.status).toBe(409);
+    expect(inflightAutoRes.json.code).toBe('E_WORKSPACE_STALE_REVISION');
+    expect(inflightAutoRes.json.gateMode).toBe('review_first');
+    expect(inflightAutoRes.json.workspaceRevision).toBe(confirmedRev);
+
+    // 3b. Late arriving auto_run with stale baseline rev0 -> MUST reject 409 before mutating gateMode/epoch/canvas!
+    const staleAutoRes = await host.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/workspace/gate-mode',
+      body: { gateMode: 'auto_run', baseRevision: rev0, workspace: initAst },
+    });
+    expect(staleAutoRes.status).toBe(409);
+    expect(staleAutoRes.json.code).toBe('E_WORKSPACE_STALE_REVISION');
+    expect(staleAutoRes.json.gateMode).toBe('review_first');
+    expect(staleAutoRes.json.workspaceRevision).toBe(confirmedRev);
+    expect((staleAutoRes.json.workspace as ScratchWorkspaceAst).gateMode).toBe('review_first');
+
+    // 3c. Unversioned auto_run downgrade while review_first is active -> MUST also reject 409!
+    const unversionedAutoRes = await host.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/workspace/gate-mode',
+      body: { gateMode: 'auto_run' },
+    });
+    expect(unversionedAutoRes.status).toBe(409);
+    expect(unversionedAutoRes.json.code).toBe('E_WORKSPACE_STALE_REVISION');
+    expect(unversionedAutoRes.json.gateMode).toBe('review_first');
+
+    // Assert ZERO SSE events revoking review_first!
+    const postReviewSse = host.sseEvents
+      .slice(sseAfterReview)
+      .filter((e) => e.event === 'workspace_updated');
+    expect(postReviewSse).toHaveLength(0);
+
+    // Assert Host authoritative workspace remains review_first at confirmedRev
+    const wsNow = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    expect((wsNow.json.workspace as ScratchWorkspaceAst).gateMode).toBe('review_first');
+    expect(wsNow.json.workspaceRevision).toBe(confirmedRev);
+
+    // 4. Invoke real Agent generate tool -> MUST return awaiting_user_approval with normal & idle queue depths = 0!
+    const agentGen = await host.invokeTool('comfy_generate_submit', {});
+    expect(agentGen.accepted).toBe(false);
+    expect(agentGen.status).toBe('awaiting_user_approval');
+    expect(agentGen.gateMode).toBe('review_first');
+
+    const queueRes = await host.request({ method: 'GET', url: '/comfy-scratch/api/queue' });
+    expect(queueRes.json.queueDepth).toBe(0);
+    expect(queueRes.json.idleQueueDepth).toBe(0);
+  });
 });

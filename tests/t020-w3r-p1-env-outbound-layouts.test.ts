@@ -1,11 +1,14 @@
+import { createHash, createSign, generateKeyPairSync } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rename, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import https from 'node:https';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
+import type { TLSSocket } from 'node:tls';
 import type { Context } from '@deepseek-ai/cordis';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { WebRoute } from '../src/dsh-ambient.js';
@@ -73,6 +76,114 @@ function createFakeChildHandle(pid = 43210): ManagedChildProcessHandle {
   }) as unknown as ManagedChildProcessHandle;
 }
 
+/**
+ * Pure-Node zero-dependency self-signed X.509 v3 certificate generator with DNS SubjectAltName
+ * so W3R-05 tests verify real Node TLS SNI & hostname identity checks without requiring an `openssl` binary.
+ */
+function generateSelfSignedTlsCertForDns(dnsName: string): {
+  readonly keyPem: string;
+  readonly certPem: string;
+} {
+  const derLen = (len: number): Buffer => {
+    if (len < 0x80) return Buffer.from([len]);
+    const bytes: number[] = [];
+    let n = len;
+    while (n > 0) {
+      bytes.unshift(n & 0xff);
+      n >>= 8;
+    }
+    return Buffer.from([0x80 | bytes.length, ...bytes]);
+  };
+  const tlv = (tag: number, ...parts: readonly Buffer[]): Buffer => {
+    const body = Buffer.concat(parts);
+    return Buffer.concat([Buffer.from([tag]), derLen(body.length), body]);
+  };
+  const oid = (nums: readonly number[]): Buffer => {
+    const out: number[] = [nums[0]! * 40 + nums[1]!];
+    for (let i = 2; i < nums.length; i += 1) {
+      let v = nums[i]!;
+      const enc: number[] = [v & 0x7f];
+      v >>= 7;
+      while (v > 0) {
+        enc.unshift((v & 0x7f) | 0x80);
+        v >>= 7;
+      }
+      out.push(...enc);
+    }
+    return tlv(0x06, Buffer.from(out));
+  };
+  const intBuf = (buf: Buffer): Buffer =>
+    tlv(0x02, buf[0]! & 0x80 ? Buffer.concat([Buffer.from([0]), buf]) : buf);
+  const bitStr = (buf: Buffer): Buffer => tlv(0x03, Buffer.concat([Buffer.from([0]), buf]));
+  const utcTime = (d: Date): Buffer => {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const s =
+      `${String(d.getUTCFullYear()).slice(-2)}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}` +
+      `${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`;
+    return tlv(0x17, Buffer.from(s, 'ascii'));
+  };
+
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const spkiDer = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+  const keyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+
+  const sha256WithRsaAlg = tlv(0x30, oid([1, 2, 840, 113549, 1, 1, 11]), Buffer.from([0x05, 0x00]));
+  const cnRdn = tlv(
+    0x31,
+    tlv(0x30, oid([2, 5, 4, 3]), tlv(0x0c, Buffer.from(dnsName, 'utf8'))),
+  );
+  const name = tlv(0x30, cnRdn);
+  const now = new Date();
+  const notBefore = new Date(now.getTime() - 60_000);
+  const notAfter = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  const validity = tlv(0x30, utcTime(notBefore), utcTime(notAfter));
+
+  // X.509 v3 Extensions: BasicConstraints (CA:TRUE) + SubjectAltName (dNSName = dnsName)
+  const basicConstraintsExt = tlv(
+    0x30,
+    oid([2, 5, 29, 19]),
+    tlv(0x01, Buffer.from([0xff])),
+    tlv(0x04, tlv(0x30, tlv(0x01, Buffer.from([0xff])))),
+  );
+  const sanExt = tlv(
+    0x30,
+    oid([2, 5, 29, 17]),
+    tlv(0x04, tlv(0x30, tlv(0x82, Buffer.from(dnsName, 'ascii')))),
+  );
+  const extensions = tlv(0xa3, tlv(0x30, basicConstraintsExt, sanExt));
+
+  const tbsCert = tlv(
+    0x30,
+    tlv(0xa0, intBuf(Buffer.from([2]))), // version v3
+    intBuf(Buffer.from([0x01, 0x23, 0x45, 0x67])),
+    sha256WithRsaAlg,
+    name,
+    validity,
+    name,
+    spkiDer,
+    extensions,
+  );
+
+  const signer = createSign('RSA-SHA256');
+  signer.update(tbsCert);
+  const sig = signer.sign(privateKey);
+  const certDer = tlv(0x30, tbsCert, sha256WithRsaAlg, bitStr(sig));
+  const b64 = certDer.toString('base64').match(/.{1,64}/g)?.join('\n') ?? '';
+  const certPem = `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n`;
+  return { keyPem, certPem };
+}
+
+function buildUnmaskedServerWsFrame(opcode: number, payload: Buffer): Buffer {
+  if (payload.length < 126) {
+    return Buffer.concat([Buffer.from([0x80 | opcode, payload.length]), payload]);
+  }
+  const hdr = Buffer.alloc(4);
+  hdr[0] = 0x80 | opcode;
+  hdr[1] = 126;
+  hdr.writeUInt16BE(payload.length, 2);
+  return Buffer.concat([hdr, payload]);
+}
+
 async function startLocalHttpServer(
   handler: http.RequestListener,
 ): Promise<{
@@ -85,6 +196,7 @@ async function startLocalHttpServer(
   const addr = server.address() as AddressInfo;
   const close = () =>
     new Promise<void>((resolve) => {
+      server.closeAllConnections?.();
       server.close(() => resolve());
     });
   cleanups.push(close);
@@ -422,6 +534,196 @@ describe('W3R-04 [P1]: Env switch admission gate & complete post-stop rollback',
     expect(String(failedSwitch.json.error)).toContain('post_stop_boom');
     expect(String(failedSwitch.json.error)).toContain('磁盘配置回写失败');
   });
+
+  it('W3R-04: hydration increments revision ONCE, rolls back pre-hydration canvas when post-hydration fails with no concurrent edit, and preserves concurrent edits during/after hydration', async () => {
+    const root = await makeTempDir('w3r04-hydration-');
+    const layout = await createMockTrustedComfyLayout(path.join(root, 'comfy'));
+    // Place an alternative Krea NVFP4 weight in layout.sharedDir so switching to disabled mode
+    // triggers `hydrateWorkspaceForInstalledKreaWeights` to genuinely rewrite model_1.params.unetName!
+    const unetDir = path.join(layout.sharedDir, 'models', 'unet');
+    await mkdir(unetDir, { recursive: true });
+    await writeFile(path.join(unetDir, 'krea2_turbo_nvfp4.safetensors'), Buffer.alloc(64, 1));
+
+    // Path A: Failure AFTER hydration with NO concurrent edit -> hydration increments revision ONCE, rollback restores pre-hydration canvas!
+    let revBeforeHydrateA = 0;
+    let revObservedAtHydrateHookA = 0;
+    let hydratedChangedA = false;
+    const hostA = mountTestHost(undefined, {
+      executionTrustContext: layout.trustContext,
+      afterEnvWorkspaceHydrationHook: async ({ workspaceRevision, hydratedChanged }) => {
+        revObservedAtHydrateHookA = workspaceRevision;
+        hydratedChangedA = hydratedChanged;
+        throw new Error('simulated_post_hydration_broadcast_failure');
+      },
+    });
+    const initWsA = await hostA.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    revBeforeHydrateA = initWsA.json.workspaceRevision as number;
+    const initUnetA = (
+      initWsA.json.workspace as { blocks: Record<string, { params: Record<string, unknown> }> }
+    ).blocks.model_1?.params.unetName;
+
+    const failA = await hostA.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/env/apply',
+      body: {
+        simulatorMode: 'disabled',
+        comfyInstallDir: layout.comfyCodeDir,
+        comfySharedDir: layout.sharedDir,
+        pythonExecPath: layout.pythonExecPath,
+      },
+    });
+    expect(failA.status).toBe(400);
+    expect(hydratedChangedA).toBe(true);
+    // Hydration MUST increment workspaceRevision by EXACTLY 1 (never 2)!
+    expect(revObservedAtHydrateHookA).toBe(revBeforeHydrateA + 1);
+
+    const afterWsA = await hostA.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const afterUnetA = (
+      afterWsA.json.workspace as { blocks: Record<string, { params: Record<string, unknown> }> }
+    ).blocks.model_1?.params.unetName;
+    expect(afterUnetA).toBe(initUnetA);
+    expect(afterWsA.json.workspaceRevision).toBe(revBeforeHydrateA + 2);
+
+    // Path B: Concurrent edit arrives right after hydration before failure -> rollback MUST NOT overwrite user's edit!
+    let hostBRef!: ReturnType<typeof mountTestHost>;
+    let revAtConcurrentEdit = 0;
+    hostBRef = mountTestHost(undefined, {
+      executionTrustContext: layout.trustContext,
+      afterEnvWorkspaceHydrationHook: async ({ hydratedWorkspace, workspaceRevision, hydratedChanged }) => {
+        expect(hydratedChanged).toBe(true);
+        const edited = structuredClone(hydratedWorkspace);
+        for (const blk of Object.values(edited.blocks)) {
+          if (blk.kind === 'prompt_positive') {
+            (blk.params as Record<string, unknown>).text = 'concurrent_edit_during_hydration_window';
+          }
+        }
+        const putRes = await hostBRef.request({
+          method: 'PUT',
+          url: '/comfy-scratch/api/workspace',
+          body: { workspace: edited, baseRevision: workspaceRevision },
+        });
+        expect(putRes.status).toBe(200);
+        revAtConcurrentEdit = putRes.json.workspaceRevision as number;
+        throw new Error('post_hydration_failure_after_concurrent_edit');
+      },
+    });
+
+    const failB = await hostBRef.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/env/apply',
+      body: {
+        simulatorMode: 'disabled',
+        comfyInstallDir: layout.comfyCodeDir,
+        comfySharedDir: layout.sharedDir,
+        pythonExecPath: layout.pythonExecPath,
+      },
+    });
+    expect(failB.status).toBe(400);
+    const afterWsB = await hostBRef.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    expect(afterWsB.json.workspaceRevision).toBe(revAtConcurrentEdit);
+    expect(
+      (afterWsB.json.workspace as { blocks: Record<string, { params: Record<string, unknown> }> })
+        .blocks.prompt_pos_1?.params.text,
+    ).toBe('concurrent_edit_during_hydration_window');
+  });
+
+  it('W3R-04: returns 500 E_ENV_ROLLBACK_INCOMPLETE when managed_child rollback would degrade to external_attached instead of restoring managed_child ownership', async () => {
+    const root = await makeTempDir('w3r04-ownership-');
+    const layoutA = await createMockTrustedComfyLayout(path.join(root, 'comfyA'));
+    const layoutB = await createMockTrustedComfyLayout(path.join(root, 'comfyB'));
+
+    let externalListenerActive = false;
+    let managedReady = false;
+    const host = mountTestHost(
+      {
+        simulatorMode: 'disabled',
+        comfyBaseUrl: 'http://127.0.0.1:18288',
+        comfyInstallDir: layoutA.comfyCodeDir,
+        comfySharedDir: layoutA.sharedDir,
+        pythonExecPath: layoutA.pythonExecPath,
+      },
+      {
+        spawner: () => {
+          managedReady = true;
+          return createFakeChildHandle(77881);
+        },
+        processTreeKiller: async () => {
+          managedReady = false;
+        },
+        isPidAlive: () => false,
+        coldStartTimeoutMs: 2_000,
+        pollIntervalMs: 10,
+        fetchImpl: (async (input: string | URL | Request) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (url.endsWith('/system_stats')) {
+            return externalListenerActive || managedReady
+              ? new Response(JSON.stringify({ system: { os: 'nt', argv: [] }, devices: [] }), {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                })
+              : new Response(null, { status: 503 });
+          }
+          return new Response(JSON.stringify({ error: 'warmup_probe_stop' }), {
+            status: 500,
+            headers: { 'content-type': 'application/json' },
+          });
+        }) as typeof fetch,
+        executionTrustContext: {
+          ...layoutB.trustContext,
+          trustRecords: [...layoutA.trustContext.trustRecords!, ...layoutB.trustContext.trustRecords!],
+          verifyAuthenticode: async (exePath) => {
+            const r = await layoutA.trustContext.verifyAuthenticode!(exePath);
+            return r.status === 'Valid' ? r : await layoutB.trustContext.verifyAuthenticode!(exePath);
+          },
+        },
+        afterEnvBackendStopHook: async () => {
+          // Simulate an unrelated external process binding the old port before rollback runs!
+          externalListenerActive = true;
+          throw new Error('switch_target_inspection_failed');
+        },
+      },
+    );
+
+    // 1. Warm up real Host ProcessManager into genuine `managed_child` (`ready_idle`) ownership
+    await host.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/queue/submit',
+      body: { userApproved: true },
+    });
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const h = await host.request({ method: 'GET', url: '/comfy-scratch/api/health' });
+      if (
+        h.json.ownershipMode === 'managed_child' &&
+        h.json.backendState === 'ready_idle' &&
+        h.json.queueDepth === 0
+      ) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const preHealth = await host.request({ method: 'GET', url: '/comfy-scratch/api/health' });
+    expect(preHealth.json.ownershipMode).toBe('managed_child');
+    expect(preHealth.json.backendState).toBe('ready_idle');
+
+    // 2. Switch to layoutB -> stops managed_child -> external listener takes over port -> rollback MUST NOT degrade to external_attached!
+    const failRes = await host.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/env/apply',
+      body: {
+        simulatorMode: 'disabled',
+        comfyInstallDir: layoutB.comfyCodeDir,
+        comfySharedDir: layoutB.sharedDir,
+        pythonExecPath: layoutB.pythonExecPath,
+      },
+    });
+    expect(failRes.status).toBe(500);
+    expect(failRes.json.code).toBe('E_ENV_ROLLBACK_INCOMPLETE');
+    expect(String(failRes.json.error)).toContain('managed_child');
+
+    const postHealth = await host.request({ method: 'GET', url: '/comfy-scratch/api/health' });
+    expect(postHealth.json.ownershipMode).not.toBe('external_attached');
+  });
 });
 
 describe('W3R-05 [P1]: Binary IPv4/IPv6 classification, DNS pinning & strict redirect rejection', () => {
@@ -557,6 +859,224 @@ describe('W3R-05 [P1]: Binary IPv4/IPv6 classification, DNS pinning & strict red
     expect(stats.system.os).toBe('nt');
     expect(observedHostHeader).toBe(`pinned-comfy.lan.test:${okServer.port}`);
     expect(lookupCalls).toBe(1);
+  });
+
+  it('W3R-05: connects WebSocket directly to validated pinned IP (observing real peer & Host), enforces TLS SNI/hostname identity on wss://, rejects WS 3xx, and enforces pinned transport parity on injected HTTP transports', async () => {
+    // 1. Bind a real RFC 6455 WebSocket server specifically on `127.0.0.2` (distinct from 127.0.0.1!)
+    let observedWsHost = '';
+    let observedWsLocalAddr = '';
+    const wsServer = http.createServer((req, res) => {
+      if (req.url?.startsWith('/ws-redirect')) {
+        res.writeHead(302, { location: 'http://127.0.0.1:8188/ws' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ system: { os: 'nt', argv: [] }, devices: [] }));
+    });
+    const wsUpgradedSockets = new Set<import('node:stream').Duplex>();
+    wsServer.on('upgrade', (req, socket) => {
+      wsUpgradedSockets.add(socket);
+      socket.once('close', () => wsUpgradedSockets.delete(socket));
+      observedWsHost = req.headers.host ?? '';
+      observedWsLocalAddr = (socket as import('node:net').Socket).localAddress ?? '';
+      const key = String(req.headers['sec-websocket-key'] ?? '');
+      const accept = createHash('sha1')
+        .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest('base64');
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\n' +
+          'Upgrade: websocket\r\n' +
+          'Connection: Upgrade\r\n' +
+          `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      // Push 1 JSON status frame + 1 ComfyUI binary PNG preview frame
+      const statusFrame = buildUnmaskedServerWsFrame(
+        0x1,
+        Buffer.from(JSON.stringify({ type: 'status', data: { status: { exec_info: { queue_remaining: 0 } }, sid: 'sid_pin' } }), 'utf8'),
+      );
+      const previewPayload = Buffer.alloc(12);
+      previewPayload.writeUInt32BE(1, 0);
+      previewPayload.writeUInt32BE(2, 4);
+      previewPayload.write('PNG!', 8, 'ascii');
+      const binFrame = buildUnmaskedServerWsFrame(0x2, previewPayload);
+      socket.write(Buffer.concat([statusFrame, binFrame]));
+    });
+    await new Promise<void>((resolve) => wsServer.listen(0, '127.0.0.2', () => resolve()));
+    const wsPort = (wsServer.address() as AddressInfo).port;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          for (const sock of wsUpgradedSockets) sock.destroy();
+          wsServer.closeAllConnections?.();
+          wsServer.close(() => resolve());
+        }),
+    );
+
+    const wsDomainOrigin = `http://ws-pinned.lan.test:${wsPort}`;
+    let wsLookupCalls = 0;
+    const receivedKinds: string[] = [];
+    const pinnedWsClient = new ComfyClient({
+      getBaseUrl: () => wsDomainOrigin,
+      getTrustedRemoteOrigins: () => new Set([wsDomainOrigin]),
+      dnsLookup: async () => {
+        wsLookupCalls += 1;
+        // 1st call returns validated loopback 127.0.0.2; a second unpinned resolution would poison!
+        return wsLookupCalls === 1 ? ['127.0.0.2'] : ['169.254.169.254'];
+      },
+    });
+    const gotBothFrames = createDeferred<void>();
+    const session = await pinnedWsClient.connectWs({
+      clientId: 'cid_pinned',
+      onEvent: (ev) => {
+        receivedKinds.push(ev.kind);
+        if (receivedKinds.includes('status') && receivedKinds.includes('preview_binary')) {
+          gotBothFrames.resolve();
+        }
+      },
+    });
+    await gotBothFrames.promise;
+    expect(session.connectedPeerAddress).toBe('127.0.0.2');
+    expect(observedWsLocalAddr).toBe('127.0.0.2');
+    expect(observedWsHost).toBe(`ws-pinned.lan.test:${wsPort}`);
+    expect(wsLookupCalls).toBe(1);
+    session.close();
+
+    // 2. WebSocket 3xx redirect handshake MUST be rejected with E_ENV_REDIRECT_BLOCKED!
+    const wsRedirectServer = await startLocalHttpServer((_req, res) => {
+      res.writeHead(302, { location: `http://127.0.0.2:${wsPort}/ws` });
+      res.end();
+    });
+    const wsRedirClient = new ComfyClient({ getBaseUrl: () => wsRedirectServer.baseUrl });
+    await expect(
+      wsRedirClient.connectWs({ clientId: 'cid_redir', onEvent: () => {} }),
+    ).rejects.toMatchObject({ code: 'E_ENV_REDIRECT_BLOCKED' });
+
+    // 3. Real HTTPS + WSS TLS server bound to 127.0.0.2 with SAN `DNS:ws-tls.lan.test`:
+    //    Verifies pinned IP dial + preserved Host + TLS SNI + strict hostname certificate verification!
+    const { keyPem, certPem } = generateSelfSignedTlsCertForDns('ws-tls.lan.test');
+    let observedTlsSni = '';
+    let observedTlsLocalAddr = '';
+    let observedTlsHost = '';
+    const tlsServer = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
+      const tlsSock = req.socket as TLSSocket;
+      observedTlsSni = typeof tlsSock.servername === 'string' ? tlsSock.servername : '';
+      observedTlsLocalAddr = tlsSock.localAddress ?? '';
+      observedTlsHost = req.headers.host ?? '';
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ system: { os: 'tls_ok', argv: [] }, devices: [] }));
+    });
+    const tlsUpgradedSockets = new Set<import('node:stream').Duplex>();
+    tlsServer.on('upgrade', (req, socket) => {
+      tlsUpgradedSockets.add(socket);
+      socket.once('close', () => tlsUpgradedSockets.delete(socket));
+      const tlsSock = socket as TLSSocket;
+      observedTlsSni = typeof tlsSock.servername === 'string' ? tlsSock.servername : '';
+      observedTlsLocalAddr = tlsSock.localAddress ?? '';
+      observedTlsHost = req.headers.host ?? '';
+      const key = String(req.headers['sec-websocket-key'] ?? '');
+      const accept = createHash('sha1')
+        .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest('base64');
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\n' +
+          'Upgrade: websocket\r\n' +
+          'Connection: Upgrade\r\n' +
+          `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+    });
+    await new Promise<void>((resolve) => tlsServer.listen(0, '127.0.0.2', () => resolve()));
+    const tlsPort = (tlsServer.address() as AddressInfo).port;
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          for (const sock of tlsUpgradedSockets) sock.destroy();
+          tlsServer.closeAllConnections?.();
+          tlsServer.close(() => resolve());
+        }),
+    );
+
+    const tlsGoodOrigin = `https://ws-tls.lan.test:${tlsPort}`;
+    const tlsClient = new ComfyClient({
+      getBaseUrl: () => tlsGoodOrigin,
+      getTrustedRemoteOrigins: () => new Set([tlsGoodOrigin]),
+      dnsLookup: async () => ['127.0.0.2'],
+      tlsCa: certPem,
+    });
+    const tlsStats = await tlsClient.getSystemStats();
+    expect(tlsStats.system.os).toBe('tls_ok');
+    expect(observedTlsSni).toBe('ws-tls.lan.test');
+    expect(observedTlsLocalAddr).toBe('127.0.0.2');
+    expect(observedTlsHost).toBe(`ws-tls.lan.test:${tlsPort}`);
+
+    const wssSession = await tlsClient.connectWs({ clientId: 'cid_tls', onEvent: () => {} });
+    expect(wssSession.connectedPeerAddress).toBe('127.0.0.2');
+    expect(observedTlsSni).toBe('ws-tls.lan.test');
+    wssSession.close();
+
+    // Wrong hostname against the same pinned 127.0.0.2 TLS cert MUST fail TLS identity check!
+    const tlsWrongOrigin = `https://wrong-identity.lan.test:${tlsPort}`;
+    const tlsWrongClient = new ComfyClient({
+      getBaseUrl: () => tlsWrongOrigin,
+      getTrustedRemoteOrigins: () => new Set([tlsWrongOrigin]),
+      dnsLookup: async () => ['127.0.0.2'],
+      tlsCa: certPem,
+    });
+    await expect(tlsWrongClient.getSystemStats()).rejects.toThrow(/altname|certificate|TLS|hostname|identity/i);
+    await expect(
+      tlsWrongClient.connectWs({ clientId: 'cid_wrong_tls', onEvent: () => {} }),
+    ).rejects.toThrow(/altname|certificate|TLS|hostname|identity/i);
+
+    // 4. Injected HTTP transport parity:
+    //    (a) Plain unpinned `fetchImpl` against a non-IP domain MUST be rejected (E_ENV_UNPINNED_TRANSPORT) with 0 calls!
+    let unpinnedFetchCalls = 0;
+    const unpinnedFetchClient = new ComfyClient({
+      getBaseUrl: () => wsDomainOrigin,
+      getTrustedRemoteOrigins: () => new Set([wsDomainOrigin]),
+      dnsLookup: async () => ['127.0.0.2'],
+      fetchImpl: (async () => {
+        unpinnedFetchCalls += 1;
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
+    });
+    await expect(unpinnedFetchClient.getSystemStats()).rejects.toMatchObject({
+      code: 'E_ENV_UNPINNED_TRANSPORT',
+    });
+    expect(unpinnedFetchCalls).toBe(0);
+
+    //    (b) `pinnedHttpTransport` receives exact pinned IP, preserved Host, and TLS servername, and 3xx is still rejected!
+    let capturedTransportPin = '';
+    let capturedTransportHost = '';
+    let capturedTransportSni = '';
+    const customPinnedClient = new ComfyClient({
+      getBaseUrl: () => tlsGoodOrigin,
+      getTrustedRemoteOrigins: () => new Set([tlsGoodOrigin]),
+      dnsLookup: async () => ['127.0.0.2'],
+      pinnedHttpTransport: async (req) => {
+        capturedTransportPin = req.dest.pinnedIp;
+        capturedTransportHost = req.headers.host ?? '';
+        capturedTransportSni = req.tlsServername ?? '';
+        return new Response(JSON.stringify({ system: { os: 'pinned_transport', argv: [] }, devices: [] }), {
+          status: 200,
+        });
+      },
+    });
+    const ptStats = await customPinnedClient.getSystemStats();
+    expect(ptStats.system.os).toBe('pinned_transport');
+    expect(capturedTransportPin).toBe('127.0.0.2');
+    expect(capturedTransportHost).toBe(`ws-tls.lan.test:${tlsPort}`);
+    expect(capturedTransportSni).toBe('ws-tls.lan.test');
+
+    const customPinned3xxClient = new ComfyClient({
+      getBaseUrl: () => tlsGoodOrigin,
+      getTrustedRemoteOrigins: () => new Set([tlsGoodOrigin]),
+      dnsLookup: async () => ['127.0.0.2'],
+      pinnedHttpTransport: async () =>
+        new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/latest' } }),
+    });
+    await expect(customPinned3xxClient.getSystemStats()).rejects.toMatchObject({
+      code: 'E_ENV_REDIRECT_BLOCKED',
+    });
   });
 });
 

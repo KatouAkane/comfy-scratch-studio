@@ -334,6 +334,11 @@ export interface HostRuntimeDeps {
   readonly afterEnvBackendStopHook?: (
     nextOverrides: Readonly<RuntimeEnvOverrides>,
   ) => Promise<void> | void;
+  readonly afterEnvWorkspaceHydrationHook?: (info: {
+    readonly hydratedWorkspace: ScratchWorkspaceAst;
+    readonly workspaceRevision: number;
+    readonly hydratedChanged: boolean;
+  }) => Promise<void> | void;
   /** Deterministic test hook invoked inside `compileWorkspaceOnHost` to pin concurrent commit interleavings. */
   readonly beforeWorkspaceCompileHook?: (info: {
     readonly route: string;
@@ -2438,6 +2443,7 @@ export function apply(
         prevProcessState === 'starting';
       let backendStopped = false;
       let txWorkspaceHydrationRevision: number | null = null;
+      let preHydrationWorkspace: ScratchWorkspaceAst | null = null;
       let prevOverridesFileRaw: Buffer | null = null;
       let overridesPersisted = false;
 
@@ -2477,16 +2483,23 @@ export function apply(
         ]);
 
         const effShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
+        const workspaceBeforeHydration = activeWorkspace;
         const hydratedWorkspace = hydrateWorkspaceForInstalledKreaWeights(
-          activeWorkspace,
+          workspaceBeforeHydration,
           effShared,
           settings.simulatorMode,
         );
-        if (hydratedWorkspace !== activeWorkspace) {
-          workspaceRevision += 1;
-          txWorkspaceHydrationRevision = workspaceRevision;
-          schedulePersistWorkspace(hydratedWorkspace);
+        const hydratedChanged = hydratedWorkspace !== workspaceBeforeHydration;
+        if (hydratedChanged) {
+          // W3R-04: Capture the exact pre-hydration canvas and increment revision ONCE via schedulePersistWorkspace!
+          preHydrationWorkspace = workspaceBeforeHydration;
+          txWorkspaceHydrationRevision = schedulePersistWorkspace(hydratedWorkspace);
         }
+        await runtimeDeps?.afterEnvWorkspaceHydrationHook?.({
+          hydratedWorkspace: activeWorkspace,
+          workspaceRevision,
+          hydratedChanged,
+        });
         cachedHasLocalDistro = report.discoveredDistrosCount > 0;
         broadcastSse('env_updated', report);
         broadcastSse('snapshot', buildSnapshotPayload());
@@ -2495,13 +2508,21 @@ export function apply(
         envOverrides = prevOverrides;
         cachedHasLocalDistro = prevHasLocalDistro;
 
-        // W3R-04: Version-aware workspace rollback — never clobber user edits committed during the env tx!
+        // W3R-04: Version-aware single-increment workspace rollback — rollback ONLY when no newer
+        // concurrent edit advanced workspaceRevision past the exact revision returned by schedulePersistWorkspace!
         if (
           txWorkspaceHydrationRevision !== null &&
+          preHydrationWorkspace !== null &&
           workspaceRevision === txWorkspaceHydrationRevision
         ) {
-          workspaceRevision += 1;
-          schedulePersistWorkspace(prevActiveWorkspace);
+          const rolledBackRev = schedulePersistWorkspace(preHydrationWorkspace);
+          const restoredWs = activeWorkspace;
+          broadcastSse('workspace_updated', {
+            workspace: restoredWs,
+            workspaceRevision: rolledBackRev,
+            gateMode: restoredWs.gateMode,
+            source: 'http_api',
+          });
         }
 
         const rollbackFailures: string[] = [];
@@ -2517,12 +2538,32 @@ export function apply(
 
         if (backendStopped && prevWasRunning) {
           try {
-            if (prevOwnershipMode === 'simulator_twin' || prevOwnershipMode === 'managed_child') {
+            if (prevOwnershipMode === 'simulator_twin') {
               await runtime.processManager.ensureReady();
+              if (
+                runtime.processManager.ownershipMode !== 'simulator_twin' ||
+                runtime.processManager.state !== 'ready_idle'
+              ) {
+                throw new Error(
+                  `期望恢复 simulator_twin (ready_idle)，实际归属为 ${runtime.processManager.ownershipMode} (${runtime.processManager.state})`,
+                );
+              }
+            } else if (prevOwnershipMode === 'managed_child') {
+              await runtime.processManager.ensureReady({ requireManagedChild: true });
+              if (
+                runtime.processManager.ownershipMode !== 'managed_child' ||
+                runtime.processManager.state !== 'ready_idle'
+              ) {
+                throw new Error(
+                  `期望恢复 managed_child (ready_idle)，实际归属为 ${runtime.processManager.ownershipMode} (${runtime.processManager.state})`,
+                );
+              }
             } else if (prevOwnershipMode === 'external_attached') {
               const attached = await runtime.processManager.probeExternalAttach(700);
-              if (!attached) {
-                throw new Error(`外部 ComfyUI 实例（${prevBaseUrl}）未能重新附着`);
+              if (!attached || runtime.processManager.ownershipMode !== 'external_attached') {
+                throw new Error(
+                  `外部 ComfyUI 实例（${prevBaseUrl}）未能重新附着（当前归属：${runtime.processManager.ownershipMode}）`,
+                );
               }
             }
           } catch (restoreErr) {
@@ -3000,14 +3041,77 @@ export function apply(
               ? body.workspace
               : undefined;
 
-            // W3-04 / W3R-02: Synchronously update authoritative Host gate & commit BEFORE any await
-            // so concurrent Agent generate requests immediately observe review_first and any in-flight
-            // preset compile detects the revision/gateEpoch bump at its commit point!
-            const gateChanged = authoritativeGateMode !== rawMode;
-            authoritativeGateMode = rawMode;
-            if (gateChanged || rawMode === 'review_first') {
-              gateModeEpoch += 1;
+            // W3R-02 [P0]: Conditional commit for protection-downgrading `auto_run` requests!
+            // MUST validate baseline revision BEFORE mutating `authoritativeGateMode`, `gateModeEpoch`,
+            // or `activeWorkspace`, AND re-validate after async compilation so stale `auto_run` can NEVER
+            // revoke a confirmed `review_first` gate or emit any revoking SSE!
+            if (rawMode === 'auto_run') {
+              const staleBaseline =
+                (baseRevision !== undefined && baseRevision !== workspaceRevision) ||
+                (baseRevision === undefined && authoritativeGateMode === 'review_first');
+              if (staleBaseline) {
+                sendJson(res, 409, {
+                  ok: false,
+                  code: 'E_WORKSPACE_STALE_REVISION',
+                  error:
+                    baseRevision === undefined
+                      ? '降级为自动直出模式必须提供当前画布基线版本，已保留「先审积木再跑」安全门禁'
+                      : '安全门禁基线版本已过期，已拒绝降级为自动直出并保留当前门禁与画布',
+                  workspaceRevision,
+                  gateMode: authoritativeGateMode,
+                  workspace: activeWorkspace,
+                });
+                return;
+              }
+              const startRev = workspaceRevision;
+              const startEpoch = gateModeEpoch;
+              const preparedAutoAst = setGateModeOnAst(candidateWs ?? activeWorkspace, 'auto_run');
+              const hostCompiled = await compileWorkspaceOnHost(preparedAutoAst, {
+                route: 'gate_mode',
+              });
+              if (workspaceRevision !== startRev || gateModeEpoch !== startEpoch) {
+                sendJson(res, 409, {
+                  ok: false,
+                  code: 'E_WORKSPACE_STALE_REVISION',
+                  error: '自动直出请求编译期间工作区或安全门禁已变更，已拒绝降级覆盖',
+                  workspaceRevision,
+                  gateMode: authoritativeGateMode,
+                  workspace: activeWorkspace,
+                });
+                return;
+              }
+              const gateChanged = authoritativeGateMode !== 'auto_run';
+              authoritativeGateMode = 'auto_run';
+              if (gateChanged) {
+                gateModeEpoch += 1;
+              }
+              const committedRevision = schedulePersistWorkspace(
+                setGateModeOnAst(hostCompiled.workspace, 'auto_run'),
+              );
+              const consistentAst = activeWorkspace;
+              broadcastSse('workspace_updated', {
+                workspace: consistentAst,
+                workspaceRevision: committedRevision,
+                gateMode: consistentAst.gateMode,
+                compiled: hostCompiled.compiled,
+                source: 'http_api',
+              });
+              sendJson(res, 200, {
+                ok: true,
+                workspace: consistentAst,
+                workspaceRevision: committedRevision,
+                gateMode: consistentAst.gateMode,
+                workspaceConflict: false,
+                compiled: hostCompiled.compiled,
+              });
+              return;
             }
+
+            // W3-04 / W3R-02: Protection-upgrading `review_first` synchronously locks authoritative Host
+            // gate & commits BEFORE any await so concurrent Agent generate requests immediately observe
+            // review_first and any in-flight preset/auto_run compile detects the revision/gateEpoch bump!
+            authoritativeGateMode = 'review_first';
+            gateModeEpoch += 1;
 
             let workspaceConflict = false;
             let baseAstForGate = activeWorkspace;
@@ -3018,14 +3122,14 @@ export function apply(
                 workspaceConflict = true;
               }
             }
-            const updatedAst = setGateModeOnAst(baseAstForGate, rawMode);
+            const updatedAst = setGateModeOnAst(baseAstForGate, 'review_first');
             const committedRevision = schedulePersistWorkspace(updatedAst);
             const committedSnapshot = activeWorkspace;
 
             const hostCompiled = await compileWorkspaceOnHost(committedSnapshot, {
               route: 'gate_mode',
             });
-            const compiledAst = setGateModeOnAst(hostCompiled.workspace, rawMode);
+            const compiledAst = setGateModeOnAst(hostCompiled.workspace, 'review_first');
 
             // Never pair `committedRevision` with a newer post-await `activeWorkspace`!
             if (workspaceRevision === committedRevision) {
@@ -3278,6 +3382,12 @@ export function apply(
             const labelZh = typeof body.labelZh === 'string' ? body.labelZh : '';
             const summaryZh = typeof body.summaryZh === 'string' ? body.summaryZh : undefined;
             const presetId = typeof body.presetId === 'string' ? body.presetId : undefined;
+            const baseRevision =
+              typeof body.baseRevision === 'number' && Number.isInteger(body.baseRevision)
+                ? body.baseRevision
+                : undefined;
+            const revAtStart = workspaceRevision;
+            const epochAtStart = gateModeEpoch;
             const candidateWs = isScratchWorkspaceCandidate(body.workspace)
               ? body.workspace
               : activeWorkspace;
@@ -3289,7 +3399,34 @@ export function apply(
               ...(presetId !== undefined ? { presetId } : {}),
             });
 
-            // Stamp active workspace's rootHat presetId so the newly saved card highlights immediately (single revision bump!)
+            broadcastSse('presets_updated', {
+              customPresets: saved.allPresets,
+            });
+
+            // W3R-03: Check workspace revision & gateEpoch BEFORE stamping AND again right BEFORE final commit!
+            // If another edit/gate change arrived while saving or compiling, keep the saved preset library entry
+            // WITHOUT clobbering the newer activeWorkspace!
+            const baselineMatchedBeforeStamp =
+              (baseRevision === undefined || baseRevision === workspaceRevision) &&
+              workspaceRevision === revAtStart &&
+              gateModeEpoch === epochAtStart;
+
+            if (!baselineMatchedBeforeStamp) {
+              sendJson(res, 200, {
+                ok: true,
+                created: saved.created,
+                preset: saved.preset,
+                customPresets: saved.allPresets,
+                workspace: activeWorkspace,
+                workspaceRevision,
+                gateMode: authoritativeGateMode,
+                workspaceStampSkipped: true,
+              });
+              return;
+            }
+
+            const revBeforeCompile = workspaceRevision;
+            const epochBeforeCompile = gateModeEpoch;
             const rootHat = activeWorkspace.blocks[activeWorkspace.rootHatId];
             const stampedWorkspace: ScratchWorkspaceAst = rootHat
               ? {
@@ -3311,12 +3448,22 @@ export function apply(
             const hostCompiled = await compileWorkspaceOnHost(stampedWorkspace, {
               route: 'presets_save',
             });
+            if (workspaceRevision !== revBeforeCompile || gateModeEpoch !== epochBeforeCompile) {
+              sendJson(res, 200, {
+                ok: true,
+                created: saved.created,
+                preset: saved.preset,
+                customPresets: saved.allPresets,
+                workspace: activeWorkspace,
+                workspaceRevision,
+                gateMode: authoritativeGateMode,
+                workspaceStampSkipped: true,
+              });
+              return;
+            }
+
             const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
             const committedAst = activeWorkspace;
-
-            broadcastSse('presets_updated', {
-              customPresets: saved.allPresets,
-            });
             broadcastSse('workspace_updated', {
               workspace: committedAst,
               workspaceRevision: nextRev,
@@ -3340,6 +3487,8 @@ export function apply(
             const body = await readJsonBody(req);
             const presetId = typeof body.presetId === 'string' ? body.presetId : '';
             const removed = await runtime.presetLibrary.deletePreset(presetId);
+            const revBeforeCompile = workspaceRevision;
+            const epochBeforeCompile = gateModeEpoch;
             const rootHat = activeWorkspace.blocks[activeWorkspace.rootHatId];
             let updatedWorkspaceOnDelete: ScratchWorkspaceAst | undefined;
             let updatedRevisionOnDelete: number | undefined;
@@ -3361,14 +3510,16 @@ export function apply(
               const hostCompiled = await compileWorkspaceOnHost(clearedWs, {
                 route: 'presets_delete',
               });
-              updatedRevisionOnDelete = schedulePersistWorkspace(hostCompiled.workspace);
-              updatedWorkspaceOnDelete = activeWorkspace;
-              broadcastSse('workspace_updated', {
-                workspace: updatedWorkspaceOnDelete,
-                workspaceRevision: updatedRevisionOnDelete,
-                gateMode: updatedWorkspaceOnDelete.gateMode,
-                compiled: hostCompiled.compiled,
-              });
+              if (workspaceRevision === revBeforeCompile && gateModeEpoch === epochBeforeCompile) {
+                updatedRevisionOnDelete = schedulePersistWorkspace(hostCompiled.workspace);
+                updatedWorkspaceOnDelete = activeWorkspace;
+                broadcastSse('workspace_updated', {
+                  workspace: updatedWorkspaceOnDelete,
+                  workspaceRevision: updatedRevisionOnDelete,
+                  gateMode: updatedWorkspaceOnDelete.gateMode,
+                  compiled: hostCompiled.compiled,
+                });
+              }
             }
             broadcastSse('presets_updated', {
               customPresets: removed.allPresets,
@@ -3461,9 +3612,22 @@ export function apply(
             });
             authoritativeGateMode = 'review_first';
             gateModeEpoch += 1;
+            const revBeforeCompile = workspaceRevision;
+            const epochBeforeCompile = gateModeEpoch;
             const hostCompiled = await compileWorkspaceOnHost(restoredAst, {
               route: 'gallery_restore',
             });
+            if (workspaceRevision !== revBeforeCompile || gateModeEpoch !== epochBeforeCompile) {
+              sendJson(res, 409, {
+                ok: false,
+                code: 'E_WORKSPACE_STALE_REVISION',
+                error: '恢复画廊配方期间工作区已被更新，已保留最新画布',
+                workspaceRevision,
+                gateMode: authoritativeGateMode,
+                workspace: activeWorkspace,
+              });
+              return;
+            }
             const nextRev = schedulePersistWorkspace(
               setGateModeOnAst(hostCompiled.workspace, 'review_first'),
             );
@@ -3506,6 +3670,8 @@ export function apply(
               typeof body.imageIndex === 'number' && Number.isFinite(body.imageIndex)
                 ? body.imageIndex
                 : 0;
+            const revBeforeSend = workspaceRevision;
+            const epochBeforeSend = gateModeEpoch;
             const baseWorkspace = isScratchWorkspaceCandidate(body.workspace)
               ? body.workspace
               : activeWorkspace;
@@ -3520,6 +3686,17 @@ export function apply(
             const hostCompiled = await compileWorkspaceOnHost(sent.workspace, {
               route: 'gallery_send_to_input',
             });
+            if (workspaceRevision !== revBeforeSend || gateModeEpoch !== epochBeforeSend) {
+              sendJson(res, 409, {
+                ok: false,
+                code: 'E_WORKSPACE_STALE_REVISION',
+                error: '送入输入积木期间工作区或门禁已更新，已拒绝旧画布覆盖',
+                workspaceRevision,
+                gateMode: authoritativeGateMode,
+                workspace: activeWorkspace,
+              });
+              return;
+            }
             const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
             const committedAst = activeWorkspace;
             broadcastSse('workspace_updated', {
@@ -3760,6 +3937,8 @@ export function apply(
               sendJson(res, 400, { ok: false, error: 'Invalid base model packId' });
               return;
             }
+            const revBeforePack = workspaceRevision;
+            const epochBeforePack = gateModeEpoch;
             const packCandidate = runtime.bootstrapProvisioner.applyInstalledPackToWorkspace(
               activeWorkspace,
               body.packId,
@@ -3767,6 +3946,17 @@ export function apply(
             const hostCompiled = await compileWorkspaceOnHost(packCandidate, {
               route: 'bootstrap_use_pack',
             });
+            if (workspaceRevision !== revBeforePack || gateModeEpoch !== epochBeforePack) {
+              sendJson(res, 409, {
+                ok: false,
+                code: 'E_WORKSPACE_STALE_REVISION',
+                error: '切换底座期间工作区或门禁已更新，已拒绝旧画布覆盖',
+                workspaceRevision,
+                gateMode: authoritativeGateMode,
+                workspace: activeWorkspace,
+              });
+              return;
+            }
             const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
             const committedAst = activeWorkspace;
             broadcastSse('workspace_updated', {
@@ -3828,24 +4018,40 @@ export function apply(
               userConfirmed,
             });
             const nodes = await runtime.customNodeManager.listNodes();
+            const revBeforeNodeCompile = workspaceRevision;
+            const epochBeforeNodeCompile = gateModeEpoch;
             const hostCompiled = await compileWorkspaceOnHost(activeWorkspace, {
               route: 'nodes_install',
             });
-            const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
-            const committedAst = activeWorkspace;
-            broadcastSse('workspace_updated', {
-              workspace: committedAst,
-              workspaceRevision: nextRev,
-              gateMode: committedAst.gateMode,
-              compiled: hostCompiled.compiled,
-            });
+            if (
+              workspaceRevision === revBeforeNodeCompile &&
+              gateModeEpoch === epochBeforeNodeCompile
+            ) {
+              const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
+              const committedAst = activeWorkspace;
+              broadcastSse('workspace_updated', {
+                workspace: committedAst,
+                workspaceRevision: nextRev,
+                gateMode: committedAst.gateMode,
+                compiled: hostCompiled.compiled,
+              });
+              sendJson(res, 200, {
+                ok: true,
+                job,
+                nodes,
+                workspace: committedAst,
+                workspaceRevision: nextRev,
+                compiled: hostCompiled.compiled,
+              });
+              return;
+            }
             sendJson(res, 200, {
               ok: true,
               job,
               nodes,
-              workspace: committedAst,
-              workspaceRevision: nextRev,
-              compiled: hostCompiled.compiled,
+              workspace: activeWorkspace,
+              workspaceRevision,
+              compiled: compileWorkspaceAst(activeWorkspace),
             });
             return;
           }
@@ -3856,23 +4062,38 @@ export function apply(
               nodeId: body.nodeId,
               enabled: body.enabled === true,
             });
+            const revBeforeToggleCompile = workspaceRevision;
+            const epochBeforeToggleCompile = gateModeEpoch;
             const hostCompiled = await compileWorkspaceOnHost(activeWorkspace, {
               route: 'nodes_toggle',
             });
-            const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
-            const committedAst = activeWorkspace;
-            broadcastSse('workspace_updated', {
-              workspace: committedAst,
-              workspaceRevision: nextRev,
-              gateMode: committedAst.gateMode,
-              compiled: hostCompiled.compiled,
-            });
+            if (
+              workspaceRevision === revBeforeToggleCompile &&
+              gateModeEpoch === epochBeforeToggleCompile
+            ) {
+              const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
+              const committedAst = activeWorkspace;
+              broadcastSse('workspace_updated', {
+                workspace: committedAst,
+                workspaceRevision: nextRev,
+                gateMode: committedAst.gateMode,
+                compiled: hostCompiled.compiled,
+              });
+              sendJson(res, 200, {
+                ok: true,
+                nodes,
+                workspace: committedAst,
+                workspaceRevision: nextRev,
+                compiled: hostCompiled.compiled,
+              });
+              return;
+            }
             sendJson(res, 200, {
               ok: true,
               nodes,
-              workspace: committedAst,
-              workspaceRevision: nextRev,
-              compiled: hostCompiled.compiled,
+              workspace: activeWorkspace,
+              workspaceRevision,
+              compiled: compileWorkspaceAst(activeWorkspace),
             });
             return;
           }
@@ -4656,6 +4877,8 @@ export function apply(
             const effShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
             authoritativeGateMode = 'review_first';
             gateModeEpoch += 1;
+            const revBeforeCell = workspaceRevision;
+            const epochBeforeCell = gateModeEpoch;
             const candidateApplied = setGateModeOnAst(
               hydrateWorkspaceForInstalledKreaWeights(
                 applied.workspace,
@@ -4667,6 +4890,17 @@ export function apply(
             const hostCompiled = await compileWorkspaceOnHost(candidateApplied, {
               route: 'batch_apply_cell',
             });
+            if (workspaceRevision !== revBeforeCell || gateModeEpoch !== epochBeforeCell) {
+              sendJson(res, 409, {
+                ok: false,
+                code: 'E_WORKSPACE_STALE_REVISION',
+                error: '采纳批次单格期间工作区已被更新，已保留最新画布',
+                workspaceRevision,
+                gateMode: authoritativeGateMode,
+                workspace: activeWorkspace,
+              });
+              return;
+            }
             const nextRev = schedulePersistWorkspace(
               setGateModeOnAst(hostCompiled.workspace, 'review_first'),
             );
