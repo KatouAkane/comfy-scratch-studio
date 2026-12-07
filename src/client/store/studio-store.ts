@@ -1238,7 +1238,7 @@ function createDefaultHealth(workspace: ScratchWorkspaceAst): HealthSnapshotPayl
   return {
     ok: true,
     plugin: 'dsh-plugin-comfy-scratch',
-    version: '0.2.2',
+    version: '0.2.3',
     simulatorMode: 'rx9070xt_twin',
     backendState: 'cold_stopped',
     defaultGateMode: workspace.gateMode,

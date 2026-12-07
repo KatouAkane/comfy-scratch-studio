@@ -185,7 +185,7 @@ export * from './trainer-hub.js';
 export * from './xy-grid-compositor.js';
 export * from './batch-sweep-manager.js';
 
-export const PLUGIN_VERSION = '0.2.2';
+export const PLUGIN_VERSION = '0.2.3';
 export const API_PREFIX = '/comfy-scratch';
 
 /** Cordis root plugin name — must match bare package name for dsh-client-modules. */

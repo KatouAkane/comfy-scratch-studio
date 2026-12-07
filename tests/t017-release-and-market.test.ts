@@ -194,7 +194,7 @@ describe('T017: v0.2.0 Preview Zero-Config DSH In-App Storage, Format-1 Market I
         url: '/comfy-scratch/api/health',
       });
       expect(healthRes.statusCode).toBe(200);
-      expect(hostPlugin.PLUGIN_VERSION).toBe('0.2.2');
+      expect(hostPlugin.PLUGIN_VERSION).toBe('0.2.3');
       expect(healthRes.json<{ version: string }>().version).toBe(hostPlugin.PLUGIN_VERSION);
 
       const saveRes = await invokeRoute(capturedRoute!, {

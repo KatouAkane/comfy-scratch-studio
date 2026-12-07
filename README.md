@@ -1,4 +1,4 @@
-# Comfy Scratch Studio · Comfy 积木工坊（内测预览版 `v0.2.2`）
+# Comfy Scratch Studio · Comfy 积木工坊（内测预览版 `v0.2.3`）
 
 > **⚠️ 内测预览版说明（Preview / Early Access `0.x`）**：本项目当前处于 `0.2.x` 早期公开测试与功能打磨阶段（尚未进入 `1.0.0` 正式版），功能细节与交互仍在持续迭代完善中，欢迎在 [Issues](https://github.com/KatouAkane/comfy-scratch-studio/issues) 反馈问题与建议。
 >
@@ -25,7 +25,7 @@
      ```text
      https://github.com/KatouAkane/comfy-scratch-studio/releases/latest/download/dsh-plugin-comfy-scratch.tgz
      ```
-   - 或在 [Releases 页面](https://github.com/KatouAkane/comfy-scratch-studio/releases/latest) 下载 `dsh-plugin-comfy-scratch-0.2.2.tgz` 选择本地文件安装。
+   - 或在 [Releases 页面](https://github.com/KatouAkane/comfy-scratch-studio/releases/latest) 下载 `dsh-plugin-comfy-scratch-0.2.3.tgz` 选择本地文件安装。
 3. **通过 DSH「发现（自定义插件市场）」卡片浏览安装**
    - 在 **`DSH NEXT → 插件 → 发现 → 管理索引源`** 中添加以下索引链接即可卡片式浏览与一键安装/更新：
      ```text
@@ -34,7 +34,7 @@
 
 ### 方式 2：纯离线双击安装 / 覆盖更新包（适合无代理或离线分享）
 
-1. 在 GitHub Releases 下载 **`dsh-plugin-comfy-scratch-v0.2.2-win-installer.zip`** 并完整解压到任意文件夹；
+1. 在 GitHub Releases 下载 **`dsh-plugin-comfy-scratch-v0.2.3-win-installer.zip`** 并完整解压到任意文件夹；
 2. 先完全退出 **DSH NEXT**（含右下角系统托盘图标）；
 3. 双击运行 **`一键安装或更新到DSH.bat`**（自动调用本机 `DSH NEXT` 自带的内置运行时并创建 SHA-256 配置快照备份）；
 4. 重新打开 **DSH NEXT**，在右侧会话伴随栏或左侧导航栏点击 **「Comfy 积木工坊」** 即可使用！
@@ -57,8 +57,10 @@
    - 每次出图自动固化入画廊（支持星标免淘汰、一键恢复原积木配方与锁定 Seed、一键送入图生图/ControlNet/局部重绘）；舞台及独立预览窗内置零形变 A/B 卷帘拉杆对比，手绘遮罩板保留 100% 原始 RGB 字节杜绝局部微调黑边。
 5. **串行安全 Seed N 连抽（2/4/8）+ X/Y 参数对比网格工坊 + 零原生依赖 PNG 海报合成**
    - 严守 `batch_size = 1, concurrency = 1` 逐张串行调度与同底座温热续跑，支持步数、CFG、重绘幅度、LoRA/ControlNet 强度、提示词变体与三档画幅对比，纯 Node 内置 `zlib` 自动拼合带表头总览海报并永久归档画廊。
-6. **多源搜 LoRA + 云端 `ai-toolkit` 优先炼丹闭环（强制人工审批）**
-   - 海外源 1.5s 代理前置探测提醒与国内源（ModelScope / LiblibAI）一键切换，严格校验 `.safetensors` 二进制头；云端炼丹审批单明示费用与本机 8.7GB 页文件风险预检。
+6. **多源搜 LoRA + 热门角色/画风榜单 + 云端 `ai-toolkit` 优先炼丹闭环（强制人工审批）**
+   - 海外源 1.5s 代理前置探测提醒与国内源（ModelScope / LiblibAI）一键切换，内置 6 小时热门角色/画风榜单与新番二游角色别名扩词，严格校验 `.safetensors` 二进制头；云端炼丹审批单明示费用与本机 8.7GB 页文件风险预检。
+7. **萌新学习模式 + 644 词条中英双语 Danbooru 胶囊词典 + 一键「局部精修」与三分离执行信任防线（`v0.2.3` 新增）**
+   - 顶栏一键开启「萌新学习模式」（积木口语化外号、`?` 参数百科与待接虚影插槽一键补件）；Illustrious 标签流支持 644 词条中英双语联想与中文回车自动转英文胶囊；N 连抽/X-Y 单格、画廊与舞台支持一键「局部精修」（恢复配方锁 Seed、强制先审积木再跑并保持 25% 遮罩护栏）；环境抽屉支持手动路径直改、三分离执行信任凭据核验与扩展回滚恢复。
 
 ---
 
