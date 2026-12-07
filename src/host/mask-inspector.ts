@@ -14,6 +14,7 @@ import { chmod, lstat, mkdir, readFile, realpath, rename, unlink, writeFile } fr
 import os from 'node:os';
 import path from 'node:path';
 import { inflateSync } from 'node:zlib';
+import { collectActiveWorkflowTopology } from '../compiler/index.js';
 import type {
   MeasuredInpaintMaskInfo,
   MeasuredInputImageInfo,
@@ -808,8 +809,9 @@ export async function measureWorkspaceInpaintMasks(
   readonly hydratedWorkspace: ScratchWorkspaceAst;
 }> {
   const measuredMasks: Record<string, MeasuredInpaintMaskInfo> = {};
-  for (const block of Object.values(workspace.blocks)) {
-    if (block.kind !== 'image_load_inpaint_mask' || block.disabled) continue;
+  const topology = collectActiveWorkflowTopology(workspace);
+  for (const block of topology.inpaintBlocks) {
+    if (block.disabled) continue;
     const source = resolveEffectiveInpaintMaskSource(block);
     const imagePath = typeof block.params.imagePath === 'string' ? block.params.imagePath.trim() : '';
     measuredMasks[block.id] = await measureMaskFileInInputDir(
@@ -834,8 +836,9 @@ export function measureWorkspaceInpaintMasksSync(
   readonly hydratedWorkspace: ScratchWorkspaceAst;
 } {
   const measuredMasks: Record<string, MeasuredInpaintMaskInfo> = {};
-  for (const block of Object.values(workspace.blocks)) {
-    if (block.kind !== 'image_load_inpaint_mask' || block.disabled) continue;
+  const topology = collectActiveWorkflowTopology(workspace);
+  for (const block of topology.inpaintBlocks) {
+    if (block.disabled) continue;
     const source = resolveEffectiveInpaintMaskSource(block);
     const imagePath = typeof block.params.imagePath === 'string' ? block.params.imagePath.trim() : '';
     measuredMasks[block.id] = measureMaskFileInInputDirSync(
@@ -1061,13 +1064,9 @@ export async function measureWorkspaceInputImages(
   readonly hydratedWorkspace: ScratchWorkspaceAst;
 }> {
   const measuredInputImages: Record<string, MeasuredInputImageInfo> = {};
-  for (const block of Object.values(workspace.blocks)) {
-    if (
-      (block.kind !== 'image_load_img2img' && block.kind !== 'controlnet_guidance') ||
-      block.disabled
-    ) {
-      continue;
-    }
+  const topology = collectActiveWorkflowTopology(workspace);
+  for (const block of [...topology.img2imgBlocks, ...topology.controlNetBlocks]) {
+    if (block.disabled) continue;
     const imagePath =
       typeof block.params.imagePath === 'string' ? block.params.imagePath.trim() : '';
     if (!imagePath) continue;
@@ -1092,13 +1091,9 @@ export function measureWorkspaceInputImagesSync(
   readonly hydratedWorkspace: ScratchWorkspaceAst;
 } {
   const measuredInputImages: Record<string, MeasuredInputImageInfo> = {};
-  for (const block of Object.values(workspace.blocks)) {
-    if (
-      (block.kind !== 'image_load_img2img' && block.kind !== 'controlnet_guidance') ||
-      block.disabled
-    ) {
-      continue;
-    }
+  const topology = collectActiveWorkflowTopology(workspace);
+  for (const block of [...topology.img2imgBlocks, ...topology.controlNetBlocks]) {
+    if (block.disabled) continue;
     const imagePath =
       typeof block.params.imagePath === 'string' ? block.params.imagePath.trim() : '';
     if (!imagePath) continue;

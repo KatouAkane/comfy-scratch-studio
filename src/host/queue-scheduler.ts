@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   applyHardwareTierToWorkspace,
+  collectActiveWorkflowTopology,
   compileWorkspaceAst,
   extractWorkspaceReferenceInputPath,
   resolveArchSamplingDefaults,
@@ -1554,13 +1555,9 @@ export class QueueScheduler {
     readonly measuredInputImages?: Readonly<Record<string, MeasuredInputImageInfo>>;
     readonly requireHostMaskMeasurement: boolean;
   }> {
-    const hasInpaint = Object.values(workspace.blocks).some(
-      (b) => b.kind === 'image_load_inpaint_mask' && !b.disabled,
-    );
-    const hasRefInputs = Object.values(workspace.blocks).some(
-      (b) =>
-        (b.kind === 'image_load_img2img' || b.kind === 'controlnet_guidance') && !b.disabled,
-    );
+    const topology = collectActiveWorkflowTopology(workspace);
+    const hasInpaint = topology.inpaintBlocks.length > 0;
+    const hasRefInputs = topology.img2imgBlocks.length > 0 || topology.controlNetBlocks.length > 0;
     if (!hasInpaint && !hasRefInputs) {
       return { workspace, requireHostMaskMeasurement: false };
     }
@@ -1601,13 +1598,9 @@ export class QueueScheduler {
     readonly measuredInputImages?: Readonly<Record<string, MeasuredInputImageInfo>>;
     readonly requireHostMaskMeasurement: boolean;
   } {
-    const hasInpaint = Object.values(workspace.blocks).some(
-      (b) => b.kind === 'image_load_inpaint_mask' && !b.disabled,
-    );
-    const hasRefInputs = Object.values(workspace.blocks).some(
-      (b) =>
-        (b.kind === 'image_load_img2img' || b.kind === 'controlnet_guidance') && !b.disabled,
-    );
+    const topology = collectActiveWorkflowTopology(workspace);
+    const hasInpaint = topology.inpaintBlocks.length > 0;
+    const hasRefInputs = topology.img2imgBlocks.length > 0 || topology.controlNetBlocks.length > 0;
     if (!hasInpaint && !hasRefInputs) {
       return { workspace, requireHostMaskMeasurement: false };
     }
@@ -2800,13 +2793,11 @@ export class QueueScheduler {
       const hasPinnedLoras = Object.keys(effectivePinnedMap).length > 0;
 
       // R2-15: Verify enqueue-time immutable frozen snapshots directly (NEVER re-read mutable inputDir!)
-      const hasInpaintBlocks = Object.values(entry.workspaceSnapshot.blocks).some(
-        (b) => b.kind === 'image_load_inpaint_mask' && !b.disabled,
-      );
-      const hasRefInputBlocks = Object.values(entry.workspaceSnapshot.blocks).some(
-        (b) =>
-          (b.kind === 'image_load_img2img' || b.kind === 'controlnet_guidance') && !b.disabled,
-      );
+      // Only active blocks reachable from `rootHatId` execute in ComfyUI; detached draft blocks (e.g. bunko `inpaint_dock_1`) are ignored.
+      const activeTopology = collectActiveWorkflowTopology(entry.workspaceSnapshot);
+      const hasInpaintBlocks = activeTopology.inpaintBlocks.length > 0;
+      const hasRefInputBlocks =
+        activeTopology.img2imgBlocks.length > 0 || activeTopology.controlNetBlocks.length > 0;
       const needsFrozenVerification =
         hasInpaintBlocks ||
         hasRefInputBlocks ||

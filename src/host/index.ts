@@ -11,6 +11,7 @@ import z from '@deepseek-ai/schemastery';
 import {
   buildPresetWorkspaceAst,
   canApplySanitizedWorkflow,
+  collectActiveWorkflowTopology,
   compileWorkspaceAst,
   inspectAndSanitizeWildWorkflow,
   isHardwareTierId,
@@ -2755,13 +2756,10 @@ export function mountComfyScratchHost(
         ...(options?.presetId ? { presetId: options.presetId } : {}),
       });
     }
-    const hasInpaint = Object.values(workspace.blocks).some(
-      (b) => b.kind === 'image_load_inpaint_mask' && !b.disabled,
-    );
-    const hasRefInputs = Object.values(workspace.blocks).some(
-      (b) =>
-        (b.kind === 'image_load_img2img' || b.kind === 'controlnet_guidance') && !b.disabled,
-    );
+    const activeTopology = collectActiveWorkflowTopology(workspace);
+    const hasInpaint = activeTopology.inpaintBlocks.length > 0;
+    const hasRefInputs =
+      activeTopology.img2imgBlocks.length > 0 || activeTopology.controlNetBlocks.length > 0;
     const installedCustomNodeIds = await runtime.customNodeManager
       .getEnabledNodeIds()
       .catch(() => undefined);

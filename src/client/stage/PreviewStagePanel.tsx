@@ -297,6 +297,7 @@ export function PreviewStagePanel({
     void store.sendArtworkToConversation({
       title: activeGalleryEntry?.titleZh ?? snapshot.workspace.title ?? `舞台作品 #${activeSeed}`,
       imageUrl: displayedImageUrl,
+      workspaceId: activeGalleryEntry?.workspaceSnapshot?.workspaceId ?? snapshot.workspace.workspaceId,
       ...(typeof activeSeed === 'number' ? { seed: activeSeed } : {}),
       arch: activeArch,
       tier: HARDWARE_TIER_PRESETS[tierId]?.labelZh ?? tierId,

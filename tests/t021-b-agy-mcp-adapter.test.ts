@@ -624,4 +624,319 @@ describe('T021-B: Antigravity MCP App Adapter, LocalStudioServer & Pure-Text Cha
     });
     expect(fallbackIsolated).toBe(path.join(tmpRoot, 'agy-data', 'shared'));
   });
+
+  it('recovers aux_pane chat-bridge & popout capabilities when SSE snapshot arrives before app.connect() hostCapabilities, and propagates loaded bunko recipePath cleanly', async () => {
+    const sentPayloads: ChatPathBridgePayload[] = [];
+    const lateCapsBridge: ClientRuntimeBridge = {
+      apiBaseUrl: 'http://127.0.0.1:49999/comfy-scratch',
+      authToken: 'tok-late',
+      // Simulate pre-connect state where hostCapsRef.current is initially undefined
+      capabilities: {
+        platform: 'agy_mcp',
+        showBuiltinSettingsTab: true,
+        supportsNativeFloat: false,
+        supportsBrowserPopout: false,
+        supportsChatBridge: false,
+      },
+      async sendPathToConversation(payload) {
+        sentPayloads.push(payload);
+      },
+    };
+
+    const store = new StudioStore({
+      runtimeBridge: lateCapsBridge,
+      transport: {
+        resolveMediaDiskPath: async () => 'E:\\Comfy-Shared\\output\\bunko_ch01.png',
+      },
+    });
+
+    // 1. Server SSE snapshot arrives FIRST while bridge capabilities are still false
+    store.applyServerEnvelope({
+      type: 'snapshot',
+      seq: 1,
+      timestamp: '2026-12-08T00:00:00.000Z',
+      payload: {
+        health: {
+          ...store.getSnapshot().health,
+          hostCapabilities: AGY_HOST_CAPABILITIES,
+        },
+      },
+    });
+    expect(store.getSnapshot().hostCapabilities.supportsChatBridge).toBe(false);
+    expect(store.getSnapshot().hostCapabilities.supportsBrowserPopout).toBe(false);
+
+    // 2. Host app.connect() resolves with aux_pane capabilities -> MUST recover both flags to true!
+    store.updateRuntimeBridgeCapabilities({
+      supportsBrowserPopout: true,
+      supportsChatBridge: true,
+    });
+    expect(store.getSnapshot().hostCapabilities.supportsBrowserPopout).toBe(true);
+    expect(store.getSnapshot().hostCapabilities.supportsChatBridge).toBe(true);
+
+    // 3. Loaded recipePath attaches ONLY when workspaceId matches (never leaks onto unrelated artworks)
+    const activeWorkspaceId = store.getSnapshot().workspace.workspaceId;
+    const recipePath = 'D:\\novels\\book-01\\workflows\\vol01_ch01_scratch_recipe.json';
+    store.setLoadedRecipeContext({ recipePath, workspaceId: activeWorkspaceId });
+
+    const sentSameWs = await store.sendArtworkToConversation({
+      title: '潮路文库 · vol01_ch01',
+      imageUrl: 'comfy-scratch/api/media/view?type=output&filename=bunko_ch01.png',
+      workspaceId: activeWorkspaceId,
+      seed: 420011,
+      arch: 'illustrious',
+      tier: '中档 864p',
+    });
+    expect(sentSameWs).toBe(true);
+    expect(sentPayloads[0]?.imagePath).toBe('E:\\Comfy-Shared\\output\\bunko_ch01.png');
+    expect(sentPayloads[0]?.recipePath).toBe(recipePath);
+    expect(sentPayloads[0]?.summaryText).toContain(`配方路径: ${recipePath}`);
+
+    const sentOtherWs = await store.sendArtworkToConversation({
+      title: '无关历史作品',
+      imageUrl: 'comfy-scratch/api/media/view?type=output&filename=bunko_ch01.png',
+      workspaceId: 'unrelated_preset_ws',
+      seed: 999999,
+    });
+    expect(sentOtherWs).toBe(true);
+    expect(sentPayloads[1]?.recipePath).toBeUndefined();
+    expect(sentPayloads[1]?.summaryText).not.toContain('配方路径:');
+
+    store.dispose();
+  });
+
+  it('sanitizes tampered ScratchWorkspaceAst recipes including hat gateMode and unlocked Krea 2 cfg > 1.0', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'comfy-t021c-dirty-recipe-'));
+    tempDirs.push(tmpRoot);
+    const htmlPath = path.join(tmpRoot, 'app.html');
+    await writeFile(htmlPath, '<!doctype html><div id="comfy-agy-root"></div>', 'utf8');
+
+    const tamperedKrea = buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
+      gateMode: 'auto_run',
+      tier: 'balanced_864p',
+      seed: 420022,
+    });
+    const mutableBlocks = structuredClone(tamperedKrea.blocks) as Record<
+      string,
+      { kind: string; params: Record<string, unknown> }
+    >;
+    const hatBlock = mutableBlocks[tamperedKrea.rootHatId];
+    if (hatBlock) hatBlock.params.gateMode = 'auto_run';
+    for (const block of Object.values(mutableBlocks)) {
+      if (block.kind === 'vae_unified_codec') {
+        block.params.tileSize = 256;
+        block.params.overlap = 32;
+        block.params.locked512x64 = false;
+      }
+      if (block.kind === 'sampler_single_pass') {
+        block.params.cfg = 2.5;
+        block.params.cfgExpertUnlocked = true;
+      }
+    }
+    const dirtyRecipePath = path.join(tmpRoot, 'vol01_dirty_scratch_recipe.json');
+    await writeFile(
+      dirtyRecipePath,
+      JSON.stringify({ ...tamperedKrea, gateMode: 'auto_run', blocks: mutableBlocks }, null, 2),
+      'utf8',
+    );
+
+    // Also test a Krea 2 recipe that ONLY tampers cfg=2.5 + cfgExpertUnlocked=true (clean VAE)
+    const cfgOnlyBlocks = structuredClone(tamperedKrea.blocks) as Record<
+      string,
+      { kind: string; params: Record<string, unknown> }
+    >;
+    for (const block of Object.values(cfgOnlyBlocks)) {
+      if (block.kind === 'sampler_single_pass') {
+        block.params.cfg = 2.5;
+        block.params.cfgExpertUnlocked = true;
+      }
+    }
+    const cfgOnlyRecipePath = path.join(tmpRoot, 'vol01_cfg_only_scratch_recipe.json');
+    await writeFile(
+      cfgOnlyRecipePath,
+      JSON.stringify({ ...tamperedKrea, gateMode: 'auto_run', blocks: cfgOnlyBlocks }, null, 2),
+      'utf8',
+    );
+
+    const agyServer: AgyMcpAppServerInstance = await createAgyMcpAppServer({
+      dataDir: path.join(tmpRoot, 'plugin-data'),
+      fallbackSharedDir: path.join(tmpRoot, 'shared'),
+      autoDiscoverSharedDir: false,
+      appHtmlPath: htmlPath,
+      runtimeDeps: { runtimeTempDir: path.join(tmpRoot, 'runtime') },
+    });
+    serversToClose.push(agyServer);
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await agyServer.mcpServer.connect(serverTransport);
+    const client = new Client({ name: 't021c-dirty-test', version: '1.0.0' }, { capabilities: {} });
+    await client.connect(clientTransport);
+
+    try {
+      const dirtyOpen = await client.callTool({
+        name: AGY_OPEN_TOOL_NAME,
+        arguments: { recipePath: dirtyRecipePath },
+      });
+      const dirtyPayload = dirtyOpen.structuredContent as unknown as AgyOpenToolStructuredPayload;
+      expect(dirtyPayload.loadedRecipe?.appliedToCanvas).toBe(true);
+      expect(dirtyPayload.loadedRecipe?.summaryZh).toContain('2 项配置冲突');
+      expect(dirtyPayload.workspaceSummary.gateMode).toBe('review_first');
+
+      const cfgOnlyOpen = await client.callTool({
+        name: AGY_OPEN_TOOL_NAME,
+        arguments: { recipePath: cfgOnlyRecipePath },
+      });
+      const cfgOnlyPayload = cfgOnlyOpen.structuredContent as unknown as AgyOpenToolStructuredPayload;
+      expect(cfgOnlyPayload.loadedRecipe?.appliedToCanvas).toBe(true);
+      expect(cfgOnlyPayload.loadedRecipe?.summaryZh).toContain('1 项配置冲突');
+      expect(cfgOnlyPayload.workspaceSummary.gateMode).toBe('review_first');
+
+      const wsResp = await client.callTool({
+        name: 'comfy_workspace_get',
+        arguments: { includeRawAst: true, includeModels: false },
+      });
+      const wsStruct = wsResp.structuredContent as {
+        workspace?: {
+          gateMode: string;
+          rootHatId: string;
+          blocks: Record<string, { kind: string; params: Record<string, unknown> }>;
+        } | null;
+      };
+      expect(wsStruct.workspace?.gateMode).toBe('review_first');
+      expect(wsStruct.workspace?.blocks[wsStruct.workspace.rootHatId]?.params.gateMode).toBe(
+        'review_first',
+      );
+      const sampler = Object.values(wsStruct.workspace?.blocks ?? {}).find(
+        (b) => b.kind === 'sampler_single_pass',
+      );
+      expect(sampler?.params.cfg).toBe(1);
+      expect(sampler?.params.cfgExpertUnlocked).toBe(false);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('executes bunko-illustrator recipes with detached inpaint_dock_1 cleanly in simulator and prevents stale HTTP submit responses from overwriting fast-failed SSE jobs', async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'comfy-t021c-detached-inpaint-'));
+    tempDirs.push(tmpRoot);
+
+    const localServer: LocalStudioServerInstance = await startLocalStudioServer({
+      dataDir: path.join(tmpRoot, 'plugin-data'),
+      fallbackSharedDir: path.join(tmpRoot, 'shared'),
+      autoDiscoverSharedDir: false,
+      runtimeDeps: { runtimeTempDir: path.join(tmpRoot, 'runtime') },
+    });
+    serversToClose.push(localServer);
+
+    // Build a bunko-illustrator style recipe containing a detached `inpaint_dock_1` with empty maskPath
+    const baseWs = buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
+      gateMode: 'review_first',
+      tier: 'balanced_864p',
+      seed: 420022,
+    });
+    const bunkoWs = {
+      ...baseWs,
+      workspaceId: 'bunko_book01_prop_compass',
+      detachedRootIds: [...baseWs.detachedRootIds, 'inpaint_dock_1'],
+      blocks: {
+        ...baseWs.blocks,
+        inpaint_dock_1: {
+          id: 'inpaint_dock_1',
+          kind: 'image_load_inpaint_mask' as const,
+          category: 'image_io' as const,
+          arch: 'universal' as const,
+          params: {
+            imagePath: 'vol01_prop_compass.png',
+            maskPath: '',
+            maskAreaRatio: 0,
+          },
+          inputs: {},
+        },
+      },
+    };
+
+    const submitResp = await sendRawHttp({
+      port: localServer.port,
+      method: 'POST',
+      path: '/comfy-scratch/api/queue/submit',
+      headers: {
+        'content-type': 'application/json',
+        [COMFY_SCRATCH_AUTH_TOKEN_HEADER]: localServer.authToken,
+      },
+      body: JSON.stringify({
+        workspace: bunkoWs,
+        targetQueue: 'normal',
+        userApproved: true,
+      }),
+    });
+    expect(submitResp.statusCode).toBe(200);
+    const submitted = JSON.parse(submitResp.body) as { ok: boolean; job?: { jobId: string } };
+    expect(submitted.ok).toBe(true);
+    expect(submitted.job?.jobId).toBeTruthy();
+
+    // Wait for simulator job to settle and verify it SUCCEEDED instead of tripping on detached inpaint_dock_1
+    let settledJob: { status: string; outputImageUrls: string[]; errorMessage?: string } | undefined;
+    for (let i = 0; i < 60; i += 1) {
+      const found = submitted.job?.jobId
+        ? localServer.mounted.runtime.queueScheduler.getJob(submitted.job.jobId)
+        : undefined;
+      if (found && (found.status === 'succeeded' || found.status === 'failed')) {
+        settledJob = {
+          status: found.status,
+          outputImageUrls: [...found.outputImageUrls],
+          ...(found.errorMessage ? { errorMessage: found.errorMessage } : {}),
+        };
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    expect(settledJob?.status).toBe('succeeded');
+    expect(settledJob?.outputImageUrls.length ?? 0).toBeGreaterThan(0);
+
+    // Verify fast-fail SSE vs late HTTP submit response race guard in StudioStore
+    let resolveSubmit!: (val: { ok: boolean; job?: import('../src/shared/index.js').QueueJobRecord }) => void;
+    const submitPromise = new Promise<{ ok: boolean; job?: import('../src/shared/index.js').QueueJobRecord }>((r) => {
+      resolveSubmit = r;
+    });
+    const raceStore = new StudioStore({
+      transport: {
+        submitQueue: () => submitPromise,
+      },
+    });
+    const raceJobBase: import('../src/shared/index.js').QueueJobRecord = {
+      jobId: 'job_fast_fail_race',
+      workspaceId: raceStore.getSnapshot().workspace.workspaceId,
+      arch: 'krea2',
+      tier: 'balanced_864p',
+      seed: 12345,
+      status: 'submitting',
+      progressStep: 0,
+      totalSteps: 12,
+      outputImageUrls: [],
+      retryForbiddenSameSeed: false,
+      createdAt: '2026-12-08T00:00:00.000Z',
+    };
+    const genPromise = raceStore.submitGenerate('normal');
+    // SSE `failed` arrives BEFORE the HTTP submit response returns!
+    raceStore.applyServerEnvelope({
+      type: 'job_progress',
+      seq: 1,
+      timestamp: '2026-12-08T00:00:00.015Z',
+      payload: {
+        job: {
+          ...raceJobBase,
+          status: 'failed',
+          finishedAt: '2026-12-08T00:00:00.015Z',
+          errorMessage: 'simulated immediate backend failure',
+        },
+      },
+    });
+    // Late HTTP submit response resolves with stale `submitting`
+    resolveSubmit({ ok: true, job: raceJobBase });
+    await genPromise;
+
+    const tracked = raceStore.getSnapshot().jobs.find((j) => j.jobId === 'job_fast_fail_race');
+    expect(tracked?.status).toBe('failed');
+    expect(tracked?.errorMessage).toBe('simulated immediate backend failure');
+    raceStore.dispose();
+  }, 15_000);
 });

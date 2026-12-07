@@ -111,6 +111,7 @@ export function GalleryDrawer({
     void store.sendArtworkToConversation({
       title: entry.titleZh,
       imageUrl: entry.imageUrls[0] ?? null,
+      workspaceId: entry.workspaceSnapshot?.workspaceId ?? null,
       seed: entry.seed,
       arch: entry.arch,
       tier: tierInfo?.labelZh ?? entry.tier,

@@ -24,7 +24,9 @@ interface BootstrapPayload {
   readonly authToken: string;
   readonly capabilities: HostCapabilities;
   readonly initialView: AgyInitialView;
+  readonly workspaceId?: string;
   readonly loadedRecipe?: AgyLoadedRecipeNotice;
+  readonly deliverySeq?: number;
 }
 
 declare global {
@@ -222,12 +224,23 @@ function parseBootstrapPayload(raw: unknown): BootstrapPayload | null {
     obj.loadedRecipe && typeof obj.loadedRecipe === 'object'
       ? (obj.loadedRecipe as AgyLoadedRecipeNotice)
       : undefined;
+  const rawSummary =
+    obj.workspaceSummary && typeof obj.workspaceSummary === 'object'
+      ? (obj.workspaceSummary as { readonly workspaceId?: unknown })
+      : undefined;
+  const workspaceId =
+    typeof rawSummary?.workspaceId === 'string' && rawSummary.workspaceId.trim()
+      ? rawSummary.workspaceId.trim()
+      : typeof obj.workspaceId === 'string' && obj.workspaceId.trim()
+        ? obj.workspaceId.trim()
+        : undefined;
 
   return {
     apiBaseUrl: obj.apiBaseUrl.trim().replace(/\/+$/, ''),
     authToken: obj.authToken.trim(),
     capabilities,
     initialView,
+    ...(workspaceId ? { workspaceId } : {}),
     ...(rawRecipe ? { loadedRecipe: rawRecipe } : {}),
   };
 }
@@ -283,6 +296,8 @@ function applyInitialViewAction(
   store: StudioStore,
   view: AgyInitialView,
   loadedRecipe?: AgyLoadedRecipeNotice,
+  workspaceId?: string,
+  forceWorkspaceSync = false,
 ): void {
   if (view === 'gallery') store.openGalleryDrawer();
   else if (view === 'lora') store.openLoraDrawer();
@@ -293,11 +308,20 @@ function applyInitialViewAction(
   else if (view === 'sweep') store.openSweepDrawer();
 
   if (loadedRecipe) {
+    if (loadedRecipe.appliedToCanvas && loadedRecipe.recipePath) {
+      store.setLoadedRecipeContext({
+        recipePath: loadedRecipe.recipePath,
+        ...(workspaceId ? { workspaceId } : {}),
+      });
+    }
     store.notifyStatus(
       loadedRecipe.appliedToCanvas
         ? `已安全载入配方「${loadedRecipe.filename}」（保持先审积木再跑）`
         : `配方未载入：${loadedRecipe.summaryZh}`,
     );
+  }
+  if (forceWorkspaceSync || loadedRecipe?.appliedToCanvas) {
+    void store.syncWorkspaceFromHost();
   }
 }
 
@@ -306,6 +330,7 @@ function ComfyScratchAgyApp(): React.ReactElement {
   const appRef = useRef<App | null>(null);
   const hostCapsRef = useRef<AgyHostCapabilities | undefined>(undefined);
   const storeRef = useRef<StudioStore | null>(null);
+  const toolResultSeqRef = useRef<number>(0);
   const lastViewKeyRef = useRef<string>('');
 
   const [bootstrap, setBootstrap] = useState<BootstrapPayload | null>(null);
@@ -358,8 +383,9 @@ function ComfyScratchAgyApp(): React.ReactElement {
       if (cancelled) return;
       const parsed = parseBootstrapPayload(result.structuredContent);
       if (parsed) {
+        toolResultSeqRef.current += 1;
         setConnectError(null);
-        setBootstrap(parsed);
+        setBootstrap({ ...parsed, deliverySeq: toolResultSeqRef.current });
       } else {
         setConnectError('未收到 Comfy 积木工坊本地环回桥连接参数，请重新打开面板。');
       }
@@ -473,6 +499,13 @@ function ComfyScratchAgyApp(): React.ReactElement {
     return nextStore;
   }, [bootstrap?.apiBaseUrl, bootstrap?.authToken, standalonePreviewChatEnabled]);
 
+  // Dispose superseded/unmounted StudioStore cleanly to release SSE & timers
+  useEffect(() => {
+    return () => {
+      store?.dispose();
+    };
+  }, [store]);
+
   // Keep store capabilities synchronized if hostCapabilities arrive slightly after initial tool result
   useEffect(() => {
     const activeStore = storeRef.current;
@@ -486,10 +519,17 @@ function ComfyScratchAgyApp(): React.ReactElement {
   // Apply initial view or newly loaded recipe notice whenever `open_comfy_scratch` re-targets the pane
   useEffect(() => {
     if (!store || !bootstrap) return;
-    const viewKey = `${bootstrap.initialView}|${bootstrap.loadedRecipe?.recipePath ?? ''}|${bootstrap.loadedRecipe?.appliedToCanvas ?? ''}`;
+    const seq = bootstrap.deliverySeq ?? 0;
+    const viewKey = `${seq}|${bootstrap.initialView}|${bootstrap.loadedRecipe?.recipePath ?? ''}|${bootstrap.loadedRecipe?.appliedToCanvas ?? ''}`;
     if (lastViewKeyRef.current === viewKey) return;
     lastViewKeyRef.current = viewKey;
-    applyInitialViewAction(store, bootstrap.initialView, bootstrap.loadedRecipe);
+    applyInitialViewAction(
+      store,
+      bootstrap.initialView,
+      bootstrap.loadedRecipe,
+      bootstrap.workspaceId,
+      seq > 1,
+    );
   }, [store, bootstrap]);
 
   return (

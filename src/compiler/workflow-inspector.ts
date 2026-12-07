@@ -923,11 +923,17 @@ export function inspectAndSanitizeWildWorkflow(
       : undefined;
     const initialCompile = compileWorkspaceAst(importedScratchWs, compileOpts);
     const findings: WorkflowHealthFinding[] = [];
-    let sanitizedWs: ScratchWorkspaceAst = {
-      ...importedScratchWs,
-      gateMode: 'review_first',
-      updatedAt: inspectedAt,
-    };
+    const fixedBlocks: Record<string, ScratchBlockNode> = { ...importedScratchWs.blocks };
+    const rootHat = fixedBlocks[importedScratchWs.rootHatId];
+    if (rootHat && rootHat.kind === 'hat_workflow_entry') {
+      fixedBlocks[importedScratchWs.rootHatId] = {
+        ...rootHat,
+        params: {
+          ...rootHat.params,
+          gateMode: 'review_first',
+        },
+      };
+    }
 
     const diagToCategory = (code: CompileDiagnostic['code']): WorkflowHealthFinding['category'] =>
       code === 'E_RX9070_VAE_TILE_UNSAFE'
@@ -938,8 +944,18 @@ export function inspectAndSanitizeWildWorkflow(
             ? 'redline_3_cfg'
             : 'security_weight';
 
+    const incomingPrimarySampler = Object.values(importedScratchWs.blocks).find(
+      (b) => b.kind === 'sampler_single_pass' && !b.disabled,
+    );
+    const incomingRawCfg =
+      typeof incomingPrimarySampler?.params.cfg === 'number' &&
+      Number.isFinite(incomingPrimarySampler.params.cfg)
+        ? incomingPrimarySampler.params.cfg
+        : null;
+
+    const krea2CfgClampedSamplers: Array<{ readonly blockId: string; readonly rawCfg: number }> = [];
+
     if (!initialCompile.ok) {
-      const fixedBlocks: Record<string, ScratchBlockNode> = { ...sanitizedWs.blocks };
       for (const diag of initialCompile.diagnostics) {
         if (diag.severity !== 'BLOCK') continue;
         for (const [bid, b] of Object.entries(fixedBlocks)) {
@@ -956,16 +972,38 @@ export function inspectAndSanitizeWildWorkflow(
                 temporalOverlap: RX9070XT_LOCKED_VAE_TEMPORAL_OVERLAP,
               },
             };
-          } else if (b.kind === 'sampler_single_pass' && initialCompile.arch === 'krea2') {
-            fixedBlocks[bid] = {
-              ...b,
-              params: { ...b.params, cfg: KREA2_LOCKED_CFG, cfgExpertUnlocked: false },
-            };
           }
         }
       }
-      sanitizedWs = { ...sanitizedWs, blocks: fixedBlocks };
     }
+
+    // External Scratch recipes must NEVER sneak in unlocked Krea 2 Turbo CFG != 1.0
+    if (initialCompile.arch === 'krea2') {
+      for (const [bid, b] of Object.entries(fixedBlocks)) {
+        if (b.kind !== 'sampler_single_pass' && b.kind !== 'sampler_second_pass_expert') continue;
+        const rawCfg =
+          typeof b.params.cfg === 'number' && Number.isFinite(b.params.cfg)
+            ? b.params.cfg
+            : KREA2_LOCKED_CFG;
+        const cfgOutOfLock = Math.abs(rawCfg - KREA2_LOCKED_CFG) > 1e-6;
+        if (cfgOutOfLock || b.params.cfgExpertUnlocked === true) {
+          fixedBlocks[bid] = {
+            ...b,
+            params: { ...b.params, cfg: KREA2_LOCKED_CFG, cfgExpertUnlocked: false },
+          };
+          if (cfgOutOfLock) {
+            krea2CfgClampedSamplers.push({ blockId: bid, rawCfg });
+          }
+        }
+      }
+    }
+
+    const sanitizedWs: ScratchWorkspaceAst = {
+      ...importedScratchWs,
+      gateMode: 'review_first',
+      blocks: fixedBlocks,
+      updatedAt: inspectedAt,
+    };
 
     // R2-21: Final compile determines real sanitization status (passing same installedCustomNodeIds)
     const verified = compileWorkspaceAst(sanitizedWs, compileOpts);
@@ -976,11 +1014,15 @@ export function inspectAndSanitizeWildWorkflow(
 
     // Record resolved fixes (present in initial BLOCKs, gone after final compile)
     const initialBlockDiags = initialCompile.diagnostics.filter((d) => d.severity === 'BLOCK');
+    const recordedCfgBlockIds = new Set<string>();
     let resolvedCount = 0;
     for (const diag of initialBlockDiags) {
       const key = `${diag.code}::${diag.blockId ?? ''}`;
       if (remainingBlockKeys.has(key)) continue;
       const category = diagToCategory(diag.code);
+      if (category === 'redline_3_cfg' && diag.blockId) {
+        recordedCfgBlockIds.add(diag.blockId);
+      }
       resolvedCount += 1;
       findings.push({
         id: `fix_${findings.length + 1}`,
@@ -990,6 +1032,21 @@ export function inspectAndSanitizeWildWorkflow(
         beforeSummaryZh: diag.messageZh,
         afterActionZh: diag.remediationZh,
         ...(diag.blockId ? { nodeRef: diag.blockId } : {}),
+      });
+    }
+
+    // Record unlocked Krea 2 CFG clamps that previously emitted WARN rather than BLOCK
+    for (const clamped of krea2CfgClampedSamplers) {
+      if (recordedCfgBlockIds.has(clamped.blockId)) continue;
+      resolvedCount += 1;
+      findings.push({
+        id: `fix_${findings.length + 1}`,
+        category: 'redline_3_cfg',
+        severity: 'CRITICAL_REDLINE',
+        titleZh: '已自动锁回 Krea 2 Turbo CFG = 1.0',
+        beforeSummaryZh: `外部配方将 Krea 2 Turbo 采样器 CFG 设为 ${clamped.rawCfg}（并尝试绕过专家锁），在 RX 9070 XT 上会掉速减半并增加重绘死锁风险。`,
+        afterActionZh: '已自动重置为 cfg = 1.0 并重新锁定 cfgExpertUnlocked = false。',
+        nodeRef: clamped.blockId,
       });
     }
 
@@ -1011,6 +1068,14 @@ export function inspectAndSanitizeWildWorkflow(
     const arch: Exclude<ModelArch, 'universal'> =
       verified.arch === 'krea2' ? 'krea2' : 'illustrious';
     const defaults = resolveArchSamplingDefaults(arch, tier);
+    const sanitizedPrimarySampler = Object.values(sanitizedWs.blocks).find(
+      (b) => b.kind === 'sampler_single_pass' && !b.disabled,
+    );
+    const sanitizedCfg =
+      typeof sanitizedPrimarySampler?.params.cfg === 'number' &&
+      Number.isFinite(sanitizedPrimarySampler.params.cfg)
+        ? sanitizedPrimarySampler.params.cfg
+        : defaults.cfg;
     const redlineCount = findings.filter((f) => f.severity === 'CRITICAL_REDLINE').length;
     const secCount = findings.filter((f) => f.severity === 'SECURITY_BLOCK').length;
     const hasRemainingBlocks = !verified.ok || remainingBlockDiags.length > 0;
@@ -1041,8 +1106,8 @@ export function inspectAndSanitizeWildWorkflow(
         mappedTier: tier,
         seed: verified.seed,
         steps: defaults.steps,
-        rawCfg: defaults.cfg,
-        sanitizedCfg: defaults.cfg,
+        rawCfg: incomingRawCfg ?? defaults.cfg,
+        sanitizedCfg,
         samplerName: defaults.samplerName,
         scheduler: defaults.scheduler,
         positivePrompt: '',

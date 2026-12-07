@@ -2248,6 +2248,11 @@ export class StudioStore {
   private sweep: BatchSweepDrawerState = DEFAULT_SWEEP_STATE;
   private learningMode: boolean;
   private hostCapabilities: HostCapabilities;
+  private lastServerHostCapabilities: HostCapabilities | null = null;
+  private loadedRecipeContext: {
+    readonly recipePath: string;
+    readonly workspaceId: string;
+  } | null = null;
   private hostSettings: HostSettingsDrawerState = DEFAULT_HOST_SETTINGS_STATE;
 
   private noticeSeq = 0;
@@ -2315,6 +2320,7 @@ export class StudioStore {
   }
 
   private mergeHostCapabilities(incoming: HostCapabilities): HostCapabilities {
+    this.lastServerHostCapabilities = { ...incoming };
     const bridgeCaps = this.runtimeBridge.capabilities;
     if (bridgeCaps.platform === 'dsh') {
       return { ...incoming };
@@ -2335,20 +2341,85 @@ export class StudioStore {
     };
   }
 
+  private recomputeHostCapabilities(): HostCapabilities {
+    if (this.lastServerHostCapabilities) {
+      return this.mergeHostCapabilities(this.lastServerHostCapabilities);
+    }
+    const bridgeCaps = this.runtimeBridge.capabilities;
+    if (bridgeCaps.platform === 'dsh') {
+      return { ...bridgeCaps };
+    }
+    const canSendChat = typeof this.runtimeBridge.sendPathToConversation === 'function';
+    return {
+      ...bridgeCaps,
+      supportsChatBridge: Boolean(bridgeCaps.supportsChatBridge && canSendChat),
+    };
+  }
+
   updateRuntimeBridgeCapabilities(patch: Partial<HostCapabilities>): void {
     const nextBridgeCaps: HostCapabilities = {
       ...this.runtimeBridge.capabilities,
       ...patch,
     };
     (this.runtimeBridge as { capabilities: HostCapabilities }).capabilities = nextBridgeCaps;
-    this.hostCapabilities = this.mergeHostCapabilities(this.hostCapabilities);
+    this.hostCapabilities = this.recomputeHostCapabilities();
     this.emit();
+  }
+
+  setLoadedRecipeContext(
+    context: { readonly recipePath: string; readonly workspaceId?: string } | null,
+  ): void {
+    const recipePath = context?.recipePath?.trim();
+    if (!recipePath) {
+      this.loadedRecipeContext = null;
+      return;
+    }
+    this.loadedRecipeContext = {
+      recipePath,
+      workspaceId: context?.workspaceId?.trim() || '',
+    };
+  }
+
+  getActiveLoadedRecipePath(workspaceId?: string | null): string | undefined {
+    if (!this.loadedRecipeContext) return undefined;
+    const targetWorkspaceId = workspaceId?.trim() || this.workspace.workspaceId;
+    if (
+      this.loadedRecipeContext.workspaceId &&
+      targetWorkspaceId &&
+      this.loadedRecipeContext.workspaceId !== targetWorkspaceId
+    ) {
+      return undefined;
+    }
+    return this.loadedRecipeContext.recipePath;
+  }
+
+  async syncWorkspaceFromHost(): Promise<void> {
+    if (!this.transport.fetchWorkspace) return;
+    try {
+      const data = await this.transport.fetchWorkspace();
+      if (!data?.workspace) return;
+      const rev =
+        typeof data.workspaceRevision === 'number' && data.workspaceRevision > 0
+          ? data.workspaceRevision
+          : null;
+      const outcome = this.reconcileIncomingAuthoritativeWorkspace(
+        data.workspace,
+        rev,
+        'snapshot',
+      );
+      if (outcome === 'adopted' || outcome === 'merged' || outcome === 'conflict_draft') {
+        this.emit();
+      }
+    } catch {
+      // Best-effort refresh; SSE remains the authoritative live stream
+    }
   }
 
   async sendArtworkToConversation(input: {
     readonly title: string;
     readonly imageUrl?: string | null;
     readonly recipePath?: string | null;
+    readonly workspaceId?: string | null;
     readonly seed?: number;
     readonly arch?: string;
     readonly tier?: string;
@@ -2374,6 +2445,9 @@ export class StudioStore {
       }
     }
 
+    const effectiveRecipePath =
+      input.recipePath?.trim() || this.getActiveLoadedRecipePath(input.workspaceId);
+
     const lines: string[] = [`【Comfy 积木工坊】${input.title.trim() || '当前作品'}`];
     const metaParts: string[] = [];
     if (input.arch) metaParts.push(`架构: ${input.arch}`);
@@ -2390,7 +2464,7 @@ export class StudioStore {
       lines.push(`LoRA: ${input.loraNames.join(', ')}`);
     }
     if (resolvedImagePath) lines.push(`图像路径: ${resolvedImagePath}`);
-    if (input.recipePath?.trim()) lines.push(`配方路径: ${input.recipePath.trim()}`);
+    if (effectiveRecipePath) lines.push(`配方路径: ${effectiveRecipePath}`);
     if (input.positivePromptPreview?.trim()) {
       const compactPrompt = input.positivePromptPreview.trim().replace(/\s+/g, ' ').slice(0, 260);
       lines.push(`正向提示词摘要: ${compactPrompt}`);
@@ -2400,7 +2474,7 @@ export class StudioStore {
       await this.runtimeBridge.sendPathToConversation({
         title: input.title.trim() || '当前作品',
         ...(resolvedImagePath ? { imagePath: resolvedImagePath } : {}),
-        ...(input.recipePath?.trim() ? { recipePath: input.recipePath.trim() } : {}),
+        ...(effectiveRecipePath ? { recipePath: effectiveRecipePath } : {}),
         ...(typeof input.seed === 'number' && Number.isFinite(input.seed)
           ? { seed: input.seed }
           : {}),
@@ -4195,8 +4269,37 @@ export class StudioStore {
     const idx = this.jobs.findIndex((j) => j.jobId === updatedJob.jobId);
     if (idx >= 0) {
       const prev = this.jobs[idx]!;
+      const statusRank = (status: QueueJobRecord['status']): number => {
+        switch (status) {
+          case 'queued':
+          case 'idle_queued':
+            return 1;
+          case 'submitting':
+            return 2;
+          case 'running':
+            return 3;
+          case 'succeeded':
+          case 'failed':
+          case 'cancelled':
+          case 'deadlocked_terminated':
+            return 4;
+        }
+      };
+      const prevRank = statusRank(prev.status);
+      const nextRank = statusRank(updatedJob.status);
+      // Never allow an older HTTP submit response (`queued`/`submitting`) to overwrite a newer SSE terminal or running state
+      if (nextRank < prevRank) {
+        return;
+      }
+      if (prevRank === 4 && nextRank === 4 && prev.status !== updatedJob.status) {
+        return;
+      }
       const merged: QueueJobRecord = {
         ...updatedJob,
+        progressStep:
+          nextRank === prevRank
+            ? Math.max(prev.progressStep, updatedJob.progressStep)
+            : updatedJob.progressStep,
         ...(updatedJob.previewDataUrl === undefined && prev.previewDataUrl
           ? { previewDataUrl: prev.previewDataUrl }
           : {}),
@@ -8398,7 +8501,13 @@ export class StudioStore {
           forceBumpVersion: newlySucceeded,
         });
       }
-      if (nestedJob.status === 'succeeded' && this.livePreview?.jobId === nestedJob.jobId) {
+      if (
+        (nestedJob.status === 'succeeded' ||
+          nestedJob.status === 'failed' ||
+          nestedJob.status === 'cancelled' ||
+          nestedJob.status === 'deadlocked_terminated') &&
+        this.livePreview?.jobId === nestedJob.jobId
+      ) {
         this.livePreview = null;
       }
       const nextHealth: HealthSnapshotPayload = {
