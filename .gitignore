@@ -6,3 +6,5 @@ coverage/
 .tmp-*/
 release-artifacts/
 *.tgz
+__pycache__/
+*.pyc

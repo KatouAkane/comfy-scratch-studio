@@ -1,0 +1,18 @@
+{
+  "upstreamRepository": "https://github.com/comfyanonymous/ComfyUI",
+  "tag": "v0.3.27",
+  "commitSha1": "75c1c757d90ca891eff823893248ef8b51d31d01",
+  "releaseZipSha256": "a855b6a96f00fd3a9504f886acfd29cba7d2dd46326c473c94b700d2d7e438e7",
+  "files": {
+    "utils/extra_config.py": {
+      "sizeBytes": 1370,
+      "sha256": "ebb923e58956587acf5196e3a76ae3c576196f2f498e5933ce9416fca1ddaf9e",
+      "gitBlobSha1": "a0fcda9e8900ee2c67d79a1e588ff973f9ea7ea6"
+    },
+    "main.py": {
+      "sizeBytes": 11534,
+      "sha256": "8cc284332caf9e49660490b374b8afe9c0a94e71b36f6ca42f0de29a40f7afbd",
+      "gitBlobSha1": "1b100fa8aedfdd4b339149492fc27c2d62b05848"
+    }
+  }
+}

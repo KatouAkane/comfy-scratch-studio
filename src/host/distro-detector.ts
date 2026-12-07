@@ -304,11 +304,36 @@ export function auditImplicitComfyExtraModelPathsYaml(
     return text;
   };
 
+  // Exact PyYAML SafeLoader (YAML 1.1) implicit non-string scalar resolvers:
+  // Any UNQUOTED plain scalar matching these resolves to None / bool / int / float / datetime
+  // in `yaml.safe_load`, crashing ComfyUI v0.3.27 `utils/extra_config.py` (`conf[x].split("\n")` / `os.path.expanduser`).
+  const PYYAML_11_NULL_RE = /^(?:~|null|Null|NULL)$/;
+  const PYYAML_11_BOOL_RE =
+    /^(?:yes|Yes|YES|no|No|NO|true|True|TRUE|false|False|FALSE|on|On|ON|off|Off|OFF)$/;
+  const PYYAML_11_INT_RE =
+    /^(?:[-+]?0b[0-1_]+|[-+]?0[0-7_]+|[-+]?(?:0|[1-9][0-9_]*)|[-+]?0x[0-9a-fA-F_]+|[-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+)$/;
+  const PYYAML_11_FLOAT_RE =
+    /^(?:[-+]?(?:[0-9][0-9_]*)\.[0-9_]*(?:[eE][-+][0-9]+)?|\.[0-9][0-9_]*(?:[eE][-+][0-9]+)?|[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$/;
+  const PYYAML_11_TIMESTAMP_RE =
+    /^(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:[Tt]|[ \t]+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]*)?(?:[ \t]*(?:Z|[-+][0-9]{1,2}(?::[0-9]{2})?))?)$/;
+  const PYYAML_11_SPECIAL_RE = /^(?:=|!|&|\*|<<)$/;
+
+  const detectPyYamlNonStringTag = (plainScalar: string): string | null => {
+    if (PYYAML_11_NULL_RE.test(plainScalar)) return 'null';
+    if (PYYAML_11_BOOL_RE.test(plainScalar)) return 'bool';
+    if (PYYAML_11_INT_RE.test(plainScalar)) return 'int';
+    if (PYYAML_11_FLOAT_RE.test(plainScalar)) return 'float';
+    if (PYYAML_11_TIMESTAMP_RE.test(plainScalar)) return 'timestamp';
+    if (PYYAML_11_SPECIAL_RE.test(plainScalar)) return 'yaml';
+    return null;
+  };
+
   const parseStrictYamlScalar = (
     raw: string,
     lineNo: number,
     kindLabel: string,
-  ): string | null => {
+    options?: { readonly allowPlainBool?: boolean },
+  ): { readonly value: string; readonly quoted: boolean } | null => {
     const trimmedVal = raw.trim();
     if (!trimmedVal) {
       reasons.push(`第 ${lineNo} 行 ${kindLabel} 值为空，存在与 PyYAML 语义歧义`);
@@ -344,7 +369,7 @@ export function auditImplicitComfyExtraModelPathsYaml(
         reasons.push(`第 ${lineNo} 行 ${kindLabel} 双引号内容为空`);
         return null;
       }
-      return out.trim();
+      return { value: out.trim(), quoted: true };
     }
     if (trimmedVal.startsWith("'")) {
       if (trimmedVal.length < 2 || !trimmedVal.endsWith("'")) {
@@ -360,17 +385,23 @@ export function auditImplicitComfyExtraModelPathsYaml(
         reasons.push(`第 ${lineNo} 行 ${kindLabel} 单引号内容为空`);
         return null;
       }
-      return inner.trim();
+      return { value: inner.trim(), quoted: true };
     }
     if (/['"]/.test(trimmedVal)) {
       reasons.push(`第 ${lineNo} 行 ${kindLabel} 包含未成对引号：${trimmedVal}`);
       return null;
     }
-    if (/^(?:~|null)$/i.test(trimmedVal)) {
-      reasons.push(`第 ${lineNo} 行 ${kindLabel} 为 YAML 空值（${trimmedVal}），已拒绝`);
+    const nonStringTag = detectPyYamlNonStringTag(trimmedVal);
+    if (nonStringTag) {
+      if (options?.allowPlainBool && nonStringTag === 'bool') {
+        return { value: trimmedVal, quoted: false };
+      }
+      reasons.push(
+        `第 ${lineNo} 行 ${kindLabel} 为未加引号的 YAML ${nonStringTag} 非字符串标量（${trimmedVal}），后端 PyYAML 解析为非字符串将导致加载失败或歧义，已拒绝`,
+      );
       return null;
     }
-    return trimmedVal;
+    return { value: trimmedVal, quoted: false };
   };
 
   const hasShellOrEnvExpansion = (p: string): boolean => {
@@ -449,8 +480,9 @@ export function auditImplicitComfyExtraModelPathsYaml(
         reasons.push(`第 ${lineNo} 行顶层 YAML 语法非法或存在歧义：${trimmed}`);
         continue;
       }
-      const sectionName = parseStrictYamlScalar(secMatch[1]!, lineNo, '配置段名');
-      if (!sectionName) continue;
+      const parsedSection = parseStrictYamlScalar(secMatch[1]!, lineNo, '配置段名');
+      if (!parsedSection) continue;
+      const sectionName = parsedSection.value;
       if (/[:\s]/.test(sectionName)) {
         reasons.push(`第 ${lineNo} 行配置段名包含空白或冒号：${sectionName}`);
         continue;
@@ -479,8 +511,9 @@ export function auditImplicitComfyExtraModelPathsYaml(
         reasons.push(`第 ${lineNo} 行 YAML 键值对语法无法严格核验：${trimmed}`);
         continue;
       }
-      const key = parseStrictYamlScalar(kvMatch[1]!, lineNo, '配置键');
-      if (!key) continue;
+      const parsedKey = parseStrictYamlScalar(kvMatch[1]!, lineNo, '配置键');
+      if (!parsedKey) continue;
+      const key = parsedKey.value;
       if (/[:\s]/.test(key)) {
         reasons.push(`第 ${lineNo} 行配置键「${key}」包含非法空白或冒号`);
         continue;
@@ -507,9 +540,15 @@ export function auditImplicitComfyExtraModelPathsYaml(
       } else if (/^[|>][+-]?\d*$/.test(rawVal)) {
         reasons.push(`第 ${lineNo} 行配置键「${key}」使用了歧义块标量语法（${rawVal}），已拒绝`);
       } else {
-        const parsedVal = parseStrictYamlScalar(rawVal, lineNo, `键「${key}」`);
+        const parsedVal = parseStrictYamlScalar(rawVal, lineNo, `键「${key}」`, {
+          allowPlainBool: key === 'is_default',
+        });
         if (parsedVal !== null) {
-          bucket[key] = [parsedVal];
+          if (key === 'is_default' && parsedVal.quoted) {
+            reasons.push(`第 ${lineNo} 行键「is_default」不允许加引号（PyYAML 字符串在 Python 中恒为真值），已拒绝`);
+          } else {
+            bucket[key] = [parsedVal.value];
+          }
         }
       }
       continue;
@@ -684,8 +723,26 @@ export function parseExtraModelPathsYaml(
         multilineIndent = indent;
         bucket[key] = bucket[key] ?? [];
       } else {
-        const unquoted = rawVal.replace(/^['"]|['"]$/g, '').trim();
-        if (unquoted) {
+        const isQuoted =
+          (rawVal.startsWith('"') && rawVal.endsWith('"') && rawVal.length >= 2) ||
+          (rawVal.startsWith("'") && rawVal.endsWith("'") && rawVal.length >= 2);
+        const unquoted = isQuoted ? rawVal.slice(1, -1).trim() : rawVal.trim();
+        const isNonStringPlain =
+          !isQuoted &&
+          key !== 'is_default' &&
+          (/^(?:~|null|Null|NULL|yes|Yes|YES|no|No|NO|true|True|TRUE|false|False|FALSE|on|On|ON|off|Off|OFF|=|!|&|\*|<<)$/.test(
+            unquoted,
+          ) ||
+            /^(?:[-+]?0b[0-1_]+|[-+]?0[0-7_]+|[-+]?(?:0|[1-9][0-9_]*)|[-+]?0x[0-9a-fA-F_]+|[-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+)$/.test(
+              unquoted,
+            ) ||
+            /^(?:[-+]?(?:[0-9][0-9_]*)\.[0-9_]*(?:[eE][-+][0-9]+)?|\.[0-9][0-9_]*(?:[eE][-+][0-9]+)?|[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$/.test(
+              unquoted,
+            ) ||
+            /^(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:[Tt]|[ \t]+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]*)?(?:[ \t]*(?:Z|[-+][0-9]{1,2}(?::[0-9]{2})?))?)$/.test(
+              unquoted,
+            ));
+        if (unquoted && !isNonStringPlain) {
           bucket[key] = [...(bucket[key] ?? []), unquoted];
         }
       }

@@ -1,8 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { auditImplicitComfyExtraModelPathsYaml } from '../src/host/distro-detector.js';
 import {
@@ -670,78 +672,143 @@ describe('W3R-07 [P1]: Prevents ComfyUI v0.3.27 implicit main.py extra_model_pat
       return;
     }
 
-    // Exact verbatim ComfyUI v0.3.27 `utils/extra_config.py` + `main.py` (`apply_custom_paths`)
-    // executed with REAL PyYAML (`yaml.safe_load`)!
+    // Load & cryptographically verify verbatim upstream ComfyUI v0.3.27 files
+    // (`https://github.com/comfyanonymous/ComfyUI` tag `v0.3.27`, commit `75c1c757d90ca891eff823893248ef8b51d31d01`).
+    const testDir = path.dirname(fileURLToPath(import.meta.url));
+    const upstreamFixtureDir = path.resolve(testDir, 'fixtures', 'comfyui-v0.3.27');
+    const upstreamExtraConfigPath = path.join(upstreamFixtureDir, 'utils', 'extra_config.py');
+    const upstreamMainPyPath = path.join(upstreamFixtureDir, 'main.py');
+    const upstreamProvenancePath = path.join(upstreamFixtureDir, 'PROVENANCE.json');
+    const provenance = JSON.parse(readFileSync(upstreamProvenancePath, 'utf8')) as {
+      readonly upstreamRepository: string;
+      readonly tag: string;
+      readonly commitSha1: string;
+      readonly releaseZipSha256: string;
+      readonly files: Readonly<
+        Record<string, { readonly sizeBytes: number; readonly sha256: string; readonly gitBlobSha1: string }>
+      >;
+    };
+    expect(provenance.tag).toBe('v0.3.27');
+    expect(provenance.commitSha1).toBe('75c1c757d90ca891eff823893248ef8b51d31d01');
+
+    const verifyUpstreamBlob = (absPath: string, relKey: string, expectedSha256: string, expectedGitBlobSha1: string) => {
+      const raw = readFileSync(absPath);
+      const actualSha256 = createHash('sha256').update(raw).digest('hex');
+      const actualGitBlobSha1 = createHash('sha1')
+        .update(`blob ${raw.length}\0`)
+        .update(raw)
+        .digest('hex');
+      expect(actualSha256).toBe(expectedSha256);
+      expect(actualGitBlobSha1).toBe(expectedGitBlobSha1);
+      expect(provenance.files[relKey]?.sha256).toBe(expectedSha256);
+      expect(provenance.files[relKey]?.gitBlobSha1).toBe(expectedGitBlobSha1);
+    };
+    verifyUpstreamBlob(
+      upstreamExtraConfigPath,
+      'utils/extra_config.py',
+      'ebb923e58956587acf5196e3a76ae3c576196f2f498e5933ce9416fca1ddaf9e',
+      'a0fcda9e8900ee2c67d79a1e588ff973f9ea7ea6',
+    );
+    verifyUpstreamBlob(
+      upstreamMainPyPath,
+      'main.py',
+      '8cc284332caf9e49660490b374b8afe9c0a94e71b36f6ca42f0de29a40f7afbd',
+      '1b100fa8aedfdd4b339149492fc27c2d62b05848',
+    );
+
+    // Execute the ACTUAL verified upstream ComfyUI v0.3.27 `utils/extra_config.py` AND
+    // `main.py::apply_custom_paths` (extracted verbatim via Python `ast`, zero hand-written reimplementation)
+    // using REAL Python + PyYAML!
     const runRealComfyV0327ConfigLoader = (spec: {
       readonly cwd: string;
       readonly args: readonly string[];
     }): {
+      readonly ok: boolean;
+      readonly errorType?: string;
+      readonly errorMessage?: string;
       readonly loadedYamlFiles: readonly string[];
       readonly registered: ReadonlyArray<{ readonly kind: string; readonly path: string; readonly isDefault: boolean }>;
     } => {
-      const pythonScript = [
-        'import json, os, sys, types, yaml',
-        'cwd = sys.argv[1]',
-        'cli_args = json.loads(sys.argv[2])',
+      const pythonHarness = [
+        'import ast, importlib.util, itertools, json, logging, os, sys, types',
+        'upstream_extra_config_py, upstream_main_py, cwd, cli_args_json = sys.argv[1:5]',
+        'cli_args = json.loads(cli_args_json)',
         'registered = []',
         'loaded_yaml_files = []',
+        '',
+        '# Provide lightweight folder_paths receiver for upstream ComfyUI v0.3.27 loader',
         'folder_paths = types.ModuleType("folder_paths")',
+        'folder_paths.base_path = cwd',
+        'folder_paths.models_dir = os.path.join(cwd, "models")',
+        'output_dir_box = [os.path.join(cwd, "output")]',
         'def add_model_folder_path(folder_name, full_folder_path, is_default=False):',
         '    registered.append({"kind": folder_name, "path": full_folder_path, "isDefault": bool(is_default)})',
+        'def set_output_directory(d): output_dir_box[0] = d',
+        'def get_output_directory(): return output_dir_box[0]',
+        'def set_input_directory(d): pass',
+        'def set_user_directory(d): pass',
         'folder_paths.add_model_folder_path = add_model_folder_path',
+        'folder_paths.set_output_directory = set_output_directory',
+        'folder_paths.get_output_directory = get_output_directory',
+        'folder_paths.set_input_directory = set_input_directory',
+        'folder_paths.set_user_directory = set_user_directory',
         'sys.modules["folder_paths"] = folder_paths',
         '',
-        '# Verbatim ComfyUI v0.3.27 utils/extra_config.py::load_extra_path_config',
-        'def load_extra_path_config(yaml_path):',
+        '# Load the ACTUAL verified upstream ComfyUI v0.3.27 utils/extra_config.py module',
+        'spec_ec = importlib.util.spec_from_file_location("utils.extra_config", upstream_extra_config_py)',
+        'extra_config_mod = importlib.util.module_from_spec(spec_ec)',
+        'spec_ec.loader.exec_module(extra_config_mod)',
+        'orig_load = extra_config_mod.load_extra_path_config',
+        'def tracked_load(yaml_path):',
         '    loaded_yaml_files.append(os.path.abspath(yaml_path))',
-        '    with open(yaml_path, "r", encoding="utf-8") as stream:',
-        '        config = yaml.safe_load(stream)',
-        '    yaml_dir = os.path.dirname(os.path.abspath(yaml_path))',
-        '    for c in config:',
-        '        conf = config[c]',
-        '        if conf is None:',
-        '            continue',
-        '        base_path = None',
-        '        if "base_path" in conf:',
-        '            base_path = conf.pop("base_path")',
-        '            base_path = os.path.expandvars(os.path.expanduser(base_path))',
-        '            if not os.path.isabs(base_path):',
-        '                base_path = os.path.abspath(os.path.join(yaml_dir, base_path))',
-        '        is_default = False',
-        '        if "is_default" in conf:',
-        '            is_default = conf.pop("is_default")',
-        '        for x in conf:',
-        '            for y in conf[x].split("\\n"):',
-        '                if len(y) == 0:',
-        '                    continue',
-        '                full_path = y',
-        '                if base_path:',
-        '                    full_path = os.path.join(base_path, full_path)',
-        '                elif not os.path.isabs(full_path):',
-        '                    full_path = os.path.abspath(os.path.join(yaml_dir, y))',
-        '                normalized_path = os.path.normpath(full_path)',
-        '                folder_paths.add_model_folder_path(x, normalized_path, is_default)',
+        '    return orig_load(yaml_path)',
+        'extra_config_mod.load_extra_path_config = tracked_load',
+        'utils_pkg = types.ModuleType("utils")',
+        'utils_pkg.extra_config = extra_config_mod',
+        'sys.modules["utils"] = utils_pkg',
+        'sys.modules["utils.extra_config"] = extra_config_mod',
         '',
-        '# Verbatim ComfyUI v0.3.27 main.py::apply_custom_paths',
-        'main_py_path = os.path.join(cwd, "main.py")',
-        'implicit_yaml = os.path.join(os.path.dirname(os.path.realpath(main_py_path)), "extra_model_paths.yaml")',
-        'if os.path.isfile(implicit_yaml):',
-        '    load_extra_path_config(implicit_yaml)',
+        '# Extract the ACTUAL apply_custom_paths() function AST directly from verified upstream main.py',
+        'with open(upstream_main_py, "r", encoding="utf-8") as mf:',
+        '    main_tree = ast.parse(mf.read(), filename=upstream_main_py)',
+        'apply_fn_node = next(n for n in main_tree.body if isinstance(n, ast.FunctionDef) and n.name == "apply_custom_paths")',
+        'extra_cfgs = []',
         'i = 0',
         'while i < len(cli_args):',
         '    if cli_args[i] == "--extra-model-paths-config" and i + 1 < len(cli_args):',
-        '        load_extra_path_config(cli_args[i + 1])',
+        '        extra_cfgs.append([cli_args[i + 1]])',
         '        i += 2',
         '    else:',
         '        i += 1',
-        'print(json.dumps({"loadedYamlFiles": loaded_yaml_files, "registered": registered}))',
+        'ns = {',
+        '    "__file__": os.path.join(cwd, "main.py"),',
+        '    "os": os,',
+        '    "itertools": itertools,',
+        '    "logging": logging,',
+        '    "utils": utils_pkg,',
+        '    "folder_paths": folder_paths,',
+        '    "args": types.SimpleNamespace(extra_model_paths_config=extra_cfgs or None, output_directory=None, input_directory=None, user_directory=None, base_directory=None, models_directory=None),',
+        '}',
+        'exec(compile(ast.Module(body=[apply_fn_node], type_ignores=[]), upstream_main_py, "exec"), ns)',
+        'try:',
+        '    ns["apply_custom_paths"]()',
+        '    print(json.dumps({"ok": True, "loadedYamlFiles": loaded_yaml_files, "registered": registered}))',
+        'except Exception as exc:',
+        '    print(json.dumps({"ok": False, "errorType": type(exc).__name__, "errorMessage": str(exc), "loadedYamlFiles": loaded_yaml_files, "registered": registered}))',
       ].join('\n');
 
-      const stdout = execFileSync(realPyWithYaml!, ['-c', pythonScript, spec.cwd, JSON.stringify(spec.args)], {
-        encoding: 'utf8',
-        timeout: 10_000,
-      });
+      const stdout = execFileSync(
+        realPyWithYaml!,
+        ['-B', '-c', pythonHarness, upstreamExtraConfigPath, upstreamMainPyPath, spec.cwd, JSON.stringify(spec.args)],
+        {
+          encoding: 'utf8',
+          timeout: 10_000,
+        },
+      );
       return JSON.parse(stdout) as {
+        readonly ok: boolean;
+        readonly errorType?: string;
+        readonly errorMessage?: string;
         readonly loadedYamlFiles: readonly string[];
         readonly registered: ReadonlyArray<{ readonly kind: string; readonly path: string; readonly isDefault: boolean }>;
       };
@@ -897,6 +964,7 @@ describe('W3R-07 [P1]: Prevents ComfyUI v0.3.27 implicit main.py extra_model_pat
       appDataDir: '',
     });
     const realLoaded = runRealComfyV0327ConfigLoader(legitSpec);
+    expect(realLoaded.ok).toBe(true);
     const registeredLoras = realLoaded.registered
       .filter((r) => r.kind === 'loras')
       .map((r) => path.resolve(r.path));
@@ -907,5 +975,145 @@ describe('W3R-07 [P1]: Prevents ComfyUI v0.3.27 implicit main.py extra_model_pat
     expect(registeredLoras).toContain(path.resolve(path.join(layout.sharedDir, 'models', 'loras')));
     expect(registeredCkpts).toContain(path.resolve(path.join(layout.sharedDir, 'models', 'checkpoints')));
     expect(registeredLoras.some((p) => p.includes('evil-outside-root'))).toBe(false);
+
+    // 6. W3R5-05 (scalar type parity with real PyYAML + upstream ComfyUI v0.3.27 loader):
+    //    Bare numeric / boolean / float / timestamp scalars crash real ComfyUI v0.3.27 (`AttributeError` / `TypeError`)
+    //    and MUST be rejected pre-launch with 0 spawns, while quoted same-name directory `"123"` / `'123'` succeeds
+    //    and registers `<safeBase>/123` via the verified upstream loader!
+    const numericDirName = '123';
+    const numericLorasDir = path.join(safeBase, numericDirName);
+    await mkdir(numericLorasDir, { recursive: true });
+
+    // 6a. Bare unquoted integer `loras: 123` crashes REAL upstream ComfyUI v0.3.27 loader -> MUST reject with spawnCount = 0!
+    await writeFile(
+      implicitYamlPath,
+      ['bare_num_cfg:', `  base_path: ${safeBase.replace(/\\/g, '/')}`, '  loras: 123', ''].join('\n'),
+      'utf8',
+    );
+    const bareNumPyResult = runRealComfyV0327ConfigLoader({ cwd: layout.comfyCodeDir, args: ['main.py'] });
+    expect(bareNumPyResult.ok).toBe(false);
+    expect(bareNumPyResult.errorType).toBe('AttributeError');
+    expect(bareNumPyResult.errorMessage).toContain("'int' object has no attribute 'split'");
+
+    expect(auditImplicitComfyExtraModelPathsYaml(layout.comfyCodeDir).isSafe).toBe(false);
+    let bareNumSpawnCount = 0;
+    const pmBareNum = new ProcessManager({
+      settings: {
+        comfyBaseUrl: 'http://127.0.0.1:18398',
+        comfyInstallDir: layout.comfyCodeDir,
+        comfySharedDir: layout.sharedDir,
+        simulatorMode: 'disabled',
+        belowNormalPriority: false,
+        pythonExecPath: layout.pythonExecPath,
+      },
+      probeReady: async () => false,
+      spawner: () => {
+        bareNumSpawnCount += 1;
+        throw new Error('must not spawn on bare numeric YAML scalar');
+      },
+      trustContext: layout.trustContext,
+      runtimeTempDir: path.join(root, 'rt-pm-bare-num'),
+    });
+    await expect(pmBareNum.ensureReady()).rejects.toMatchObject({ code: 'E_ENV_UNSAFE_EXTRA_MODEL_PATHS' });
+    expect(bareNumSpawnCount).toBe(0);
+
+    // 6b. Other YAML 1.1 non-string scalars (`true`, `on`, `1.5`, `2026-01-01`, bare `base_path: 123`) MUST also crash upstream and be rejected with 0 spawns!
+    for (const [label, expectedErrType, yamlLines] of [
+      ['bare_bool_true', 'AttributeError', ['cfg:', `  base_path: ${safeBase.replace(/\\/g, '/')}`, '  loras: true', '']],
+      ['bare_bool_on', 'AttributeError', ['cfg:', `  base_path: ${safeBase.replace(/\\/g, '/')}`, '  loras: on', '']],
+      ['bare_float', 'AttributeError', ['cfg:', `  base_path: ${safeBase.replace(/\\/g, '/')}`, '  loras: 1.5', '']],
+      ['bare_date', 'AttributeError', ['cfg:', `  base_path: ${safeBase.replace(/\\/g, '/')}`, '  loras: 2026-01-01', '']],
+      ['bare_base_int', 'TypeError', ['cfg:', '  base_path: 123', '  loras: loras', '']],
+    ] as const) {
+      await writeFile(implicitYamlPath, yamlLines.join('\n'), 'utf8');
+      const upstreamRes = runRealComfyV0327ConfigLoader({ cwd: layout.comfyCodeDir, args: ['main.py'] });
+      expect(upstreamRes.ok, `upstream ComfyUI v0.3.27 should reject ${label}`).toBe(false);
+      expect(upstreamRes.errorType, `upstream ComfyUI v0.3.27 errorType for ${label}`).toBe(expectedErrType);
+      expect(
+        auditImplicitComfyExtraModelPathsYaml(layout.comfyCodeDir).isSafe,
+        `Host pre-launch audit should reject ${label}`,
+      ).toBe(false);
+      let scalarSpawnCount = 0;
+      const pmScalar = new ProcessManager({
+        settings: {
+          comfyBaseUrl: 'http://127.0.0.1:18397',
+          comfyInstallDir: layout.comfyCodeDir,
+          comfySharedDir: layout.sharedDir,
+          simulatorMode: 'disabled',
+          belowNormalPriority: false,
+          pythonExecPath: layout.pythonExecPath,
+        },
+        probeReady: async () => false,
+        spawner: () => {
+          scalarSpawnCount += 1;
+          throw new Error(`must not spawn on ${label}`);
+        },
+        trustContext: layout.trustContext,
+        runtimeTempDir: path.join(root, `rt-pm-${label}`),
+      });
+      await expect(pmScalar.ensureReady()).rejects.toMatchObject({ code: 'E_ENV_UNSAFE_EXTRA_MODEL_PATHS' });
+      expect(scalarSpawnCount).toBe(0);
+    }
+
+    // 6c. Quoted same-name directory `loras: "123"`, `loras: '123'` AND literal block `loras: |\n    123` MUST pass Host pre-launch audit
+    //     AND register exact `<safeBase>/123` directory when executed by the verified upstream ComfyUI v0.3.27 loader!
+    for (const [variant, lorasYamlLine] of [
+      ['dq', '  loras: "123"'],
+      ['sq', "  loras: '123'"],
+      ['block', '  loras: |\n    123'],
+    ] as const) {
+      await writeFile(
+        implicitYamlPath,
+        ['quoted_num_cfg:', `  base_path: ${safeBase.replace(/\\/g, '/')}`, lorasYamlLine, ''].join('\n'),
+        'utf8',
+      );
+      expect(auditImplicitComfyExtraModelPathsYaml(layout.comfyCodeDir).isSafe).toBe(true);
+      const quotedSpec = await prepareComfyLaunchSpec({
+        comfyBaseUrl: 'http://127.0.0.1:8188',
+        comfyInstallDir: layout.comfyCodeDir,
+        comfySharedDir: layout.sharedDir,
+        runtimeTempDir: path.join(root, `rt-quoted-${variant}`),
+        pythonExecPath: layout.pythonExecPath,
+        trustContext: layout.trustContext,
+        appDataDir: '',
+      });
+      const quotedLoaded = runRealComfyV0327ConfigLoader(quotedSpec);
+      expect(quotedLoaded.ok).toBe(true);
+      expect(quotedLoaded.loadedYamlFiles.map((p) => path.resolve(p))).toContain(path.resolve(implicitYamlPath));
+      const quotedRegisteredLoras = quotedLoaded.registered
+        .filter((r) => r.kind === 'loras')
+        .map((r) => path.resolve(r.path));
+      expect(quotedRegisteredLoras).toContain(path.resolve(numericLorasDir));
+      expect(quotedRegisteredLoras).toContain(path.resolve(path.join(layout.sharedDir, 'models', 'loras')));
+    }
+
+    // 6d. Quoted relative `base_path: "123"` (same numeric name inside comfyCodeDir) MUST also pass audit
+    //     and register `<comfyCodeDir>/123/loras` via the verified upstream ComfyUI v0.3.27 loader!
+    const numericBaseDir = path.join(layout.comfyCodeDir, '123');
+    const numericBaseLorasDir = path.join(numericBaseDir, 'loras');
+    await mkdir(numericBaseLorasDir, { recursive: true });
+    await writeFile(
+      implicitYamlPath,
+      ['quoted_base_cfg:', '  base_path: "123"', '  loras: loras', ''].join('\n'),
+      'utf8',
+    );
+    expect(auditImplicitComfyExtraModelPathsYaml(layout.comfyCodeDir).isSafe).toBe(true);
+    const quotedBaseSpec = await prepareComfyLaunchSpec({
+      comfyBaseUrl: 'http://127.0.0.1:8188',
+      comfyInstallDir: layout.comfyCodeDir,
+      comfySharedDir: layout.sharedDir,
+      runtimeTempDir: path.join(root, 'rt-quoted-base'),
+      pythonExecPath: layout.pythonExecPath,
+      trustContext: layout.trustContext,
+      appDataDir: '',
+    });
+    const quotedBaseLoaded = runRealComfyV0327ConfigLoader(quotedBaseSpec);
+    expect(quotedBaseLoaded.ok).toBe(true);
+    expect(quotedBaseLoaded.loadedYamlFiles.map((p) => path.resolve(p))).toContain(path.resolve(implicitYamlPath));
+    expect(
+      quotedBaseLoaded.registered
+        .filter((r) => r.kind === 'loras')
+        .map((r) => path.resolve(r.path)),
+    ).toContain(path.resolve(numericBaseLorasDir));
   });
 });
