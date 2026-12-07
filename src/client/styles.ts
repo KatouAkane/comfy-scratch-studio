@@ -2581,6 +2581,13 @@ body[data-ds-dark-theme] .cs-stage-viewport {
   z-index: 5;
 }
 
+.cs-stage-panel--dock .cs-stage-telemetry {
+  max-width: calc(100% - 10px);
+  gap: 4px;
+  padding: 4px 9px;
+  font-size: 10.5px;
+}
+
 body[data-ds-dark-theme] .cs-stage-telemetry {
   background: rgba(20, 22, 28, 0.84);
   color: #f9fafb;

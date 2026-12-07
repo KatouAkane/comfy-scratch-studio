@@ -33,7 +33,8 @@
 - [x] **T020-W2B** `v0.2.3` Wave 2B 前端交互与词典体验（一键「萌新学习模式」口语化外号 + `?` 积木/参数百科 + 待接插槽虚影一键补件、`644` 词条双语词典与前缀+子串联想、英文主词/中文副标胶囊与中文回车转英文、N 连抽/X-Y 单格与画廊/舞台一键「局部精修」（恢复配方锁 Seed、强制先审积木再跑、修手/改表情提示词、Krea 2 25% 红线保持）、热门角色/画风榜单（封面人工确认）与环境抽屉手动路径直改，吸收 Wave 2A 三项 P2 并清除存量系统 emoji；`npm run check` 27 套件 170 通过 + 亮/暗色与 460px 浏览器视觉验收）
 - [x] **T020-W3 / W3R2～W3R6-FIX** `v0.2.3` 六轮终审返修全量闭环（`25f013a` → `c103752` → `W3R6-FIX` 闭环 R5 全部 1 P0 + 5 P1 并保留 `W3R-05` 及八项既往闭环：单文件扩展独立授权与发行摘要匹配、托管发布回滚未完成显式报告与可重试恢复、`pip` 紧凑包含/嵌套约束解析与非法语法前置拒绝、旧版 `ae0c30f` `staged_extract` 凭据按原归档摘要补齐依赖清单续跑与 `reverify-trust` 迁移、`agent_tool` 复用统一协调合并/保草稿、旧 PUT 在途期间精修失败后恢复最新输入条件保存/保草稿；默认环境门禁 36 套件 273 通过 + 隔离 R1-17 6.54s + 真实浏览器双路径 Host 最终值/草稿/刷新全绿）
 - [x] **T021-A** 宿主无关适配层抽离 + 脱敏设置 API 与内置「设置」标签页（新增 `src/core/host-adapter.ts` `ComfyHostAdapter` / `HostStorageAdapter` / `createFileBackedHostStorageAdapter`、`mountComfyScratchHost` + 薄层 `createDshHostAdapter`、`GET/POST /comfy-scratch/api/settings` 只写脱敏密钥与运行态热更新、`src/client/runtime-bridge.ts` 全链路资产/SSE/Popout 桥接与 `EnvironmentSetupDrawer` 条件「设置」标签页；冷态 `npm run check` 37 套件 282 通过 + 亮/暗色 460px 与 DSH 零回归浏览器视觉验收零报错）
+- [x] **T021-B** Antigravity MCP App 适配器与单文件构建发布闭环（落地 `src/adapters/agy/`：`LocalStudioServer` `127.0.0.1:0` + 256-bit `timingSafeEqual` 鉴权/Host 防重绑定/非通配 CORS 环回桥、`McpServer` `open_comfy_scratch` 双入口 `aux_pane`/`global` + 全量 11 工具与 `recipePath` 红线清洗、`ui://comfy-scratch/app.html` 1.52 MiB 单文件构建、SEP-1865 亮/暗主题同步、`/stage` 令牌透传 Pop-out 与纯文本「发给当前对话」联动、`scripts/build-agy.mjs` & `scripts/sync-agy-plugin.ps1`；冷态 `npm run check` 38+2 套件 291 测试全绿 + 浏览器双轨视觉验收零报错）
 
 ## 当前指针
-- **最新完成**：`T021-A`（多宿主内核抽离与内置脱敏设置闭环，保持 DSH 全量 36+1 套件 282 测试与发版门禁零回归）。
-- **下一阶段**：`T021-B`（Antigravity MCP App 适配器 `src/adapters/agy/`：`LocalStudioServer` + `McpServer` 1+11 工具 + `ui://comfy-scratch/app.html` 单文件构建、主题/双向对话纯文本联动与 `sync-agy-plugin.ps1`，契约见 `docs/T021_MULTIHOST_AGY.md` §3–§4）。
+- **最新完成**：`T021-B`（Antigravity MCP App 完整工作台 + 1+11 工具 + `dist/agy-plugin/` 打包与同步脚本落地，保持 DSH 全量门禁零回归）。
+- **下一阶段**：`T021-C`（执行 `scripts/sync-agy-plugin.ps1` 同步至 `~/.gemini/config/plugins/comfy-scratch/`，只读 `GetAllPlugins` 核验就绪，并与 `bunko-illustrator` 实测 `*_scratch_recipe.json` 载入重绘与路径回传闭环）。

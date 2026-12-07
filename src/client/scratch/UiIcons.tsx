@@ -62,7 +62,8 @@ export type UiIconName =
   | 'graduation'
   | 'trending'
   | 'wand'
-  | 'edit';
+  | 'edit'
+  | 'send';
 
 export interface UiIconProps {
   readonly name: UiIconName;
@@ -581,6 +582,14 @@ export function UiIcon({ name, size = 14, className }: UiIconProps): React.React
         <svg {...common}>
           <path d="M10.6 2.6l2.8 2.8-7.6 7.6H3v-2.8l7.6-7.6Z" />
           <path d="M9.2 4l2.8 2.8" />
+        </svg>
+      );
+
+    case 'send':
+      return (
+        <svg {...common}>
+          <path d="M14 2.4L7.2 9.2" />
+          <path d="M14 2.4l-4.2 11.2-2.6-4.4L2.8 6.6 14 2.4Z" />
         </svg>
       );
   }

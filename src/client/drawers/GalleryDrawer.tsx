@@ -102,6 +102,25 @@ export function GalleryDrawer({
     void store.sendImageToInpaintRefine({ origin: 'gallery', entryId: entry.entryId });
   };
 
+  const canSendToConversation =
+    snapshot.hostCapabilities.supportsChatBridge &&
+    typeof store.getRuntimeBridge().sendPathToConversation === 'function';
+
+  const handleSendEntryToConversation = (entry: GalleryArtworkRecord): void => {
+    const tierInfo = HARDWARE_TIER_PRESETS[entry.tier];
+    void store.sendArtworkToConversation({
+      title: entry.titleZh,
+      imageUrl: entry.imageUrls[0] ?? null,
+      seed: entry.seed,
+      arch: entry.arch,
+      tier: tierInfo?.labelZh ?? entry.tier,
+      totalSteps: entry.totalSteps,
+      baseModelName: entry.baseModelName,
+      loraNames: entry.loraNames,
+      positivePromptPreview: entry.positivePromptPreview,
+    });
+  };
+
   return (
     <div
       className="cs-drawer-backdrop"
@@ -368,6 +387,19 @@ export function GalleryDrawer({
                           <UiIcon name="brush" size={11} />
                           <span>局部重绘</span>
                         </button>
+
+                        {canSendToConversation && (
+                          <button
+                            type="button"
+                            className="cs-gallery-act-btn"
+                            data-gallery-action="send-to-chat"
+                            title="仅发送纯文本作品路径、Seed 与配方摘要至当前对话（不传大图字节）"
+                            onClick={() => handleSendEntryToConversation(entry)}
+                          >
+                            <UiIcon name="send" size={11} />
+                            <span>发给对话</span>
+                          </button>
+                        )}
 
                         <button
                           type="button"

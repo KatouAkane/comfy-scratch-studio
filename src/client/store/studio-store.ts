@@ -1223,6 +1223,7 @@ export interface StudioTransport {
     readonly code?: string;
     readonly error?: string;
   }>;
+  readonly resolveMediaDiskPath?: (mediaViewUrl: string) => Promise<string | null>;
   readonly openEventStream?: (
     onEvent: (envelope: SseEventEnvelope) => void,
     onStatus: (status: SseConnectionState) => void,
@@ -2117,6 +2118,31 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
         ...(parsed.error ? { error: parsed.error } : {}),
       };
     },
+    async resolveMediaDiskPath(mediaViewUrl) {
+      if (typeof fetch !== 'function') return null;
+      const trimmed = mediaViewUrl.trim();
+      if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:')) {
+        return null;
+      }
+      const queryIdx = trimmed.indexOf('?');
+      if (queryIdx < 0) return null;
+      const queryParams = new URLSearchParams(trimmed.slice(queryIdx + 1));
+      const filename = queryParams.get('filename') ?? '';
+      if (!filename) return null;
+      const type = queryParams.get('type') ?? 'output';
+      const subfolder = queryParams.get('subfolder') ?? '';
+      const nextParams = new URLSearchParams({ type, filename });
+      if (subfolder) nextParams.set('subfolder', subfolder);
+      const resp = await fetchGet(`api/media/resolve-path?${nextParams.toString()}`);
+      if (!resp.ok) return null;
+      const parsed = (await resp.json().catch(() => ({}))) as {
+        readonly ok?: boolean;
+        readonly imagePath?: string;
+      };
+      return parsed.ok === true && typeof parsed.imagePath === 'string' && parsed.imagePath.trim()
+        ? parsed.imagePath.trim()
+        : null;
+    },
     openEventStream(onEvent, onStatus) {
       if (typeof EventSource !== 'function') {
         onStatus('offline');
@@ -2286,6 +2312,108 @@ export class StudioStore {
 
   getRuntimeBridge(): ClientRuntimeBridge {
     return this.runtimeBridge;
+  }
+
+  private mergeHostCapabilities(incoming: HostCapabilities): HostCapabilities {
+    const bridgeCaps = this.runtimeBridge.capabilities;
+    if (bridgeCaps.platform === 'dsh') {
+      return { ...incoming };
+    }
+    const canSendChat = typeof this.runtimeBridge.sendPathToConversation === 'function';
+    return {
+      platform: incoming.platform,
+      showBuiltinSettingsTab: Boolean(
+        bridgeCaps.showBuiltinSettingsTab || incoming.showBuiltinSettingsTab,
+      ),
+      supportsNativeFloat: Boolean(bridgeCaps.supportsNativeFloat && incoming.supportsNativeFloat),
+      supportsBrowserPopout: Boolean(
+        bridgeCaps.supportsBrowserPopout && incoming.supportsBrowserPopout,
+      ),
+      supportsChatBridge: Boolean(
+        bridgeCaps.supportsChatBridge && incoming.supportsChatBridge && canSendChat,
+      ),
+    };
+  }
+
+  updateRuntimeBridgeCapabilities(patch: Partial<HostCapabilities>): void {
+    const nextBridgeCaps: HostCapabilities = {
+      ...this.runtimeBridge.capabilities,
+      ...patch,
+    };
+    (this.runtimeBridge as { capabilities: HostCapabilities }).capabilities = nextBridgeCaps;
+    this.hostCapabilities = this.mergeHostCapabilities(this.hostCapabilities);
+    this.emit();
+  }
+
+  async sendArtworkToConversation(input: {
+    readonly title: string;
+    readonly imageUrl?: string | null;
+    readonly recipePath?: string | null;
+    readonly seed?: number;
+    readonly arch?: string;
+    readonly tier?: string;
+    readonly totalSteps?: number;
+    readonly baseModelName?: string;
+    readonly loraNames?: readonly string[];
+    readonly positivePromptPreview?: string;
+  }): Promise<boolean> {
+    if (
+      !this.hostCapabilities.supportsChatBridge ||
+      typeof this.runtimeBridge.sendPathToConversation !== 'function'
+    ) {
+      return false;
+    }
+
+    let resolvedImagePath: string | undefined;
+    if (input.imageUrl && this.transport.resolveMediaDiskPath) {
+      try {
+        const diskPath = await this.transport.resolveMediaDiskPath(input.imageUrl);
+        if (diskPath) resolvedImagePath = diskPath;
+      } catch {
+        // Best-effort path lookup; still deliver recipe summary text even when file path is unavailable
+      }
+    }
+
+    const lines: string[] = [`【Comfy 积木工坊】${input.title.trim() || '当前作品'}`];
+    const metaParts: string[] = [];
+    if (input.arch) metaParts.push(`架构: ${input.arch}`);
+    if (input.tier) metaParts.push(`档位: ${input.tier}`);
+    if (typeof input.totalSteps === 'number' && input.totalSteps > 0) {
+      metaParts.push(`步数: ${input.totalSteps}`);
+    }
+    if (typeof input.seed === 'number' && Number.isFinite(input.seed)) {
+      metaParts.push(`Seed: ${input.seed}`);
+    }
+    if (metaParts.length > 0) lines.push(metaParts.join(' · '));
+    if (input.baseModelName?.trim()) lines.push(`底模: ${input.baseModelName.trim()}`);
+    if (input.loraNames && input.loraNames.length > 0) {
+      lines.push(`LoRA: ${input.loraNames.join(', ')}`);
+    }
+    if (resolvedImagePath) lines.push(`图像路径: ${resolvedImagePath}`);
+    if (input.recipePath?.trim()) lines.push(`配方路径: ${input.recipePath.trim()}`);
+    if (input.positivePromptPreview?.trim()) {
+      const compactPrompt = input.positivePromptPreview.trim().replace(/\s+/g, ' ').slice(0, 260);
+      lines.push(`正向提示词摘要: ${compactPrompt}`);
+    }
+
+    try {
+      await this.runtimeBridge.sendPathToConversation({
+        title: input.title.trim() || '当前作品',
+        ...(resolvedImagePath ? { imagePath: resolvedImagePath } : {}),
+        ...(input.recipePath?.trim() ? { recipePath: input.recipePath.trim() } : {}),
+        ...(typeof input.seed === 'number' && Number.isFinite(input.seed)
+          ? { seed: input.seed }
+          : {}),
+        summaryText: lines.join('\n'),
+      });
+      this.flashStatus('已发送纯文本路径与配方摘要至当前对话');
+      return true;
+    } catch (err) {
+      this.flashStatus(
+        err instanceof Error && err.message ? `发送至对话失败：${err.message}` : '发送至对话失败',
+      );
+      return false;
+    }
   }
 
   resolveAssetUrl(rawUrl: string | null | undefined): string {
@@ -3183,6 +3311,11 @@ export class StudioStore {
       this.highlightedBlockIds = [];
       this.emit();
     }, 900);
+  }
+
+  notifyStatus(messageZh: string): void {
+    this.flashStatus(messageZh);
+    this.emit();
   }
 
   private flashStatus(messageZh: string): void {
@@ -4941,7 +5074,7 @@ export class StudioStore {
     try {
       const res = await this.transport.fetchHostSettings();
       if (res.ok && res.settings) {
-        this.hostCapabilities = { ...res.settings.hostCapabilities };
+        this.hostCapabilities = this.mergeHostCapabilities(res.settings.hostCapabilities);
         this.hostSettings = {
           ...this.hostSettings,
           data: res.settings,
@@ -4983,7 +5116,7 @@ export class StudioStore {
         if (res.health) {
           this.health = res.health;
         }
-        this.hostCapabilities = { ...res.settings.hostCapabilities };
+        this.hostCapabilities = this.mergeHostCapabilities(res.settings.hostCapabilities);
         this.hostSettings = {
           data: res.settings,
           isLoading: false,
@@ -8015,13 +8148,13 @@ export class StudioStore {
         const nextHealth = payload.health as HealthSnapshotPayload;
         this.health = nextHealth;
         if (nextHealth.hostCapabilities) {
-          this.hostCapabilities = { ...nextHealth.hostCapabilities };
+          this.hostCapabilities = this.mergeHostCapabilities(nextHealth.hostCapabilities);
         }
       }
       if (payload.publicSettings && typeof payload.publicSettings === 'object') {
         const incomingSettings = payload.publicSettings as ComfyScratchPublicSettings;
         if (incomingSettings.hostCapabilities) {
-          this.hostCapabilities = { ...incomingSettings.hostCapabilities };
+          this.hostCapabilities = this.mergeHostCapabilities(incomingSettings.hostCapabilities);
         }
         this.hostSettings = {
           ...this.hostSettings,
@@ -8622,7 +8755,7 @@ export class StudioStore {
       const rawObj = payload as { readonly settings?: ComfyScratchPublicSettings };
       if (rawObj?.settings && typeof rawObj.settings === 'object') {
         if (rawObj.settings.hostCapabilities) {
-          this.hostCapabilities = { ...rawObj.settings.hostCapabilities };
+          this.hostCapabilities = this.mergeHostCapabilities(rawObj.settings.hostCapabilities);
         }
         this.hostSettings = {
           ...this.hostSettings,

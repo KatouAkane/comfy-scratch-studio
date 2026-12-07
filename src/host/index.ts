@@ -5147,6 +5147,74 @@ export function mountComfyScratchHost(
             return;
           }
 
+          if (method === 'GET' && pathname === `${API_PREFIX}/api/media/resolve-path`) {
+            const filename = urlObj.searchParams.get('filename') ?? '';
+            const subfolder = urlObj.searchParams.get('subfolder') ?? '';
+            const type = (urlObj.searchParams.get('type') ?? 'output').trim().toLowerCase();
+            if (
+              !filename ||
+              filename.includes('..') ||
+              filename.includes('/') ||
+              filename.includes('\\') ||
+              filename.includes('\0') ||
+              subfolder.includes('..') ||
+              subfolder.includes('\0') ||
+              !ALLOWED_MEDIA_TYPES.has(type)
+            ) {
+              sendJson(res, 400, { ok: false, error: 'Invalid media parameters' });
+              return;
+            }
+            const ext = path.extname(filename).toLowerCase();
+            if (!ALLOWED_MEDIA_EXTENSIONS.has(ext)) {
+              sendJson(res, 403, {
+                ok: false,
+                error: `Unsupported media file format (${ext || 'none'}); only raster images are allowed`,
+              });
+              return;
+            }
+            if (type === 'gallery') {
+              if (subfolder.trim().length > 0) {
+                sendJson(res, 400, { ok: false, error: 'Gallery media does not accept subfolder paths' });
+                return;
+              }
+              const galleryMedia = await runtime.galleryLibrary.readGalleryAsset(filename);
+              if (!galleryMedia) {
+                sendJson(res, 404, { ok: false, error: 'Gallery image not found' });
+                return;
+              }
+              sendJson(res, 200, { ok: true, imagePath: galleryMedia.realPath });
+              return;
+            }
+            const baseDir =
+              type === 'input'
+                ? path.resolve(runtime.processManager.activeInputDir)
+                : path.resolve(runtime.processManager.activeOutputDir);
+            const candidatePath = path.resolve(baseDir, subfolder, filename);
+            let localMedia: { readonly bytes: Buffer; readonly realPath: string } | null = null;
+            try {
+              localMedia = await readFileWithinRealRoot(baseDir, candidatePath);
+            } catch (err) {
+              if (err instanceof PathBoundaryViolationError) {
+                sendJson(res, 403, { ok: false, error: err.message });
+                return;
+              }
+              throw err;
+            }
+            if (!localMedia) {
+              sendJson(res, 404, { ok: false, error: 'Media file not found' });
+              return;
+            }
+            if (!sniffSafeRasterImage(localMedia.bytes)) {
+              sendJson(res, 415, {
+                ok: false,
+                error: 'Output file failed raster image magic-byte validation',
+              });
+              return;
+            }
+            sendJson(res, 200, { ok: true, imagePath: localMedia.realPath });
+            return;
+          }
+
           if (method === 'GET' && pathname === `${API_PREFIX}/api/media/view`) {
             const filename = urlObj.searchParams.get('filename') ?? '';
             const subfolder = urlObj.searchParams.get('subfolder') ?? '';

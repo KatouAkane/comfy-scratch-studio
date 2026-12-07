@@ -281,6 +281,36 @@ export function PreviewStagePanel({
     });
   };
 
+  const canSendToConversation =
+    snapshot.hostCapabilities.supportsChatBridge &&
+    typeof store.getRuntimeBridge().sendPathToConversation === 'function';
+
+  const handleSendStageToConversation = (): void => {
+    if (!displayedImageUrl || !canSendToConversation) return;
+    const promptBlock = Object.values(snapshot.workspace.blocks).find(
+      (b) => b.kind === 'prompt_positive' && !b.disabled,
+    );
+    const positivePreview =
+      activeGalleryEntry?.positivePromptPreview ??
+      (typeof promptBlock?.params.text === 'string' ? promptBlock.params.text : '');
+    const tierId = activeGalleryEntry?.tier ?? activeJob?.tier ?? snapshot.compiled.tier;
+    void store.sendArtworkToConversation({
+      title: activeGalleryEntry?.titleZh ?? snapshot.workspace.title ?? `舞台作品 #${activeSeed}`,
+      imageUrl: displayedImageUrl,
+      ...(typeof activeSeed === 'number' ? { seed: activeSeed } : {}),
+      arch: activeArch,
+      tier: HARDWARE_TIER_PRESETS[tierId]?.labelZh ?? tierId,
+      totalSteps,
+      ...(activeGalleryEntry?.baseModelName
+        ? { baseModelName: activeGalleryEntry.baseModelName }
+        : {}),
+      ...(activeGalleryEntry?.loraNames && activeGalleryEntry.loraNames.length > 0
+        ? { loraNames: activeGalleryEntry.loraNames }
+        : {}),
+      ...(positivePreview ? { positivePromptPreview: positivePreview } : {}),
+    });
+  };
+
   return (
     <section
       className={`cs-stage-panel cs-stage-panel--${variant} ${collapsed ? 'cs-stage-panel--collapsed' : ''}`}
@@ -415,6 +445,18 @@ export function PreviewStagePanel({
               >
                 <UiIcon name="brush" size={12} />
                 <span>涂抹重绘</span>
+              </button>
+            )}
+            {!isLiveRunning && canSendToConversation && (
+              <button
+                type="button"
+                className="cs-stage-mini-btn cs-stage-mini-btn--text"
+                data-stage-action="send-to-chat"
+                title="仅发送纯文本作品路径、Seed 与配方摘要至当前对话（严禁塞入大图字节）"
+                onClick={handleSendStageToConversation}
+              >
+                <UiIcon name="send" size={12} />
+                <span>发给当前对话</span>
               </button>
             )}
           </div>

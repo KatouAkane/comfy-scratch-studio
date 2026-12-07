@@ -465,10 +465,26 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
       };
 
       const params = new URLSearchParams(window.location.search);
+      const sessionToken = (params.get('token') || '').trim();
       if (params.get('theme') === 'dark') {
         document.body.setAttribute('data-ds-dark-theme', 'true');
       } else if (params.get('theme') === 'light') {
         document.body.removeAttribute('data-ds-dark-theme');
+      }
+
+      function withSessionToken(url) {
+        if (!sessionToken || typeof url !== 'string' || !url) return url;
+        if (url.startsWith('data:') || url.startsWith('blob:')) return url;
+        if (/[?&]token=/.test(url)) return url;
+        return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(sessionToken);
+      }
+
+      function buildStageWriteHeaders() {
+        const headers = { 'content-type': 'application/json', 'x-comfy-scratch-client': '1' };
+        if (sessionToken) {
+          headers['x-comfy-scratch-token'] = sessionToken;
+        }
+        return headers;
       }
 
       const $sseDot = document.getElementById('sseDot');
@@ -509,13 +525,22 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
 
       function toStageRelativeUrl(url) {
         if (typeof url !== 'string' || !url) return '';
-        if (url.startsWith('data:') || url.startsWith('http://') || url.startsWith('https://') || url.startsWith('/')) {
+        if (url.startsWith('data:') || url.startsWith('blob:')) {
+          return url;
+        }
+        if (url.startsWith('http://') || url.startsWith('https://')) {
+          return url;
+        }
+        if (url.startsWith('/comfy-scratch/')) {
+          return withSessionToken('./' + url.slice('/comfy-scratch/'.length));
+        }
+        if (url.startsWith('/')) {
           return url;
         }
         if (url.startsWith('comfy-scratch/')) {
-          return './' + url.slice('comfy-scratch/'.length);
+          return withSessionToken('./' + url.slice('comfy-scratch/'.length));
         }
-        return url;
+        return withSessionToken(url);
       }
 
       function pickActiveJob() {
@@ -817,7 +842,7 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
         };
         const resp = await fetch('./api/queue/retry-deadlock', {
           method: 'POST',
-          headers: { 'content-type': 'application/json', 'x-comfy-scratch-client': '1' },
+          headers: buildStageWriteHeaders(),
           body: JSON.stringify(body),
         });
         if (resp.ok) {
@@ -831,7 +856,7 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
       $btnPurge.addEventListener('click', () => {
         void fetch('./api/queue/free', {
           method: 'POST',
-          headers: { 'content-type': 'application/json', 'x-comfy-scratch-client': '1' },
+          headers: buildStageWriteHeaders(),
           body: '{}',
         });
       });
@@ -905,7 +930,9 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
         bc?.postMessage({ type: 'theme', dark: !isDark });
       });
 
-      const es = new EventSource('./api/events');
+      const es = sessionToken
+        ? new EventSource(withSessionToken('./api/events'))
+        : new EventSource('./api/events');
       const types = ['snapshot', 'job_progress', 'preview_frame', 'watchdog_deadlock', 'vram_purged', 'gallery_updated'];
       const onEvt = (raw) => {
         try {

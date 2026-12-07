@@ -1,0 +1,479 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo, Socket } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  createFileBackedHostStorageAdapter,
+  type ComfyAgentToolDefinition,
+  type ComfyHostAdapter,
+  type ComfyScratchSettings,
+  type HostRequestAuthResult,
+} from '../../core/index.js';
+import {
+  API_PREFIX,
+  mountComfyScratchHost,
+  scanLocalComfyDistributions,
+  type HostRuntimeDeps,
+  type MountedComfyScratchHost,
+} from '../../host/index.js';
+import {
+  COMFY_SCRATCH_AUTH_TOKEN_HEADER,
+  COMFY_SCRATCH_CLIENT_CSRF_HEADER,
+  type HostCapabilities,
+  type StagePopoutInfoPayload,
+} from '../../shared/index.js';
+
+export const AGY_HOST_CAPABILITIES: HostCapabilities = {
+  platform: 'agy_mcp',
+  showBuiltinSettingsTab: true,
+  supportsNativeFloat: false,
+  supportsBrowserPopout: true,
+  supportsChatBridge: true,
+};
+
+const MAX_ORIGIN_LENGTH = 512;
+const CONTROL_CHAR_RE = /[\r\n\0]/;
+const ALLOWED_CORS_METHODS = 'GET, POST, PUT, OPTIONS';
+const ALLOWED_CORS_HEADERS = `${COMFY_SCRATCH_AUTH_TOKEN_HEADER}, ${COMFY_SCRATCH_CLIENT_CSRF_HEADER}, Content-Type`;
+
+/**
+ * Endpoints where browser primitives (`EventSource`, `<img>`, top-level Pop-out tab)
+ * cannot attach custom HTTP request headers and therefore carry `?token=` on `GET`.
+ * Write methods (`POST`/`PUT`) and JSON API endpoints NEVER accept query-string tokens.
+ */
+const QUERY_TOKEN_GET_PATHS = new Set<string>([
+  `${API_PREFIX}/api/events`,
+  `${API_PREFIX}/api/media/view`,
+  `${API_PREFIX}/stage`,
+  `${API_PREFIX}/stage/`,
+]);
+
+export function generateSessionAuthToken(): string {
+  return randomBytes(32).toString('hex');
+}
+
+export function isTimingSafeTokenEqual(
+  provided: string | null | undefined,
+  expected: string,
+): boolean {
+  if (typeof provided !== 'string' || !provided || !expected) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length || a.length === 0) return false;
+  return timingSafeEqual(a, b);
+}
+
+/**
+ * Validates an HTTP `Origin` header for isolated MCP App iframes:
+ * - Accepts exact `'null'` (opaque sandboxed iframe origin)
+ * - Accepts valid bare `http://` or `https://` origin without path/query/control chars
+ * - Rejects wildcards, control chars, or malformed values.
+ */
+export function isValidCorsOriginHeader(rawOrigin: string | string[] | undefined): rawOrigin is string {
+  if (typeof rawOrigin !== 'string') return false;
+  const trimmed = rawOrigin.trim();
+  if (!trimmed || trimmed.length > MAX_ORIGIN_LENGTH || CONTROL_CHAR_RE.test(trimmed)) {
+    return false;
+  }
+  if (trimmed === 'null') return true;
+  if (trimmed === '*') return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.origin === trimmed;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Strict Host header fence preventing DNS-rebinding against the ephemeral loopback server.
+ */
+export function isAllowedLoopbackHostHeader(
+  rawHost: string | string[] | undefined,
+  expectedPort: number,
+): boolean {
+  if (typeof rawHost !== 'string') return false;
+  const trimmed = rawHost.trim().toLowerCase();
+  return trimmed === `127.0.0.1:${expectedPort}`;
+}
+
+function getSingleHeaderString(value: string | string[] | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function extractValidatedTokenFromRequest(
+  req: IncomingMessage,
+  expectedToken: string,
+): { readonly ok: boolean; readonly source?: 'header' | 'query' } {
+  const headerToken = getSingleHeaderString(req.headers[COMFY_SCRATCH_AUTH_TOKEN_HEADER]);
+  if (headerToken !== null) {
+    return isTimingSafeTokenEqual(headerToken, expectedToken)
+      ? { ok: true, source: 'header' }
+      : { ok: false };
+  }
+  // Reject multi-valued duplicate token headers
+  if (Array.isArray(req.headers[COMFY_SCRATCH_AUTH_TOKEN_HEADER])) {
+    return { ok: false };
+  }
+
+  const method = (req.method ?? 'GET').toUpperCase();
+  if (method !== 'GET') {
+    return { ok: false };
+  }
+
+  let urlObj: URL;
+  try {
+    urlObj = new URL(req.url ?? '/', 'http://127.0.0.1');
+  } catch {
+    return { ok: false };
+  }
+
+  if (!QUERY_TOKEN_GET_PATHS.has(urlObj.pathname)) {
+    return { ok: false };
+  }
+
+  const queryTokens = urlObj.searchParams.getAll('token');
+  if (queryTokens.length !== 1) {
+    return { ok: false };
+  }
+  return isTimingSafeTokenEqual(queryTokens[0], expectedToken)
+    ? { ok: true, source: 'query' }
+    : { ok: false };
+}
+
+export interface DiscoverSharedDirOptions {
+  readonly dataDir: string;
+  readonly autoDiscover?: boolean;
+  readonly dshHome?: string;
+  readonly scanDistros?: typeof scanLocalComfyDistributions;
+}
+
+/**
+ * Resolves the zero-config fallback `ComfyUI-Shared` directory for AGY MCP App (T021 §1.4):
+ * - Reuses existing DSH `comfy-scratch-shared` or local ComfyUI distro shared dir when discovered
+ *   so heavy model assets, gallery artworks, and custom templates stay shared across hosts;
+ * - Keeps AGY's own host state (`host-settings.json`, `last-workspace.json`, `env-overrides.json`)
+ *   strictly isolated inside `${PLUGIN_DATA}/state`.
+ */
+export async function resolveInitialAgySharedDir(
+  options: DiscoverSharedDirOptions,
+): Promise<string> {
+  const defaultLocalShared = path.join(options.dataDir, 'shared');
+  if (options.autoDiscover === false) {
+    return defaultLocalShared;
+  }
+
+  try {
+    const scanFn = options.scanDistros ?? scanLocalComfyDistributions;
+    const candidates = await scanFn();
+    for (const candidate of candidates) {
+      if (candidate.primaryAssetRoot && existsSync(candidate.primaryAssetRoot)) {
+        return candidate.primaryAssetRoot;
+      }
+    }
+  } catch {
+    // Best-effort discovery; fall through to DSH shared or plugin-data shared dir
+  }
+
+  const dshHome = options.dshHome ?? process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
+  const dshSharedDir = path.join(dshHome, 'storages', 'comfy-scratch-shared');
+  if (existsSync(dshSharedDir)) {
+    return dshSharedDir;
+  }
+
+  return defaultLocalShared;
+}
+
+export interface LocalStudioServerOptions {
+  /** Persistent AGY `${PLUGIN_DATA}` directory; host state is stored under `<dataDir>/state`. */
+  readonly dataDir: string;
+  /** Explicit fallback shared dir override (skips auto-discovery when provided). */
+  readonly fallbackSharedDir?: string;
+  /** Enable first-boot shared-dir discovery across local ComfyUI / DSH installations (default true). */
+  readonly autoDiscoverSharedDir?: boolean;
+  /** Override 256-bit per-session auth token (defaults to cryptographic `randomBytes(32)`). */
+  readonly authToken?: string;
+  /** Optional capability override (defaults to `AGY_HOST_CAPABILITIES`). */
+  readonly capabilities?: HostCapabilities;
+  /** Optional base settings defaults layered below persisted `host-settings.json`. */
+  readonly initialSettings?: Partial<ComfyScratchSettings>;
+  /** Optional runtime dependency injection for tests/simulators. */
+  readonly runtimeDeps?: HostRuntimeDeps;
+  /** Optional DSH home hint for shared-asset discovery. */
+  readonly dshHome?: string;
+}
+
+export interface LocalStudioServerInstance {
+  readonly server: Server;
+  readonly port: number;
+  readonly origin: string;
+  readonly apiBaseUrl: string;
+  readonly authToken: string;
+  readonly dataDir: string;
+  readonly stateDir: string;
+  readonly fallbackSharedDir: string;
+  readonly capabilities: HostCapabilities;
+  readonly adapter: ComfyHostAdapter;
+  readonly mounted: MountedComfyScratchHost;
+  readonly tools: readonly ComfyAgentToolDefinition[];
+  close(): Promise<void>;
+}
+
+function writeJsonResponse(
+  res: ServerResponse,
+  statusCode: number,
+  body: Record<string, unknown>,
+): void {
+  if (res.headersSent || res.writableEnded) return;
+  res.statusCode = statusCode;
+  res.setHeader('content-type', 'application/json; charset=utf-8');
+  res.setHeader('cache-control', 'no-store');
+  res.end(JSON.stringify(body));
+}
+
+/**
+ * Starts the ephemeral loopback (`127.0.0.1:0`) authenticated HTTP + SSE bridge and mounts
+ * the full host-agnostic `mountComfyScratchHost(...)` engine on top of it (T021-B).
+ *
+ * Security invariants (T021 §3.3 & R1/R2):
+ * 1. Strictly binds `127.0.0.1`, port `0` (NEVER `0.0.0.0`);
+ * 2. Rejects any non-matching `Host` header (DNS rebinding defense);
+ * 3. Validates 256-bit per-session token with `crypto.timingSafeEqual`;
+ * 4. NEVER emits `Access-Control-Allow-Origin: *` — echoes validated `Origin` ONLY on
+ *    CORS preflight or AFTER token authentication succeeds;
+ * 5. Restricts `?token=` query authentication strictly to `GET` SSE/media/stage routes;
+ *    all JSON & write routes require `X-Comfy-Scratch-Token` header.
+ */
+export async function startLocalStudioServer(
+  options: LocalStudioServerOptions,
+): Promise<LocalStudioServerInstance> {
+  const dataDir = path.resolve(options.dataDir);
+  const stateDir = path.join(dataDir, 'state');
+  const fallbackSharedDir =
+    options.fallbackSharedDir?.trim() ||
+    (await resolveInitialAgySharedDir({
+      dataDir,
+      ...(options.autoDiscoverSharedDir !== undefined
+        ? { autoDiscover: options.autoDiscoverSharedDir }
+        : {}),
+      ...(options.dshHome ? { dshHome: options.dshHome } : {}),
+    }));
+
+  const authToken = options.authToken?.trim() || generateSessionAuthToken();
+  const capabilities: HostCapabilities = {
+    ...(options.capabilities ?? AGY_HOST_CAPABILITIES),
+  };
+
+  let registeredPrefix = API_PREFIX;
+  let routeHandler: ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | null = null;
+  let registeredTools: readonly ComfyAgentToolDefinition[] = [];
+  const disposeHooks: Array<() => void | Promise<void>> = [];
+  const activeSockets = new Set<Socket>();
+
+  let boundPort = 0;
+
+  const storage = createFileBackedHostStorageAdapter({
+    stateDir,
+    fallbackSharedDir,
+    persistState: true,
+    ...(options.initialSettings ? { readBaseSettings: () => options.initialSettings! } : {}),
+  });
+
+  const adapter: ComfyHostAdapter = {
+    capabilities,
+    storage,
+    registerHttpPrefix(prefix, handler) {
+      registeredPrefix = prefix;
+      routeHandler = handler;
+      return () => {
+        if (routeHandler === handler) {
+          routeHandler = null;
+        }
+      };
+    },
+    registerAgentTools(definitions) {
+      registeredTools = [...definitions];
+      return () => {
+        registeredTools = [];
+      };
+    },
+    authorizeRequest(req): HostRequestAuthResult {
+      const result = extractValidatedTokenFromRequest(req, authToken);
+      if (!result.ok) {
+        return {
+          ok: false,
+          status: 401,
+          reason: 'Unauthorized: invalid or missing Comfy Scratch session token',
+        };
+      }
+      return {
+        ok: true,
+        tokenAuthenticated: true,
+      };
+    },
+    buildPopoutStageUrl() {
+      const origin = `http://127.0.0.1:${boundPort}`;
+      const stageUrl = `${origin}${API_PREFIX}/stage?token=${encodeURIComponent(authToken)}`;
+      const payload: StagePopoutInfoPayload = {
+        ok: true,
+        mode: 'same_origin',
+        browserAccessEnabled: true,
+        relativeStagePath: 'comfy-scratch/stage',
+        stageUrl,
+        hintZh: '已在独立浏览器窗口打开实时预览舞台（本地鉴权环回桥）。',
+      };
+      return {
+        url: stageUrl,
+        reason: payload.hintZh,
+        payload,
+      };
+    },
+    onDispose(fn) {
+      disposeHooks.push(fn);
+    },
+  };
+
+  const server = createServer((req, res) => {
+    void (async () => {
+      // 1. Strict loopback Host header check (DNS rebinding guard)
+      if (!isAllowedLoopbackHostHeader(req.headers.host, boundPort)) {
+        writeJsonResponse(res, 403, { ok: false, error: 'Forbidden Host header' });
+        return;
+      }
+
+      const method = (req.method ?? 'GET').toUpperCase();
+      const rawOrigin = req.headers.origin;
+
+      // 2. Strict CORS preflight (NEVER Access-Control-Allow-Origin: *)
+      if (method === 'OPTIONS') {
+        if (!isValidCorsOriginHeader(rawOrigin)) {
+          writeJsonResponse(res, 403, { ok: false, error: 'Forbidden CORS preflight origin' });
+          return;
+        }
+        res.statusCode = 204;
+        res.setHeader('access-control-allow-origin', rawOrigin.trim());
+        res.setHeader('vary', 'Origin');
+        res.setHeader('access-control-allow-methods', ALLOWED_CORS_METHODS);
+        res.setHeader('access-control-allow-headers', ALLOWED_CORS_HEADERS);
+        res.setHeader('access-control-max-age', '600');
+        res.setHeader('cache-control', 'no-store');
+        res.end();
+        return;
+      }
+
+      let pathname = '/';
+      try {
+        pathname = new URL(req.url ?? '/', `http://127.0.0.1:${boundPort}`).pathname;
+      } catch {
+        writeJsonResponse(res, 400, { ok: false, error: 'Malformed request URL' });
+        return;
+      }
+
+      const matchesPrefix =
+        pathname === registeredPrefix || pathname.startsWith(`${registeredPrefix}/`);
+      if (!matchesPrefix || !routeHandler) {
+        writeJsonResponse(res, 404, { ok: false, error: `Route not found: ${method} ${pathname}` });
+        return;
+      }
+
+      // 3. Attach narrow origin-echo CORS headers ONLY AFTER timing-safe token validation passes
+      const tokenCheck = extractValidatedTokenFromRequest(req, authToken);
+      if (tokenCheck.ok) {
+        if (rawOrigin !== undefined) {
+          if (!isValidCorsOriginHeader(rawOrigin)) {
+            writeJsonResponse(res, 403, { ok: false, error: 'Forbidden Origin header' });
+            return;
+          }
+          res.setHeader('access-control-allow-origin', rawOrigin.trim());
+          res.setHeader('vary', 'Origin');
+        }
+        if (pathname === `${API_PREFIX}/api/media/view`) {
+          // Allow isolated MCP App iframe to render token-authenticated <img> previews
+          res.setHeader('cross-origin-resource-policy', 'cross-origin');
+        }
+      }
+
+      try {
+        await routeHandler(req, res);
+      } catch (err) {
+        writeJsonResponse(res, 500, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Internal local bridge error',
+        });
+      }
+    })();
+  });
+
+  server.on('connection', (socket: Socket) => {
+    activeSockets.add(socket);
+    socket.on('close', () => {
+      activeSockets.delete(socket);
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      const addr = server.address() as AddressInfo | null;
+      if (!addr || typeof addr.port !== 'number' || addr.port <= 0) {
+        reject(new Error('Failed to bind ephemeral loopback port on 127.0.0.1'));
+        return;
+      }
+      boundPort = addr.port;
+      resolve();
+    });
+  });
+
+  const mounted = mountComfyScratchHost(adapter, {
+    ...options.runtimeDeps,
+    executionTrustContext: {
+      hostStateDir: stateDir,
+      ...options.runtimeDeps?.executionTrustContext,
+    },
+  });
+
+  const origin = `http://127.0.0.1:${boundPort}`;
+  const apiBaseUrl = `${origin}${API_PREFIX}`;
+  let closed = false;
+
+  return {
+    server,
+    port: boundPort,
+    origin,
+    apiBaseUrl,
+    authToken,
+    dataDir,
+    stateDir,
+    fallbackSharedDir,
+    capabilities,
+    adapter,
+    mounted,
+    get tools() {
+      return registeredTools;
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      for (const hook of disposeHooks.splice(0).reverse()) {
+        await Promise.resolve(hook()).catch(() => {});
+      }
+      await mounted.dispose().catch(() => {});
+      for (const socket of activeSockets) {
+        try {
+          socket.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      activeSockets.clear();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    },
+  };
+}
