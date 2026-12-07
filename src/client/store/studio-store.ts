@@ -2266,6 +2266,11 @@ export class StudioStore {
   private syncTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSyncedUpdatedAt: string | null = null;
   private syncedBaselineWorkspace: ScratchWorkspaceAst;
+  private syncedBaselineRevision = 0;
+  private latestAuthoritativeHostSnapshot: {
+    readonly workspace: ScratchWorkspaceAst;
+    readonly revision: number;
+  } | null = null;
   private pendingEditBaseRevision: number | null = null;
   private conflictDraft: WorkspaceConflictDraft | null = null;
   private hostWorkspaceRevision = 0;
@@ -2378,6 +2383,30 @@ export class StudioStore {
     }
   }
 
+  /**
+   * W3R-03 / W3R-09 / W3R-10: Always store the highest-revision authoritative Host AST and revision
+   * as an atomic pair so an in-flight PUT or slow GET can NEVER combine an older AST with a newer revision.
+   */
+  private recordAuthoritativeHostSnapshot(
+    workspace: ScratchWorkspaceAst,
+    rev: unknown,
+  ): void {
+    if (typeof rev === 'number' && Number.isFinite(rev) && rev > 0) {
+      if (
+        !this.latestAuthoritativeHostSnapshot ||
+        rev > this.latestAuthoritativeHostSnapshot.revision ||
+        (rev === this.latestAuthoritativeHostSnapshot.revision &&
+          workspace.updatedAt !== this.latestAuthoritativeHostSnapshot.workspace.updatedAt)
+      ) {
+        this.latestAuthoritativeHostSnapshot = { workspace, revision: rev };
+      }
+      this.hostWorkspaceRevision = Math.max(
+        this.hostWorkspaceRevision,
+        this.latestAuthoritativeHostSnapshot.revision,
+      );
+    }
+  }
+
   private adoptAuthoritativeWorkspace(
     nextAst: ScratchWorkspaceAst,
     options?: {
@@ -2386,6 +2415,7 @@ export class StudioStore {
       readonly markSynced?: boolean;
       readonly updateBaseline?: boolean;
       readonly clearPendingBase?: boolean;
+      readonly recordAuthoritative?: boolean;
     },
   ): void {
     const prevArch = inferWorkspaceChainArch(this.workspace);
@@ -2395,13 +2425,24 @@ export class StudioStore {
     if (options?.markSynced !== false) {
       this.lastSyncedUpdatedAt = nextAst.updatedAt;
     }
+    if (options?.recordAuthoritative !== false) {
+      this.recordAuthoritativeHostSnapshot(nextAst, options?.workspaceRevision);
+    } else {
+      this.recordHostRevision(options?.workspaceRevision);
+    }
     if (options?.updateBaseline !== false) {
       this.syncedBaselineWorkspace = nextAst;
+      if (
+        typeof options?.workspaceRevision === 'number' &&
+        Number.isFinite(options.workspaceRevision) &&
+        options.workspaceRevision > 0
+      ) {
+        this.syncedBaselineRevision = options.workspaceRevision;
+      }
     }
     if (options?.clearPendingBase !== false) {
       this.pendingEditBaseRevision = null;
     }
-    this.recordHostRevision(options?.workspaceRevision);
     this.reconcileLoraTrendingForWorkspaceArchChange(prevArch);
   }
 
@@ -2498,16 +2539,29 @@ export class StudioStore {
     this.lastSyncedUpdatedAt = ast.updatedAt;
     if (!this.transport.putWorkspace) return;
     if (this.syncTimer) clearTimeout(this.syncTimer);
-    // W3R-03: Capture baseRevision & edit baseline AST AT EDIT TIME (synchronously), never inside the 180ms timer callback!
-    if (this.pendingEditBaseRevision === null && this.hostWorkspaceRevision > 0) {
-      this.pendingEditBaseRevision = this.hostWorkspaceRevision;
+    // W3R-09: While an active refine request is orchestrating archive restore / review_first gate / reconciliation,
+    // do not fire a racing debounced PUT (refine captures & reconciles all localUserEditSeq mutations itself).
+    if (this.activeRefineRequestCount > 0) {
+      this.syncTimer = null;
+      return;
+    }
+    // W3R-03: Capture baseRevision & edit baseline AST AT EDIT TIME from the PAIRED synced baseline
+    // (NEVER from an unadopted newer `hostWorkspaceRevision`!), so a stale canvas can NEVER send a newer revision!
+    const effectiveBaselineRev =
+      this.syncedBaselineRevision > 0
+        ? this.syncedBaselineRevision
+        : this.latestAuthoritativeHostSnapshot
+          ? 0
+          : this.hostWorkspaceRevision;
+    if (this.pendingEditBaseRevision === null && effectiveBaselineRev > 0) {
+      this.pendingEditBaseRevision = effectiveBaselineRev;
     }
     const editBaseRevision =
-      this.pendingEditBaseRevision ?? (this.hostWorkspaceRevision > 0 ? this.hostWorkspaceRevision : undefined);
+      this.pendingEditBaseRevision ?? (effectiveBaselineRev > 0 ? effectiveBaselineRev : undefined);
     const editBaselineAst = this.syncedBaselineWorkspace;
     let expectedLocalVersion = this.localWorkspaceVersion;
     this.syncAttemptSeq += 1;
-    const attemptId = this.syncAttemptSeq;
+    let attemptId = this.syncAttemptSeq;
 
     const sendPutWithConflictReconcile = async (
       payloadAst: ScratchWorkspaceAst,
@@ -2524,18 +2578,31 @@ export class StudioStore {
           ),
         );
         if (!res || typeof res !== 'object') return;
-        this.recordHostRevision(res.workspaceRevision);
+        const resRev =
+          typeof res.workspaceRevision === 'number' && Number.isFinite(res.workspaceRevision) && res.workspaceRevision > 0
+            ? res.workspaceRevision
+            : 0;
+        if (res.workspace && resRev > 0) {
+          this.recordAuthoritativeHostSnapshot(res.workspace, resRev);
+        } else if (resRev > 0) {
+          this.recordHostRevision(resRev);
+        }
 
         if (res.ok === false && res.status === 409) {
           // Newer local edit already superseded this attempt
           if (attemptId !== this.syncAttemptSeq || this.localWorkspaceVersion !== expectedLocalVersion) {
             return;
           }
-          const latestHostAst = res.workspace;
+          const latestPair =
+            this.latestAuthoritativeHostSnapshot &&
+            this.latestAuthoritativeHostSnapshot.revision >= resRev
+              ? this.latestAuthoritativeHostSnapshot
+              : res.workspace && resRev > 0
+                ? { workspace: res.workspace, revision: resRev }
+                : null;
+          const latestHostAst = latestPair?.workspace ?? res.workspace;
           const latestHostRev =
-            typeof res.workspaceRevision === 'number' && res.workspaceRevision > 0
-              ? res.workspaceRevision
-              : this.hostWorkspaceRevision;
+            latestPair?.revision ?? (resRev > 0 ? resRev : this.syncedBaselineRevision);
 
           if (latestHostAst && retriesLeft > 0 && latestHostRev > 0) {
             // W3R-03: Replay ONLY the concrete local diff from `baselineAst` onto `latestHostAst`,
@@ -2545,12 +2612,15 @@ export class StudioStore {
               const reconciledAst = merge.mergedWorkspace;
               // W3R-08 / W3R-10: Route in-place 409 reconciliation through adoptAuthoritativeWorkspace so
               // `localWorkspaceVersion` bumps (invalidating slow inpaint uploads) & LoRA arch reconciles!
+              this.recordAuthoritativeHostSnapshot(latestHostAst, latestHostRev);
               this.adoptAuthoritativeWorkspace(reconciledAst, {
                 workspaceRevision: latestHostRev,
                 updateBaseline: false,
                 clearPendingBase: false,
+                recordAuthoritative: false,
               });
               this.syncedBaselineWorkspace = latestHostAst;
+              this.syncedBaselineRevision = latestHostRev;
               this.pendingEditBaseRevision = latestHostRev;
               expectedLocalVersion = this.localWorkspaceVersion;
               this.emit();
@@ -2596,9 +2666,97 @@ export class StudioStore {
         }
 
         if (res.ok !== false) {
+          const syncedAst = res.workspace ?? payloadAst;
+          if (resRev > 0) {
+            this.recordAuthoritativeHostSnapshot(syncedAst, resRev);
+          }
+
+          // W3R-03 / W3R-10: Check whether a NEWER Host SSE snapshot arrived while this PUT was in flight!
+          const effectiveCompareRev =
+            resRev > 0 ? resRev : (baseRev ?? this.syncedBaselineRevision);
+          const newerHost =
+            this.latestAuthoritativeHostSnapshot &&
+            this.latestAuthoritativeHostSnapshot.revision > effectiveCompareRev
+              ? this.latestAuthoritativeHostSnapshot
+              : null;
+
+          if (newerHost) {
+            // If another newer PUT is already in flight, let that newer attempt reconcile against `newerHost`.
+            if (this.pendingWorkspaceSyncCount > 1) {
+              return;
+            }
+            const hasNewerLocalEdits =
+              attemptId !== this.syncAttemptSeq || this.localWorkspaceVersion !== expectedLocalVersion;
+            if (!hasNewerLocalEdits) {
+              // No further local edits since our committed PUT -> immediately adopt the newer paired Host snapshot
+              // (preserving B's edits AND triggering unified LoRA trending arch refresh!).
+              this.adoptAuthoritativeWorkspace(newerHost.workspace, {
+                workspaceRevision: newerHost.revision,
+              });
+              this.emit();
+              return;
+            }
+
+            // Local user edited AGAIN while our older PUT 200 was delayed and newer SSE arrived!
+            // `syncedAst` (what our PUT actually committed at `resRev`) is the exact common ancestor of
+            // `this.workspace` (subsequent local edits) and `newerHost.workspace` (subsequent remote edits).
+            if (this.syncTimer) {
+              clearTimeout(this.syncTimer);
+              this.syncTimer = null;
+            }
+            const merge = reconcileWorkspaceEditsFromBaseline(
+              syncedAst,
+              this.workspace,
+              newerHost.workspace,
+            );
+            if (merge.ok && merge.mergedWorkspace && retriesLeft > 0) {
+              const reconciledAst = merge.mergedWorkspace;
+              this.adoptAuthoritativeWorkspace(reconciledAst, {
+                workspaceRevision: newerHost.revision,
+                updateBaseline: false,
+                clearPendingBase: false,
+                recordAuthoritative: false,
+              });
+              this.syncedBaselineWorkspace = newerHost.workspace;
+              this.syncedBaselineRevision = newerHost.revision;
+              this.pendingEditBaseRevision = newerHost.revision;
+              this.syncAttemptSeq += 1;
+              attemptId = this.syncAttemptSeq;
+              expectedLocalVersion = this.localWorkspaceVersion;
+              this.emit();
+              await sendPutWithConflictReconcile(
+                reconciledAst,
+                newerHost.workspace,
+                newerHost.revision,
+                retriesLeft - 1,
+              );
+              return;
+            }
+
+            // Unmergeable local edit against newer Host snapshot -> preserve recoverable conflictDraft & adopt newer Host!
+            this.preserveConflictDraft({
+              draftWorkspace: this.workspace,
+              baselineWorkspace: syncedAst,
+              hostWorkspace: newerHost.workspace,
+              hostRevision: newerHost.revision,
+              conflictingFields:
+                merge.conflictingFields.length > 0
+                  ? merge.conflictingFields
+                  : ['workspace.concurrent_conflict'],
+              reasonZh:
+                merge.conflictingFields.length > 0
+                  ? `检测到并发同字段冲突（${merge.conflictingFields.join(', ')}），已采纳后端最新画布并完整保留您的本地草稿（可一键恢复）`
+                  : '检测到并发画布更新冲突，已采纳后端最新画布并保留您的本地草稿（可一键恢复）',
+            });
+            this.emit();
+            return;
+          }
+
           if (attemptId === this.syncAttemptSeq && this.localWorkspaceVersion === expectedLocalVersion) {
-            const syncedAst = res.workspace ?? payloadAst;
             this.syncedBaselineWorkspace = syncedAst;
+            if (resRev > 0) {
+              this.syncedBaselineRevision = resRev;
+            }
             this.pendingEditBaseRevision = null;
             this.lastSyncedUpdatedAt = syncedAst.updatedAt;
           }
@@ -2823,7 +2981,13 @@ export class StudioStore {
         : {}),
     });
     this.lastSyncedUpdatedAt = nextAst.updatedAt;
-    const presetBaseRev = this.hostWorkspaceRevision > 0 ? this.hostWorkspaceRevision : undefined;
+    const presetBaseRev =
+      this.syncedBaselineRevision > 0
+        ? this.syncedBaselineRevision
+        : this.hostWorkspaceRevision > 0
+          ? this.hostWorkspaceRevision
+          : undefined;
+    const localVerAtPreset = this.localWorkspaceVersion;
     void Promise.resolve(
       this.transport.applyPreset?.(
         presetId,
@@ -2833,19 +2997,43 @@ export class StudioStore {
     )
       .then((res) => {
         if (!res || typeof res !== 'object') return;
-        if (typeof res.workspaceRevision === 'number') {
-          this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, res.workspaceRevision);
+        const resRev =
+          typeof res.workspaceRevision === 'number' && res.workspaceRevision > 0
+            ? res.workspaceRevision
+            : 0;
+        if (res.workspace && resRev > 0) {
+          this.recordAuthoritativeHostSnapshot(res.workspace, resRev);
+        } else if (resRev > 0) {
+          this.recordHostRevision(resRev);
         }
         if (res.ok === false && res.status === 409 && res.workspace) {
           // Stale preset conflicted with a newer Host revision/gate (e.g. review_first):
           // W3R-10 / W3R-08: Adopt through unified handler so LoRA auto-arch trending & localWorkspaceVersion sync!
-          this.adoptAuthoritativeWorkspace(res.workspace, {
-            workspaceRevision: res.workspaceRevision,
+          const bestPair =
+            this.latestAuthoritativeHostSnapshot &&
+            this.latestAuthoritativeHostSnapshot.revision > resRev
+              ? this.latestAuthoritativeHostSnapshot
+              : { workspace: res.workspace, revision: resRev || undefined };
+          this.adoptAuthoritativeWorkspace(bestPair.workspace, {
+            workspaceRevision: bestPair.revision,
           });
           this.emit();
         } else if (res.ok !== false && res.workspace) {
-          this.syncedBaselineWorkspace = res.workspace;
-          this.pendingEditBaseRevision = null;
+          if (
+            this.latestAuthoritativeHostSnapshot &&
+            resRev > 0 &&
+            this.latestAuthoritativeHostSnapshot.revision > resRev &&
+            this.localWorkspaceVersion === localVerAtPreset
+          ) {
+            this.adoptAuthoritativeWorkspace(this.latestAuthoritativeHostSnapshot.workspace, {
+              workspaceRevision: this.latestAuthoritativeHostSnapshot.revision,
+            });
+            this.emit();
+          } else {
+            this.syncedBaselineWorkspace = res.workspace;
+            if (resRev > 0) this.syncedBaselineRevision = resRev;
+            this.pendingEditBaseRevision = null;
+          }
         }
       })
       .catch(() => {});
@@ -2898,7 +3086,13 @@ export class StudioStore {
         : {}),
     });
     this.lastSyncedUpdatedAt = nextAst.updatedAt;
-    const customPresetBaseRev = this.hostWorkspaceRevision > 0 ? this.hostWorkspaceRevision : undefined;
+    const customPresetBaseRev =
+      this.syncedBaselineRevision > 0
+        ? this.syncedBaselineRevision
+        : this.hostWorkspaceRevision > 0
+          ? this.hostWorkspaceRevision
+          : undefined;
+    const localVerAtCustomPreset = this.localWorkspaceVersion;
     void Promise.resolve(
       this.transport.applyPreset?.(
         record.presetId,
@@ -2908,18 +3102,42 @@ export class StudioStore {
     )
       .then((res) => {
         if (!res || typeof res !== 'object') return;
-        if (typeof res.workspaceRevision === 'number') {
-          this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, res.workspaceRevision);
+        const resRev =
+          typeof res.workspaceRevision === 'number' && res.workspaceRevision > 0
+            ? res.workspaceRevision
+            : 0;
+        if (res.workspace && resRev > 0) {
+          this.recordAuthoritativeHostSnapshot(res.workspace, resRev);
+        } else if (resRev > 0) {
+          this.recordHostRevision(resRev);
         }
         if (res.ok === false && res.status === 409 && res.workspace) {
           // W3R-10 / W3R-08: Route custom preset 409 fallback through unified authoritative adopt!
-          this.adoptAuthoritativeWorkspace(res.workspace, {
-            workspaceRevision: res.workspaceRevision,
+          const bestPair =
+            this.latestAuthoritativeHostSnapshot &&
+            this.latestAuthoritativeHostSnapshot.revision > resRev
+              ? this.latestAuthoritativeHostSnapshot
+              : { workspace: res.workspace, revision: resRev || undefined };
+          this.adoptAuthoritativeWorkspace(bestPair.workspace, {
+            workspaceRevision: bestPair.revision,
           });
           this.emit();
         } else if (res.ok !== false && res.workspace) {
-          this.syncedBaselineWorkspace = res.workspace;
-          this.pendingEditBaseRevision = null;
+          if (
+            this.latestAuthoritativeHostSnapshot &&
+            resRev > 0 &&
+            this.latestAuthoritativeHostSnapshot.revision > resRev &&
+            this.localWorkspaceVersion === localVerAtCustomPreset
+          ) {
+            this.adoptAuthoritativeWorkspace(this.latestAuthoritativeHostSnapshot.workspace, {
+              workspaceRevision: this.latestAuthoritativeHostSnapshot.revision,
+            });
+            this.emit();
+          } else {
+            this.syncedBaselineWorkspace = res.workspace;
+            if (resRev > 0) this.syncedBaselineRevision = resRev;
+            this.pendingEditBaseRevision = null;
+          }
         }
       })
       .catch(() => {});
@@ -5316,15 +5534,22 @@ export class StudioStore {
           this.emit();
           return false;
         }
-        if (typeof res.workspaceRevision === 'number') {
-          this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, res.workspaceRevision);
-        }
+        const resRev =
+          typeof res.workspaceRevision === 'number' && res.workspaceRevision > 0
+            ? res.workspaceRevision
+            : undefined;
+        this.recordAuthoritativeHostSnapshot(res.workspace, resRev);
         this.lastSyncedUpdatedAt = res.workspace.updatedAt;
         this.commitWorkspace(
           res.workspace,
           lockSeed ? '从画廊恢复配方并锁定 Seed' : '从画廊恢复配方',
           { syncHost: false, markDirty: true },
         );
+        this.syncedBaselineWorkspace = res.workspace;
+        if (resRev !== undefined) {
+          this.syncedBaselineRevision = resRev;
+        }
+        this.pendingEditBaseRevision = null;
         this.flashStatus(
           lockSeed
             ? `已恢复配方并锁定 Seed #${res.entry?.seed ?? ''}（未自动出图）`
@@ -5470,8 +5695,12 @@ export class StudioStore {
   }
 
   private async executeSendImageToInpaintRefine(request: InpaintRefineRequest): Promise<boolean> {
+    // W3R-09: Capture request generation, user edit sequence, and edit baseline BEFORE the VERY FIRST async op
+    // (including archived recipe restore with `galleryEntryId` and sweep cell restore)!
     const reqSeq = ++this.refineRequestSeq;
-    // Capture pending local edit status BEFORE cancelling the debounced PUT timer (W3R-09)!
+    const entryUserEditSeq = this.localUserEditSeq;
+    const entryWorkspace = this.workspace;
+    const entryBaselineAst = this.syncedBaselineWorkspace;
     const hadPendingLocalSyncAtEntry =
       this.syncTimer !== null || this.pendingWorkspaceSyncCount > 0;
     const userEditedCanvasSinceStageSelect =
@@ -5488,6 +5717,157 @@ export class StudioStore {
     let sourceSeed: number | null = null;
     let sourceEntryId: string | null = null;
     let recipeRestored = false;
+    let editedDuringRestore = false;
+
+    const restoreGalleryEntryPreservingConcurrentEdits = async (entryId: string): Promise<boolean> => {
+      if (this.transport.restoreGalleryEntry) {
+        try {
+          const res = await this.transport.restoreGalleryEntry({ entryId, lockSeed: true });
+          if (reqSeq !== this.refineRequestSeq) return false;
+          if (!res.ok || !res.workspace) {
+            this.gallery = { ...this.gallery, lastErrorZh: res.error ?? '恢复配方失败' };
+            this.emit();
+            return false;
+          }
+          const resRev =
+            typeof res.workspaceRevision === 'number' && res.workspaceRevision > 0
+              ? res.workspaceRevision
+              : undefined;
+          this.recordAuthoritativeHostSnapshot(res.workspace, resRev);
+
+          if (this.localUserEditSeq !== entryUserEditSeq) {
+            // W3R-09: User typed/edited while slow gallery restore was in flight!
+            // Do NOT clobber `this.workspace` with the archived recipe — keep user's edit for 3-way reconciliation!
+            editedDuringRestore = true;
+            if (this.syncTimer) {
+              clearTimeout(this.syncTimer);
+              this.syncTimer = null;
+            }
+            return true;
+          }
+
+          // No concurrent user edits during restore -> adopt latest paired Host snapshot cleanly (with undo entry)
+          // without bumping `localUserEditSeq`!
+          const adoptedRestorePair =
+            this.latestAuthoritativeHostSnapshot &&
+            resRev !== undefined &&
+            this.latestAuthoritativeHostSnapshot.revision > resRev
+              ? this.latestAuthoritativeHostSnapshot
+              : { workspace: res.workspace, revision: resRev };
+          this.past = [
+            ...this.past.slice(-(this.maxUndo - 1)),
+            {
+              workspace: this.workspace,
+              labelZh: '从画廊恢复配方并锁定 Seed',
+              timestamp: this.now(),
+            },
+          ];
+          this.future = [];
+          this.adoptAuthoritativeWorkspace(adoptedRestorePair.workspace, {
+            workspaceRevision: adoptedRestorePair.revision,
+          });
+          this.dirtyFromPreset = true;
+          this.emit();
+          return true;
+        } catch (err) {
+          if (reqSeq !== this.refineRequestSeq) return false;
+          this.gallery = {
+            ...this.gallery,
+            lastErrorZh: err instanceof Error ? err.message : '恢复配方异常',
+          };
+          this.emit();
+          return false;
+        }
+      }
+      const localEntry = this.gallery.entries.find((e) => e.entryId === entryId);
+      if (!localEntry) return false;
+      this.past = [
+        ...this.past.slice(-(this.maxUndo - 1)),
+        {
+          workspace: this.workspace,
+          labelZh: '从画廊恢复配方',
+          timestamp: this.now(),
+        },
+      ];
+      this.future = [];
+      this.adoptAuthoritativeWorkspace(localEntry.workspaceSnapshot, { markSynced: false });
+      this.dirtyFromPreset = true;
+      this.emit();
+      return true;
+    };
+
+    const applySweepCellPreservingConcurrentEdits = async (
+      cellIndex: number,
+      sweepId?: string,
+    ): Promise<boolean> => {
+      if (!this.transport.applySweepCell) {
+        this.sweep = { ...this.sweep, lastErrorZh: '当前环境不支持采纳单元格参数' };
+        this.emit();
+        return false;
+      }
+      try {
+        const res = await this.transport.applySweepCell({
+          cellIndex,
+          ...(sweepId
+            ? { sweepId }
+            : this.sweep.activeSweep?.sweepId
+              ? { sweepId: this.sweep.activeSweep.sweepId }
+              : {}),
+        });
+        if (reqSeq !== this.refineRequestSeq) return false;
+        if (!res.ok || !res.workspace) {
+          this.sweep = { ...this.sweep, lastErrorZh: res.error ?? '采纳该格参数失败' };
+          this.emit();
+          return false;
+        }
+        const resRev =
+          typeof res.workspaceRevision === 'number' && res.workspaceRevision > 0
+            ? res.workspaceRevision
+            : undefined;
+        this.recordAuthoritativeHostSnapshot(res.workspace, resRev);
+        this.sweep = { ...this.sweep, open: false, lastErrorZh: null };
+
+        if (this.localUserEditSeq !== entryUserEditSeq) {
+          editedDuringRestore = true;
+          if (this.syncTimer) {
+            clearTimeout(this.syncTimer);
+            this.syncTimer = null;
+          }
+          this.emit();
+          return true;
+        }
+
+        const adoptedSweepPair =
+          this.latestAuthoritativeHostSnapshot &&
+          resRev !== undefined &&
+          this.latestAuthoritativeHostSnapshot.revision > resRev
+            ? this.latestAuthoritativeHostSnapshot
+            : { workspace: res.workspace, revision: resRev };
+        this.past = [
+          ...this.past.slice(-(this.maxUndo - 1)),
+          {
+            workspace: this.workspace,
+            labelZh: `采纳批次第 ${cellIndex + 1} 格参数`,
+            timestamp: this.now(),
+          },
+        ];
+        this.future = [];
+        this.adoptAuthoritativeWorkspace(adoptedSweepPair.workspace, {
+          workspaceRevision: adoptedSweepPair.revision,
+        });
+        this.dirtyFromPreset = true;
+        this.emit();
+        return true;
+      } catch (err) {
+        if (reqSeq !== this.refineRequestSeq) return false;
+        this.sweep = {
+          ...this.sweep,
+          lastErrorZh: err instanceof Error ? err.message : '采纳单元格参数异常',
+        };
+        this.emit();
+        return false;
+      }
+    };
 
     if (request.origin === 'sweep_cell') {
       const { cell } = request;
@@ -5497,7 +5877,10 @@ export class StudioStore {
         return false;
       }
       const sweep = this.sweep.activeSweep;
-      recipeRestored = await this.applySweepCell(cell.cellIndex, request.sweepId ?? sweep?.sweepId);
+      recipeRestored = await applySweepCellPreservingConcurrentEdits(
+        cell.cellIndex,
+        request.sweepId ?? sweep?.sweepId,
+      );
       if (reqSeq !== this.refineRequestSeq || !recipeRestored) return false;
       imageUrl = cell.outputImageUrl;
       sourceSeed = cell.seed;
@@ -5515,7 +5898,7 @@ export class StudioStore {
         return false;
       }
       this.closeGalleryDrawer();
-      recipeRestored = await this.restoreGalleryEntry(entry.entryId, true);
+      recipeRestored = await restoreGalleryEntryPreservingConcurrentEdits(entry.entryId);
       if (reqSeq !== this.refineRequestSeq) return false;
       sourceSeed = entry.seed;
       sourceEntryId = entry.entryId;
@@ -5531,7 +5914,7 @@ export class StudioStore {
       const preserveFreshStageEdits =
         hadPendingLocalSyncAtEntry || userEditedCanvasSinceStageSelect;
       if (sourceEntryId && !preserveFreshStageEdits) {
-        recipeRestored = await this.restoreGalleryEntry(sourceEntryId, true);
+        recipeRestored = await restoreGalleryEntryPreservingConcurrentEdits(sourceEntryId);
         if (reqSeq !== this.refineRequestSeq) return false;
       }
       labelZh = sourceSeed !== null ? `舞台成图 #${sourceSeed}` : '舞台成图';
@@ -5539,16 +5922,17 @@ export class StudioStore {
 
     // W3-04 / W3R-02 / W3R-09: ALWAYS obtain authoritative Host review_first confirmation before
     // entering refine, reconcile workspaceConflict / historical gate responses / in-flight local edits
-    // against the latest review_first Host canvas, and preserve recoverable drafts if unmergeable!
-    const gateForcedReview = this.workspace.gateMode === 'auto_run';
+    // against the latest paired (AST, revision) review_first Host canvas, and preserve recoverable drafts if unmergeable!
+    const gateForcedReview =
+      entryWorkspace.gateMode === 'auto_run' || this.workspace.gateMode === 'auto_run';
     const hadPendingLocalSync =
       hadPendingLocalSyncAtEntry || this.syncTimer !== null || this.pendingWorkspaceSyncCount > 0;
     if (this.syncTimer) {
       clearTimeout(this.syncTimer);
       this.syncTimer = null;
     }
-    const preRequestUserEditSeq = this.localUserEditSeq;
-    const preRequestBaselineAst = this.syncedBaselineWorkspace;
+    const preRequestUserEditSeq = editedDuringRestore ? entryUserEditSeq : this.localUserEditSeq;
+    const preRequestBaselineAst = editedDuringRestore ? entryWorkspace : entryBaselineAst;
     const localGatedSnapshot = setWorkspaceGateMode(this.workspace, 'review_first');
     const shouldCarryLocalEdits =
       !recipeRestored &&
@@ -5586,6 +5970,10 @@ export class StudioStore {
             reason: 'inpaint_refine',
           });
           if (reqSeq !== this.refineRequestSeq) return false;
+          const lockResRev =
+            typeof lockRes.workspaceRevision === 'number' && lockRes.workspaceRevision > 0
+              ? lockRes.workspaceRevision
+              : 0;
           const lockedOk =
             lockRes.ok === true &&
             (lockRes.gateMode === undefined || lockRes.gateMode === 'review_first') &&
@@ -5602,12 +5990,21 @@ export class StudioStore {
             this.emit();
             return false;
           }
-          hostAst = lockRes.workspace;
-          hostRev =
-            typeof lockRes.workspaceRevision === 'number' && lockRes.workspaceRevision > 0
-              ? Math.max(hostRev, lockRes.workspaceRevision)
-              : hostRev;
-          this.recordHostRevision(hostRev);
+          if (lockResRev > 0) {
+            this.recordAuthoritativeHostSnapshot(lockRes.workspace, lockResRev);
+          }
+          // W3R-09: NEVER mix `lockRes.workspace` with a larger unrelated revision!
+          if (
+            this.latestAuthoritativeHostSnapshot &&
+            lockResRev > 0 &&
+            this.latestAuthoritativeHostSnapshot.revision > lockResRev
+          ) {
+            hostAst = this.latestAuthoritativeHostSnapshot.workspace;
+            hostRev = this.latestAuthoritativeHostSnapshot.revision;
+          } else {
+            hostAst = lockRes.workspace;
+            hostRev = lockResRev > 0 ? lockResRev : hostRev;
+          }
         }
 
         const merge = reconcileWorkspaceEditsFromBaseline(baselineAst, draftAst, hostAst, {
@@ -5639,17 +6036,29 @@ export class StudioStore {
         );
         if (reqSeq !== this.refineRequestSeq) return false;
 
+        const putResRev =
+          putRes &&
+          typeof putRes === 'object' &&
+          typeof putRes.workspaceRevision === 'number' &&
+          putRes.workspaceRevision > 0
+            ? putRes.workspaceRevision
+            : 0;
+        if (putRes && typeof putRes === 'object' && putRes.workspace && putResRev > 0) {
+          this.recordAuthoritativeHostSnapshot(putRes.workspace, putResRev);
+        }
+
         if (putRes && typeof putRes === 'object' && putRes.ok === false && putRes.status === 409) {
-          if (typeof putRes.workspaceRevision === 'number') {
-            this.recordHostRevision(putRes.workspaceRevision);
-          }
-          if (putRes.workspace && attempt < 1) {
+          const latestPair =
+            this.latestAuthoritativeHostSnapshot &&
+            this.latestAuthoritativeHostSnapshot.revision >= putResRev
+              ? this.latestAuthoritativeHostSnapshot
+              : putRes.workspace && putResRev > 0
+                ? { workspace: putRes.workspace, revision: putResRev }
+                : null;
+          if (latestPair && attempt < 1) {
             baselineAst = hostAst;
-            hostAst = putRes.workspace;
-            hostRev =
-              typeof putRes.workspaceRevision === 'number' && putRes.workspaceRevision > 0
-                ? putRes.workspaceRevision
-                : this.hostWorkspaceRevision;
+            hostAst = latestPair.workspace;
+            hostRev = latestPair.revision;
             draftAst = setWorkspaceGateMode(
               this.localUserEditSeq !== userEditSeqBeforePut ? this.workspace : mergedToPut,
               'review_first',
@@ -5659,11 +6068,8 @@ export class StudioStore {
           this.preserveConflictDraft({
             draftWorkspace: draftAst,
             baselineWorkspace: baselineAst,
-            hostWorkspace: putRes.workspace ?? hostAst,
-            hostRevision:
-              typeof putRes.workspaceRevision === 'number' && putRes.workspaceRevision > 0
-                ? putRes.workspaceRevision
-                : hostRev,
+            hostWorkspace: latestPair?.workspace ?? putRes.workspace ?? hostAst,
+            hostRevision: latestPair?.revision ?? (putResRev > 0 ? putResRev : hostRev),
             conflictingFields: ['workspace.concurrent_conflict'],
             reasonZh:
               putRes.error ?? '精修前画布连续冲突，已锁定先审模式并完整保留您的本地草稿',
@@ -5691,13 +6097,45 @@ export class StudioStore {
           return false;
         }
 
-        const committedRev =
-          putRes && typeof putRes === 'object' && typeof putRes.workspaceRevision === 'number'
-            ? putRes.workspaceRevision
-            : hostRev;
+        const committedRev = putResRev > 0 ? putResRev : hostRev;
         const committedAst =
           putRes && typeof putRes === 'object' && putRes.workspace ? putRes.workspace : mergedToPut;
-        this.recordHostRevision(committedRev);
+        if (putResRev > 0) {
+          this.recordAuthoritativeHostSnapshot(committedAst, putResRev);
+        }
+
+        // If a newer Host SSE arrived while our reconciled PUT was in flight, re-reconcile against that newer paired snapshot!
+        const newerAfterPut =
+          this.latestAuthoritativeHostSnapshot &&
+          putResRev > 0 &&
+          this.latestAuthoritativeHostSnapshot.revision > putResRev
+            ? this.latestAuthoritativeHostSnapshot
+            : null;
+        if (newerAfterPut) {
+          if (attempt < 1) {
+            baselineAst = committedAst;
+            hostAst = newerAfterPut.workspace;
+            hostRev = newerAfterPut.revision;
+            draftAst = setWorkspaceGateMode(
+              this.localUserEditSeq !== userEditSeqBeforePut ? this.workspace : committedAst,
+              'review_first',
+            );
+            continue;
+          }
+          this.preserveConflictDraft({
+            draftWorkspace: setWorkspaceGateMode(
+              this.localUserEditSeq !== userEditSeqBeforePut ? this.workspace : committedAst,
+              'review_first',
+            ),
+            baselineWorkspace: committedAst,
+            hostWorkspace: newerAfterPut.workspace,
+            hostRevision: newerAfterPut.revision,
+            conflictingFields: ['workspace.concurrent_conflict'],
+            reasonZh: '精修提交期间后端再次更新，已保留本地草稿并取消进入精修',
+          });
+          this.emit();
+          return false;
+        }
 
         // If user genuinely edited AGAIN while our reconciled PUT was in flight (excluding our own Host SSE echoes!),
         // capture those fresh edits and reconcile once more!
@@ -5726,7 +6164,7 @@ export class StudioStore {
         }
 
         this.adoptAuthoritativeWorkspace(committedAst, { workspaceRevision: committedRev });
-        this.dirtyFromPreset = this.dirtyFromPreset || shouldCarryLocalEdits;
+        this.dirtyFromPreset = this.dirtyFromPreset || shouldCarryLocalEdits || editedDuringRestore;
         return true;
       }
       return false;
@@ -5736,11 +6174,15 @@ export class StudioStore {
       try {
         const baseRevision =
           this.pendingEditBaseRevision ??
-          (this.hostWorkspaceRevision > 0 ? this.hostWorkspaceRevision : undefined);
+          (this.syncedBaselineRevision > 0
+            ? this.syncedBaselineRevision
+            : this.hostWorkspaceRevision > 0
+              ? this.hostWorkspaceRevision
+              : undefined);
         const gateRes = await this.transport.setWorkspaceGateMode({
           gateMode: 'review_first',
           reason: 'inpaint_refine',
-          ...(shouldCarryLocalEdits
+          ...(shouldCarryLocalEdits && !editedDuringRestore
             ? {
                 workspace: localGatedSnapshot,
                 ...(baseRevision !== undefined ? { baseRevision } : {}),
@@ -5769,42 +6211,115 @@ export class StudioStore {
           respRev !== undefined &&
           this.hostWorkspaceRevision > 0 &&
           respRev < this.hostWorkspaceRevision;
+        if (gateRes.workspace && respRev !== undefined) {
+          this.recordAuthoritativeHostSnapshot(gateRes.workspace, respRev);
+        }
+
         const editedDuringGateRequest = this.localUserEditSeq !== preRequestUserEditSeq;
         const hasWorkspaceConflict = gateRes.workspaceConflict === true;
 
-        if (isHistoricalGateResp || hasWorkspaceConflict || editedDuringGateRequest) {
+        if (isHistoricalGateResp || hasWorkspaceConflict || editedDuringGateRequest || editedDuringRestore) {
           if (this.syncTimer) {
             clearTimeout(this.syncTimer);
             this.syncTimer = null;
           }
-          // Resolve the latest authoritative Host canvas (never let a historical gate response overwrite a newer revision!)
-          let latestHostAst = gateRes.workspace ?? this.syncedBaselineWorkspace;
-          let latestHostRev = respRev ?? this.hostWorkspaceRevision;
+          // W3R-09: ALWAYS use an AST and revision from the EXACT SAME authoritative response/snapshot!
+          let latestHostAst: ScratchWorkspaceAst;
+          let latestHostRev: number;
           if (isHistoricalGateResp) {
             const fetched = this.transport.fetchWorkspace
               ? await this.transport.fetchWorkspace().catch(() => null)
               : null;
             if (reqSeq !== this.refineRequestSeq) return false;
-            if (fetched?.workspace) {
-              latestHostAst = fetched.workspace;
-              if (typeof fetched.workspaceRevision === 'number' && fetched.workspaceRevision > 0) {
-                latestHostRev = Math.max(this.hostWorkspaceRevision, fetched.workspaceRevision);
+
+            const fetchedRev =
+              fetched &&
+              typeof fetched.workspaceRevision === 'number' &&
+              Number.isFinite(fetched.workspaceRevision) &&
+              fetched.workspaceRevision > 0
+                ? fetched.workspaceRevision
+                : 0;
+            const fetchedOk =
+              fetched !== null &&
+              (!('ok' in fetched) || (fetched as { readonly ok?: boolean }).ok !== false);
+            const fetchedValid = Boolean(fetchedOk && fetched?.workspace && fetchedRev > 0);
+            if (!fetchedValid || !fetched?.workspace) {
+              // W3R-09: Fetching latest canvas FAILED (or lacked a valid versioned snapshot):
+              // NEVER pair old `syncedBaselineWorkspace` with a newer `hostWorkspaceRevision`!
+              // Preserve local draft and STOP opening the inpaint refine modal!
+              const draftToSave = setWorkspaceGateMode(
+                this.localUserEditSeq !== preRequestUserEditSeq ? this.workspace : localGatedSnapshot,
+                'review_first',
+              );
+              const fallbackPair = this.latestAuthoritativeHostSnapshot;
+              if (fallbackPair) {
+                this.preserveConflictDraft({
+                  draftWorkspace: draftToSave,
+                  baselineWorkspace: preRequestBaselineAst,
+                  hostWorkspace: fallbackPair.workspace,
+                  hostRevision: fallbackPair.revision,
+                  conflictingFields: ['workspace.fetch_latest_failed'],
+                  reasonZh: '获取后端最新画布快照失败，已完整保留您的本地草稿并取消进入精修，请刷新后重试',
+                });
+              } else {
+                this.conflictDraft = {
+                  draftWorkspace: draftToSave,
+                  baselineWorkspace: preRequestBaselineAst,
+                  hostWorkspace: this.syncedBaselineWorkspace,
+                  hostRevision: this.syncedBaselineRevision,
+                  conflictingFields: ['workspace.fetch_latest_failed'],
+                  reasonZh: '获取后端最新画布快照失败，已完整保留您的本地草稿并取消进入精修，请刷新后重试',
+                  createdAt: new Date(this.now()).toISOString(),
+                };
+                this.flashStatus(
+                  '获取后端最新画布快照失败，已完整保留您的本地草稿并取消进入精修，请刷新后重试',
+                );
               }
-            } else {
-              latestHostAst = this.syncedBaselineWorkspace;
-              latestHostRev = this.hostWorkspaceRevision;
+              this.emit();
+              return false;
             }
-          } else if (respRev !== undefined) {
-            this.recordHostRevision(respRev);
-            latestHostRev = this.hostWorkspaceRevision;
+
+            // Record the fetched atomic pair `(fetched.workspace, fetchedRev)`!
+            this.recordAuthoritativeHostSnapshot(fetched.workspace, fetchedRev);
+
+            // If another Host update arrived via SSE DURING the slow GET, adopt BOTH the AST AND revision
+            // from `latestAuthoritativeHostSnapshot` (never mixing `fetched.workspace` with a larger revision!).
+            if (
+              this.latestAuthoritativeHostSnapshot &&
+              this.latestAuthoritativeHostSnapshot.revision > fetchedRev
+            ) {
+              latestHostAst = this.latestAuthoritativeHostSnapshot.workspace;
+              latestHostRev = this.latestAuthoritativeHostSnapshot.revision;
+            } else {
+              latestHostAst = fetched.workspace;
+              latestHostRev = fetchedRev;
+            }
+          } else if (
+            this.latestAuthoritativeHostSnapshot &&
+            (respRev === undefined || this.latestAuthoritativeHostSnapshot.revision > respRev)
+          ) {
+            latestHostAst = this.latestAuthoritativeHostSnapshot.workspace;
+            latestHostRev = this.latestAuthoritativeHostSnapshot.revision;
+          } else if (gateRes.workspace && respRev !== undefined) {
+            latestHostAst = gateRes.workspace;
+            latestHostRev = respRev;
+          } else {
+            latestHostAst = gateRes.workspace ?? this.syncedBaselineWorkspace;
+            latestHostRev = respRev ?? this.syncedBaselineRevision;
           }
 
-          const latestLocalDraft = editedDuringGateRequest ? this.workspace : localGatedSnapshot;
-          // If Host accepted our pre-request snapshot (no conflict & not historical) and the user
-          // edited further while `setWorkspaceGateMode` was in flight, diff those fresh edits from
+          // Sample user's latest draft AFTER any slow GET so edits during slow GET are also preserved!
+          const editedSincePreRequest = this.localUserEditSeq !== preRequestUserEditSeq;
+          const latestLocalDraft = editedSincePreRequest ? this.workspace : localGatedSnapshot;
+          // If Host accepted our pre-request snapshot (no conflict, not historical, not editedDuringRestore)
+          // and the user edited further while `setWorkspaceGateMode` was in flight, diff those fresh edits from
           // `localGatedSnapshot` (what Host just committed) rather than the pre-request baseline!
           const mergeBaselineAst =
-            !hasWorkspaceConflict && !isHistoricalGateResp && editedDuringGateRequest
+            !hasWorkspaceConflict &&
+            !isHistoricalGateResp &&
+            !editedDuringRestore &&
+            editedSincePreRequest &&
+            shouldCarryLocalEdits
               ? localGatedSnapshot
               : preRequestBaselineAst;
           const reconciledOk = await reconcileDraftOntoReviewHost(
@@ -5817,9 +6332,6 @@ export class StudioStore {
             return false;
           }
         } else {
-          if (respRev !== undefined) {
-            this.recordHostRevision(respRev);
-          }
           const confirmedAst = gateRes.workspace ?? localGatedSnapshot;
           this.adoptAuthoritativeWorkspace(confirmedAst, {
             workspaceRevision: respRev,
@@ -5831,20 +6343,36 @@ export class StudioStore {
         this.emit();
         return false;
       }
-    } else if (this.transport.putWorkspace && (gateForcedReview || hadPendingLocalSync)) {
+    } else if (this.transport.putWorkspace && (gateForcedReview || hadPendingLocalSync || editedDuringRestore)) {
       try {
         const baseRevision =
           this.pendingEditBaseRevision ??
-          (this.hostWorkspaceRevision > 0 ? this.hostWorkspaceRevision : undefined);
+          (this.syncedBaselineRevision > 0
+            ? this.syncedBaselineRevision
+            : this.hostWorkspaceRevision > 0
+              ? this.hostWorkspaceRevision
+              : undefined);
         const putRes = await this.transport.putWorkspace(
           localGatedSnapshot,
           baseRevision !== undefined ? { baseRevision } : undefined,
         );
         if (reqSeq !== this.refineRequestSeq) return false;
+        const putResRev =
+          putRes && typeof putRes === 'object' && typeof putRes.workspaceRevision === 'number' && putRes.workspaceRevision > 0
+            ? putRes.workspaceRevision
+            : 0;
+        if (putRes && typeof putRes === 'object' && putRes.workspace && putResRev > 0) {
+          this.recordAuthoritativeHostSnapshot(putRes.workspace, putResRev);
+        }
         if (putRes && typeof putRes === 'object' && putRes.ok === false && putRes.status === 409 && putRes.workspace) {
+          const latestPair =
+            this.latestAuthoritativeHostSnapshot &&
+            this.latestAuthoritativeHostSnapshot.revision > putResRev
+              ? this.latestAuthoritativeHostSnapshot
+              : { workspace: putRes.workspace, revision: putResRev || this.syncedBaselineRevision };
           const reconciledOk = await reconcileDraftOntoReviewHost(
-            putRes.workspace,
-            putRes.workspaceRevision ?? this.hostWorkspaceRevision,
+            latestPair.workspace,
+            latestPair.revision,
             preRequestBaselineAst,
             this.localUserEditSeq !== preRequestUserEditSeq ? this.workspace : localGatedSnapshot,
           );
@@ -5862,8 +6390,7 @@ export class StudioStore {
             this.emit();
             return false;
           }
-          const committedRev =
-            putRes && typeof putRes === 'object' ? putRes.workspaceRevision : undefined;
+          const committedRev = putResRev > 0 ? putResRev : undefined;
           const confirmedAst =
             putRes && typeof putRes === 'object' && putRes.workspace
               ? putRes.workspace
@@ -5871,14 +6398,14 @@ export class StudioStore {
           if (this.localUserEditSeq !== preRequestUserEditSeq) {
             const reconciledOk = await reconcileDraftOntoReviewHost(
               confirmedAst,
-              committedRev ?? this.hostWorkspaceRevision,
+              committedRev ?? this.syncedBaselineRevision,
               localGatedSnapshot,
               this.workspace,
             );
             if (!reconciledOk) return false;
           } else {
             this.adoptAuthoritativeWorkspace(confirmedAst, { workspaceRevision: committedRev });
-            this.dirtyFromPreset = this.dirtyFromPreset || shouldCarryLocalEdits;
+            this.dirtyFromPreset = this.dirtyFromPreset || shouldCarryLocalEdits || editedDuringRestore;
           }
         }
       } catch {
@@ -6337,14 +6864,19 @@ export class StudioStore {
         this.emit();
         return false;
       }
-      if (typeof res.workspaceRevision === 'number') {
-        this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, res.workspaceRevision);
+      if (typeof res.workspaceRevision === 'number' && res.workspaceRevision > 0) {
+        this.recordAuthoritativeHostSnapshot(res.workspace, res.workspaceRevision);
       }
       this.lastSyncedUpdatedAt = res.workspace.updatedAt;
       this.commitWorkspace(res.workspace, `采纳批次第 ${cellIndex + 1} 格参数`, {
         syncHost: false,
         markDirty: true,
       });
+      this.syncedBaselineWorkspace = res.workspace;
+      if (typeof res.workspaceRevision === 'number' && res.workspaceRevision > 0) {
+        this.syncedBaselineRevision = res.workspaceRevision;
+      }
+      this.pendingEditBaseRevision = null;
       this.sweep = { ...this.sweep, open: false, lastErrorZh: null };
       this.flashStatus(
         `已采纳第 ${cellIndex + 1} 格参数与锁定 Seed (#${res.seed ?? ''}) 回画布（已保持「先审积木再跑」）`,
@@ -7042,8 +7574,10 @@ export class StudioStore {
           this.adoptAuthoritativeWorkspace(incoming, {
             workspaceRevision: incomingRev ?? undefined,
           });
-        } else if (incomingRev !== null) {
-          this.recordHostRevision(incomingRev);
+        } else if (incomingRev !== null && incomingRev > 0) {
+          this.recordAuthoritativeHostSnapshot(incoming, incomingRev);
+          this.syncedBaselineWorkspace = incoming;
+          this.syncedBaselineRevision = Math.max(this.syncedBaselineRevision, incomingRev);
         }
       }
       this.emit();
@@ -7067,13 +7601,14 @@ export class StudioStore {
       const actionSummaryZh =
         typeof payload.actionSummaryZh === 'string' ? payload.actionSummaryZh : undefined;
 
-      // W3-04 / W3R-03: Check & advance Host revision BEFORE handling awaitingUserApproval!
+      // W3-04 / W3R-03 / W3R-09 / W3R-10: Always save the highest-revision authoritative Host AST & revision
+      // as an atomic pair BEFORE deciding whether to defer adoption during in-flight writes!
       const prevHostRev = this.hostWorkspaceRevision;
       if (incomingRev !== null && prevHostRev > 0 && incomingRev < prevHostRev) {
         return;
       }
-      if (incomingRev !== null) {
-        this.hostWorkspaceRevision = Math.max(this.hostWorkspaceRevision, incomingRev);
+      if (incomingRev !== null && incomingRev > 0) {
+        this.recordAuthoritativeHostSnapshot(incoming, incomingRev);
       }
 
       if (source === 'agent_approval_request' || payload.awaitingUserApproval === true) {
