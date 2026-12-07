@@ -2284,6 +2284,12 @@ export class StudioStore {
   private refineRequestSeq = 0;
   private activeRefineRequestCount = 0;
   private pendingWorkspaceSyncCount = 0;
+  private pendingRecoveryAfterInflightSync = false;
+  private pendingAgentUpdateNotice: {
+    readonly revision: number;
+    readonly changedBlockIds: readonly string[];
+    readonly actionSummaryZh?: string;
+  } | null = null;
   private syncAttemptSeq = 0;
   private activeConnections = 0;
   private closeEventStream: (() => void) | null = null;
@@ -2456,19 +2462,19 @@ export class StudioStore {
   }
 
   /**
-   * W3R-03 / W3R-10: Unified authoritative workspace reconciliation for BOTH `snapshot` (including SSE reconnect)
-   * and `workspace_updated` envelopes. ALWAYS persists the highest-revision `(AST, revision)` pair FIRST
-   * (before dirty / undo-history / in-flight checks), then adopts, 3-way merges, or preserves `conflictDraft`
-   * according to actual uncommitted local edits.
+   * W3R-03 / W3R-10 / W3R6-05: Unified authoritative workspace reconciliation for `snapshot`
+   * (including SSE reconnect), regular `workspace_updated`, and `agent_tool` envelopes.
+   * ALWAYS persists the highest-revision `(AST, revision)` pair FIRST (before dirty / undo-history /
+   * in-flight checks), then adopts, 3-way merges, defers, or preserves `conflictDraft`.
    */
   private reconcileIncomingAuthoritativeWorkspace(
     incoming: ScratchWorkspaceAst,
     incomingRev: number | null,
     kind: 'snapshot' | 'workspace_updated',
-  ): boolean {
+  ): 'ignored' | 'deferred' | 'adopted' | 'merged' | 'conflict_draft' {
     const prevHostRev = this.hostWorkspaceRevision;
     if (incomingRev !== null && prevHostRev > 0 && incomingRev < prevHostRev) {
-      return false;
+      return 'ignored';
     }
     if (incomingRev !== null && incomingRev > 0) {
       this.recordAuthoritativeHostSnapshot(incoming, incomingRev);
@@ -2480,13 +2486,13 @@ export class StudioStore {
         this.pendingWorkspaceSyncCount > 0 ||
         this.activeRefineRequestCount > 0
       ) {
-        return false;
+        return 'deferred';
       }
       if (
         this.lastSyncedUpdatedAt &&
         Date.parse(incoming.updatedAt) < Date.parse(this.lastSyncedUpdatedAt)
       ) {
-        return false;
+        return 'ignored';
       }
       if (
         this.inpaintModal.open &&
@@ -2494,10 +2500,10 @@ export class StudioStore {
         this.workspace.gateMode === 'review_first' &&
         incoming.gateMode === 'auto_run'
       ) {
-        return false;
+        return 'ignored';
       }
       if (kind === 'snapshot' && (this.dirtyFromPreset || this.past.length > 0)) {
-        return false;
+        return 'ignored';
       }
     }
 
@@ -2509,7 +2515,7 @@ export class StudioStore {
       if (this.inpaintModal.open && incomingRev !== null && incomingRev > prevHostRev) {
         this.localWorkspaceVersion += 1;
       }
-      return false;
+      return 'deferred';
     }
 
     const isNewerThanSyncedBaseline =
@@ -2523,7 +2529,7 @@ export class StudioStore {
           this.syncedBaselineWorkspace = incoming;
           this.syncedBaselineRevision = incomingRev;
         }
-        return false;
+        return 'ignored';
       }
 
       const merge = reconcileWorkspaceEditsFromBaseline(
@@ -2547,7 +2553,7 @@ export class StudioStore {
         if (this.transport.putWorkspace) {
           this.scheduleWorkspaceSync(reconciledAst);
         }
-        return true;
+        return 'merged';
       }
 
       this.preserveConflictDraft({
@@ -2564,7 +2570,7 @@ export class StudioStore {
             ? `重连同步检测到同字段冲突（${merge.conflictingFields.join(', ')}），已采纳后端最新画布并完整保留您的本地草稿（可一键恢复）`
             : '重连同步检测到画布更新冲突，已采纳后端最新画布并保留您的本地草稿（可一键恢复）',
       });
-      return true;
+      return 'conflict_draft';
     }
 
     if (
@@ -2575,14 +2581,106 @@ export class StudioStore {
       this.adoptAuthoritativeWorkspace(incoming, {
         workspaceRevision: incomingRev ?? undefined,
       });
-      return true;
+      return 'adopted';
     }
     if (incomingRev !== null && incomingRev > 0) {
       this.syncedBaselineWorkspace = incoming;
       this.syncedBaselineRevision = Math.max(this.syncedBaselineRevision, incomingRev);
       this.lastSyncedUserEditSeq = this.localUserEditSeq;
     }
-    return false;
+    return 'ignored';
+  }
+
+  private applyAgentWorkspaceSideEffects(
+    outcome: 'adopted' | 'merged' | 'conflict_draft',
+    prevWorkspace: ScratchWorkspaceAst,
+    notice: {
+      readonly changedBlockIds: readonly string[];
+      readonly actionSummaryZh?: string;
+    },
+  ): void {
+    this.past = [
+      ...this.past.slice(-(this.maxUndo - 1)),
+      {
+        workspace: prevWorkspace,
+        labelZh: notice.actionSummaryZh ? `AI 编辑：${notice.actionSummaryZh}` : 'DeepSeek 自动拼装积木',
+        timestamp: this.now(),
+      },
+    ];
+    this.future = [];
+    this.dirtyFromPreset = true;
+    if (notice.changedBlockIds.length > 0) {
+      this.flashHighlight(notice.changedBlockIds);
+    }
+    if (outcome === 'adopted') {
+      this.showUndoToast(
+        notice.actionSummaryZh ? `DeepSeek 已更新积木：${notice.actionSummaryZh}` : 'DeepSeek 已更新积木画布',
+      );
+    } else if (outcome === 'merged') {
+      this.showUndoToast(
+        notice.actionSummaryZh
+          ? `已合并 DeepSeek 更新与本地编辑：${notice.actionSummaryZh}`
+          : '已合并 DeepSeek 更新与本地编辑',
+      );
+    }
+  }
+
+  private consumePendingAgentUpdateNotice(
+    resolvedHostRev: number,
+    outcome: 'adopted' | 'merged' | 'conflict_draft',
+    prevWorkspace: ScratchWorkspaceAst,
+  ): void {
+    const notice = this.pendingAgentUpdateNotice;
+    if (!notice) return;
+    if (resolvedHostRev > 0 && notice.revision > 0 && resolvedHostRev < notice.revision) {
+      return;
+    }
+    this.pendingAgentUpdateNotice = null;
+    this.applyAgentWorkspaceSideEffects(outcome, prevWorkspace, notice);
+  }
+
+  private saveRefineFailureRecoveryDraft(): void {
+    const fallbackHostPair = this.latestAuthoritativeHostSnapshot;
+    this.conflictDraft = {
+      draftWorkspace: this.workspace,
+      baselineWorkspace: this.syncedBaselineWorkspace,
+      hostWorkspace: fallbackHostPair?.workspace ?? this.syncedBaselineWorkspace,
+      hostRevision: fallbackHostPair?.revision ?? this.syncedBaselineRevision,
+      conflictingFields: ['workspace.refine_gate_failed'],
+      reasonZh: '进入精修失败，已保留您未同步的本地草稿（可一键恢复）',
+      createdAt: new Date(this.now()).toISOString(),
+    };
+    this.emit();
+  }
+
+  /**
+   * W3R6-06: Whenever an in-flight workspace PUT / preset sync finishes and drops `pendingWorkspaceSyncCount`
+   * to zero, verify whether newer uncommitted local edits remain without an armed save timer (for example,
+   * when an earlier PUT A was in flight while B's debounce timer was cancelled by a failed refine request).
+   */
+  private flushDeferredRecoveryAfterSyncSettles(wasSupersededAttempt: boolean): void {
+    if (
+      this.pendingWorkspaceSyncCount !== 0 ||
+      this.activeRefineRequestCount !== 0 ||
+      this.syncTimer !== null ||
+      this.conflictDraft !== null ||
+      !this.hasUncommittedLocalWorkspaceEdits()
+    ) {
+      if (this.pendingWorkspaceSyncCount === 0 && !this.hasUncommittedLocalWorkspaceEdits()) {
+        this.pendingRecoveryAfterInflightSync = false;
+      }
+      return;
+    }
+    if (!this.pendingRecoveryAfterInflightSync && !wasSupersededAttempt) {
+      return;
+    }
+    const preserveDraft = this.pendingRecoveryAfterInflightSync;
+    this.pendingRecoveryAfterInflightSync = false;
+    if (this.transport.putWorkspace) {
+      this.scheduleWorkspaceSync(this.workspace, { preserveDraftOnFailure: preserveDraft });
+    } else {
+      this.saveRefineFailureRecoveryDraft();
+    }
   }
 
   /**
@@ -2693,6 +2791,9 @@ export class StudioStore {
       this.syncTimer = null;
       return;
     }
+    if (!options?.preserveDraftOnFailure) {
+      this.pendingRecoveryAfterInflightSync = false;
+    }
     // W3R-03: Capture baseRevision & edit baseline AST AT EDIT TIME from the PAIRED synced baseline
     // (NEVER from an unadopted newer `hostWorkspaceRevision`!), so a stale canvas can NEVER send a newer revision!
     const effectiveBaselineRev =
@@ -2718,6 +2819,7 @@ export class StudioStore {
       retriesLeft: number,
     ): Promise<void> => {
       this.pendingWorkspaceSyncCount += 1;
+      let wasSupersededAttempt = false;
       try {
         const res = await Promise.resolve(
           this.transport.putWorkspace?.(
@@ -2739,6 +2841,7 @@ export class StudioStore {
         if (res.ok === false && res.status === 409) {
           // Newer local edit already superseded this attempt
           if (attemptId !== this.syncAttemptSeq || this.localWorkspaceVersion !== expectedLocalVersion) {
+            wasSupersededAttempt = true;
             return;
           }
           const latestPair =
@@ -2755,6 +2858,7 @@ export class StudioStore {
           if (latestHostAst && retriesLeft > 0 && latestHostRev > 0) {
             // W3R-03: Replay ONLY the concrete local diff from `baselineAst` onto `latestHostAst`,
             // preserving the other side's edits on different blocks/fields!
+            const prevWorkspaceBeforeMerge = this.workspace;
             const merge = reconcileWorkspaceEditsFromBaseline(baselineAst, payloadAst, latestHostAst);
             if (merge.ok && merge.mergedWorkspace) {
               const reconciledAst = merge.mergedWorkspace;
@@ -2771,6 +2875,7 @@ export class StudioStore {
               this.syncedBaselineRevision = latestHostRev;
               this.pendingEditBaseRevision = latestHostRev;
               expectedLocalVersion = this.localWorkspaceVersion;
+              this.consumePendingAgentUpdateNotice(latestHostRev, 'merged', prevWorkspaceBeforeMerge);
               this.emit();
               await sendPutWithConflictReconcile(
                 reconciledAst,
@@ -2790,12 +2895,14 @@ export class StudioStore {
               conflictingFields: merge.conflictingFields,
               reasonZh: `检测到同字段编辑冲突（${merge.conflictingFields.join(', ')}），已同步后端最新画布并完整保留您的本地草稿（可一键恢复）`,
             });
+            this.consumePendingAgentUpdateNotice(latestHostRev, 'conflict_draft', prevWorkspaceBeforeMerge);
             this.emit();
             return;
           }
 
           // Second consecutive 409 (or missing Host AST): preserve recoverable local draft!
           if (latestHostAst) {
+            const prevWorkspaceBeforeConflict = this.workspace;
             this.preserveConflictDraft({
               draftWorkspace: payloadAst,
               baselineWorkspace: baselineAst,
@@ -2806,6 +2913,11 @@ export class StudioStore {
                 res.error ??
                 '画布连续版本冲突，已同步后端最新状态并保留您的本地草稿（可一键恢复后重试）',
             });
+            this.consumePendingAgentUpdateNotice(
+              latestHostRev,
+              'conflict_draft',
+              prevWorkspaceBeforeConflict,
+            );
           } else {
             this.flashStatus(res.error ?? '画布版本冲突，本地草稿已保留，请重试保存');
           }
@@ -2831,6 +2943,7 @@ export class StudioStore {
           if (newerHost) {
             // If another newer PUT is already in flight, let that newer attempt reconcile against `newerHost`.
             if (this.pendingWorkspaceSyncCount > 1) {
+              wasSupersededAttempt = true;
               return;
             }
             // If a newer sync/adoption already settled `newerHost.revision` cleanly (or preserved conflictDraft),
@@ -2843,12 +2956,18 @@ export class StudioStore {
             }
             const hasNewerLocalEdits =
               attemptId !== this.syncAttemptSeq || this.localWorkspaceVersion !== expectedLocalVersion;
+            const prevWorkspaceBeforeNewerHost = this.workspace;
             if (!hasNewerLocalEdits) {
               // No further local edits since our committed PUT -> immediately adopt the newer paired Host snapshot
               // (preserving B's edits AND triggering unified LoRA trending arch refresh!).
               this.adoptAuthoritativeWorkspace(newerHost.workspace, {
                 workspaceRevision: newerHost.revision,
               });
+              this.consumePendingAgentUpdateNotice(
+                newerHost.revision,
+                'adopted',
+                prevWorkspaceBeforeNewerHost,
+              );
               this.emit();
               return;
             }
@@ -2879,6 +2998,11 @@ export class StudioStore {
               this.syncAttemptSeq += 1;
               attemptId = this.syncAttemptSeq;
               expectedLocalVersion = this.localWorkspaceVersion;
+              this.consumePendingAgentUpdateNotice(
+                newerHost.revision,
+                'merged',
+                prevWorkspaceBeforeNewerHost,
+              );
               this.emit();
               await sendPutWithConflictReconcile(
                 reconciledAst,
@@ -2904,6 +3028,11 @@ export class StudioStore {
                   ? `检测到并发同字段冲突（${merge.conflictingFields.join(', ')}），已采纳后端最新画布并完整保留您的本地草稿（可一键恢复）`
                   : '检测到并发画布更新冲突，已采纳后端最新画布并保留您的本地草稿（可一键恢复）',
             });
+            this.consumePendingAgentUpdateNotice(
+              newerHost.revision,
+              'conflict_draft',
+              prevWorkspaceBeforeNewerHost,
+            );
             this.emit();
             return;
           }
@@ -2920,19 +3049,40 @@ export class StudioStore {
             if (resRev > 0 && this.hostWorkspaceRevision >= prevRev) {
               this.emit();
             }
+          } else {
+            // W3R6-06: This older PUT succeeded on Host while newer local edits (e.g. prompt B) already exist.
+            // Advance the synced baseline to what Host just committed (`syncedAst` @ `resRev`) WITHOUT advancing
+            // `lastSyncedUserEditSeq`, so any rescheduled conditional save for B chains cleanly onto `resRev`!
+            wasSupersededAttempt = true;
+            if (resRev >= this.syncedBaselineRevision) {
+              this.syncedBaselineWorkspace = syncedAst;
+              if (resRev > 0) {
+                this.syncedBaselineRevision = resRev;
+                this.pendingEditBaseRevision = resRev;
+              }
+              this.lastSyncedUpdatedAt = syncedAst.updatedAt;
+            }
           }
           return;
         }
 
+        if (attemptId !== this.syncAttemptSeq || this.localWorkspaceVersion !== expectedLocalVersion) {
+          wasSupersededAttempt = true;
+        }
+
+        const shouldPreserveRecoveryDraft =
+          Boolean(options?.preserveDraftOnFailure) || this.pendingRecoveryAfterInflightSync;
+
         const preserveRecoveryDraft = (reasonText: string): void => {
           if (
-            !options?.preserveDraftOnFailure ||
+            !shouldPreserveRecoveryDraft ||
             attemptId !== this.syncAttemptSeq ||
             this.localWorkspaceVersion !== expectedLocalVersion ||
             this.conflictDraft !== null
           ) {
             return;
           }
+          this.pendingRecoveryAfterInflightSync = false;
           const fallbackHostPair = this.latestAuthoritativeHostSnapshot;
           if (fallbackHostPair && fallbackHostPair.revision > this.syncedBaselineRevision) {
             this.preserveConflictDraft({
@@ -2958,23 +3108,31 @@ export class StudioStore {
           this.emit();
         };
 
-        if (options?.preserveDraftOnFailure) {
+        if (shouldPreserveRecoveryDraft && !wasSupersededAttempt) {
           preserveRecoveryDraft(
             res.error ??
               '画布补救同步失败，已完整保留您的本地草稿（可一键恢复后重试保存）',
           );
           return;
         }
-        this.flashStatus(res.error ?? '画布同步后端失败，请重试保存');
-        this.emit();
+        if (!wasSupersededAttempt) {
+          this.flashStatus(res.error ?? '画布同步后端失败，请重试保存');
+          this.emit();
+        }
       } catch {
         // Offline / transient network error
+        if (attemptId !== this.syncAttemptSeq || this.localWorkspaceVersion !== expectedLocalVersion) {
+          wasSupersededAttempt = true;
+        }
+        const shouldPreserveRecoveryDraft =
+          Boolean(options?.preserveDraftOnFailure) || this.pendingRecoveryAfterInflightSync;
         if (
-          options?.preserveDraftOnFailure &&
+          shouldPreserveRecoveryDraft &&
           attemptId === this.syncAttemptSeq &&
           this.localWorkspaceVersion === expectedLocalVersion &&
           this.conflictDraft === null
         ) {
+          this.pendingRecoveryAfterInflightSync = false;
           const reasonText =
             '后端暂时不可达，未确认的画布编辑已保留为可恢复本地草稿，网络恢复后可一键恢复并保存';
           const fallbackHostPair = this.latestAuthoritativeHostSnapshot;
@@ -3003,12 +3161,16 @@ export class StudioStore {
         }
       } finally {
         this.pendingWorkspaceSyncCount = Math.max(0, this.pendingWorkspaceSyncCount - 1);
+        this.flushDeferredRecoveryAfterSyncSettles(wasSupersededAttempt);
       }
     };
 
     this.syncTimer = setTimeout(() => {
       this.syncTimer = null;
-      void sendPutWithConflictReconcile(ast, editBaselineAst, editBaseRevision, 1);
+      const useOwnCommittedBaseline = this.syncedBaselineRevision > (editBaseRevision ?? 0);
+      const effectiveAstBaseline = useOwnCommittedBaseline ? this.syncedBaselineWorkspace : editBaselineAst;
+      const effectiveRevBaseline = useOwnCommittedBaseline ? this.syncedBaselineRevision : editBaseRevision;
+      void sendPutWithConflictReconcile(ast, effectiveAstBaseline, effectiveRevBaseline, 1);
     }, 180);
   }
 
@@ -3276,6 +3438,7 @@ export class StudioStore {
         .catch(() => {})
         .finally(() => {
           this.pendingWorkspaceSyncCount = Math.max(0, this.pendingWorkspaceSyncCount - 1);
+          this.flushDeferredRecoveryAfterSyncSettles(this.localWorkspaceVersion !== localVerAtPreset);
         });
     }
   }
@@ -3387,6 +3550,9 @@ export class StudioStore {
         .catch(() => {})
         .finally(() => {
           this.pendingWorkspaceSyncCount = Math.max(0, this.pendingWorkspaceSyncCount - 1);
+          this.flushDeferredRecoveryAfterSyncSettles(
+            this.localWorkspaceVersion !== localVerAtCustomPreset,
+          );
         });
     }
     return true;
@@ -5954,31 +6120,24 @@ export class StudioStore {
       return ok;
     } finally {
       this.activeRefineRequestCount = Math.max(0, this.activeRefineRequestCount - 1);
-      // W3R-09: If refine exited with failure (e.g., gate rejected or threw) after cancelling our
-      // debounced save, restore conditional saving for any remaining unconfirmed local edits (or leave
-      // a recoverable draft if Host PUT is unavailable / fails too) without requiring further typing!
+      // W3R-09 / W3R6-06: If refine exited with failure (e.g., gate rejected or threw) after cancelling our
+      // debounced save, restore conditional saving for any remaining unconfirmed local edits immediately when
+      // idle, OR arm deferred recovery so the moment an earlier in-flight PUT finishes, newer edits are saved!
       if (
         !ok &&
         this.activeRefineRequestCount === 0 &&
         this.conflictDraft === null &&
         this.syncTimer === null &&
-        this.pendingWorkspaceSyncCount === 0 &&
         this.hasUncommittedLocalWorkspaceEdits()
       ) {
-        if (this.transport.putWorkspace) {
+        if (this.pendingWorkspaceSyncCount > 0) {
+          this.pendingRecoveryAfterInflightSync = true;
+        } else if (this.transport.putWorkspace) {
+          this.pendingRecoveryAfterInflightSync = false;
           this.scheduleWorkspaceSync(this.workspace, { preserveDraftOnFailure: true });
         } else {
-          const fallbackHostPair = this.latestAuthoritativeHostSnapshot;
-          this.conflictDraft = {
-            draftWorkspace: this.workspace,
-            baselineWorkspace: this.syncedBaselineWorkspace,
-            hostWorkspace: fallbackHostPair?.workspace ?? this.syncedBaselineWorkspace,
-            hostRevision: fallbackHostPair?.revision ?? this.syncedBaselineRevision,
-            conflictingFields: ['workspace.refine_gate_failed'],
-            reasonZh: '进入精修失败，已保留您未同步的本地草稿（可一键恢复）',
-            createdAt: new Date(this.now()).toISOString(),
-          };
-          this.emit();
+          this.pendingRecoveryAfterInflightSync = false;
+          this.saveRefineFailureRecoveryDraft();
         }
       }
     }
@@ -7886,14 +8045,8 @@ export class StudioStore {
       }
 
       if (source === 'agent_approval_request' || payload.awaitingUserApproval === true) {
-        if (
-          source !== 'agent_approval_request' &&
-          (incoming.updatedAt !== this.lastSyncedUpdatedAt ||
-            (incomingRev !== null && incomingRev > prevHostRev))
-        ) {
-          this.adoptAuthoritativeWorkspace(incoming, {
-            workspaceRevision: incomingRev ?? undefined,
-          });
+        if (source !== 'agent_approval_request') {
+          this.reconcileIncomingAuthoritativeWorkspace(incoming, incomingRev, 'workspace_updated');
         }
         this.awaitingApprovalNotice = {
           summaryZh:
@@ -7911,36 +8064,51 @@ export class StudioStore {
       }
 
       if (source === 'agent_tool') {
+        // W3R6-05: Route `agent_tool` workspace updates through unified reconciliation instead of
+        // blindly overwriting uncommitted local edits, then update Agent undo history / highlights / toast!
+        const prevWorkspace = this.workspace;
+        const agentOutcome = this.reconcileIncomingAuthoritativeWorkspace(
+          incoming,
+          incomingRev,
+          'workspace_updated',
+        );
         if (
-          incoming.updatedAt !== this.lastSyncedUpdatedAt ||
-          (incomingRev !== null && incomingRev > prevHostRev)
+          agentOutcome === 'adopted' ||
+          agentOutcome === 'merged' ||
+          agentOutcome === 'conflict_draft'
         ) {
-          this.past = [
-            ...this.past.slice(-(this.maxUndo - 1)),
-            {
-              workspace: this.workspace,
-              labelZh: actionSummaryZh ? `AI 编辑：${actionSummaryZh}` : 'DeepSeek 自动拼装积木',
-              timestamp: Date.now(),
-            },
-          ];
-          this.future = [];
-          // W3R-10 / W3R-08: Route Agent SSE replacement through adoptAuthoritativeWorkspace!
-          this.adoptAuthoritativeWorkspace(incoming, {
-            workspaceRevision: incomingRev ?? undefined,
-          });
-          this.dirtyFromPreset = true;
-          if (changedIds.length > 0) {
-            this.flashHighlight(changedIds);
+          if (
+            this.pendingAgentUpdateNotice &&
+            incomingRev !== null &&
+            incomingRev >= this.pendingAgentUpdateNotice.revision
+          ) {
+            this.pendingAgentUpdateNotice = null;
           }
-          this.showUndoToast(
-            actionSummaryZh ? `DeepSeek 已更新积木：${actionSummaryZh}` : 'DeepSeek 已更新积木画布',
-          );
+          this.applyAgentWorkspaceSideEffects(agentOutcome, prevWorkspace, {
+            changedBlockIds: changedIds,
+            ...(actionSummaryZh ? { actionSummaryZh } : {}),
+          });
           this.emit();
+        } else if (agentOutcome === 'deferred') {
+          this.pendingAgentUpdateNotice = {
+            revision: incomingRev ?? this.hostWorkspaceRevision,
+            changedBlockIds: changedIds,
+            ...(actionSummaryZh ? { actionSummaryZh } : {}),
+          };
         }
         return;
       }
 
-      if (this.reconcileIncomingAuthoritativeWorkspace(incoming, incomingRev, 'workspace_updated')) {
+      const regularOutcome = this.reconcileIncomingAuthoritativeWorkspace(
+        incoming,
+        incomingRev,
+        'workspace_updated',
+      );
+      if (
+        regularOutcome === 'adopted' ||
+        regularOutcome === 'merged' ||
+        regularOutcome === 'conflict_draft'
+      ) {
         this.emit();
       }
       return;
@@ -8399,7 +8567,16 @@ export class StudioStore {
                 typeof data.workspaceRevision === 'number' && data.workspaceRevision > 0
                   ? data.workspaceRevision
                   : null;
-              if (this.reconcileIncomingAuthoritativeWorkspace(data.workspace, rev, 'snapshot')) {
+              const fetchOutcome = this.reconcileIncomingAuthoritativeWorkspace(
+                data.workspace,
+                rev,
+                'snapshot',
+              );
+              if (
+                fetchOutcome === 'adopted' ||
+                fetchOutcome === 'merged' ||
+                fetchOutcome === 'conflict_draft'
+              ) {
                 this.emit();
               }
             }

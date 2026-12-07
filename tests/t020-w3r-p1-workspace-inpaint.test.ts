@@ -2960,4 +2960,514 @@ describe('W3R-14 [P2]: Real-PNG Host mask ratio boundary (0.249 vs 0.250) on POS
     );
     storeC.dispose();
   });
+
+  it('W3R6-05 (agent_tool workspace_updated reconciliation): merges non-overlapping local edits with Agent updates, preserves conflictDraft on same-field Agent conflict, and preserves clean Agent adopt/undo behavior', async () => {
+    // Sub-case A (exact R5 repro): User edits local prompt -> before debounced PUT fires, Agent tool updates ONLY seed ->
+    //             conditional PUT gets 409, reconciles 3-way, and BOTH local prompt AND Agent seed persist onto Host!
+    const hostA = mountHost();
+    const initA = await hostA.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initWsA = initA.json.workspace as ScratchWorkspaceAst;
+    const rev0A = initA.json.workspaceRevision as number;
+    const putStatusesA: number[] = [];
+
+    const storeA = new StudioStore({
+      initialWorkspace: initWsA,
+      initialLearningMode: false,
+      transport: {
+        putWorkspace: async (ws, opts) => {
+          const r = await hostA.request({
+            method: 'PUT',
+            url: '/comfy-scratch/api/workspace',
+            body: {
+              workspace: ws,
+              ...(opts?.baseRevision !== undefined ? { baseRevision: opts.baseRevision } : {}),
+            },
+          });
+          putStatusesA.push(r.status);
+          return {
+            ok: r.status === 200 && r.json.ok === true,
+            status: r.status,
+            code: typeof r.json.code === 'string' ? r.json.code : undefined,
+            workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+            workspaceRevision: r.json.workspaceRevision as number | undefined,
+          };
+        },
+      },
+    });
+    storeA.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initWsA, workspaceRevision: rev0A },
+    });
+
+    // User types local positive prompt (debounce pending)
+    storeA.updateBlockParam('prompt_pos_1', 'text', 'LOCAL_PROMPT_BEFORE_AGENT_SEED');
+
+    // Host applies Agent tool update modifying ONLY sampler_1.seed and broadcasts `source: 'agent_tool'` SSE
+    const agentWsA = updateBlockParam(initWsA, 'sampler_1', 'seed', 777777);
+    const agentPutA = await hostA.request({
+      method: 'PUT',
+      url: '/comfy-scratch/api/workspace',
+      body: { workspace: agentWsA, baseRevision: rev0A },
+    });
+    expect(agentPutA.status).toBe(200);
+    const rev1A = agentPutA.json.workspaceRevision as number;
+
+    storeA.applyServerEnvelope({
+      seq: 2,
+      type: 'workspace_updated',
+      timestamp: new Date().toISOString(),
+      payload: {
+        workspace: agentPutA.json.workspace,
+        workspaceRevision: rev1A,
+        source: 'agent_tool',
+        changedBlockIds: ['sampler_1'],
+        actionSummaryZh: '调整随机种子为 777777',
+      },
+    });
+
+    // Wait for debounced conditional PUT to hit 409 -> 3-way merge -> 200!
+    await waitFor(() => putStatusesA.length >= 2 && storeA.getSnapshot().hostWorkspaceRevision > rev1A);
+    expect(putStatusesA).toEqual([409, 200]);
+
+    const snapA = storeA.getSnapshot();
+    expect(snapA.workspace.blocks.prompt_pos_1?.params.text).toBe('LOCAL_PROMPT_BEFORE_AGENT_SEED');
+    expect(snapA.workspace.blocks.sampler_1?.params.seed).toBe(777777);
+    expect(snapA.conflictDraft).toBeNull();
+    expect(snapA.pastCount).toBeGreaterThanOrEqual(2);
+    expect(snapA.undoToast?.messageZh).toMatch(/DeepSeek|合并/);
+
+    const hostFinalA = await hostA.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const hostAstA = hostFinalA.json.workspace as ScratchWorkspaceAst;
+    expect(hostAstA.blocks.prompt_pos_1?.params.text).toBe('LOCAL_PROMPT_BEFORE_AGENT_SEED');
+    expect(hostAstA.blocks.sampler_1?.params.seed).toBe(777777);
+    storeA.dispose();
+
+    // Sub-case B: Same-field conflict with Agent tool update (both edit `prompt_pos_1.text`) ->
+    //             MUST adopt Agent update AND preserve user's edit in recoverable `conflictDraft`!
+    const hostB = mountHost();
+    const initB = await hostB.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initWsB = initB.json.workspace as ScratchWorkspaceAst;
+    const rev0B = initB.json.workspaceRevision as number;
+
+    const storeB = new StudioStore({
+      initialWorkspace: initWsB,
+      initialLearningMode: false,
+      transport: {
+        putWorkspace: async (ws, opts) => {
+          const r = await hostB.request({
+            method: 'PUT',
+            url: '/comfy-scratch/api/workspace',
+            body: {
+              workspace: ws,
+              ...(opts?.baseRevision !== undefined ? { baseRevision: opts.baseRevision } : {}),
+            },
+          });
+          return {
+            ok: r.status === 200 && r.json.ok === true,
+            status: r.status,
+            code: typeof r.json.code === 'string' ? r.json.code : undefined,
+            workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+            workspaceRevision: r.json.workspaceRevision as number | undefined,
+          };
+        },
+      },
+    });
+    storeB.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initWsB, workspaceRevision: rev0B },
+    });
+
+    storeB.updateBlockParam('prompt_pos_1', 'text', 'LOCAL_CONFLICT_PROMPT');
+    const agentWsB = updateBlockParam(initWsB, 'prompt_pos_1', 'text', 'AGENT_CONFLICT_PROMPT');
+    const agentPutB = await hostB.request({
+      method: 'PUT',
+      url: '/comfy-scratch/api/workspace',
+      body: { workspace: agentWsB, baseRevision: rev0B },
+    });
+    const rev1B = agentPutB.json.workspaceRevision as number;
+    storeB.applyServerEnvelope({
+      seq: 2,
+      type: 'workspace_updated',
+      timestamp: new Date().toISOString(),
+      payload: {
+        workspace: agentPutB.json.workspace,
+        workspaceRevision: rev1B,
+        source: 'agent_tool',
+        changedBlockIds: ['prompt_pos_1'],
+        actionSummaryZh: '改写正向提示词',
+      },
+    });
+
+    await waitFor(() => storeB.getSnapshot().conflictDraft !== null);
+    expect(storeB.getSnapshot().workspace.blocks.prompt_pos_1?.params.text).toBe('AGENT_CONFLICT_PROMPT');
+    expect(storeB.getSnapshot().conflictDraft?.draftWorkspace.blocks.prompt_pos_1?.params.text).toBe(
+      'LOCAL_CONFLICT_PROMPT',
+    );
+    expect(storeB.restoreConflictDraft()).toBe(true);
+    await waitFor(
+      () => storeB.getSnapshot().conflictDraft === null && storeB.getSnapshot().hostWorkspaceRevision > rev1B,
+    );
+    const hostFinalB = await hostB.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    expect((hostFinalB.json.workspace as ScratchWorkspaceAst).blocks.prompt_pos_1?.params.text).toBe(
+      'LOCAL_CONFLICT_PROMPT',
+    );
+    storeB.dispose();
+
+    // Sub-case C: Clean idle canvas receiving `agent_tool` update still adopts immediately, pushes undo & shows toast!
+    const hostC = mountHost();
+    const initC = await hostC.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initWsC = initC.json.workspace as ScratchWorkspaceAst;
+    const rev0C = initC.json.workspaceRevision as number;
+    const storeC = new StudioStore({ initialWorkspace: initWsC, initialLearningMode: false });
+    storeC.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initWsC, workspaceRevision: rev0C },
+    });
+    const agentWsC = updateBlockParam(initWsC, 'sampler_1', 'seed', 333333);
+    storeC.applyServerEnvelope({
+      seq: 2,
+      type: 'workspace_updated',
+      timestamp: new Date().toISOString(),
+      payload: {
+        workspace: agentWsC,
+        workspaceRevision: rev0C + 1,
+        source: 'agent_tool',
+        changedBlockIds: ['sampler_1'],
+        actionSummaryZh: '一键锁定种子',
+      },
+    });
+    expect(storeC.getSnapshot().workspace.blocks.sampler_1?.params.seed).toBe(333333);
+    expect(storeC.getSnapshot().pastCount).toBe(1);
+    expect(storeC.getSnapshot().undoToast?.messageZh).toContain('一键锁定种子');
+    storeC.dispose();
+
+    // Sub-case D: Uncommitted offline local edit (no syncTimer running) receiving `agent_tool` SSE ->
+    //             immediately 3-way merges BOTH fields, updates Agent undo/toast, and schedules conditional PUT!
+    const hostD = mountHost();
+    const initD = await hostD.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initWsD = initD.json.workspace as ScratchWorkspaceAst;
+    const rev0D = initD.json.workspaceRevision as number;
+    let offlineD = true;
+    const storeD = new StudioStore({
+      initialWorkspace: initWsD,
+      initialLearningMode: false,
+      transport: {
+        putWorkspace: async (ws, opts) => {
+          if (offlineD) {
+            throw new Error('offline_before_agent_sse');
+          }
+          const r = await hostD.request({
+            method: 'PUT',
+            url: '/comfy-scratch/api/workspace',
+            body: {
+              workspace: ws,
+              ...(opts?.baseRevision !== undefined ? { baseRevision: opts.baseRevision } : {}),
+            },
+          });
+          return {
+            ok: r.status === 200 && r.json.ok === true,
+            status: r.status,
+            code: typeof r.json.code === 'string' ? r.json.code : undefined,
+            workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+            workspaceRevision: r.json.workspaceRevision as number | undefined,
+          };
+        },
+      },
+    });
+    storeD.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initWsD, workspaceRevision: rev0D },
+    });
+    storeD.updateBlockParam('prompt_pos_1', 'text', 'OFFLINE_LOCAL_PROMPT_D');
+    await new Promise((r) => setTimeout(r, 260)); // Let initial offline PUT fail & clear syncTimer
+    offlineD = false;
+
+    const agentWsD = updateBlockParam(initWsD, 'sampler_1', 'seed', 666666);
+    const agentPutD = await hostD.request({
+      method: 'PUT',
+      url: '/comfy-scratch/api/workspace',
+      body: { workspace: agentWsD, baseRevision: rev0D },
+    });
+    const rev1D = agentPutD.json.workspaceRevision as number;
+    storeD.applyServerEnvelope({
+      seq: 2,
+      type: 'workspace_updated',
+      timestamp: new Date().toISOString(),
+      payload: {
+        workspace: agentPutD.json.workspace,
+        workspaceRevision: rev1D,
+        source: 'agent_tool',
+        changedBlockIds: ['sampler_1'],
+        actionSummaryZh: '离线重连后调种子',
+      },
+    });
+    await waitFor(() => storeD.getSnapshot().hostWorkspaceRevision > rev1D);
+    expect(storeD.getSnapshot().workspace.blocks.prompt_pos_1?.params.text).toBe('OFFLINE_LOCAL_PROMPT_D');
+    expect(storeD.getSnapshot().workspace.blocks.sampler_1?.params.seed).toBe(666666);
+    expect(storeD.getSnapshot().undoToast?.messageZh).toContain('离线重连后调种子');
+    const hostFinalD = await hostD.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const hostAstD = hostFinalD.json.workspace as ScratchWorkspaceAst;
+    expect(hostAstD.blocks.prompt_pos_1?.params.text).toBe('OFFLINE_LOCAL_PROMPT_D');
+    expect(hostAstD.blocks.sampler_1?.params.seed).toBe(666666);
+    storeD.dispose();
+  });
+
+  it('W3R6-06 (earlier PUT in flight during failed refine): reschedules latest edit B after earlier PUT A settles (200, outage draft fallback, and 409 merge) without further user input', async () => {
+    // Sub-case A (exact R5 repro): Hold PUT(A) in flight -> edit B -> immediately click refine -> gate fails ->
+    //             release PUT(A) 200 -> wait with zero further typing -> B MUST reach Host cleanly!
+    const hostA = mountHost({ defaultGateMode: 'auto_run' });
+    const initA = await hostA.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initWsA = initA.json.workspace as ScratchWorkspaceAst;
+    const rev0A = initA.json.workspaceRevision as number;
+
+    const putAEntered = createDeferred<void>();
+    const releasePutA = createDeferred<void>();
+    const sentPromptsA: string[] = [];
+    const sentBaseRevsA: Array<number | undefined> = [];
+
+    const storeA = new StudioStore({
+      initialWorkspace: initWsA,
+      initialLearningMode: false,
+      transport: {
+        putWorkspace: async (ws, opts) => {
+          const promptText = String(ws.blocks.prompt_pos_1?.params.text ?? '');
+          sentPromptsA.push(promptText);
+          sentBaseRevsA.push(opts?.baseRevision);
+          if (promptText === 'PROMPT_A_INFLIGHT') {
+            putAEntered.resolve();
+            await releasePutA.promise;
+          }
+          const r = await hostA.request({
+            method: 'PUT',
+            url: '/comfy-scratch/api/workspace',
+            body: {
+              workspace: ws,
+              ...(opts?.baseRevision !== undefined ? { baseRevision: opts.baseRevision } : {}),
+            },
+          });
+          return {
+            ok: r.status === 200 && r.json.ok === true,
+            status: r.status,
+            code: typeof r.json.code === 'string' ? r.json.code : undefined,
+            workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+            workspaceRevision: r.json.workspaceRevision as number | undefined,
+          };
+        },
+        setWorkspaceGateMode: async () => ({
+          ok: false,
+          error: 'simulated_gate_failed_while_put_a_inflight',
+        }),
+      },
+    });
+    storeA.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initWsA, workspaceRevision: rev0A },
+    });
+
+    // 1. Edit A and wait for PUT(A) to enter flight
+    storeA.updateBlockParam('prompt_pos_1', 'text', 'PROMPT_A_INFLIGHT');
+    await putAEntered.promise;
+
+    // 2. While PUT(A) is in flight, edit B and immediately click refine -> gate fails!
+    storeA.updateBlockParam('prompt_pos_1', 'text', 'PROMPT_B_LATEST_BEFORE_REFINE');
+    const refineOkA = await storeA.sendImageToInpaintRefine({
+      origin: 'stage',
+      imageUrl: '/comfy-scratch/api/media/view?filename=inflight_a.png',
+      filename: 'inflight_a.png',
+    });
+    expect(refineOkA).toBe(false);
+    expect(storeA.getSnapshot().inpaintModal.open).toBe(false);
+
+    // 3. Release older PUT(A) to finish with 200 OK -> Store MUST reschedule & commit B without further typing!
+    releasePutA.resolve();
+    await waitFor(
+      () =>
+        sentPromptsA.includes('PROMPT_B_LATEST_BEFORE_REFINE') &&
+        storeA.getSnapshot().hostWorkspaceRevision >= rev0A + 2,
+      2500,
+    );
+
+    expect(sentPromptsA).toEqual(['PROMPT_A_INFLIGHT', 'PROMPT_B_LATEST_BEFORE_REFINE']);
+    expect(sentBaseRevsA).toEqual([rev0A, rev0A + 1]);
+    expect(storeA.getSnapshot().workspace.blocks.prompt_pos_1?.params.text).toBe(
+      'PROMPT_B_LATEST_BEFORE_REFINE',
+    );
+    expect(storeA.getSnapshot().inpaintModal.open).toBe(false);
+    expect(storeA.getSnapshot().conflictDraft).toBeNull();
+
+    // Host authoritative value (what survives a page reload) MUST equal B!
+    const hostFinalA = await hostA.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    expect((hostFinalA.json.workspace as ScratchWorkspaceAst).blocks.prompt_pos_1?.params.text).toBe(
+      'PROMPT_B_LATEST_BEFORE_REFINE',
+    );
+    storeA.dispose();
+
+    // Sub-case B: Earlier PUT(A) succeeds 200, then Host goes down before recovery PUT(B) ->
+    //             MUST preserve recoverable `conflictDraft` for B, and restoreConflictDraft() commits B once Host recovers!
+    const hostB = mountHost({ defaultGateMode: 'auto_run' });
+    const initB = await hostB.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initWsB = initB.json.workspace as ScratchWorkspaceAst;
+    const rev0B = initB.json.workspaceRevision as number;
+    const putBEntered = createDeferred<void>();
+    const releasePutB = createDeferred<void>();
+    let rejectRecoveryPutB = true;
+
+    const storeB = new StudioStore({
+      initialWorkspace: initWsB,
+      initialLearningMode: false,
+      transport: {
+        putWorkspace: async (ws, opts) => {
+          const promptText = String(ws.blocks.prompt_pos_1?.params.text ?? '');
+          if (promptText === 'PROMPT_A_COMMITTED') {
+            putBEntered.resolve();
+            await releasePutB.promise;
+          } else if (rejectRecoveryPutB) {
+            return { ok: false, status: 503, error: 'simulated_recovery_put_503' };
+          }
+          const r = await hostB.request({
+            method: 'PUT',
+            url: '/comfy-scratch/api/workspace',
+            body: {
+              workspace: ws,
+              ...(opts?.baseRevision !== undefined ? { baseRevision: opts.baseRevision } : {}),
+            },
+          });
+          return {
+            ok: r.status === 200 && r.json.ok === true,
+            status: r.status,
+            code: typeof r.json.code === 'string' ? r.json.code : undefined,
+            workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+            workspaceRevision: r.json.workspaceRevision as number | undefined,
+          };
+        },
+        setWorkspaceGateMode: async () => ({
+          ok: false,
+          error: 'simulated_gate_failed_outage',
+        }),
+      },
+    });
+    storeB.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initWsB, workspaceRevision: rev0B },
+    });
+
+    storeB.updateBlockParam('prompt_pos_1', 'text', 'PROMPT_A_COMMITTED');
+    await putBEntered.promise;
+    storeB.updateBlockParam('prompt_pos_1', 'text', 'PROMPT_B_DRAFT_ON_OUTAGE');
+    expect(
+      await storeB.sendImageToInpaintRefine({
+        origin: 'stage',
+        imageUrl: '/comfy-scratch/api/media/view?filename=outage_b.png',
+        filename: 'outage_b.png',
+      }),
+    ).toBe(false);
+    releasePutB.resolve();
+
+    await waitFor(() => storeB.getSnapshot().conflictDraft !== null, 2500);
+    expect(storeB.getSnapshot().conflictDraft?.draftWorkspace.blocks.prompt_pos_1?.params.text).toBe(
+      'PROMPT_B_DRAFT_ON_OUTAGE',
+    );
+    rejectRecoveryPutB = false;
+    expect(storeB.restoreConflictDraft()).toBe(true);
+    await waitFor(
+      () => storeB.getSnapshot().conflictDraft === null && storeB.getSnapshot().hostWorkspaceRevision >= rev0B + 2,
+      2500,
+    );
+    const hostFinalB = await hostB.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    expect((hostFinalB.json.workspace as ScratchWorkspaceAst).blocks.prompt_pos_1?.params.text).toBe(
+      'PROMPT_B_DRAFT_ON_OUTAGE',
+    );
+    storeB.dispose();
+
+    // Sub-case C: Earlier PUT(A) gets 409 (remote changed seed=888888) while B was pending recovery after failed refine ->
+    //             Store MUST reschedule B, 3-way merge B + seed=888888, and commit BOTH onto Host!
+    const hostC = mountHost({ defaultGateMode: 'auto_run' });
+    const initC = await hostC.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initWsC = initC.json.workspace as ScratchWorkspaceAst;
+    const rev0C = initC.json.workspaceRevision as number;
+    const putCEntered = createDeferred<void>();
+    const releasePutC = createDeferred<void>();
+
+    const storeC = new StudioStore({
+      initialWorkspace: initWsC,
+      initialLearningMode: false,
+      transport: {
+        putWorkspace: async (ws, opts) => {
+          const promptText = String(ws.blocks.prompt_pos_1?.params.text ?? '');
+          if (promptText === 'PROMPT_A_409') {
+            putCEntered.resolve();
+            await releasePutC.promise;
+          }
+          const r = await hostC.request({
+            method: 'PUT',
+            url: '/comfy-scratch/api/workspace',
+            body: {
+              workspace: ws,
+              ...(opts?.baseRevision !== undefined ? { baseRevision: opts.baseRevision } : {}),
+            },
+          });
+          return {
+            ok: r.status === 200 && r.json.ok === true,
+            status: r.status,
+            code: typeof r.json.code === 'string' ? r.json.code : undefined,
+            workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+            workspaceRevision: r.json.workspaceRevision as number | undefined,
+          };
+        },
+        setWorkspaceGateMode: async () => ({
+          ok: false,
+          error: 'simulated_gate_failed_409',
+        }),
+      },
+    });
+    storeC.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initWsC, workspaceRevision: rev0C },
+    });
+
+    storeC.updateBlockParam('prompt_pos_1', 'text', 'PROMPT_A_409');
+    await putCEntered.promise;
+
+    // Concurrent remote edit on sampler_1.seed advances Host to rev0C + 1 before PUT(A) lands
+    const remoteWsC = updateBlockParam(initWsC, 'sampler_1', 'seed', 888888);
+    const remotePutC = await hostC.request({
+      method: 'PUT',
+      url: '/comfy-scratch/api/workspace',
+      body: { workspace: remoteWsC, baseRevision: rev0C },
+    });
+    expect(remotePutC.status).toBe(200);
+    const revRemoteC = remotePutC.json.workspaceRevision as number;
+
+    storeC.updateBlockParam('prompt_pos_1', 'text', 'PROMPT_B_MERGED_AFTER_409');
+    expect(
+      await storeC.sendImageToInpaintRefine({
+        origin: 'stage',
+        imageUrl: '/comfy-scratch/api/media/view?filename=conflict_409_c.png',
+        filename: 'conflict_409_c.png',
+      }),
+    ).toBe(false);
+
+    releasePutC.resolve();
+    await waitFor(() => storeC.getSnapshot().hostWorkspaceRevision > revRemoteC, 2500);
+    const hostFinalC = await hostC.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const hostAstC = hostFinalC.json.workspace as ScratchWorkspaceAst;
+    expect(hostAstC.blocks.prompt_pos_1?.params.text).toBe('PROMPT_B_MERGED_AFTER_409');
+    expect(hostAstC.blocks.sampler_1?.params.seed).toBe(888888);
+    expect(storeC.getSnapshot().conflictDraft).toBeNull();
+    storeC.dispose();
+  });
 });
