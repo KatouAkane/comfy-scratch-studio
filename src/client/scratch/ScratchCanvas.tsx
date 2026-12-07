@@ -647,8 +647,31 @@ export function ScratchCanvas({
           </section>
         </div>
 
+        {/* Recoverable Conflict / Sync-Failure Draft Banner (W3R-03 / W3R-09) */}
+        {snapshot.conflictDraft && (
+          <div className="cs-undo-toast" role="alert" data-testid="conflict-draft-banner">
+            <span>{snapshot.conflictDraft.reasonZh}</span>
+            <button
+              type="button"
+              className="cs-undo-toast-btn"
+              data-testid="restore-conflict-draft-btn"
+              onClick={() => store.restoreConflictDraft()}
+            >
+              恢复本地草稿
+            </button>
+            <button
+              type="button"
+              className="cs-undo-toast-close"
+              aria-label="忽略草稿"
+              onClick={() => store.dismissConflictDraft()}
+            >
+              <UiIcon name="close" size={11} />
+            </button>
+          </div>
+        )}
+
         {/* Non-Intrusive 5s Preset Undo Toast (DESIGN_TOKENS.md §4.2) */}
-        {snapshot.undoToast && (
+        {!snapshot.conflictDraft && snapshot.undoToast && (
           <div className="cs-undo-toast" role="status">
             <span>{snapshot.undoToast.messageZh}</span>
             {snapshot.undoToast.canUndo && (
@@ -672,7 +695,7 @@ export function ScratchCanvas({
         )}
 
         {/* Transient Status Banner */}
-        {!snapshot.undoToast && snapshot.statusMessageZh && (
+        {!snapshot.conflictDraft && !snapshot.undoToast && snapshot.statusMessageZh && (
           <div className="cs-status-toast" role="status">
             {snapshot.statusMessageZh}
           </div>

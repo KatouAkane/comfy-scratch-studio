@@ -2662,7 +2662,13 @@ export class StudioStore {
         ? setWorkspaceGateMode(draft.draftWorkspace, 'review_first')
         : draft.draftWorkspace;
     this.conflictDraft = null;
-    this.commitWorkspace(restoredAst, '恢复冲突前本地草稿', { markDirty: true });
+    if (restoredAst === this.workspace) {
+      this.localWorkspaceVersion += 1;
+      this.localUserEditSeq += 1;
+      this.scheduleWorkspaceSync(this.workspace, { preserveDraftOnFailure: true });
+    } else {
+      this.commitWorkspace(restoredAst, '恢复冲突前本地草稿', { markDirty: true });
+    }
     this.flashStatus('已恢复冲突前的本地草稿，正在按最新画布版本重新同步');
     this.emit();
     return true;
@@ -2674,7 +2680,10 @@ export class StudioStore {
     this.emit();
   }
 
-  private scheduleWorkspaceSync(ast: ScratchWorkspaceAst): void {
+  private scheduleWorkspaceSync(
+    ast: ScratchWorkspaceAst,
+    options?: { readonly preserveDraftOnFailure?: boolean },
+  ): void {
     this.lastSyncedUpdatedAt = ast.updatedAt;
     if (!this.transport.putWorkspace) return;
     if (this.syncTimer) clearTimeout(this.syncTimer);
@@ -2915,10 +2924,83 @@ export class StudioStore {
           return;
         }
 
+        const preserveRecoveryDraft = (reasonText: string): void => {
+          if (
+            !options?.preserveDraftOnFailure ||
+            attemptId !== this.syncAttemptSeq ||
+            this.localWorkspaceVersion !== expectedLocalVersion ||
+            this.conflictDraft !== null
+          ) {
+            return;
+          }
+          const fallbackHostPair = this.latestAuthoritativeHostSnapshot;
+          if (fallbackHostPair && fallbackHostPair.revision > this.syncedBaselineRevision) {
+            this.preserveConflictDraft({
+              draftWorkspace: payloadAst,
+              baselineWorkspace: baselineAst,
+              hostWorkspace: fallbackHostPair.workspace,
+              hostRevision: fallbackHostPair.revision,
+              conflictingFields: ['workspace.sync_recovery_failed'],
+              reasonZh: reasonText,
+            });
+          } else {
+            this.conflictDraft = {
+              draftWorkspace: payloadAst,
+              baselineWorkspace: baselineAst,
+              hostWorkspace: fallbackHostPair?.workspace ?? this.syncedBaselineWorkspace,
+              hostRevision: fallbackHostPair?.revision ?? this.syncedBaselineRevision,
+              conflictingFields: ['workspace.sync_recovery_failed'],
+              reasonZh: reasonText,
+              createdAt: new Date(this.now()).toISOString(),
+            };
+            this.flashStatus(reasonText);
+          }
+          this.emit();
+        };
+
+        if (options?.preserveDraftOnFailure) {
+          preserveRecoveryDraft(
+            res.error ??
+              '画布补救同步失败，已完整保留您的本地草稿（可一键恢复后重试保存）',
+          );
+          return;
+        }
         this.flashStatus(res.error ?? '画布同步后端失败，请重试保存');
         this.emit();
       } catch {
         // Offline / transient network error
+        if (
+          options?.preserveDraftOnFailure &&
+          attemptId === this.syncAttemptSeq &&
+          this.localWorkspaceVersion === expectedLocalVersion &&
+          this.conflictDraft === null
+        ) {
+          const reasonText =
+            '后端暂时不可达，未确认的画布编辑已保留为可恢复本地草稿，网络恢复后可一键恢复并保存';
+          const fallbackHostPair = this.latestAuthoritativeHostSnapshot;
+          if (fallbackHostPair && fallbackHostPair.revision > this.syncedBaselineRevision) {
+            this.preserveConflictDraft({
+              draftWorkspace: payloadAst,
+              baselineWorkspace: baselineAst,
+              hostWorkspace: fallbackHostPair.workspace,
+              hostRevision: fallbackHostPair.revision,
+              conflictingFields: ['workspace.sync_recovery_failed'],
+              reasonZh: reasonText,
+            });
+          } else {
+            this.conflictDraft = {
+              draftWorkspace: payloadAst,
+              baselineWorkspace: baselineAst,
+              hostWorkspace: fallbackHostPair?.workspace ?? this.syncedBaselineWorkspace,
+              hostRevision: fallbackHostPair?.revision ?? this.syncedBaselineRevision,
+              conflictingFields: ['workspace.sync_recovery_failed'],
+              reasonZh: reasonText,
+              createdAt: new Date(this.now()).toISOString(),
+            };
+            this.flashStatus(reasonText);
+          }
+          this.emit();
+        }
       } finally {
         this.pendingWorkspaceSyncCount = Math.max(0, this.pendingWorkspaceSyncCount - 1);
       }
@@ -5866,10 +5948,39 @@ export class StudioStore {
    */
   async sendImageToInpaintRefine(request: InpaintRefineRequest): Promise<boolean> {
     this.activeRefineRequestCount += 1;
+    let ok = false;
     try {
-      return await this.executeSendImageToInpaintRefine(request);
+      ok = await this.executeSendImageToInpaintRefine(request);
+      return ok;
     } finally {
       this.activeRefineRequestCount = Math.max(0, this.activeRefineRequestCount - 1);
+      // W3R-09: If refine exited with failure (e.g., gate rejected or threw) after cancelling our
+      // debounced save, restore conditional saving for any remaining unconfirmed local edits (or leave
+      // a recoverable draft if Host PUT is unavailable / fails too) without requiring further typing!
+      if (
+        !ok &&
+        this.activeRefineRequestCount === 0 &&
+        this.conflictDraft === null &&
+        this.syncTimer === null &&
+        this.pendingWorkspaceSyncCount === 0 &&
+        this.hasUncommittedLocalWorkspaceEdits()
+      ) {
+        if (this.transport.putWorkspace) {
+          this.scheduleWorkspaceSync(this.workspace, { preserveDraftOnFailure: true });
+        } else {
+          const fallbackHostPair = this.latestAuthoritativeHostSnapshot;
+          this.conflictDraft = {
+            draftWorkspace: this.workspace,
+            baselineWorkspace: this.syncedBaselineWorkspace,
+            hostWorkspace: fallbackHostPair?.workspace ?? this.syncedBaselineWorkspace,
+            hostRevision: fallbackHostPair?.revision ?? this.syncedBaselineRevision,
+            conflictingFields: ['workspace.refine_gate_failed'],
+            reasonZh: '进入精修失败，已保留您未同步的本地草稿（可一键恢复）',
+            createdAt: new Date(this.now()).toISOString(),
+          };
+          this.emit();
+        }
+      }
     }
   }
 

@@ -2737,4 +2737,227 @@ describe('W3R-14 [P2]: Real-PNG Host mask ratio boundary (0.249 vs 0.250) on POS
     expect(storeC2.getSnapshot().hostWorkspaceRevision).toBe(hostFinalC2.json.workspaceRevision);
     storeC2.dispose();
   });
+
+  it('W3R5-06 (refine gate rejected / threw exception): restores conditional save for unconfirmed prompt edits without further user input and preserves recoverable draft when recovery PUT also fails', async () => {
+    // Sub-case A: User types prompt -> immediately clicks refine -> setWorkspaceGateMode returns { ok: false } ->
+    //             user stops typing -> modal MUST stay closed AND prompt MUST reach Host via conditional PUT!
+    const hostA = mountHost({ defaultGateMode: 'auto_run' });
+    const initA = await hostA.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initWsA = initA.json.workspace as ScratchWorkspaceAst;
+    const rev0A = initA.json.workspaceRevision as number;
+    let putCountA = 0;
+    const putBaseRevsA: Array<number | undefined> = [];
+
+    const storeA = new StudioStore({
+      initialWorkspace: initWsA,
+      initialLearningMode: false,
+      transport: {
+        putWorkspace: async (ws, opts) => {
+          putCountA += 1;
+          putBaseRevsA.push(opts?.baseRevision);
+          const r = await hostA.request({
+            method: 'PUT',
+            url: '/comfy-scratch/api/workspace',
+            body: {
+              workspace: ws,
+              ...(opts?.baseRevision !== undefined ? { baseRevision: opts.baseRevision } : {}),
+            },
+          });
+          return {
+            ok: r.status === 200 && r.json.ok === true,
+            status: r.status,
+            code: typeof r.json.code === 'string' ? r.json.code : undefined,
+            workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+            workspaceRevision: r.json.workspaceRevision as number | undefined,
+          };
+        },
+        setWorkspaceGateMode: async () => ({
+          ok: false,
+          error: 'simulated_gate_rejected',
+        }),
+      },
+    });
+    storeA.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initWsA, workspaceRevision: rev0A },
+    });
+
+    storeA.updateBlockParam('prompt_pos_1', 'text', 'prompt_before_gate_reject');
+    const refineOkA = await storeA.sendImageToInpaintRefine({
+      origin: 'stage',
+      imageUrl: '/comfy-scratch/api/media/view?filename=gate_reject.png',
+      filename: 'gate_reject.png',
+    });
+    expect(refineOkA).toBe(false);
+    expect(storeA.getSnapshot().inpaintModal.open).toBe(false);
+
+    // User stops typing completely -> conditional save MUST still fire and persist onto Host!
+    await waitFor(() => putCountA >= 1 && storeA.getSnapshot().hostWorkspaceRevision > rev0A);
+    expect(putBaseRevsA[0]).toBe(rev0A);
+    const hostFinalA = await hostA.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    expect((hostFinalA.json.workspace as ScratchWorkspaceAst).blocks.prompt_pos_1?.params.text).toBe(
+      'prompt_before_gate_reject',
+    );
+    expect(storeA.getSnapshot().workspace.blocks.prompt_pos_1?.params.text).toBe(
+      'prompt_before_gate_reject',
+    );
+    expect(storeA.getSnapshot().conflictDraft).toBeNull();
+    storeA.dispose();
+
+    // Sub-case B: Gate request THROWS exception while B concurrently edits a DIFFERENT field on Host ->
+    //             user stops typing -> conditional recovery PUT sends baseRevision=rev0B, gets 409,
+    //             and 3-way merges BOTH edits cleanly onto Host!
+    const hostB = mountHost({ defaultGateMode: 'auto_run' });
+    const initB = await hostB.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initWsB = initB.json.workspace as ScratchWorkspaceAst;
+    const rev0B = initB.json.workspaceRevision as number;
+    const gateEnteredB = createDeferred<void>();
+    const releaseGateThrowB = createDeferred<void>();
+    let putCountB = 0;
+    const putStatusesB: number[] = [];
+
+    const storeB = new StudioStore({
+      initialWorkspace: initWsB,
+      initialLearningMode: false,
+      transport: {
+        putWorkspace: async (ws, opts) => {
+          putCountB += 1;
+          const r = await hostB.request({
+            method: 'PUT',
+            url: '/comfy-scratch/api/workspace',
+            body: {
+              workspace: ws,
+              ...(opts?.baseRevision !== undefined ? { baseRevision: opts.baseRevision } : {}),
+            },
+          });
+          putStatusesB.push(r.status);
+          return {
+            ok: r.status === 200 && r.json.ok === true,
+            status: r.status,
+            code: typeof r.json.code === 'string' ? r.json.code : undefined,
+            workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+            workspaceRevision: r.json.workspaceRevision as number | undefined,
+          };
+        },
+        setWorkspaceGateMode: async () => {
+          gateEnteredB.resolve();
+          await releaseGateThrowB.promise;
+          throw new Error('simulated_gate_network_exception');
+        },
+      },
+    });
+    storeB.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initWsB, workspaceRevision: rev0B },
+    });
+
+    storeB.updateBlockParam('prompt_pos_1', 'text', 'prompt_before_gate_throw');
+    const refinePromiseB = storeB.sendImageToInpaintRefine({
+      origin: 'stage',
+      imageUrl: '/comfy-scratch/api/media/view?filename=gate_throw.png',
+      filename: 'gate_throw.png',
+    });
+    await gateEnteredB.promise;
+
+    // Concurrent B edit on sampler_1.seed while gate request is pending
+    const bWs = updateBlockParam(initWsB, 'sampler_1', 'seed', 424242);
+    const bPut = await hostB.request({
+      method: 'PUT',
+      url: '/comfy-scratch/api/workspace',
+      body: { workspace: bWs, baseRevision: rev0B },
+    });
+    expect(bPut.status).toBe(200);
+    const revAfterB = bPut.json.workspaceRevision as number;
+
+    releaseGateThrowB.resolve();
+    expect(await refinePromiseB).toBe(false);
+    expect(storeB.getSnapshot().inpaintModal.open).toBe(false);
+
+    // Recovery conditional PUT hits 409 then 200 with 3-way merge preserving BOTH edits!
+    await waitFor(() => putCountB >= 2 && storeB.getSnapshot().hostWorkspaceRevision > revAfterB);
+    expect(putStatusesB).toEqual([409, 200]);
+    const hostFinalB = await hostB.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const hostAstB = hostFinalB.json.workspace as ScratchWorkspaceAst;
+    expect(hostAstB.blocks.prompt_pos_1?.params.text).toBe('prompt_before_gate_throw');
+    expect(hostAstB.blocks.sampler_1?.params.seed).toBe(424242);
+    expect(storeB.getSnapshot().workspace.blocks.prompt_pos_1?.params.text).toBe('prompt_before_gate_throw');
+    expect(storeB.getSnapshot().workspace.blocks.sampler_1?.params.seed).toBe(424242);
+    expect(storeB.getSnapshot().conflictDraft).toBeNull();
+    storeB.dispose();
+
+    // Sub-case C: Both gate AND recovery PUT fail (total outage) -> MUST preserve recoverable `conflictDraft`,
+    //             and once Host recovers, `restoreConflictDraft()` commits the exact prompt onto Host!
+    const hostC = mountHost({ defaultGateMode: 'auto_run' });
+    const initC = await hostC.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initWsC = initC.json.workspace as ScratchWorkspaceAst;
+    const rev0C = initC.json.workspaceRevision as number;
+    let hostDown = true;
+
+    const storeC = new StudioStore({
+      initialWorkspace: initWsC,
+      initialLearningMode: false,
+      transport: {
+        putWorkspace: async (ws, opts) => {
+          if (hostDown) {
+            throw new Error('simulated_total_host_outage');
+          }
+          const r = await hostC.request({
+            method: 'PUT',
+            url: '/comfy-scratch/api/workspace',
+            body: {
+              workspace: ws,
+              ...(opts?.baseRevision !== undefined ? { baseRevision: opts.baseRevision } : {}),
+            },
+          });
+          return {
+            ok: r.status === 200 && r.json.ok === true,
+            status: r.status,
+            code: typeof r.json.code === 'string' ? r.json.code : undefined,
+            workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+            workspaceRevision: r.json.workspaceRevision as number | undefined,
+          };
+        },
+        setWorkspaceGateMode: async () => {
+          throw new Error('simulated_total_host_outage_gate');
+        },
+      },
+    });
+    storeC.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initWsC, workspaceRevision: rev0C },
+    });
+
+    storeC.updateBlockParam('prompt_pos_1', 'text', 'prompt_survives_total_outage');
+    const refineOkC = await storeC.sendImageToInpaintRefine({
+      origin: 'stage',
+      imageUrl: '/comfy-scratch/api/media/view?filename=gate_outage.png',
+      filename: 'gate_outage.png',
+    });
+    expect(refineOkC).toBe(false);
+    expect(storeC.getSnapshot().inpaintModal.open).toBe(false);
+
+    // Without further typing, recovery PUT fails -> MUST populate recoverable `conflictDraft`!
+    await waitFor(() => storeC.getSnapshot().conflictDraft !== null);
+    expect(storeC.getSnapshot().conflictDraft?.draftWorkspace.blocks.prompt_pos_1?.params.text).toBe(
+      'prompt_survives_total_outage',
+    );
+
+    // Once Host recovers, clicking restore draft persists the exact prompt onto Host!
+    hostDown = false;
+    expect(storeC.restoreConflictDraft()).toBe(true);
+    await waitFor(
+      () => storeC.getSnapshot().conflictDraft === null && storeC.getSnapshot().hostWorkspaceRevision > rev0C,
+    );
+    const hostFinalC = await hostC.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    expect((hostFinalC.json.workspace as ScratchWorkspaceAst).blocks.prompt_pos_1?.params.text).toBe(
+      'prompt_survives_total_outage',
+    );
+    storeC.dispose();
+  });
 });
