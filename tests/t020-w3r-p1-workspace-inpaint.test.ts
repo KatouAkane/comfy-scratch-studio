@@ -945,6 +945,531 @@ describe('W3R-03 [P1]: Unified revision propagation, 409 edit reconciliation & u
     expect(storeArch.getSnapshot().lora.trending.isLoading).toBe(false);
     storeArch.dispose();
   });
+
+  it('W3R5-04 (reconnect snapshot with undo history + delayed PUT): preserves paired authoritative snapshot & both clients edits after delayed PUT 200', async () => {
+    const host = mountHost({ defaultGateMode: 'review_first' });
+    const init = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initWs = init.json.workspace as ScratchWorkspaceAst;
+    const rev0 = init.json.workspaceRevision as number;
+
+    const put1Done = createDeferred<void>();
+    const put2Committed = createDeferred<void>();
+    const releasePut2Resp = createDeferred<void>();
+    let putCount = 0;
+
+    const storeA = new StudioStore({
+      initialWorkspace: initWs,
+      transport: {
+        async putWorkspace(workspace, options) {
+          putCount += 1;
+          const myCall = putCount;
+          const r = await host.request({
+            method: 'PUT',
+            url: '/comfy-scratch/api/workspace',
+            body: {
+              workspace,
+              ...(options?.baseRevision !== undefined ? { baseRevision: options.baseRevision } : {}),
+            },
+          });
+          if (myCall === 1) {
+            put1Done.resolve();
+          } else if (myCall === 2) {
+            put2Committed.resolve();
+            await releasePut2Resp.promise;
+          }
+          return {
+            ok: r.status === 200 && r.json.ok === true,
+            status: r.status,
+            code: typeof r.json.code === 'string' ? r.json.code : undefined,
+            workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+            workspaceRevision: r.json.workspaceRevision as number | undefined,
+          };
+        },
+      },
+    });
+    storeA.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initWs, workspaceRevision: rev0 },
+    });
+
+    // Establish existing undo history (`pastCount >= 1`) & `dirtyFromPreset = true` BEFORE the delayed PUT race!
+    storeA.updateBlockParam('prompt_pos_1', 'text', 'clientA_initial_edit_for_undo_history');
+    await put1Done.promise;
+    await new Promise((r) => setTimeout(r, 25));
+    expect(storeA.getSnapshot().pastCount).toBeGreaterThanOrEqual(1);
+    expect(storeA.getSnapshot().dirtyFromPreset).toBe(true);
+
+    // 1. A edits prompt again -> PUT #2 commits rev0+2 on Host, HTTP 200 HELD at barrier
+    storeA.updateBlockParam('prompt_pos_1', 'text', 'clientA_put2_delayed');
+    await put2Committed.promise;
+
+    // 2. B reads rev0+2, edits DIFFERENT field `sampler_1.seed = 888888`, commits rev0+3 on Host
+    const afterPut2Host = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const revAfterPut2 = afterPut2Host.json.workspaceRevision as number;
+    const clientBWs = updateBlockParam(
+      afterPut2Host.json.workspace as ScratchWorkspaceAst,
+      'sampler_1',
+      'seed',
+      888888,
+    );
+    const clientBPut = await host.request({
+      method: 'PUT',
+      url: '/comfy-scratch/api/workspace',
+      body: { workspace: clientBWs, baseRevision: revAfterPut2 },
+    });
+    expect(clientBPut.status).toBe(200);
+    const revAfterB = clientBPut.json.workspaceRevision as number;
+    expect(revAfterB).toBe(revAfterPut2 + 1);
+
+    // 3. A reconnects and receives Host's `snapshot` (NOT `workspace_updated`) with B's rev0+3 BEFORE PUT #2 HTTP 200 resolves!
+    storeA.applyServerEnvelope({
+      seq: 2,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: {
+        workspace: clientBPut.json.workspace,
+        workspaceRevision: revAfterB,
+      },
+    });
+    expect(storeA.getSnapshot().hostWorkspaceRevision).toBe(revAfterB);
+
+    // 4. Release A's delayed old PUT #2 HTTP 200 -> A MUST adopt B's paired snapshot (`seed === 888888`)!
+    releasePut2Resp.resolve();
+    await waitFor(() => storeA.getSnapshot().workspace.blocks.sampler_1?.params.seed === 888888);
+    expect(storeA.getSnapshot().workspace.blocks.prompt_pos_1?.params.text).toBe('clientA_put2_delayed');
+    expect(storeA.getSnapshot().conflictDraft).toBeNull();
+
+    // 5. A edits prompt again -> BOTH A's new edit and B's seed=888888 MUST converge on Host and A!
+    storeA.updateBlockParam('prompt_pos_1', 'text', 'clientA_after_reconnect_snapshot');
+    await waitFor(() => putCount >= 3);
+    await waitFor(
+      () => storeA.getSnapshot().hostWorkspaceRevision >= revAfterB + 1,
+    );
+    const hostFinal = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const hostAst = hostFinal.json.workspace as ScratchWorkspaceAst;
+    expect(hostAst.blocks.prompt_pos_1?.params.text).toBe('clientA_after_reconnect_snapshot');
+    expect(hostAst.blocks.sampler_1?.params.seed).toBe(888888);
+    expect(storeA.getSnapshot().workspace.blocks.prompt_pos_1?.params.text).toBe(
+      'clientA_after_reconnect_snapshot',
+    );
+    expect(storeA.getSnapshot().workspace.blocks.sampler_1?.params.seed).toBe(888888);
+    expect(storeA.getSnapshot().conflictDraft).toBeNull();
+    storeA.dispose();
+  });
+
+  it('W3R5-04 (reconnect snapshot + same-field conflict & offline uncommitted local edits): preserves recoverable conflictDraft and merges non-conflicting offline edits', async () => {
+    // Part 1: Delayed PUT + reconnect `snapshot` + same-field edit BEFORE old 200 resolves (with existing undo history)
+    const host = mountHost({ defaultGateMode: 'review_first' });
+    const init = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initWs = init.json.workspace as ScratchWorkspaceAst;
+    const rev0 = init.json.workspaceRevision as number;
+
+    const put1DoneB = createDeferred<void>();
+    const put2Committed = createDeferred<void>();
+    const releasePut2 = createDeferred<void>();
+    let putCount = 0;
+
+    const store = new StudioStore({
+      initialWorkspace: initWs,
+      transport: {
+        async putWorkspace(workspace, options) {
+          putCount += 1;
+          const myCall = putCount;
+          const r = await host.request({
+            method: 'PUT',
+            url: '/comfy-scratch/api/workspace',
+            body: {
+              workspace,
+              ...(options?.baseRevision !== undefined ? { baseRevision: options.baseRevision } : {}),
+            },
+          });
+          if (myCall === 1) {
+            put1DoneB.resolve();
+          } else if (myCall === 2) {
+            put2Committed.resolve();
+            await releasePut2.promise;
+          }
+          return {
+            ok: r.status === 200 && r.json.ok === true,
+            status: r.status,
+            code: typeof r.json.code === 'string' ? r.json.code : undefined,
+            workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+            workspaceRevision: r.json.workspaceRevision as number | undefined,
+          };
+        },
+      },
+    });
+    store.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initWs, workspaceRevision: rev0 },
+    });
+
+    // Build undo history first
+    store.updateBlockParam('prompt_pos_1', 'text', 'history_edit_1');
+    await put1DoneB.promise;
+    await new Promise((r) => setTimeout(r, 25));
+    expect(store.getSnapshot().pastCount).toBeGreaterThanOrEqual(1);
+
+    // Delayed PUT #2
+    store.updateBlockParam('prompt_pos_1', 'text', 'delayed_before_conflict_snapshot');
+    await put2Committed.promise;
+
+    // B updates sampler_1.seed = 999111 on Host
+    const midHost = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const bWs = updateBlockParam(midHost.json.workspace as ScratchWorkspaceAst, 'sampler_1', 'seed', 999111);
+    const bPut = await host.request({
+      method: 'PUT',
+      url: '/comfy-scratch/api/workspace',
+      body: { workspace: bWs, baseRevision: midHost.json.workspaceRevision as number },
+    });
+    expect(bPut.status).toBe(200);
+
+    // Reconnect `snapshot` arrives with B's rev while PUT #2 is held
+    store.applyServerEnvelope({
+      seq: 2,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: {
+        workspace: bPut.json.workspace,
+        workspaceRevision: bPut.json.workspaceRevision,
+      },
+    });
+
+    // A edits SAME field `sampler_1.seed = 555222` locally before old PUT #2 returns
+    store.updateBlockParam('sampler_1', 'seed', 555222);
+    releasePut2.resolve();
+
+    await waitFor(() => store.getSnapshot().conflictDraft !== null);
+    expect(store.getSnapshot().workspace.blocks.sampler_1?.params.seed).toBe(999111);
+    expect(store.getSnapshot().conflictDraft?.draftWorkspace.blocks.sampler_1?.params.seed).toBe(555222);
+    expect(store.getSnapshot().conflictDraft?.conflictingFields).toContain('blocks.sampler_1.params.seed');
+    const hostAfterConflict = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    expect((hostAfterConflict.json.workspace as ScratchWorkspaceAst).blocks.sampler_1?.params.seed).toBe(
+      999111,
+    );
+
+    // User clicks restore draft -> recovers 555222 and commits cleanly onto Host!
+    const revBeforeRestore = store.getSnapshot().hostWorkspaceRevision;
+    expect(store.restoreConflictDraft()).toBe(true);
+    await waitFor(
+      () => store.getSnapshot().conflictDraft === null && store.getSnapshot().hostWorkspaceRevision > revBeforeRestore,
+    );
+    const hostAfterRestore = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    expect((hostAfterRestore.json.workspace as ScratchWorkspaceAst).blocks.sampler_1?.params.seed).toBe(555222);
+    store.dispose();
+
+    // Part 2: Idle offline uncommitted edit (previous PUT failed with network error) + reconnect `snapshot`
+    //         merges non-conflicting B edit and syncs both to Host!
+    const hostOff = mountHost({ defaultGateMode: 'review_first' });
+    const initOff = await hostOff.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initOffWs = initOff.json.workspace as ScratchWorkspaceAst;
+    const revOff0 = initOff.json.workspaceRevision as number;
+    let offlineMode = true;
+    let failedPutSeen = false;
+    let mergedPutSucceeded = false;
+
+    const storeOff = new StudioStore({
+      initialWorkspace: initOffWs,
+      transport: {
+        async putWorkspace(workspace, options) {
+          if (offlineMode) {
+            failedPutSeen = true;
+            throw new Error('simulated_offline_put_failure');
+          }
+          const r = await hostOff.request({
+            method: 'PUT',
+            url: '/comfy-scratch/api/workspace',
+            body: {
+              workspace,
+              ...(options?.baseRevision !== undefined ? { baseRevision: options.baseRevision } : {}),
+            },
+          });
+          if (r.status === 200) mergedPutSucceeded = true;
+          return {
+            ok: r.status === 200 && r.json.ok === true,
+            status: r.status,
+            code: typeof r.json.code === 'string' ? r.json.code : undefined,
+            workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+            workspaceRevision: r.json.workspaceRevision as number | undefined,
+          };
+        },
+      },
+    });
+    storeOff.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initOffWs, workspaceRevision: revOff0 },
+    });
+
+    // A edits prompt while offline -> PUT fails, store is now idle with uncommitted local edit
+    storeOff.updateBlockParam('prompt_pos_1', 'text', 'offline_local_prompt');
+    await waitFor(() => failedPutSeen);
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Meanwhile B edits seed on Host
+    const bOffWs = updateBlockParam(initOffWs, 'sampler_1', 'seed', 717171);
+    const bOffPut = await hostOff.request({
+      method: 'PUT',
+      url: '/comfy-scratch/api/workspace',
+      body: { workspace: bOffWs, baseRevision: revOff0 },
+    });
+    expect(bOffPut.status).toBe(200);
+
+    // Connection restores -> reconnect `snapshot` arrives!
+    offlineMode = false;
+    storeOff.applyServerEnvelope({
+      seq: 2,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: {
+        workspace: bOffPut.json.workspace,
+        workspaceRevision: bOffPut.json.workspaceRevision,
+      },
+    });
+
+    await waitFor(() => mergedPutSucceeded);
+    const hostOffFinal = await hostOff.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const hostOffAst = hostOffFinal.json.workspace as ScratchWorkspaceAst;
+    expect(hostOffAst.blocks.prompt_pos_1?.params.text).toBe('offline_local_prompt');
+    expect(hostOffAst.blocks.sampler_1?.params.seed).toBe(717171);
+    expect(storeOff.getSnapshot().workspace.blocks.prompt_pos_1?.params.text).toBe('offline_local_prompt');
+    expect(storeOff.getSnapshot().workspace.blocks.sampler_1?.params.seed).toBe(717171);
+    expect(storeOff.getSnapshot().conflictDraft).toBeNull();
+    storeOff.dispose();
+
+    // Part 3: Idle offline uncommitted edit + `workspace_updated` with SAME-FIELD conflict ->
+    //         MUST adopt Host's newer value AND preserve recoverable conflictDraft!
+    const hostOffConflict = mountHost({ defaultGateMode: 'review_first' });
+    const initOffC = await hostOffConflict.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initOffCWs = initOffC.json.workspace as ScratchWorkspaceAst;
+    const revOffC0 = initOffC.json.workspaceRevision as number;
+    let offlineConflictPutSeen = false;
+    const storeOffConflict = new StudioStore({
+      initialWorkspace: initOffCWs,
+      transport: {
+        async putWorkspace() {
+          offlineConflictPutSeen = true;
+          throw new Error('simulated_offline_put_failure_conflict');
+        },
+      },
+    });
+    storeOffConflict.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initOffCWs, workspaceRevision: revOffC0 },
+    });
+    storeOffConflict.updateBlockParam('sampler_1', 'seed', 333444);
+    await waitFor(() => offlineConflictPutSeen);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const bOffCWs = updateBlockParam(initOffCWs, 'sampler_1', 'seed', 666777);
+    const bOffCPut = await hostOffConflict.request({
+      method: 'PUT',
+      url: '/comfy-scratch/api/workspace',
+      body: { workspace: bOffCWs, baseRevision: revOffC0 },
+    });
+    expect(bOffCPut.status).toBe(200);
+    storeOffConflict.applyServerEnvelope({
+      seq: 2,
+      type: 'workspace_updated',
+      timestamp: new Date().toISOString(),
+      payload: {
+        workspace: bOffCPut.json.workspace,
+        workspaceRevision: bOffCPut.json.workspaceRevision,
+        source: 'http_api',
+      },
+    });
+    expect(storeOffConflict.getSnapshot().workspace.blocks.sampler_1?.params.seed).toBe(666777);
+    expect(
+      storeOffConflict.getSnapshot().conflictDraft?.draftWorkspace.blocks.sampler_1?.params.seed,
+    ).toBe(333444);
+    expect(storeOffConflict.getSnapshot().conflictDraft?.conflictingFields).toContain(
+      'blocks.sampler_1.params.seed',
+    );
+    storeOffConflict.dispose();
+  });
+
+  it('W3R5-04 (reconnect snapshot switching architecture with open LoRA trending drawer & undo history): clears old cards immediately, rejects late old-arch response, and loads new arch cleanly', async () => {
+    const hostC = mountHost({ defaultGateMode: 'review_first' });
+    const initC = await hostC.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initWsC = initC.json.workspace as ScratchWorkspaceAst;
+    const rev0C = initC.json.workspaceRevision as number;
+    const put1CDone = createDeferred<void>();
+    const put2CCommitted = createDeferred<void>();
+    const releasePut2C = createDeferred<void>();
+    let putCountC = 0;
+    const nowMs = 1_700_000_000_000;
+    const trendingCalls: Array<{
+      readonly arch: ModelArch;
+      readonly deferred: ReturnType<typeof createDeferred<Record<string, unknown>>>;
+    }> = [];
+    const makeTrendingOk = (arch: ModelArch, cardId: string) => ({
+      ok: true,
+      arch,
+      category: 'all',
+      fromCache: false,
+      cachedAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + 3600_000).toISOString(),
+      searchedSources: ['modelscope'],
+      candidates: [
+        {
+          candidateId: cardId,
+          source: 'modelscope',
+          name: cardId,
+          displayTitle: cardId,
+          arch,
+          triggerWords: [],
+          sizeBytes: 1024,
+          downloadUrl: `https://www.modelscope.cn/${cardId}.safetensors`,
+          filename: `${cardId}.safetensors`,
+          confirmationToken: `tok_${cardId}`,
+          ticketExpiresAt: new Date(nowMs + 30 * 60_000).toISOString(),
+        },
+      ],
+    });
+
+    const storeArch = new StudioStore({
+      initialWorkspace: initWsC,
+      now: () => nowMs,
+      transport: {
+        async putWorkspace(workspace, options) {
+          putCountC += 1;
+          const myCall = putCountC;
+          const r = await hostC.request({
+            method: 'PUT',
+            url: '/comfy-scratch/api/workspace',
+            body: {
+              workspace,
+              ...(options?.baseRevision !== undefined ? { baseRevision: options.baseRevision } : {}),
+            },
+          });
+          if (myCall === 1) {
+            put1CDone.resolve();
+          } else if (myCall === 2) {
+            put2CCommitted.resolve();
+            await releasePut2C.promise;
+          }
+          return {
+            ok: r.status === 200 && r.json.ok === true,
+            status: r.status,
+            code: typeof r.json.code === 'string' ? r.json.code : undefined,
+            workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+            workspaceRevision: r.json.workspaceRevision as number | undefined,
+          };
+        },
+        fetchLoraTrending: (async (params: { arch: ModelArch; category: string }) => {
+          const d = createDeferred<Record<string, unknown>>();
+          trendingCalls.push({ arch: params.arch, deferred: d });
+          return await d.promise;
+        }) as unknown as StudioTransport['fetchLoraTrending'],
+      },
+    });
+    storeArch.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initWsC, workspaceRevision: rev0C },
+    });
+
+    // Establish undo history & dirtyFromPreset = true first
+    storeArch.updateBlockParam('prompt_pos_1', 'text', 'krea2_history_seed_edit');
+    await put1CDone.promise;
+    await new Promise((r) => setTimeout(r, 25));
+    expect(storeArch.getSnapshot().pastCount).toBeGreaterThanOrEqual(1);
+    expect(storeArch.getSnapshot().dirtyFromPreset).toBe(true);
+
+    // Open LoRA trending drawer on krea2 and start a slow krea2 refresh
+    storeArch.openLoraDrawer({ autoProbe: false });
+    expect(trendingCalls).toHaveLength(1);
+    expect(trendingCalls[0]!.arch).toBe('krea2');
+    trendingCalls[0]!.deferred.resolve(makeTrendingOk('krea2', 'old_krea2_card'));
+    await waitFor(
+      () => storeArch.getSnapshot().lora.trending.candidates.map((c) => c.candidateId).join(',') === 'old_krea2_card',
+    );
+    void storeArch.refreshLoraTrending({ force: true });
+    expect(trendingCalls).toHaveLength(2);
+    const lateKrea2Req = trendingCalls[1]!;
+
+    // A edits prompt -> PUT #2 commits on Host, HTTP 200 held at barrier
+    storeArch.updateBlockParam('prompt_pos_1', 'text', 'krea2_edit_before_reconnect_arch_switch');
+    await put2CCommitted.promise;
+
+    // B switches Host preset to Illustrious -> A reconnects and receives `snapshot` (NOT `workspace_updated`)!
+    const presetRes = await hostC.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/workspace/preset',
+      body: { presetId: 'delicate_brush_anime_wallpaper' },
+    });
+    expect(presetRes.status).toBe(200);
+    storeArch.applyServerEnvelope({
+      seq: 2,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: {
+        workspace: presetRes.json.workspace,
+        workspaceRevision: presetRes.json.workspaceRevision,
+      },
+    });
+
+    // Release A's delayed PUT #2 HTTP 200 -> old krea2 card MUST clear immediately & illustrious reload starts!
+    releasePut2C.resolve();
+    await waitFor(() => trendingCalls.length >= 3);
+    expect(storeArch.getSnapshot().lora.trending.candidates).toEqual([]);
+    expect(storeArch.getSnapshot().lora.trending.isLoading).toBe(true);
+    expect(trendingCalls[2]!.arch).toBe('illustrious');
+
+    // Late krea2 trending response MUST NOT restore old cards or corrupt isLoading!
+    lateKrea2Req.deferred.resolve(makeTrendingOk('krea2', 'late_stale_krea2_card'));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(storeArch.getSnapshot().lora.trending.candidates).toEqual([]);
+    expect(storeArch.getSnapshot().lora.trending.isLoading).toBe(true);
+
+    // Resolve fresh illustrious trending response -> fresh illustrious card appears & isLoading === false!
+    trendingCalls[2]!.deferred.resolve(makeTrendingOk('illustrious', 'fresh_illustrious_card'));
+    await waitFor(() => !storeArch.getSnapshot().lora.trending.isLoading);
+    expect(storeArch.getSnapshot().lora.trending.candidates.map((c) => c.candidateId)).toEqual([
+      'fresh_illustrious_card',
+    ]);
+    expect(storeArch.getSnapshot().lora.trending.candidates.every((c) => c.arch === 'illustrious')).toBe(true);
+    expect(storeArch.getSnapshot().lora.trending.isLoading).toBe(false);
+    expect(storeArch.getSnapshot().lora.trending.loadedKey?.startsWith('illustrious:')).toBe(true);
+
+    // Also verify IDLE reconnect `snapshot` (with existing `pastCount > 0`) switches arch back `illustrious -> krea2`!
+    const backKrea2Res = await hostC.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/workspace/preset',
+      body: { presetId: 'break_dimension_cinema_lighting' },
+    });
+    expect(backKrea2Res.status).toBe(200);
+    storeArch.applyServerEnvelope({
+      seq: 3,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: {
+        workspace: backKrea2Res.json.workspace,
+        workspaceRevision: backKrea2Res.json.workspaceRevision,
+      },
+    });
+    await waitFor(() => trendingCalls.length >= 4);
+    expect(trendingCalls[3]!.arch).toBe('krea2');
+    expect(storeArch.getSnapshot().lora.trending.candidates).toEqual([]);
+    expect(storeArch.getSnapshot().lora.trending.isLoading).toBe(true);
+    trendingCalls[3]!.deferred.resolve(makeTrendingOk('krea2', 'fresh_krea2_after_idle_reconnect'));
+    await waitFor(() => !storeArch.getSnapshot().lora.trending.isLoading);
+    expect(storeArch.getSnapshot().lora.trending.candidates.map((c) => c.candidateId)).toEqual([
+      'fresh_krea2_after_idle_reconnect',
+    ]);
+    expect(storeArch.getSnapshot().lora.trending.candidates.every((c) => c.arch === 'krea2')).toBe(true);
+    expect(storeArch.getSnapshot().lora.trending.isLoading).toBe(false);
+    expect(storeArch.getSnapshot().lora.trending.loadedKey?.startsWith('krea2:')).toBe(true);
+    storeArch.dispose();
+  });
 });
 
 describe('W3R-08 [P1]: Single-action stage artwork/index switch and in-place same-ID workspace replacement invalidate slow mask uploads', () => {

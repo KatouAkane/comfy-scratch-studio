@@ -2276,6 +2276,7 @@ export class StudioStore {
   private hostWorkspaceRevision = 0;
   private localWorkspaceVersion = 0;
   private localUserEditSeq = 0;
+  private lastSyncedUserEditSeq = 0;
   private lastUserCanvasEditVersion = 0;
   private lastStageSelectionEditVersion = 0;
   private stageSelectionVersion = 0;
@@ -2432,6 +2433,7 @@ export class StudioStore {
     }
     if (options?.updateBaseline !== false) {
       this.syncedBaselineWorkspace = nextAst;
+      this.lastSyncedUserEditSeq = this.localUserEditSeq;
       if (
         typeof options?.workspaceRevision === 'number' &&
         Number.isFinite(options.workspaceRevision) &&
@@ -2444,6 +2446,143 @@ export class StudioStore {
       this.pendingEditBaseRevision = null;
     }
     this.reconcileLoraTrendingForWorkspaceArchChange(prevArch);
+  }
+
+  private hasUncommittedLocalWorkspaceEdits(): boolean {
+    return (
+      this.localUserEditSeq !== this.lastSyncedUserEditSeq &&
+      this.workspace !== this.syncedBaselineWorkspace
+    );
+  }
+
+  /**
+   * W3R-03 / W3R-10: Unified authoritative workspace reconciliation for BOTH `snapshot` (including SSE reconnect)
+   * and `workspace_updated` envelopes. ALWAYS persists the highest-revision `(AST, revision)` pair FIRST
+   * (before dirty / undo-history / in-flight checks), then adopts, 3-way merges, or preserves `conflictDraft`
+   * according to actual uncommitted local edits.
+   */
+  private reconcileIncomingAuthoritativeWorkspace(
+    incoming: ScratchWorkspaceAst,
+    incomingRev: number | null,
+    kind: 'snapshot' | 'workspace_updated',
+  ): boolean {
+    const prevHostRev = this.hostWorkspaceRevision;
+    if (incomingRev !== null && prevHostRev > 0 && incomingRev < prevHostRev) {
+      return false;
+    }
+    if (incomingRev !== null && incomingRev > 0) {
+      this.recordAuthoritativeHostSnapshot(incoming, incomingRev);
+    }
+
+    if (incomingRev === null) {
+      if (
+        this.syncTimer !== null ||
+        this.pendingWorkspaceSyncCount > 0 ||
+        this.activeRefineRequestCount > 0
+      ) {
+        return false;
+      }
+      if (
+        this.lastSyncedUpdatedAt &&
+        Date.parse(incoming.updatedAt) < Date.parse(this.lastSyncedUpdatedAt)
+      ) {
+        return false;
+      }
+      if (
+        this.inpaintModal.open &&
+        this.inpaintModal.refineContext &&
+        this.workspace.gateMode === 'review_first' &&
+        incoming.gateMode === 'auto_run'
+      ) {
+        return false;
+      }
+      if (kind === 'snapshot' && (this.dirtyFromPreset || this.past.length > 0)) {
+        return false;
+      }
+    }
+
+    if (
+      this.syncTimer !== null ||
+      this.pendingWorkspaceSyncCount > 0 ||
+      this.activeRefineRequestCount > 0
+    ) {
+      if (this.inpaintModal.open && incomingRev !== null && incomingRev > prevHostRev) {
+        this.localWorkspaceVersion += 1;
+      }
+      return false;
+    }
+
+    const isNewerThanSyncedBaseline =
+      (incomingRev !== null && incomingRev > 0 && incomingRev > this.syncedBaselineRevision) ||
+      (incoming.updatedAt !== this.syncedBaselineWorkspace.updatedAt &&
+        incoming.updatedAt !== this.lastSyncedUpdatedAt);
+
+    if (this.hasUncommittedLocalWorkspaceEdits()) {
+      if (!isNewerThanSyncedBaseline) {
+        if (incomingRev !== null && incomingRev > 0 && this.syncedBaselineRevision === 0) {
+          this.syncedBaselineWorkspace = incoming;
+          this.syncedBaselineRevision = incomingRev;
+        }
+        return false;
+      }
+
+      const merge = reconcileWorkspaceEditsFromBaseline(
+        this.syncedBaselineWorkspace,
+        this.workspace,
+        incoming,
+      );
+      if (merge.ok && merge.mergedWorkspace) {
+        const reconciledAst = merge.mergedWorkspace;
+        this.adoptAuthoritativeWorkspace(reconciledAst, {
+          workspaceRevision: incomingRev ?? undefined,
+          updateBaseline: false,
+          clearPendingBase: false,
+          recordAuthoritative: false,
+        });
+        this.syncedBaselineWorkspace = incoming;
+        if (incomingRev !== null && incomingRev > 0) {
+          this.syncedBaselineRevision = incomingRev;
+          this.pendingEditBaseRevision = incomingRev;
+        }
+        if (this.transport.putWorkspace) {
+          this.scheduleWorkspaceSync(reconciledAst);
+        }
+        return true;
+      }
+
+      this.preserveConflictDraft({
+        draftWorkspace: this.workspace,
+        baselineWorkspace: this.syncedBaselineWorkspace,
+        hostWorkspace: incoming,
+        hostRevision: incomingRev ?? this.syncedBaselineRevision,
+        conflictingFields:
+          merge.conflictingFields.length > 0
+            ? merge.conflictingFields
+            : ['workspace.concurrent_conflict'],
+        reasonZh:
+          merge.conflictingFields.length > 0
+            ? `重连同步检测到同字段冲突（${merge.conflictingFields.join(', ')}），已采纳后端最新画布并完整保留您的本地草稿（可一键恢复）`
+            : '重连同步检测到画布更新冲突，已采纳后端最新画布并保留您的本地草稿（可一键恢复）',
+      });
+      return true;
+    }
+
+    if (
+      incoming.updatedAt !== this.lastSyncedUpdatedAt ||
+      (incomingRev !== null && incomingRev > 0 && incomingRev > this.syncedBaselineRevision) ||
+      (incomingRev !== null && incomingRev > prevHostRev)
+    ) {
+      this.adoptAuthoritativeWorkspace(incoming, {
+        workspaceRevision: incomingRev ?? undefined,
+      });
+      return true;
+    }
+    if (incomingRev !== null && incomingRev > 0) {
+      this.syncedBaselineWorkspace = incoming;
+      this.syncedBaselineRevision = Math.max(this.syncedBaselineRevision, incomingRev);
+      this.lastSyncedUserEditSeq = this.localUserEditSeq;
+    }
+    return false;
   }
 
   /**
@@ -2685,6 +2824,14 @@ export class StudioStore {
             if (this.pendingWorkspaceSyncCount > 1) {
               return;
             }
+            // If a newer sync/adoption already settled `newerHost.revision` cleanly (or preserved conflictDraft),
+            // do not re-reconcile or overwrite it when this delayed older PUT 200 arrives.
+            if (
+              this.syncedBaselineRevision >= newerHost.revision &&
+              this.localUserEditSeq === this.lastSyncedUserEditSeq
+            ) {
+              return;
+            }
             const hasNewerLocalEdits =
               attemptId !== this.syncAttemptSeq || this.localWorkspaceVersion !== expectedLocalVersion;
             if (!hasNewerLocalEdits) {
@@ -2753,12 +2900,17 @@ export class StudioStore {
           }
 
           if (attemptId === this.syncAttemptSeq && this.localWorkspaceVersion === expectedLocalVersion) {
+            const prevRev = this.hostWorkspaceRevision;
             this.syncedBaselineWorkspace = syncedAst;
             if (resRev > 0) {
               this.syncedBaselineRevision = resRev;
             }
+            this.lastSyncedUserEditSeq = this.localUserEditSeq;
             this.pendingEditBaseRevision = null;
             this.lastSyncedUpdatedAt = syncedAst.updatedAt;
+            if (resRev > 0 && this.hostWorkspaceRevision >= prevRev) {
+              this.emit();
+            }
           }
           return;
         }
@@ -2988,55 +3140,62 @@ export class StudioStore {
           ? this.hostWorkspaceRevision
           : undefined;
     const localVerAtPreset = this.localWorkspaceVersion;
-    void Promise.resolve(
-      this.transport.applyPreset?.(
-        presetId,
-        presetMeta.defaultTier,
-        presetBaseRev !== undefined ? { baseRevision: presetBaseRev } : undefined,
-      ),
-    )
-      .then((res) => {
-        if (!res || typeof res !== 'object') return;
-        const resRev =
-          typeof res.workspaceRevision === 'number' && res.workspaceRevision > 0
-            ? res.workspaceRevision
-            : 0;
-        if (res.workspace && resRev > 0) {
-          this.recordAuthoritativeHostSnapshot(res.workspace, resRev);
-        } else if (resRev > 0) {
-          this.recordHostRevision(resRev);
-        }
-        if (res.ok === false && res.status === 409 && res.workspace) {
-          // Stale preset conflicted with a newer Host revision/gate (e.g. review_first):
-          // W3R-10 / W3R-08: Adopt through unified handler so LoRA auto-arch trending & localWorkspaceVersion sync!
-          const bestPair =
-            this.latestAuthoritativeHostSnapshot &&
-            this.latestAuthoritativeHostSnapshot.revision > resRev
-              ? this.latestAuthoritativeHostSnapshot
-              : { workspace: res.workspace, revision: resRev || undefined };
-          this.adoptAuthoritativeWorkspace(bestPair.workspace, {
-            workspaceRevision: bestPair.revision,
-          });
-          this.emit();
-        } else if (res.ok !== false && res.workspace) {
-          if (
-            this.latestAuthoritativeHostSnapshot &&
-            resRev > 0 &&
-            this.latestAuthoritativeHostSnapshot.revision > resRev &&
-            this.localWorkspaceVersion === localVerAtPreset
-          ) {
-            this.adoptAuthoritativeWorkspace(this.latestAuthoritativeHostSnapshot.workspace, {
-              workspaceRevision: this.latestAuthoritativeHostSnapshot.revision,
+    if (this.transport.applyPreset) {
+      this.pendingWorkspaceSyncCount += 1;
+      void Promise.resolve(
+        this.transport.applyPreset(
+          presetId,
+          presetMeta.defaultTier,
+          presetBaseRev !== undefined ? { baseRevision: presetBaseRev } : undefined,
+        ),
+      )
+        .then((res) => {
+          if (!res || typeof res !== 'object') return;
+          const resRev =
+            typeof res.workspaceRevision === 'number' && res.workspaceRevision > 0
+              ? res.workspaceRevision
+              : 0;
+          if (res.workspace && resRev > 0) {
+            this.recordAuthoritativeHostSnapshot(res.workspace, resRev);
+          } else if (resRev > 0) {
+            this.recordHostRevision(resRev);
+          }
+          if (res.ok === false && res.status === 409 && res.workspace) {
+            // Stale preset conflicted with a newer Host revision/gate (e.g. review_first):
+            // W3R-10 / W3R-08: Adopt through unified handler so LoRA auto-arch trending & localWorkspaceVersion sync!
+            const bestPair =
+              this.latestAuthoritativeHostSnapshot &&
+              this.latestAuthoritativeHostSnapshot.revision > resRev
+                ? this.latestAuthoritativeHostSnapshot
+                : { workspace: res.workspace, revision: resRev || undefined };
+            this.adoptAuthoritativeWorkspace(bestPair.workspace, {
+              workspaceRevision: bestPair.revision,
             });
             this.emit();
-          } else {
-            this.syncedBaselineWorkspace = res.workspace;
-            if (resRev > 0) this.syncedBaselineRevision = resRev;
-            this.pendingEditBaseRevision = null;
+          } else if (res.ok !== false && res.workspace) {
+            if (
+              this.latestAuthoritativeHostSnapshot &&
+              resRev > 0 &&
+              this.latestAuthoritativeHostSnapshot.revision > resRev &&
+              this.localWorkspaceVersion === localVerAtPreset
+            ) {
+              this.adoptAuthoritativeWorkspace(this.latestAuthoritativeHostSnapshot.workspace, {
+                workspaceRevision: this.latestAuthoritativeHostSnapshot.revision,
+              });
+              this.emit();
+            } else if (this.localWorkspaceVersion === localVerAtPreset) {
+              this.syncedBaselineWorkspace = res.workspace;
+              if (resRev > 0) this.syncedBaselineRevision = resRev;
+              this.lastSyncedUserEditSeq = this.localUserEditSeq;
+              this.pendingEditBaseRevision = null;
+            }
           }
-        }
-      })
-      .catch(() => {});
+        })
+        .catch(() => {})
+        .finally(() => {
+          this.pendingWorkspaceSyncCount = Math.max(0, this.pendingWorkspaceSyncCount - 1);
+        });
+    }
   }
 
   applyCustomPreset(presetId: string): boolean {
@@ -3093,54 +3252,61 @@ export class StudioStore {
           ? this.hostWorkspaceRevision
           : undefined;
     const localVerAtCustomPreset = this.localWorkspaceVersion;
-    void Promise.resolve(
-      this.transport.applyPreset?.(
-        record.presetId,
-        undefined,
-        customPresetBaseRev !== undefined ? { baseRevision: customPresetBaseRev } : undefined,
-      ),
-    )
-      .then((res) => {
-        if (!res || typeof res !== 'object') return;
-        const resRev =
-          typeof res.workspaceRevision === 'number' && res.workspaceRevision > 0
-            ? res.workspaceRevision
-            : 0;
-        if (res.workspace && resRev > 0) {
-          this.recordAuthoritativeHostSnapshot(res.workspace, resRev);
-        } else if (resRev > 0) {
-          this.recordHostRevision(resRev);
-        }
-        if (res.ok === false && res.status === 409 && res.workspace) {
-          // W3R-10 / W3R-08: Route custom preset 409 fallback through unified authoritative adopt!
-          const bestPair =
-            this.latestAuthoritativeHostSnapshot &&
-            this.latestAuthoritativeHostSnapshot.revision > resRev
-              ? this.latestAuthoritativeHostSnapshot
-              : { workspace: res.workspace, revision: resRev || undefined };
-          this.adoptAuthoritativeWorkspace(bestPair.workspace, {
-            workspaceRevision: bestPair.revision,
-          });
-          this.emit();
-        } else if (res.ok !== false && res.workspace) {
-          if (
-            this.latestAuthoritativeHostSnapshot &&
-            resRev > 0 &&
-            this.latestAuthoritativeHostSnapshot.revision > resRev &&
-            this.localWorkspaceVersion === localVerAtCustomPreset
-          ) {
-            this.adoptAuthoritativeWorkspace(this.latestAuthoritativeHostSnapshot.workspace, {
-              workspaceRevision: this.latestAuthoritativeHostSnapshot.revision,
+    if (this.transport.applyPreset) {
+      this.pendingWorkspaceSyncCount += 1;
+      void Promise.resolve(
+        this.transport.applyPreset(
+          record.presetId,
+          undefined,
+          customPresetBaseRev !== undefined ? { baseRevision: customPresetBaseRev } : undefined,
+        ),
+      )
+        .then((res) => {
+          if (!res || typeof res !== 'object') return;
+          const resRev =
+            typeof res.workspaceRevision === 'number' && res.workspaceRevision > 0
+              ? res.workspaceRevision
+              : 0;
+          if (res.workspace && resRev > 0) {
+            this.recordAuthoritativeHostSnapshot(res.workspace, resRev);
+          } else if (resRev > 0) {
+            this.recordHostRevision(resRev);
+          }
+          if (res.ok === false && res.status === 409 && res.workspace) {
+            // W3R-10 / W3R-08: Route custom preset 409 fallback through unified authoritative adopt!
+            const bestPair =
+              this.latestAuthoritativeHostSnapshot &&
+              this.latestAuthoritativeHostSnapshot.revision > resRev
+                ? this.latestAuthoritativeHostSnapshot
+                : { workspace: res.workspace, revision: resRev || undefined };
+            this.adoptAuthoritativeWorkspace(bestPair.workspace, {
+              workspaceRevision: bestPair.revision,
             });
             this.emit();
-          } else {
-            this.syncedBaselineWorkspace = res.workspace;
-            if (resRev > 0) this.syncedBaselineRevision = resRev;
-            this.pendingEditBaseRevision = null;
+          } else if (res.ok !== false && res.workspace) {
+            if (
+              this.latestAuthoritativeHostSnapshot &&
+              resRev > 0 &&
+              this.latestAuthoritativeHostSnapshot.revision > resRev &&
+              this.localWorkspaceVersion === localVerAtCustomPreset
+            ) {
+              this.adoptAuthoritativeWorkspace(this.latestAuthoritativeHostSnapshot.workspace, {
+                workspaceRevision: this.latestAuthoritativeHostSnapshot.revision,
+              });
+              this.emit();
+            } else if (this.localWorkspaceVersion === localVerAtCustomPreset) {
+              this.syncedBaselineWorkspace = res.workspace;
+              if (resRev > 0) this.syncedBaselineRevision = resRev;
+              this.lastSyncedUserEditSeq = this.localUserEditSeq;
+              this.pendingEditBaseRevision = null;
+            }
           }
-        }
-      })
-      .catch(() => {});
+        })
+        .catch(() => {})
+        .finally(() => {
+          this.pendingWorkspaceSyncCount = Math.max(0, this.pendingWorkspaceSyncCount - 1);
+        });
+    }
     return true;
   }
 
@@ -5549,6 +5715,7 @@ export class StudioStore {
         if (resRev !== undefined) {
           this.syncedBaselineRevision = resRev;
         }
+        this.lastSyncedUserEditSeq = this.localUserEditSeq;
         this.pendingEditBaseRevision = null;
         this.flashStatus(
           lockSeed
@@ -5589,12 +5756,24 @@ export class StudioStore {
         this.emit();
         return false;
       }
-      this.recordHostRevision((res as { workspaceRevision?: number }).workspaceRevision);
+      const sendInputRev = (res as { workspaceRevision?: number }).workspaceRevision;
+      if (typeof sendInputRev === 'number' && sendInputRev > 0) {
+        this.recordAuthoritativeHostSnapshot(res.workspace, sendInputRev);
+      } else {
+        this.recordHostRevision(sendInputRev);
+      }
+      this.lastSyncedUpdatedAt = res.workspace.updatedAt;
       this.commitWorkspace(res.workspace, `画廊作品送入 ${target}`, {
         syncHost: false,
         markDirty: true,
         ...(res.mountedBlockId ? { highlightBlockIds: [res.mountedBlockId] } : {}),
       });
+      this.syncedBaselineWorkspace = res.workspace;
+      if (typeof sendInputRev === 'number' && sendInputRev > 0) {
+        this.syncedBaselineRevision = sendInputRev;
+      }
+      this.lastSyncedUserEditSeq = this.localUserEditSeq;
+      this.pendingEditBaseRevision = null;
       if (res.mountedBlockId) {
         this.selectedBlockId = res.mountedBlockId;
       }
@@ -6876,6 +7055,7 @@ export class StudioStore {
       if (typeof res.workspaceRevision === 'number' && res.workspaceRevision > 0) {
         this.syncedBaselineRevision = res.workspaceRevision;
       }
+      this.lastSyncedUserEditSeq = this.localUserEditSeq;
       this.pendingEditBaseRevision = null;
       this.sweep = { ...this.sweep, open: false, lastErrorZh: null };
       this.flashStatus(
@@ -7557,28 +7737,11 @@ export class StudioStore {
           activeSweep: (payload.activeSweep as BatchSweepSnapshot | null) ?? null,
         };
       }
-      if (
-        payload.workspace &&
-        typeof payload.workspace === 'object' &&
-        !this.dirtyFromPreset &&
-        this.past.length === 0
-      ) {
+      if (payload.workspace && typeof payload.workspace === 'object') {
         const incoming = payload.workspace as ScratchWorkspaceAst;
         const incomingRev =
           typeof payload.workspaceRevision === 'number' ? payload.workspaceRevision : null;
-        if (incomingRev !== null && incomingRev < this.hostWorkspaceRevision) {
-          this.emit();
-          return;
-        }
-        if (incoming.updatedAt !== this.lastSyncedUpdatedAt) {
-          this.adoptAuthoritativeWorkspace(incoming, {
-            workspaceRevision: incomingRev ?? undefined,
-          });
-        } else if (incomingRev !== null && incomingRev > 0) {
-          this.recordAuthoritativeHostSnapshot(incoming, incomingRev);
-          this.syncedBaselineWorkspace = incoming;
-          this.syncedBaselineRevision = Math.max(this.syncedBaselineRevision, incomingRev);
-        }
+        this.reconcileIncomingAuthoritativeWorkspace(incoming, incomingRev, 'snapshot');
       }
       this.emit();
       return;
@@ -7666,52 +7829,7 @@ export class StudioStore {
         return;
       }
 
-      // W3-04: When revision is missing or local unsynced edits / active refine gate are in progress,
-      // do not let stale SSE echoes overwrite the current canvas or revert review_first -> auto_run!
-      if (incomingRev === null) {
-        if (this.syncTimer !== null || this.pendingWorkspaceSyncCount > 0) {
-          return;
-        }
-        if (
-          this.lastSyncedUpdatedAt &&
-          Date.parse(incoming.updatedAt) < Date.parse(this.lastSyncedUpdatedAt)
-        ) {
-          return;
-        }
-        if (
-          this.inpaintModal.open &&
-          this.inpaintModal.refineContext &&
-          this.workspace.gateMode === 'review_first' &&
-          incoming.gateMode === 'auto_run'
-        ) {
-          return;
-        }
-      }
-
-      // W3R-03 / W3R-09: While a local debounced edit or in-flight refine reconciliation is active,
-      // keep `hostWorkspaceRevision` updated (already advanced above) so 409/historical-response
-      // detection works accurately, without letting echoed or racing Host SSEs clobber the user's
-      // unsynced local draft or baseline! If an inpaint modal is open, still bump `localWorkspaceVersion`
-      // so W3R-08 invalidates stale mask uploads/encodings immediately.
-      if (
-        this.syncTimer !== null ||
-        this.pendingWorkspaceSyncCount > 0 ||
-        this.activeRefineRequestCount > 0
-      ) {
-        if (this.inpaintModal.open && incomingRev !== null && incomingRev > prevHostRev) {
-          this.localWorkspaceVersion += 1;
-        }
-        return;
-      }
-
-      if (
-        incoming.updatedAt !== this.lastSyncedUpdatedAt ||
-        (incomingRev !== null && incomingRev > prevHostRev)
-      ) {
-        // W3R-10 / W3R-08: Route Host SSE replacement through adoptAuthoritativeWorkspace!
-        this.adoptAuthoritativeWorkspace(incoming, {
-          workspaceRevision: incomingRev ?? undefined,
-        });
+      if (this.reconcileIncomingAuthoritativeWorkspace(incoming, incomingRev, 'workspace_updated')) {
         this.emit();
       }
       return;
@@ -8165,16 +8283,14 @@ export class StudioStore {
         void this.transport
           .fetchWorkspace()
           .then((data) => {
-            if (
-              data?.workspace &&
-              !this.dirtyFromPreset &&
-              this.past.length === 0 &&
-              data.workspace.updatedAt !== this.lastSyncedUpdatedAt
-            ) {
-              this.adoptAuthoritativeWorkspace(data.workspace, {
-                workspaceRevision: data.workspaceRevision,
-              });
-              this.emit();
+            if (data?.workspace) {
+              const rev =
+                typeof data.workspaceRevision === 'number' && data.workspaceRevision > 0
+                  ? data.workspaceRevision
+                  : null;
+              if (this.reconcileIncomingAuthoritativeWorkspace(data.workspace, rev, 'snapshot')) {
+                this.emit();
+              }
             }
           })
           .catch(() => {});
