@@ -1400,6 +1400,46 @@ export class BootstrapProvisioner {
     }
   }
 
+  /**
+   * W3R5-03: Downloads and SHA-256-verifies the pinned ComfyUI release archive using the Host's
+   * outbound security policy so user-reachable legacy credential re-verification can obtain
+   * independently trusted release material without trusting current disk contents.
+   */
+  async fetchVerifiedOfficialReleaseArchive(options?: {
+    readonly expectedSha256?: string;
+    readonly signal?: AbortSignal;
+  }): Promise<Buffer> {
+    const trustCtx = this.resolveExecutionTrustContext();
+    const allowedDigests = new Set<string>([OFFICIAL_COMFY_RELEASE_SHA256.toLowerCase()]);
+    for (const d of trustCtx.trustedReleaseDigests ?? []) {
+      const norm = d.trim().toLowerCase();
+      if (/^[a-f0-9]{64}$/.test(norm)) allowedDigests.add(norm);
+    }
+    const targetSha = (
+      options?.expectedSha256?.trim() ||
+      this.opts.expectedComfyReleaseSha256?.trim() ||
+      OFFICIAL_COMFY_RELEASE_SHA256
+    ).toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(targetSha) || !allowedDigests.has(targetSha)) {
+      throw new BootstrapError(
+        'E_BOOTSTRAP_ARCHIVE_HASH_MISMATCH',
+        403,
+        '请求的 ComfyUI 发行归档摘要不在宿主受信发行白名单中，拒绝下载或作为旧凭据升级依据。',
+      );
+    }
+    const policy = this.buildOutboundPolicy();
+    const proxyUrl = this.opts.getProxyUrl().trim();
+    const abortCtrl = new AbortController();
+    const signal = options?.signal ?? abortCtrl.signal;
+    return await this.downloadSmallBufferWithFallback(
+      [...OFFICIAL_COMFY_RELEASE_ZIP_URLS],
+      policy,
+      proxyUrl,
+      signal,
+      targetSha,
+    );
+  }
+
   private async isTrustedBootstrapComfyReusable(comfyCodeDir: string): Promise<boolean> {
     try {
       const layout = await verifyTrustedComfyLayout(

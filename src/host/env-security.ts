@@ -1471,6 +1471,14 @@ export interface ExecutionTrustContext {
   readonly trustRecords?: readonly ManagedInstallTrustRecord[];
   /** Independently obtained trusted ComfyUI release archive SHA-256 digests (always includes official pinned v0.3.27). */
   readonly trustedReleaseDigests?: readonly string[];
+  /** Independently verified ComfyUI release ZIP buffers available for upgrading legacy v1 / manifest-less v2 credentials. */
+  readonly verifiedReleaseArchives?: readonly Buffer[];
+  /** Independently verified ComfyUI release ZIP file paths on disk available for upgrading legacy credentials. */
+  readonly verifiedReleaseArchivePaths?: readonly string[];
+  /** Independently verified expected executable file digest maps keyed by release archive SHA-256. */
+  readonly verifiedReleaseManifests?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  /** Optional Host resolver fetching an independently verified release archive buffer for a trusted SHA-256. */
+  readonly resolveVerifiedReleaseArchive?: (releaseArchiveSha256: string) => Promise<Buffer | null>;
   /** Independently authorized third-party extensions allowed during first enrollment of static/OS installations. */
   readonly authorizedExtensions?: readonly ApprovedExtensionAuthorization[];
   /** Operator-configured static ComfyUI install path from Host config (`cordis.patch.yml`), never HTTP. */
@@ -3447,6 +3455,8 @@ export interface MigrateLegacyTrustRecordsOptions {
   readonly verifiedReleaseArchivePaths?: readonly string[];
   /** Independently verified expected executable file digest maps keyed by release archive SHA-256. */
   readonly verifiedReleaseManifests?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  /** Optional async resolver returning a release ZIP buffer whose SHA-256 is verified against `trustedReleaseDigests`. */
+  readonly resolveVerifiedReleaseArchive?: (releaseArchiveSha256: string) => Promise<Buffer | null>;
 }
 
 /**
@@ -3473,19 +3483,43 @@ export async function migrateLegacyTrustRecords(
   const existing = await loadManagedInstallTrustRecords(validatedDir.realPath, platform);
   const trustedReleases = collectAllowedReleaseDigests(options?.trustContext);
 
-  // Build map of archiveSha256 -> expected executable source manifest from caller-supplied verified release content
-  const verifiedManifestByArchiveSha = new Map<string, ExecutableSourceManifest>();
-  for (const zipBuf of options?.verifiedReleaseArchives ?? []) {
+  // Build map of archiveSha256 -> expected executable source manifest (+ optional dependency manifest)
+  // strictly from caller/Host-supplied verified release content whose archive SHA-256 is in `trustedReleases`!
+  const verifiedManifestByArchiveSha = new Map<
+    string,
+    { readonly executable: ExecutableSourceManifest; readonly dependency?: ReleaseDependencyManifest }
+  >();
+
+  const registerZipBufferIfTrusted = (zipBuf: Buffer): void => {
     const archiveSha = createHash('sha256').update(zipBuf).digest('hex').toLowerCase();
-    if (!trustedReleases.has(archiveSha)) continue;
+    if (!trustedReleases.has(archiveSha)) return;
     try {
-      const manifest = computeExecutableSourceManifestFromZipBuffer(zipBuf);
-      verifiedManifestByArchiveSha.set(archiveSha, manifest);
+      const executable = computeExecutableSourceManifestFromZipBuffer(zipBuf);
+      let dependency: ReleaseDependencyManifest | undefined;
+      try {
+        dependency = computeReleaseDependencyManifestFromZipBuffer(zipBuf);
+      } catch {
+        dependency = undefined;
+      }
+      verifiedManifestByArchiveSha.set(archiveSha, {
+        executable,
+        ...(dependency ? { dependency } : {}),
+      });
     } catch {
       // Ignore corrupt archive
     }
+  };
+
+  for (const zipBuf of [
+    ...(options?.trustContext?.verifiedReleaseArchives ?? []),
+    ...(options?.verifiedReleaseArchives ?? []),
+  ]) {
+    registerZipBufferIfTrusted(zipBuf);
   }
-  for (const zipPath of options?.verifiedReleaseArchivePaths ?? []) {
+  for (const zipPath of [
+    ...(options?.trustContext?.verifiedReleaseArchivePaths ?? []),
+    ...(options?.verifiedReleaseArchivePaths ?? []),
+  ]) {
     try {
       const validZip = await validateLocalFilesystemPath(zipPath, {
         labelZh: 'ComfyUI 发行归档文件',
@@ -3494,24 +3528,36 @@ export async function migrateLegacyTrustRecords(
         platform,
       });
       const zipBuf = await readFile(validZip.realPath);
-      const archiveSha = createHash('sha256').update(zipBuf).digest('hex').toLowerCase();
-      if (!trustedReleases.has(archiveSha)) continue;
-      const manifest = computeExecutableSourceManifestFromZipBuffer(zipBuf);
-      verifiedManifestByArchiveSha.set(archiveSha, manifest);
+      registerZipBufferIfTrusted(zipBuf);
     } catch {
       // Ignore unreadable or untrusted archive path
     }
   }
-  for (const [rawSha, digests] of Object.entries(options?.verifiedReleaseManifests ?? {})) {
-    const normSha = rawSha.trim().toLowerCase();
-    if (!isValidSha256Hex(normSha) || !trustedReleases.has(normSha)) continue;
-    verifiedManifestByArchiveSha.set(normSha, {
-      executableFileDigests: { ...digests },
-      executableManifestSha256: computeExecutableManifestSha256(digests),
-    });
+  for (const manifestMap of [
+    options?.trustContext?.verifiedReleaseManifests ?? {},
+    options?.verifiedReleaseManifests ?? {},
+  ]) {
+    for (const [rawSha, digests] of Object.entries(manifestMap)) {
+      const normSha = rawSha.trim().toLowerCase();
+      if (!isValidSha256Hex(normSha) || !trustedReleases.has(normSha)) continue;
+      verifiedManifestByArchiveSha.set(normSha, {
+        executable: {
+          executableFileDigests: { ...digests },
+          executableManifestSha256: computeExecutableManifestSha256(digests),
+        },
+      });
+    }
   }
 
+  const archiveResolver =
+    options?.resolveVerifiedReleaseArchive ?? options?.trustContext?.resolveVerifiedReleaseArchive;
+
   const nextRecords: ManagedInstallTrustRecord[] = [];
+  const seenInterpRecordIds = new Set<string>(
+    existing
+      .filter((r): r is VerifiedInterpreterTrustRecord => r.schemaVersion === 2 && r.credentialKind === 'interpreter')
+      .map((r) => r.recordId),
+  );
   let migratedEntrypoints = 0;
   let migratedInterpreters = 0;
   let droppedPrematureLegacyRecords = 0;
@@ -3544,10 +3590,25 @@ export async function migrateLegacyTrustRecords(
     if (!isValidSha256Hex(archiveSha) || !trustedReleases.has(archiveSha)) {
       return null;
     }
-    const expectedReleaseManifest = verifiedManifestByArchiveSha.get(archiveSha);
-    if (!expectedReleaseManifest) {
+    let expectedBundle = verifiedManifestByArchiveSha.get(archiveSha);
+    if (!expectedBundle && archiveResolver) {
+      try {
+        const fetchedBuf = await archiveResolver(archiveSha);
+        if (fetchedBuf) {
+          const fetchedSha = createHash('sha256').update(fetchedBuf).digest('hex').toLowerCase();
+          if (sha256Equal(fetchedSha, archiveSha)) {
+            registerZipBufferIfTrusted(fetchedBuf);
+            expectedBundle = verifiedManifestByArchiveSha.get(archiveSha);
+          }
+        }
+      } catch {
+        expectedBundle = undefined;
+      }
+    }
+    if (!expectedBundle) {
       return null;
     }
+    const expectedReleaseManifest = expectedBundle.executable;
     try {
       const validCode = await validateLocalFilesystemPath(params.comfyCodeDir, {
         labelZh: 'ComfyUI 代码目录',
@@ -3612,6 +3673,12 @@ export async function migrateLegacyTrustRecords(
         executableManifestVersion: EXECUTABLE_MANIFEST_VERSION,
         executableFileDigests: liveManifest.executableFileDigests,
         executableManifestSha256: liveManifest.executableManifestSha256,
+        ...(expectedBundle.dependency
+          ? {
+              dependencyFileDigests: expectedBundle.dependency.dependencyFileDigests,
+              dependencyManifestSha256: expectedBundle.dependency.dependencyManifestSha256,
+            }
+          : {}),
         ...(params.releaseVersion ? { releaseVersion: params.releaseVersion } : {}),
         releaseArchiveSha256: archiveSha,
         releaseVerificationKind:
@@ -3671,7 +3738,6 @@ export async function migrateLegacyTrustRecords(
       continue;
     }
 
-    mutated = true;
     const isPrematureLegacy =
       rec.sourceKind === 'bootstrap_managed' &&
       (!isValidSha256Hex(rec.releaseArchiveSha256) ||
@@ -3696,16 +3762,25 @@ export async function migrateLegacyTrustRecords(
         nextRecords.push(upgraded);
         migratedEntrypoints += 1;
         entryVerified = true;
+        mutated = true;
       } else {
         // Keep legacy v1 record only if it had a trusted releaseArchiveSha256 awaiting release content verification;
         // verifyEntrypointAgainstTrustRecord strictly rejects v1 records until upgraded!
         skippedUnverifiedLegacyEntrypoints += 1;
         nextRecords.push(rec);
       }
+    } else {
+      mutated = true;
     }
 
     let interpMigrated = false;
-    if (rec.pythonRealPath && isValidSha256Hex(rec.pythonSha256) && existsSync(rec.pythonRealPath)) {
+    const candidateInterpId = `interp_mig_${rec.recordId}`;
+    if (
+      !seenInterpRecordIds.has(candidateInterpId) &&
+      rec.pythonRealPath &&
+      isValidSha256Hex(rec.pythonSha256) &&
+      existsSync(rec.pythonRealPath)
+    ) {
       try {
         const validPy = await validateLocalFilesystemPath(rec.pythonAliasPath || rec.pythonRealPath, {
           labelZh: 'Python 解释器',
@@ -3719,7 +3794,7 @@ export async function migrateLegacyTrustRecords(
           const v2Interp: VerifiedInterpreterTrustRecord = {
             schemaVersion: 2,
             credentialKind: 'interpreter',
-            recordId: `interp_mig_${rec.recordId}`,
+            recordId: candidateInterpId,
             sourceKind: rec.sourceKind,
             recordedAt: rec.recordedAt,
             installRootReal: rec.installRootReal,
@@ -3733,8 +3808,10 @@ export async function migrateLegacyTrustRecords(
             ...(rec.pythonDllSha256 ? { pythonDllSha256: rec.pythonDllSha256.toLowerCase() } : {}),
           };
           nextRecords.push(v2Interp);
+          seenInterpRecordIds.add(candidateInterpId);
           migratedInterpreters += 1;
           interpMigrated = true;
+          mutated = true;
         }
       } catch {
         interpMigrated = false;
@@ -4749,23 +4826,63 @@ export async function verifyTrustedComfyLayout(
     const trustedReleaseDigests = collectAllowedReleaseDigests(trustContext);
 
     // Anchor E1: Host-private entrypoint credential with live SHA-256 verification of COMPLETE executable source manifest & authorized extensions
-    const trustRecords = await resolveAllTrustRecords(trustContext, platform);
-    for (const rec of trustRecords) {
-      if (
-        await verifyEntrypointAgainstTrustRecord(
-          rec,
-          validatedCodeDir.realPath,
-          validatedMainPy.realPath,
-          platform,
-          trustRecords,
-          {
-            ...(options?.allowStagedExtract ? { allowStagedExtract: true } : {}),
-            trustedReleaseDigests,
-          },
-        )
-      ) {
+    // W3R5-03: If a legacy v1 or manifest-less v2 record blocks verification AND Host `trustContext` supplies
+    // independently verified release material, run `migrateLegacyTrustRecords` once and retry verification!
+    const hasConfiguredReleaseMaterial = Boolean(
+      trustContext?.hostStateDir &&
+        ((trustContext.verifiedReleaseArchives?.length ?? 0) > 0 ||
+          (trustContext.verifiedReleaseArchivePaths?.length ?? 0) > 0 ||
+          (trustContext.verifiedReleaseManifests &&
+            Object.keys(trustContext.verifiedReleaseManifests).length > 0) ||
+          typeof trustContext.resolveVerifiedReleaseArchive === 'function'),
+    );
+    let trustRecords = await resolveAllTrustRecords(trustContext, platform);
+    const tryMatchPersistedEntrypoint = async (
+      recordsToCheck: readonly ManagedInstallTrustRecord[],
+    ): Promise<boolean> => {
+      for (const rec of recordsToCheck) {
+        if (
+          await verifyEntrypointAgainstTrustRecord(
+            rec,
+            validatedCodeDir.realPath,
+            validatedMainPy.realPath,
+            platform,
+            recordsToCheck,
+            {
+              ...(options?.allowStagedExtract ? { allowStagedExtract: true } : {}),
+              trustedReleaseDigests,
+            },
+          )
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    try {
+      if (await tryMatchPersistedEntrypoint(trustRecords)) {
         entrypointTrustAnchor = 'host_trust_record';
-        break;
+      }
+    } catch (entryErr) {
+      const isLegacyUpgradeError =
+        entryErr instanceof EnvSecurityError &&
+        entryErr.code === 'E_ENV_UNTRUSTED_ENTRYPOINT' &&
+        /旧版.*缺少完整可执行源码清单/.test(entryErr.message);
+      if (isLegacyUpgradeError && hasConfiguredReleaseMaterial && trustContext?.hostStateDir) {
+        const migReport = await migrateLegacyTrustRecords(trustContext.hostStateDir, {
+          platform,
+          trustContext,
+        });
+        if (migReport.migratedEntrypoints > 0) {
+          trustRecords = await resolveAllTrustRecords(trustContext, platform);
+          if (await tryMatchPersistedEntrypoint(trustRecords)) {
+            entrypointTrustAnchor = 'host_trust_record';
+          }
+        }
+      }
+      if (!entrypointTrustAnchor) {
+        throw entryErr;
       }
     }
 

@@ -99,6 +99,8 @@ import {
 import {
   EnvSecurityError,
   type ExecutionTrustContext,
+  type LegacyTrustMigrationReport,
+  migrateLegacyTrustRecords,
   resolveAndValidateComfyDestination,
   validateComfyBaseUrl,
   validateLocalFilesystemPath,
@@ -415,6 +417,11 @@ export interface HostRuntimeInstance {
   scanLocalDistros(customRootDir?: string): Promise<readonly DiscoveredDistroCandidate[]>;
   applyEnvironmentOverrides(patch: RuntimeEnvOverrides): Promise<EnvironmentDiagnosticReport>;
   applyEnvironmentOverridesWithCatalog?(patch: RuntimeEnvOverrides): Promise<AppliedEnvOverrideOutcome>;
+  reverifyLegacyTrustCredentials(options?: {
+    readonly releaseArchivePath?: string;
+    readonly fetchOfficialRelease?: boolean;
+    readonly expectedReleaseSha256?: string;
+  }): Promise<LegacyTrustMigrationReport>;
   dispose(): Promise<void>;
 }
 
@@ -1563,6 +1570,44 @@ export function createHostRuntime(
     runtimeOverridesCallback = cb;
   };
 
+  const reverifyLegacyTrustCredentials = async (options?: {
+    readonly releaseArchivePath?: string;
+    readonly fetchOfficialRelease?: boolean;
+    readonly expectedReleaseSha256?: string;
+  }): Promise<LegacyTrustMigrationReport> => {
+    const stateDir = deps.executionTrustContext?.hostStateDir ?? deps.hostStateDir;
+    if (!stateDir?.trim()) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        '宿主未配置可信凭据存储目录，无法执行旧版凭据升级核验。',
+      );
+    }
+    const extraArchivePaths: string[] = [];
+    const extraArchiveBuffers: Buffer[] = [];
+    if (options?.releaseArchivePath?.trim()) {
+      const validZip = await validateLocalFilesystemPath(options.releaseArchivePath.trim(), {
+        labelZh: 'ComfyUI 发行归档文件',
+        requireExists: true,
+        expectKind: 'file',
+      });
+      extraArchivePaths.push(validZip.realPath);
+    }
+    if (options?.fetchOfficialRelease === true) {
+      const verifiedZip = await bootstrapProvisioner.fetchVerifiedOfficialReleaseArchive({
+        ...(options.expectedReleaseSha256?.trim()
+          ? { expectedSha256: options.expectedReleaseSha256.trim() }
+          : {}),
+      });
+      extraArchiveBuffers.push(verifiedZip);
+    }
+    return await migrateLegacyTrustRecords(stateDir, {
+      ...(deps.executionTrustContext ? { trustContext: deps.executionTrustContext } : {}),
+      ...(extraArchivePaths.length > 0 ? { verifiedReleaseArchivePaths: extraArchivePaths } : {}),
+      ...(extraArchiveBuffers.length > 0 ? { verifiedReleaseArchives: extraArchiveBuffers } : {}),
+    });
+  };
+
   const instance: HostRuntimeInstance & {
     __hydrateTwinState?: (state: {
       readonly activeProfileId?: TwinGpuProfileId;
@@ -1593,6 +1638,7 @@ export function createHostRuntime(
     scanLocalDistros,
     applyEnvironmentOverrides,
     applyEnvironmentOverridesWithCatalog,
+    reverifyLegacyTrustCredentials,
     __hydrateTwinState(state) {
       if (Array.isArray(state.customProfiles)) {
         customTwinProfiles = state.customProfiles
@@ -3812,8 +3858,60 @@ export function apply(
             return;
           }
 
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/env/reverify-trust`) {
+            const body = await readJsonBody(req);
+            const releaseArchivePath =
+              typeof body.releaseArchivePath === 'string' && body.releaseArchivePath.trim()
+                ? body.releaseArchivePath.trim()
+                : undefined;
+            const fetchOfficialRelease = body.fetchOfficialRelease === true;
+            const expectedReleaseSha256 =
+              typeof body.expectedReleaseSha256 === 'string' && body.expectedReleaseSha256.trim()
+                ? body.expectedReleaseSha256.trim()
+                : undefined;
+            const report = await runtime.reverifyLegacyTrustCredentials({
+              ...(releaseArchivePath ? { releaseArchivePath } : {}),
+              ...(fetchOfficialRelease ? { fetchOfficialRelease: true } : {}),
+              ...(expectedReleaseSha256 ? { expectedReleaseSha256 } : {}),
+            });
+            if (report.migratedEntrypoints === 0 && report.skippedUnverifiedLegacyEntrypoints > 0) {
+              sendJson(res, 403, {
+                ok: false,
+                code: 'E_ENV_UNTRUSTED_ENTRYPOINT',
+                error:
+                  '未能通过受信发行材料核验并升级旧版凭据（缺少受信发行归档、归档摘要不受信任或本地代码目录内容已漂移），当前磁盘内容不能自行成为授权依据。',
+                report,
+              });
+              return;
+            }
+            sendJson(res, 200, {
+              ok: true,
+              upgraded: report.migratedEntrypoints > 0,
+              report,
+            });
+            return;
+          }
+
           if (method === 'POST' && pathname === `${API_PREFIX}/api/env/apply`) {
             const body = await readJsonBody(req);
+            const inlineReleaseArchivePath =
+              typeof body.releaseArchivePath === 'string' && body.releaseArchivePath.trim()
+                ? body.releaseArchivePath.trim()
+                : undefined;
+            const inlineFetchOfficialRelease = body.fetchOfficialRelease === true;
+            const inlineExpectedReleaseSha256 =
+              typeof body.expectedReleaseSha256 === 'string' && body.expectedReleaseSha256.trim()
+                ? body.expectedReleaseSha256.trim()
+                : undefined;
+            if (inlineReleaseArchivePath || inlineFetchOfficialRelease) {
+              await runtime.reverifyLegacyTrustCredentials({
+                ...(inlineReleaseArchivePath ? { releaseArchivePath: inlineReleaseArchivePath } : {}),
+                ...(inlineFetchOfficialRelease ? { fetchOfficialRelease: true } : {}),
+                ...(inlineExpectedReleaseSha256
+                  ? { expectedReleaseSha256: inlineExpectedReleaseSha256 }
+                  : {}),
+              });
+            }
             const patch: RuntimeEnvOverrides = {
               ...(body.simulatorMode === 'disabled' || body.simulatorMode === 'rx9070xt_twin'
                 ? { simulatorMode: body.simulatorMode }

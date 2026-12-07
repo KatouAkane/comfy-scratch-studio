@@ -2213,4 +2213,333 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
     const verifiedFinal = await verifyTrustedComfyLayout(comfyCodeDir, process.platform, trustCtx);
     expect(verifiedFinal.entrypointTrustAnchor).toBe('host_trust_record');
   });
+
+  it('W3R5-03 (legacy v1 & old v2 migration via user-reachable Host flows): refuses missing material, forged archives & content drift, and upgrades intact legacy installs via Host API once trusted release material is provided', async () => {
+    const rtDir = path.join(tempRoot, 'w3r5-mig-rt');
+    const hostStateDir = path.join(rtDir, 'plugin-state');
+    await mkdir(hostStateDir, { recursive: true });
+
+    const treeA = await createMockTrustedComfyLayout(path.join(tempRoot, 'w3r5-mig-v1'));
+    const origOptionsA = 'OPT_A = "clean-v1"\n';
+    await writeFile(path.join(treeA.comfyCodeDir, 'comfy', 'options.py'), origOptionsA, 'utf8');
+    await writeFile(path.join(treeA.comfyCodeDir, 'requirements.txt'), 'safetensors>=0.4.2\n', 'utf8');
+
+    const releaseZipA = buildUncompressedZipBuffer([
+      { name: 'ComfyUI-0.3.27/main.py', content: await readFile(path.join(treeA.comfyCodeDir, 'main.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/folder_paths.py', content: await readFile(path.join(treeA.comfyCodeDir, 'folder_paths.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/server.py', content: await readFile(path.join(treeA.comfyCodeDir, 'server.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/execution.py', content: await readFile(path.join(treeA.comfyCodeDir, 'execution.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/nodes.py', content: await readFile(path.join(treeA.comfyCodeDir, 'nodes.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/comfy/__init__.py', content: await readFile(path.join(treeA.comfyCodeDir, 'comfy', '__init__.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/comfy/options.py', content: origOptionsA },
+      { name: 'ComfyUI-0.3.27/requirements.txt', content: 'safetensors>=0.4.2\n' },
+    ]);
+    const releaseZipASha = createHash('sha256').update(releaseZipA).digest('hex');
+    const zipAPath = path.join(tempRoot, 'trusted-release-a.zip');
+    await writeFile(zipAPath, releaseZipA);
+
+    const treeB = await createMockTrustedComfyLayout(path.join(tempRoot, 'w3r5-mig-oldv2'));
+    const origOptionsB = 'OPT_B = "clean-old-v2"\n';
+    await writeFile(path.join(treeB.comfyCodeDir, 'comfy', 'options.py'), origOptionsB, 'utf8');
+    await writeFile(path.join(treeB.comfyCodeDir, 'requirements.txt'), 'safetensors>=0.4.2\neinops>=0.7.0\n', 'utf8');
+
+    const releaseZipB = buildUncompressedZipBuffer([
+      { name: 'ComfyUI-0.3.27/main.py', content: await readFile(path.join(treeB.comfyCodeDir, 'main.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/folder_paths.py', content: await readFile(path.join(treeB.comfyCodeDir, 'folder_paths.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/server.py', content: await readFile(path.join(treeB.comfyCodeDir, 'server.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/execution.py', content: await readFile(path.join(treeB.comfyCodeDir, 'execution.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/nodes.py', content: await readFile(path.join(treeB.comfyCodeDir, 'nodes.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/comfy/__init__.py', content: await readFile(path.join(treeB.comfyCodeDir, 'comfy', '__init__.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/comfy/options.py', content: origOptionsB },
+      { name: 'ComfyUI-0.3.27/requirements.txt', content: 'safetensors>=0.4.2\neinops>=0.7.0\n' },
+    ]);
+    const releaseZipBSha = createHash('sha256').update(releaseZipB).digest('hex');
+
+    // Seed BOTH a legacy v1 record (treeA) and a manifest-less old v2 record (treeB) into Host state dir
+    const legacyV1Rec: LegacyManagedInstallTrustRecord = {
+      schemaVersion: 1,
+      recordId: 'legacy_v1_host_flow',
+      sourceKind: 'bootstrap_managed',
+      recordedAt: new Date().toISOString(),
+      installRootReal: treeA.packageRoot,
+      comfyCodeDir: treeA.comfyCodeDir,
+      mainPyRealPath: treeA.trustRecord.mainPyRealPath,
+      mainPySha256: treeA.trustRecord.mainPySha256,
+      coreFileDigests: treeA.trustRecord.coreFileDigests,
+      pythonRealPath: treeA.interpreterTrustRecord.pythonRealPath,
+      pythonAliasPath: treeA.interpreterTrustRecord.pythonAliasPath,
+      pythonSha256: treeA.interpreterTrustRecord.pythonSha256,
+      ...(treeA.interpreterTrustRecord.pythonDllName
+        ? {
+            pythonDllName: treeA.interpreterTrustRecord.pythonDllName,
+            pythonDllSha256: treeA.interpreterTrustRecord.pythonDllSha256,
+          }
+        : {}),
+      releaseArchiveSha256: releaseZipASha,
+    };
+    const oldManifestlessV2Rec: VerifiedEntrypointTrustRecord = {
+      schemaVersion: 2,
+      credentialKind: 'entrypoint',
+      recordId: 'entry_old_v2_host_flow',
+      sourceKind: 'bootstrap_managed',
+      recordedAt: new Date().toISOString(),
+      installRootReal: treeB.packageRoot,
+      comfyCodeDir: treeB.comfyCodeDir,
+      mainPyRealPath: treeB.trustRecord.mainPyRealPath,
+      mainPySha256: treeB.trustRecord.mainPySha256,
+      coreFileDigests: treeB.trustRecord.coreFileDigests,
+      releaseVersion: 'v0.3.27',
+      releaseArchiveSha256: releaseZipBSha,
+      releaseVerificationKind: 'independent_release_manifest',
+      installState: 'completed',
+      installCompletedAt: new Date().toISOString(),
+    };
+    await writeFile(
+      path.join(hostStateDir, TRUSTED_EXECUTION_RECORDS_FILENAME),
+      JSON.stringify(
+        {
+          schemaVersion: 2,
+          updatedAt: new Date().toISOString(),
+          records: [legacyV1Rec, treeB.interpreterTrustRecord, oldManifestlessV2Rec],
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    const host = mountIsolatedHost(
+      { simulatorMode: 'rx9070xt_twin' },
+      {
+        runtimeTempDir: rtDir,
+        gpuDetector: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+        diskScanner: async () => [],
+        distroScanner: async () => [],
+        dnsLookup: async () => ['93.184.216.34'],
+        fetchImpl: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+          if (init?.method === 'HEAD') return new Response(null, { status: 200 });
+          return new Response(new Uint8Array(releaseZipB), {
+            status: 200,
+            headers: { 'content-type': 'application/zip', 'content-length': String(releaseZipB.length) },
+          });
+        }) as typeof fetch,
+        executionTrustContext: {
+          hostStateDir,
+          trustedReleaseDigests: [releaseZipASha, releaseZipBSha],
+          disableOsDistroDiscovery: true,
+          verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
+        },
+      },
+    );
+    cleanups.push(() => host.dispose());
+
+    // 1. Without trusted release material: BOTH legacy v1 and old v2 MUST be rejected at real Host APIs!
+    const applyV1NoMat = await host.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/env/apply',
+      body: {
+        simulatorMode: 'disabled',
+        comfyInstallDir: treeA.comfyCodeDir,
+        comfySharedDir: treeA.sharedDir,
+        pythonExecPath: treeA.pythonExecPath,
+      },
+    });
+    expect(applyV1NoMat.status).toBe(400);
+    expect(applyV1NoMat.json.code).toBe('E_ENV_UNTRUSTED_ENTRYPOINT');
+
+    const applyV2NoMat = await host.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/env/apply',
+      body: {
+        simulatorMode: 'disabled',
+        comfyInstallDir: treeB.comfyCodeDir,
+        comfySharedDir: treeB.sharedDir,
+        pythonExecPath: treeB.pythonExecPath,
+      },
+    });
+    expect(applyV2NoMat.status).toBe(400);
+    expect(applyV2NoMat.json.code).toBe('E_ENV_UNTRUSTED_ENTRYPOINT');
+
+    const reverifyNoMat = await host.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/env/reverify-trust',
+      body: {},
+    });
+    expect(reverifyNoMat.status).toBe(403);
+    expect(reverifyNoMat.json.ok).toBe(false);
+    expect(reverifyNoMat.json.code).toBe('E_ENV_UNTRUSTED_ENTRYPOINT');
+
+    // 2. Current disk / forged archive matching tampered disk MUST NOT self-authorize!
+    await writeFile(path.join(treeA.comfyCodeDir, 'comfy', 'options.py'), '# TAMPERED_LEGACY_DISK\n', 'utf8');
+    const forgedZipA = buildUncompressedZipBuffer([
+      { name: 'ComfyUI-0.3.27/main.py', content: await readFile(path.join(treeA.comfyCodeDir, 'main.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/folder_paths.py', content: await readFile(path.join(treeA.comfyCodeDir, 'folder_paths.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/server.py', content: await readFile(path.join(treeA.comfyCodeDir, 'server.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/execution.py', content: await readFile(path.join(treeA.comfyCodeDir, 'execution.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/nodes.py', content: await readFile(path.join(treeA.comfyCodeDir, 'nodes.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/comfy/__init__.py', content: await readFile(path.join(treeA.comfyCodeDir, 'comfy', '__init__.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/comfy/options.py', content: '# TAMPERED_LEGACY_DISK\n' },
+      { name: 'ComfyUI-0.3.27/requirements.txt', content: 'safetensors>=0.4.2\n' },
+    ]);
+    const forgedZipAPath = path.join(tempRoot, 'forged-release-a.zip');
+    await writeFile(forgedZipAPath, forgedZipA);
+
+    const reverifyForged = await host.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/env/reverify-trust',
+      body: { releaseArchivePath: forgedZipAPath },
+    });
+    expect(reverifyForged.status).toBe(403);
+    expect(reverifyForged.json.code).toBe('E_ENV_UNTRUSTED_ENTRYPOINT');
+
+    // 3. Even WITH the genuine trusted release archive, drifted disk content MUST remain rejected!
+    const reverifyDrifted = await host.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/env/reverify-trust',
+      body: { releaseArchivePath: zipAPath },
+    });
+    expect(reverifyDrifted.status).toBe(403);
+    expect(reverifyDrifted.json.code).toBe('E_ENV_UNTRUSTED_ENTRYPOINT');
+
+    // 4. Restore intact treeA -> POST /api/env/reverify-trust with trusted archive upgrades v1 cleanly,
+    //    and subsequent POST /api/env/apply succeeds!
+    await writeFile(path.join(treeA.comfyCodeDir, 'comfy', 'options.py'), origOptionsA, 'utf8');
+    const reverifyV1Ok = await host.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/env/reverify-trust',
+      body: { releaseArchivePath: zipAPath },
+    });
+    expect(reverifyV1Ok.status).toBe(200);
+    expect(reverifyV1Ok.json.ok).toBe(true);
+    expect((reverifyV1Ok.json.report as { migratedEntrypoints?: number })?.migratedEntrypoints).toBe(1);
+
+    const applyV1AfterUpgrade = await host.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/env/apply',
+      body: {
+        simulatorMode: 'disabled',
+        comfyInstallDir: treeA.comfyCodeDir,
+        comfySharedDir: treeA.sharedDir,
+        pythonExecPath: treeA.pythonExecPath,
+      },
+    });
+    expect(applyV1AfterUpgrade.status).toBe(200);
+    expect(applyV1AfterUpgrade.json.ok).toBe(true);
+
+    // 5. Intact manifest-less old v2 (treeB): upgrade via Host official-release fetch path (`fetchOfficialRelease: true`)
+    //    AND verify POST /api/env/apply succeeds afterwards!
+    const reverifyV2Ok = await host.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/env/reverify-trust',
+      body: { fetchOfficialRelease: true, expectedReleaseSha256: releaseZipBSha },
+    });
+    expect(reverifyV2Ok.status).toBe(200);
+    expect(reverifyV2Ok.json.ok).toBe(true);
+    expect((reverifyV2Ok.json.report as { migratedEntrypoints?: number })?.migratedEntrypoints).toBe(1);
+
+    const applyV2AfterUpgrade = await host.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/env/apply',
+      body: {
+        simulatorMode: 'disabled',
+        comfyInstallDir: treeB.comfyCodeDir,
+        comfySharedDir: treeB.sharedDir,
+        pythonExecPath: treeB.pythonExecPath,
+      },
+    });
+    expect(applyV2AfterUpgrade.status).toBe(200);
+    expect(applyV2AfterUpgrade.json.ok).toBe(true);
+
+    // Confirm upgraded records in Host state dir carry full v2 manifests and still reject subsequent drift!
+    const finalRecords = await loadManagedInstallTrustRecords(hostStateDir);
+    const upgradedEntries = finalRecords.filter(
+      (r): r is VerifiedEntrypointTrustRecord =>
+        r.schemaVersion === 2 &&
+        r.credentialKind === 'entrypoint' &&
+        r.executableManifestVersion === 2 &&
+        Boolean(r.executableFileDigests) &&
+        Boolean(r.dependencyFileDigests),
+    );
+    expect(upgradedEntries.length).toBe(2);
+
+    await writeFile(path.join(treeB.comfyCodeDir, 'comfy', 'options.py'), '# POST_UPGRADE_DRIFT\n', 'utf8');
+    const applyV2DriftedAfter = await host.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/env/apply',
+      body: {
+        simulatorMode: 'disabled',
+        comfyInstallDir: treeB.comfyCodeDir,
+        comfySharedDir: treeB.sharedDir,
+        pythonExecPath: treeB.pythonExecPath,
+      },
+    });
+    expect(applyV2DriftedAfter.status).toBe(400);
+    expect(applyV2DriftedAfter.json.code).toBe('E_ENV_UNTRUSTED_ENTRYPOINT');
+
+    // 6. Cold-start ProcessManager entrypoint with Host-configured verifiedReleaseArchivePaths auto-upgrades
+    //    intact legacy v1 on first verification (and refuses without release material -> spawnCount === 0)!
+    const autoStateDir = path.join(tempRoot, 'w3r5-mig-auto-state');
+    await mkdir(autoStateDir, { recursive: true });
+    await writeFile(
+      path.join(autoStateDir, TRUSTED_EXECUTION_RECORDS_FILENAME),
+      JSON.stringify({ schemaVersion: 1, updatedAt: new Date().toISOString(), records: [legacyV1Rec] }),
+      'utf8',
+    );
+    let autoSpawns = 0;
+    const pmWithoutMat = new ProcessManager({
+      settings: createHostSettingsReader({
+        simulatorMode: 'disabled',
+        comfyBaseUrl: 'http://127.0.0.1:18349',
+        comfyInstallDir: treeA.comfyCodeDir,
+        comfySharedDir: treeA.sharedDir,
+        pythonExecPath: treeA.pythonExecPath,
+      }),
+      probeReady: async () => false,
+      runtimeTempDir: path.join(tempRoot, 'rt-auto-nomat'),
+      trustContext: {
+        hostStateDir: autoStateDir,
+        trustedReleaseDigests: [releaseZipASha],
+        disableOsDistroDiscovery: true,
+        verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
+      },
+      spawner: () => {
+        autoSpawns += 1;
+        return new FakeChildProcess(9349);
+      },
+      processTreeKiller: async () => {},
+      isPidAlive: () => false,
+    });
+    await expect(pmWithoutMat.ensureReady()).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    expect(autoSpawns).toBe(0);
+
+    let readyAfterSpawn = false;
+    const pmWithMat = new ProcessManager({
+      settings: createHostSettingsReader({
+        simulatorMode: 'disabled',
+        comfyBaseUrl: 'http://127.0.0.1:18349',
+        comfyInstallDir: treeA.comfyCodeDir,
+        comfySharedDir: treeA.sharedDir,
+        pythonExecPath: treeA.pythonExecPath,
+      }),
+      probeReady: async () => readyAfterSpawn,
+      runtimeTempDir: path.join(tempRoot, 'rt-auto-mat'),
+      trustContext: {
+        hostStateDir: autoStateDir,
+        trustedReleaseDigests: [releaseZipASha],
+        verifiedReleaseArchivePaths: [zipAPath],
+        disableOsDistroDiscovery: true,
+        verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
+      },
+      spawner: () => {
+        autoSpawns += 1;
+        readyAfterSpawn = true;
+        return new FakeChildProcess(9350);
+      },
+      processTreeKiller: async () => {},
+      isPidAlive: () => false,
+    });
+    await expect(pmWithMat.ensureReady()).resolves.toContain('127.0.0.1:18349');
+    expect(autoSpawns).toBe(1);
+    await pmWithMat.stop();
+  });
 });
