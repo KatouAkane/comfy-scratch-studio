@@ -1377,6 +1377,9 @@ export interface VerifiedEntrypointTrustRecord {
   readonly executableManifestVersion?: 2;
   readonly executableFileDigests?: Readonly<Record<string, string>>;
   readonly executableManifestSha256?: string;
+  /** W3R5-02: Pip dependency manifest (`requirements.txt` + local `-r`/`-c` includes) derived from verified release archive. */
+  readonly dependencyFileDigests?: Readonly<Record<string, string>>;
+  readonly dependencyManifestSha256?: string;
   readonly releaseVersion?: string;
   readonly releaseArchiveSha256?: string;
   readonly releaseVerificationKind: EntrypointReleaseVerificationKind;
@@ -2334,6 +2337,377 @@ export function computeExecutableSourceManifestFromZipBuffer(
   };
 }
 
+export interface ReleaseDependencyManifest {
+  readonly dependencyFileDigests: Readonly<Record<string, string>>;
+  readonly dependencyManifestSha256: string;
+}
+
+const PIP_REF_DIRECTIVE_RE = /^(?:-r|--requirement|-c|--constraint)(?:\s+|=)(.+)$/i;
+
+function parsePipLocalReferencedFiles(
+  content: string,
+  currentRelPosix: string,
+  labelZh: string,
+): readonly string[] {
+  const refs: string[] = [];
+  const currentDir = path.posix.dirname(currentRelPosix);
+  const rawLines = content.split(/\r?\n/);
+  for (let i = 0; i < rawLines.length; i += 1) {
+    // Join backslash line continuations safely so split directives cannot evade parsing
+    let combined = rawLines[i]!;
+    while (combined.endsWith('\\') && i + 1 < rawLines.length) {
+      i += 1;
+      combined = combined.slice(0, -1) + rawLines[i]!;
+    }
+    const stripped = combined.replace(/(?:^|\s)#.*$/, '').trim();
+    if (!stripped) continue;
+    const m = PIP_REF_DIRECTIVE_RE.exec(stripped);
+    if (!m) continue;
+    const rawTarget = m[1]!.trim().replace(/^['"]|['"]$/g, '');
+    if (
+      !rawTarget ||
+      /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(rawTarget) ||
+      rawTarget.startsWith('/') ||
+      rawTarget.startsWith('\\') ||
+      /^[a-zA-Z]:/.test(rawTarget) ||
+      rawTarget.includes('\0')
+    ) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `${labelZh}包含非本目录相对路径的依赖引用（${rawTarget}），已拒绝执行。`,
+      );
+    }
+    const normRel = path.posix.normalize(
+      currentDir === '.' ? rawTarget.replace(/\\/g, '/') : path.posix.join(currentDir, rawTarget.replace(/\\/g, '/')),
+    );
+    if (!normRel || normRel === '.' || normRel === '..' || normRel.startsWith('../') || normRel.startsWith('/')) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `${labelZh}的依赖引用越出发行目录边界（${rawTarget}），已拒绝执行。`,
+      );
+    }
+    refs.push(normRel);
+  }
+  return refs;
+}
+
+/**
+ * Extracts and hashes `requirements.txt` (and any transitive local `-r`/`-c` includes) directly
+ * from a verified ComfyUI release ZIP buffer in memory so pip dependency inputs are cryptographically
+ * bound to the trusted release archive (W3R5-02).
+ */
+export function computeReleaseDependencyManifestFromZipBuffer(
+  zipBytes: Buffer,
+  options?: { readonly stripSingleTopFolder?: boolean },
+): ReleaseDependencyManifest {
+  const stripSingleTopFolder = options?.stripSingleTopFolder !== false;
+  if (zipBytes.length < 22) {
+    throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, '发行归档体积异常，无法提取依赖清单。');
+  }
+  let eocdOffset = -1;
+  const minSearch = Math.max(0, zipBytes.length - 65_557);
+  for (let pos = zipBytes.length - 22; pos >= minSearch; pos -= 1) {
+    if (zipBytes.readUInt32LE(pos) === 0x06054b50) {
+      eocdOffset = pos;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, '发行归档缺少有效 ZIP EOCD，无法提取依赖清单。');
+  }
+  const totalEntries = zipBytes.readUInt16LE(eocdOffset + 10);
+  const centralDirSize = zipBytes.readUInt32LE(eocdOffset + 12);
+  const centralDirOffset = zipBytes.readUInt32LE(eocdOffset + 16);
+  if (
+    totalEntries === 0xffff ||
+    centralDirSize === 0xffffffff ||
+    centralDirOffset === 0xffffffff ||
+    totalEntries > MAX_EXECUTABLE_MANIFEST_ENTRIES ||
+    centralDirOffset + centralDirSize > eocdOffset
+  ) {
+    throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, '发行归档中央目录越界或超限，无法核验依赖清单。');
+  }
+
+  interface ZipFileMeta {
+    readonly segments: readonly string[];
+    readonly isDirectory: boolean;
+    readonly method: number;
+    readonly compressedSize: number;
+    readonly uncompressedSize: number;
+    readonly localHeaderOffset: number;
+  }
+
+  const parsedEntries: ZipFileMeta[] = [];
+  let cursor = centralDirOffset;
+  for (let i = 0; i < totalEntries; i += 1) {
+    if (cursor + 46 > centralDirOffset + centralDirSize || zipBytes.readUInt32LE(cursor) !== 0x02014b50) {
+      throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, '发行归档中央目录损坏，无法提取依赖清单。');
+    }
+    const method = zipBytes.readUInt16LE(cursor + 10);
+    const compressedSize = zipBytes.readUInt32LE(cursor + 20);
+    const uncompressedSize = zipBytes.readUInt32LE(cursor + 24);
+    const nameLen = zipBytes.readUInt16LE(cursor + 28);
+    const extraLen = zipBytes.readUInt16LE(cursor + 30);
+    const commentLen = zipBytes.readUInt16LE(cursor + 32);
+    const externalAttr = zipBytes.readUInt32LE(cursor + 38);
+    const localHeaderOffset = zipBytes.readUInt32LE(cursor + 42);
+    const nameStart = cursor + 46;
+    const nameEnd = nameStart + nameLen;
+    if (nameEnd > centralDirOffset + centralDirSize) {
+      throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, '发行归档文件名越界。');
+    }
+    const rawName = zipBytes.subarray(nameStart, nameEnd).toString('utf8');
+    cursor = nameEnd + extraLen + commentLen;
+    const unixMode = (externalAttr >>> 16) & 0o170000;
+    if (unixMode === 0o120000) {
+      throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, `发行归档包含符号链接条目「${rawName}」，已拒绝。`);
+    }
+    if (rawName.includes('\0') || rawName.startsWith('/') || rawName.startsWith('\\') || /^[a-zA-Z]:/.test(rawName)) {
+      throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, `发行归档包含非法路径条目「${rawName}」。`);
+    }
+    const isDirectory = rawName.endsWith('/') || rawName.endsWith('\\');
+    const segments = rawName.replace(/\\/g, '/').split('/').filter(Boolean);
+    if (segments.some((s) => s === '.' || s === '..')) {
+      throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, `发行归档包含路径穿越条目「${rawName}」。`);
+    }
+    if (segments.length === 0) continue;
+    parsedEntries.push({
+      segments,
+      isDirectory,
+      method,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+    });
+  }
+
+  let stripTopPrefix: string | null = null;
+  if (stripSingleTopFolder && parsedEntries.length > 0) {
+    const firstRoot = parsedEntries[0]!.segments[0]!;
+    const allShareRoot = parsedEntries.every(
+      (e) => e.segments[0] === firstRoot && (e.isDirectory || e.segments.length >= 2),
+    );
+    if (allShareRoot) {
+      stripTopPrefix = firstRoot;
+    }
+  }
+
+  const entryMap = new Map<string, ZipFileMeta>();
+  for (const item of parsedEntries) {
+    if (item.isDirectory) continue;
+    const effectiveSegs = stripTopPrefix ? item.segments.slice(1) : item.segments;
+    if (effectiveSegs.length === 0) continue;
+    entryMap.set(effectiveSegs.join('/'), item);
+  }
+
+  const readEntryBytes = (relPosix: string): Buffer => {
+    const item = entryMap.get(relPosix);
+    if (!item) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `已核验发行归档中缺少依赖文件「${relPosix}」，拒绝执行依赖安装。`,
+      );
+    }
+    if (item.localHeaderOffset + 30 > zipBytes.length || zipBytes.readUInt32LE(item.localHeaderOffset) !== 0x04034b50) {
+      throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, `发行归档局部头损坏：${relPosix}`);
+    }
+    const localNameLen = zipBytes.readUInt16LE(item.localHeaderOffset + 26);
+    const localExtraLen = zipBytes.readUInt16LE(item.localHeaderOffset + 28);
+    const dataStart = item.localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + item.compressedSize;
+    if (dataEnd > zipBytes.length) {
+      throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, `发行归档压缩数据越界：${relPosix}`);
+    }
+    const compressedSlice = zipBytes.subarray(dataStart, dataEnd);
+    if (item.method === 0) return compressedSlice;
+    if (item.method === 8) {
+      return inflateRawSync(compressedSlice, {
+        maxOutputLength: Math.max(item.uncompressedSize + 1024, 4 * 1024 * 1024),
+      });
+    }
+    throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, `发行归档包含不支持的压缩方式（${item.method}）：${relPosix}`);
+  };
+
+  const digests: Record<string, string> = Object.create(null);
+  const queue: string[] = ['requirements.txt'];
+  const visited = new Set<string>();
+  while (queue.length > 0) {
+    const rel = queue.shift()!;
+    if (visited.has(rel)) continue;
+    visited.add(rel);
+    if (visited.size > 64) {
+      throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, '发行依赖清单引用文件数超限，已拒绝。');
+    }
+    const rawBytes = readEntryBytes(rel);
+    digests[rel] = createHash('sha256').update(rawBytes).digest('hex');
+    const nestedRefs = parsePipLocalReferencedFiles(rawBytes.toString('utf8'), rel, `发行归档依赖文件「${rel}」`);
+    for (const ref of nestedRefs) {
+      if (!visited.has(ref)) queue.push(ref);
+    }
+  }
+
+  const sortedDigests: Record<string, string> = {};
+  for (const key of Object.keys(digests).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+    sortedDigests[key] = digests[key]!;
+  }
+  return {
+    dependencyFileDigests: sortedDigests,
+    dependencyManifestSha256: computeExecutableManifestSha256(sortedDigests),
+  };
+}
+
+/**
+ * Verifies every pip dependency file (`requirements.txt` + transitive `-r`/`-c` includes) on disk
+ * against the Host-persisted release dependency manifest, and materializes a private Host-controlled
+ * copy under `stagingDir` so `pip install -r` consumes ONLY verified release bytes (W3R5-02).
+ */
+export async function verifyAndStageTrustedReleaseDependencyFiles(params: {
+  readonly comfyCodeDir: string;
+  readonly expectedDependencyFileDigests: Readonly<Record<string, string>>;
+  readonly expectedDependencyManifestSha256: string;
+  readonly stagingDir: string;
+  readonly platform?: NodeJS.Platform;
+}): Promise<{ readonly controlledRequirementsPath: string }> {
+  const platform = params.platform ?? process.platform;
+  if (!isValidSha256Hex(params.expectedDependencyManifestSha256)) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_ENTRYPOINT',
+      400,
+      '受管入口凭据缺少合法的依赖清单总摘要，拒绝执行 pip 依赖安装。',
+    );
+  }
+  const recomputedExpected = computeExecutableManifestSha256(params.expectedDependencyFileDigests);
+  if (!sha256Equal(recomputedExpected, params.expectedDependencyManifestSha256)) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_ENTRYPOINT',
+      400,
+      '受管入口凭据的依赖清单摘要自检不一致，拒绝执行 pip 依赖安装。',
+    );
+  }
+  if (!isValidSha256Hex(params.expectedDependencyFileDigests['requirements.txt'])) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_ENTRYPOINT',
+      400,
+      '受管入口凭据的依赖清单缺少 requirements.txt 绑定摘要，拒绝执行 pip 依赖安装。',
+    );
+  }
+
+  const validCode = await validateLocalFilesystemPath(params.comfyCodeDir, {
+    labelZh: 'ComfyUI 代码目录',
+    requireExists: true,
+    expectKind: 'dir',
+    platform,
+  });
+
+  const expectedMap = new Map<string, string>();
+  for (const [k, v] of Object.entries(params.expectedDependencyFileDigests)) {
+    if (!isValidSha256Hex(v)) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `依赖清单包含非法摘要项「${k}」，拒绝执行 pip 依赖安装。`,
+      );
+    }
+    expectedMap.set(k, v.trim().toLowerCase());
+  }
+
+  const queue: string[] = ['requirements.txt'];
+  const visited = new Set<string>();
+  const verifiedFiles = new Map<string, Buffer>();
+
+  while (queue.length > 0) {
+    const rel = queue.shift()!;
+    if (visited.has(rel)) continue;
+    visited.add(rel);
+    const expectedSha = expectedMap.get(rel);
+    if (!expectedSha) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `检测到未绑定到受信发行内容的依赖清单引用「${rel}」，已拒绝执行 pip。`,
+      );
+    }
+    const diskPath = path.join(validCode.realPath, ...rel.split('/'));
+    const validFile = await validateLocalFilesystemPath(diskPath, {
+      labelZh: `ComfyUI 依赖清单 ${rel}`,
+      requireExists: true,
+      expectKind: 'file',
+      platform,
+    });
+    if (!isPathInsideRoot(validCode.realPath, validFile.realPath)) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `依赖清单「${rel}」越出 ComfyUI 代码目录边界，已拒绝执行 pip。`,
+      );
+    }
+    const rawBytes = await readFile(validFile.realPath);
+    const actualSha = createHash('sha256').update(rawBytes).digest('hex');
+    if (!sha256Equal(actualSha, expectedSha)) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `检测到依赖清单「${rel}」内容与受信发行摘要不一致（疑似解压后被篡改），已拒绝执行 pip 安装器。`,
+      );
+    }
+    verifiedFiles.set(rel, rawBytes);
+    const nestedRefs = parsePipLocalReferencedFiles(rawBytes.toString('utf8'), rel, `依赖清单「${rel}」`);
+    for (const ref of nestedRefs) {
+      if (!expectedMap.has(ref)) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_ENTRYPOINT',
+          400,
+          `依赖清单「${rel}」引用了未登记文件「${ref}」，已拒绝执行 pip 安装器。`,
+        );
+      }
+      if (!visited.has(ref)) queue.push(ref);
+    }
+  }
+
+  // Ensure every bound dependency file in the manifest was verified and copy verified bytes to private stagingDir
+  for (const [rel, expectedSha] of expectedMap) {
+    if (!verifiedFiles.has(rel)) {
+      const diskPath = path.join(validCode.realPath, ...rel.split('/'));
+      const validFile = await validateLocalFilesystemPath(diskPath, {
+        labelZh: `ComfyUI 依赖清单 ${rel}`,
+        requireExists: true,
+        expectKind: 'file',
+        platform,
+      });
+      if (!isPathInsideRoot(validCode.realPath, validFile.realPath)) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_ENTRYPOINT',
+          400,
+          `依赖清单「${rel}」越出 ComfyUI 代码目录边界，已拒绝执行 pip。`,
+        );
+      }
+      const rawBytes = await readFile(validFile.realPath);
+      const actualSha = createHash('sha256').update(rawBytes).digest('hex');
+      if (!sha256Equal(actualSha, expectedSha)) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_ENTRYPOINT',
+          400,
+          `检测到依赖清单「${rel}」内容与受信发行摘要不一致（疑似解压后被篡改），已拒绝执行 pip 安装器。`,
+        );
+      }
+      verifiedFiles.set(rel, rawBytes);
+    }
+  }
+
+  for (const [rel, rawBytes] of verifiedFiles) {
+    const stagedTarget = path.join(params.stagingDir, ...rel.split('/'));
+    await mkdir(path.dirname(stagedTarget), { recursive: true, mode: 0o700 });
+    await writeFile(stagedTarget, rawBytes, { mode: 0o600 });
+  }
+
+  return {
+    controlledRequirementsPath: path.join(params.stagingDir, 'requirements.txt'),
+  };
+}
+
 export function assertExecutableManifestExactMatch(
   actual: ExecutableSourceManifest,
   expectedDigests: Readonly<Record<string, string>>,
@@ -2969,6 +3343,7 @@ export async function buildVerifiedEntrypointTrustRecord(params: {
   readonly releaseVersion?: string;
   readonly releaseArchiveSha256?: string;
   readonly releaseVerificationKind: EntrypointReleaseVerificationKind;
+  readonly dependencyManifest?: ReleaseDependencyManifest;
   readonly installState?: 'staged_extract' | 'completed';
   readonly installCompletedAt?: string;
   readonly platform?: NodeJS.Platform;
@@ -3027,6 +3402,12 @@ export async function buildVerifiedEntrypointTrustRecord(params: {
     executableManifestVersion: EXECUTABLE_MANIFEST_VERSION,
     executableFileDigests: fullManifest.executableFileDigests,
     executableManifestSha256: fullManifest.executableManifestSha256,
+    ...(params.dependencyManifest
+      ? {
+          dependencyFileDigests: params.dependencyManifest.dependencyFileDigests,
+          dependencyManifestSha256: params.dependencyManifest.dependencyManifestSha256,
+        }
+      : {}),
     ...(params.releaseVersion ? { releaseVersion: params.releaseVersion } : {}),
     ...(params.releaseArchiveSha256
       ? { releaseArchiveSha256: params.releaseArchiveSha256.trim().toLowerCase() }

@@ -46,14 +46,17 @@ import {
   buildVerifiedInterpreterTrustRecord,
   collectComfyExecutableSourceManifest,
   computeExecutableSourceManifestFromZipBuffer,
+  computeReleaseDependencyManifestFromZipBuffer,
   type ExecutionTrustContext,
   inspectPeBinaryBuffer,
   loadManagedInstallTrustRecords,
   OFFICIAL_COMFY_RELEASE_SHA256,
   OFFICIAL_COMFY_RELEASE_VERSION,
+  type ReleaseDependencyManifest,
   type VerifiedEntrypointTrustRecord,
   upsertVerifiedEntrypointTrustRecord,
   upsertVerifiedInterpreterTrustRecord,
+  verifyAndStageTrustedReleaseDependencyFiles,
   verifyTrustedBasePythonForBootstrap,
   verifyTrustedBootstrapVenvInterpreter,
   verifyTrustedComfyLayout,
@@ -2462,6 +2465,7 @@ export class BootstrapProvisioner {
         }
 
         // Stage 3: Fetch & Independently Verify Official ComfyUI Release ZIP (Zip-Slip Guarded + Split Entrypoint Credential)
+        let stagedDependencyManifest: ReleaseDependencyManifest | null = null;
         let comfyReusable = false;
         if (Boolean(cp?.comfyExtracted) && existsSync(mainPyTarget)) {
           if (sim) {
@@ -2479,6 +2483,34 @@ export class BootstrapProvisioner {
                 403,
                 '检测到 ComfyUI 断点文件，但宿主受管入口凭据中缺少对应独立核验摘要，拒绝复用未验证代码树。',
               );
+            }
+            const persistedNow = [
+              ...(trustCtx.trustRecords ?? []),
+              ...(trustCtx.hostStateDir
+                ? await loadManagedInstallTrustRecords(trustCtx.hostStateDir, process.platform)
+                : []),
+            ];
+            const normCodeDir =
+              process.platform === 'win32'
+                ? path.normalize(verifiedComfy.comfyCodeDir).toLowerCase()
+                : path.normalize(verifiedComfy.comfyCodeDir);
+            const matchedEntryRec = persistedNow.find(
+              (r): r is VerifiedEntrypointTrustRecord =>
+                r.schemaVersion === 2 &&
+                r.credentialKind === 'entrypoint' &&
+                r.sourceKind === 'bootstrap_managed' &&
+                (process.platform === 'win32'
+                  ? path.normalize(r.comfyCodeDir).toLowerCase() === normCodeDir
+                  : path.normalize(r.comfyCodeDir) === normCodeDir),
+            );
+            if (
+              matchedEntryRec?.dependencyFileDigests &&
+              matchedEntryRec.dependencyManifestSha256
+            ) {
+              stagedDependencyManifest = {
+                dependencyFileDigests: matchedEntryRec.dependencyFileDigests,
+                dependencyManifestSha256: matchedEntryRec.dependencyManifestSha256,
+              };
             }
             const expectedReleaseSha = (
               this.opts.expectedComfyReleaseSha256?.trim() || OFFICIAL_COMFY_RELEASE_SHA256
@@ -2543,6 +2575,7 @@ export class BootstrapProvisioner {
             | null = null;
           if (!sim) {
             expectedArchiveManifest = computeExecutableSourceManifestFromZipBuffer(zipBytes);
+            stagedDependencyManifest = computeReleaseDependencyManifestFromZipBuffer(zipBytes);
             const stageCodeDir = path.join(
               ticket.targetRootDir,
               `.comfy-stage-${process.pid}-${randomBytes(4).toString('hex')}`,
@@ -2595,6 +2628,7 @@ export class BootstrapProvisioner {
               releaseVersion: OFFICIAL_COMFY_RELEASE_VERSION,
               releaseArchiveSha256,
               releaseVerificationKind: stagedReleaseVerificationKind,
+              ...(stagedDependencyManifest ? { dependencyManifest: stagedDependencyManifest } : {}),
               installState: 'staged_extract',
             });
             if (
@@ -2647,57 +2681,79 @@ export class BootstrapProvisioner {
                 : '✓ [仿真器] 已安装 AMD Windows ROCm 7.2.1 cp312 轮子与核心依赖',
             );
           } else {
-            const verifiedPipPy = await verifyTrustedBootstrapVenvInterpreter({
-              venvPythonPath,
-              targetRootDir: ticket.targetRootDir,
-              trustContext: trustCtx,
-            });
-            if (ticket.effectiveHardwareProfile === 'cuda_nvidia') {
+            // W3R5-02: Bind pip's actual dependency inputs (`requirements.txt` + local `-r`/`-c` includes)
+            // to the verified release archive manifest BEFORE invoking ANY pip installer command, and stage
+            // a private Host-controlled copy so mutable disk edits cannot alter what pip installs!
+            if (!stagedDependencyManifest) {
+              throw new BootstrapError(
+                'E_BOOTSTRAP_INVALID_TARGET',
+                403,
+                '受管部署入口凭据缺少绑定到受信发行归档的依赖清单摘要（requirements.txt），已拒绝执行 pip 安装器。',
+              );
+            }
+            const reqStageDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-comfy-reqs-'));
+            try {
+              const { controlledRequirementsPath } = await verifyAndStageTrustedReleaseDependencyFiles({
+                comfyCodeDir: ticket.comfyCodeDir,
+                expectedDependencyFileDigests: stagedDependencyManifest.dependencyFileDigests,
+                expectedDependencyManifestSha256: stagedDependencyManifest.dependencyManifestSha256,
+                stagingDir: reqStageDir,
+                platform: process.platform,
+              });
+              const verifiedPipPy = await verifyTrustedBootstrapVenvInterpreter({
+                venvPythonPath,
+                targetRootDir: ticket.targetRootDir,
+                trustContext: trustCtx,
+              });
+              if (ticket.effectiveHardwareProfile === 'cuda_nvidia') {
+                await this.subprocessRunner({
+                  command: verifiedPipPy.pythonExecPath,
+                  args: [
+                    '-m',
+                    'pip',
+                    'install',
+                    'torch',
+                    'torchvision',
+                    'torchaudio',
+                    '--index-url',
+                    'https://download.pytorch.org/whl/cu128',
+                  ],
+                  cwd: ticket.comfyCodeDir,
+                  signal,
+                  onLine: (l) => this.pushLog(l),
+                });
+              } else {
+                await this.subprocessRunner({
+                  command: verifiedPipPy.pythonExecPath,
+                  args: ['-m', 'pip', 'install', '--no-cache-dir', ...AMD_WINDOWS_ROCM_CP312_WHEELS],
+                  cwd: ticket.comfyCodeDir,
+                  signal,
+                  onLine: (l) => this.pushLog(l),
+                });
+              }
+              const verifiedReqPy = await verifyTrustedBootstrapVenvInterpreter({
+                venvPythonPath,
+                targetRootDir: ticket.targetRootDir,
+                trustContext: trustCtx,
+              });
               await this.subprocessRunner({
-                command: verifiedPipPy.pythonExecPath,
+                command: verifiedReqPy.pythonExecPath,
                 args: [
                   '-m',
                   'pip',
                   'install',
-                  'torch',
-                  'torchvision',
-                  'torchaudio',
-                  '--index-url',
-                  'https://download.pytorch.org/whl/cu128',
+                  '-r',
+                  controlledRequirementsPath,
+                  '-i',
+                  ticket.mirrorStatus.pypiIndexUrl,
                 ],
                 cwd: ticket.comfyCodeDir,
                 signal,
                 onLine: (l) => this.pushLog(l),
               });
-            } else {
-              await this.subprocessRunner({
-                command: verifiedPipPy.pythonExecPath,
-                args: ['-m', 'pip', 'install', '--no-cache-dir', ...AMD_WINDOWS_ROCM_CP312_WHEELS],
-                cwd: ticket.comfyCodeDir,
-                signal,
-                onLine: (l) => this.pushLog(l),
-              });
+            } finally {
+              await rm(reqStageDir, { recursive: true, force: true }).catch(() => {});
             }
-            const verifiedReqPy = await verifyTrustedBootstrapVenvInterpreter({
-              venvPythonPath,
-              targetRootDir: ticket.targetRootDir,
-              trustContext: trustCtx,
-            });
-            await this.subprocessRunner({
-              command: verifiedReqPy.pythonExecPath,
-              args: [
-                '-m',
-                'pip',
-                'install',
-                '-r',
-                path.join(ticket.comfyCodeDir, 'requirements.txt'),
-                '-i',
-                ticket.mirrorStatus.pypiIndexUrl,
-              ],
-              cwd: ticket.comfyCodeDir,
-              signal,
-              onLine: (l) => this.pushLog(l),
-            });
           }
           await this.saveCheckpoint(ticket.targetRootDir, {
             hardwareProfile: ticket.effectiveHardwareProfile,
@@ -2907,6 +2963,13 @@ export class BootstrapProvisioner {
               stagedReleaseArchiveSha256 !== null
                 ? stagedReleaseVerificationKind
                 : matchedStagedRec.releaseVerificationKind;
+            const completedDependencyManifest: ReleaseDependencyManifest | undefined =
+              matchedStagedRec.dependencyFileDigests && matchedStagedRec.dependencyManifestSha256
+                ? {
+                    dependencyFileDigests: matchedStagedRec.dependencyFileDigests,
+                    dependencyManifestSha256: matchedStagedRec.dependencyManifestSha256,
+                  }
+                : undefined;
             const completedEntryRecord = await buildVerifiedEntrypointTrustRecord({
               sourceKind: 'bootstrap_managed',
               installRootDir: ticket.targetRootDir,
@@ -2914,6 +2977,7 @@ export class BootstrapProvisioner {
               releaseVersion: OFFICIAL_COMFY_RELEASE_VERSION,
               releaseArchiveSha256: completedReleaseSha,
               releaseVerificationKind: completedVerificationKind,
+              ...(completedDependencyManifest ? { dependencyManifest: completedDependencyManifest } : {}),
               installState: 'completed',
               installCompletedAt: new Date(this.now()).toISOString(),
             });

@@ -2054,4 +2054,163 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
         .entrypointTrustAnchor,
     ).toBe('host_trust_record');
   });
+
+  it('W3R5-02 (bootstrap resume dependency binding): rejects tampered requirements.txt between extract and pip with 0 installer calls, and succeeds cleanly on legitimate resume', async () => {
+    const dshHome = path.join(tempRoot, 'w3r5-deps-dsh');
+    const dshRuntime = await createIsolatedDshPythonRuntime(dshHome);
+    const dshLauncherBytes = await readFile(dshRuntime.venvLauncherTemplatePath);
+
+    const officialReqContent = 'safetensors>=0.4.2\neinops>=0.7.0\n';
+    const releaseZip = buildUncompressedZipBuffer([
+      {
+        name: 'ComfyUI-0.3.27/main.py',
+        content:
+          'import folder_paths\nimport server\nimport execution\nimport nodes\nfrom comfy import options\nprint("Official v0.3.27")\n',
+      },
+      { name: 'ComfyUI-0.3.27/folder_paths.py', content: '# folder_paths\n' },
+      { name: 'ComfyUI-0.3.27/server.py', content: '# server\n' },
+      { name: 'ComfyUI-0.3.27/execution.py', content: '# execution\n' },
+      { name: 'ComfyUI-0.3.27/nodes.py', content: '# nodes\n' },
+      { name: 'ComfyUI-0.3.27/comfy/__init__.py', content: '# comfy\n' },
+      { name: 'ComfyUI-0.3.27/comfy/options.py', content: 'OPT = 1\n' },
+      { name: 'ComfyUI-0.3.27/requirements.txt', content: officialReqContent },
+    ]);
+    const releaseZipSha = createHash('sha256').update(releaseZip).digest('hex');
+
+    const targetDir = path.join(tempRoot, 'w3r5-deps-target');
+    const stateDir = path.join(tempRoot, 'w3r5-deps-state');
+    const trustCtx: ExecutionTrustContext = {
+      dshHome,
+      hostStateDir: stateDir,
+      trustedReleaseDigests: [releaseZipSha],
+      disableOsDistroDiscovery: true,
+      verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
+    };
+
+    let phase: 'initial_interrupt' | 'tampered_resume' | 'clean_resume' = 'initial_interrupt';
+    let tamperedResumeSubprocessCalls = 0;
+    let cleanResumeReqFileContent = '';
+
+    const prov = new BootstrapProvisioner({
+      getProxyUrl: () => '',
+      dshHome,
+      hostStateDir: stateDir,
+      expectedComfyReleaseSha256: releaseZipSha,
+      trustContext: trustCtx,
+      detectGpu: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+      detectHostGpu: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+      getDefaultTargetRoot: async () => targetDir,
+      getCurrentActiveAssetRoot: () => path.join(targetDir, 'ComfyUI-Shared'),
+      getInstalledModelFiles: async () => ({
+        checkpoints: [],
+        unetModels: [],
+        clipModels: [],
+        vaeModels: [],
+        upscaleModels: [],
+      }),
+      dnsLookup: async () => ['93.184.216.34'],
+      fetchImpl: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === 'HEAD') return new Response(null, { status: 200 });
+        return new Response(new Uint8Array(releaseZip), {
+          status: 200,
+          headers: { 'content-type': 'application/zip', 'content-length': String(releaseZip.length) },
+        });
+      }) as typeof fetch,
+      statfsImpl: async () => ({ bavail: 40_000_000, blocks: 80_000_000, bsize: 4096 }),
+      subprocessRunner: async ({ args }) => {
+        if (args[0] === '-m' && args[1] === 'venv') {
+          const venvDir = args[2]!;
+          const pyBin =
+            process.platform === 'win32'
+              ? path.join(venvDir, 'Scripts', 'python.exe')
+              : path.join(venvDir, 'bin', 'python');
+          await mkdir(path.dirname(pyBin), { recursive: true });
+          await writeFile(path.join(venvDir, 'pyvenv.cfg'), `home = ${dshRuntime.basePythonDir}\n`, 'utf8');
+          await writeFile(pyBin, dshLauncherBytes);
+          return;
+        }
+        if (phase === 'initial_interrupt' && args.includes('torch')) {
+          // Interrupt right at the start of Stage 4 (after Stage 3 extraction succeeded, before deps installed)
+          throw new Error('simulated_network_drop_before_pip_deps');
+        }
+        if (phase === 'tampered_resume') {
+          tamperedResumeSubprocessCalls += 1;
+          return;
+        }
+        if (phase === 'clean_resume' && args.includes('-r')) {
+          const rIdx = args.indexOf('-r');
+          const consumedReqPath = args[rIdx + 1]!;
+          cleanResumeReqFileContent = await readFile(consumedReqPath, 'utf8');
+        }
+      },
+    });
+
+    // Step 1: Run initial deploy until Stage 3 completes & Stage 4 interrupts before deps install
+    const plan1 = await prov.preparePlan({
+      mode: 'full_engine_and_models',
+      targetRootDir: targetDir,
+      hardwareProfile: 'cuda_nvidia',
+      selectedPacks: [],
+      origin: 'ui',
+    });
+    await prov.startApprovedBootstrap({
+      planId: plan1.jobId,
+      confirmationToken: plan1.ticket!.confirmationToken!,
+      userConfirmed: true,
+    });
+    const run1 = await prov.waitForIdle();
+    expect(run1?.status).toBe('failed');
+    expect(run1?.errorZh).toMatch(/simulated_network_drop_before_pip_deps/);
+
+    const comfyCodeDir = path.join(targetDir, 'ComfyUI');
+    const diskReqPath = path.join(comfyCodeDir, 'requirements.txt');
+    expect(await readFile(diskReqPath, 'utf8')).toBe(officialReqContent);
+
+    // Step 2: Modify ONLY `requirements.txt` (every `.py` file stays 100% untouched!) ->
+    //         resuming MUST fail BEFORE invoking pip/subprocessRunner even ONCE!
+    await writeFile(
+      diskReqPath,
+      `${officialReqContent}evil-injected-dep==9.9.9\n`,
+      'utf8',
+    );
+    phase = 'tampered_resume';
+    const plan2 = await prov.preparePlan({
+      mode: 'full_engine_and_models',
+      targetRootDir: targetDir,
+      hardwareProfile: 'cuda_nvidia',
+      selectedPacks: [],
+      origin: 'ui',
+    });
+    await prov.startApprovedBootstrap({
+      planId: plan2.jobId,
+      confirmationToken: plan2.ticket!.confirmationToken!,
+      userConfirmed: true,
+    });
+    const run2 = await prov.waitForIdle();
+    expect(run2?.status).toBe('failed');
+    expect(run2?.errorZh).toMatch(/依赖|requirements|摘要|篡改|拒绝|清单/);
+    expect(tamperedResumeSubprocessCalls).toBe(0);
+
+    // Step 3: Restore exact verified `requirements.txt` -> legitimate resume MUST succeed and feed verified bytes to pip!
+    await writeFile(diskReqPath, officialReqContent, 'utf8');
+    phase = 'clean_resume';
+    const plan3 = await prov.preparePlan({
+      mode: 'full_engine_and_models',
+      targetRootDir: targetDir,
+      hardwareProfile: 'cuda_nvidia',
+      selectedPacks: [],
+      origin: 'ui',
+    });
+    await prov.startApprovedBootstrap({
+      planId: plan3.jobId,
+      confirmationToken: plan3.ticket!.confirmationToken!,
+      userConfirmed: true,
+    });
+    const completed = await prov.waitForIdle();
+    expect(completed?.status).toBe('completed');
+    expect(cleanResumeReqFileContent).toBe(officialReqContent);
+
+    const verifiedFinal = await verifyTrustedComfyLayout(comfyCodeDir, process.platform, trustCtx);
+    expect(verifiedFinal.entrypointTrustAnchor).toBe('host_trust_record');
+  });
 });
