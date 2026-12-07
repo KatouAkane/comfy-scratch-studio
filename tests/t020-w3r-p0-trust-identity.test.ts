@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -13,6 +13,7 @@ import {
   BootstrapProvisioner,
   clearAuthenticodeCacheForTest,
   createHostSettingsReader,
+  CustomNodeError,
   CustomNodeManager,
   EnvSecurityError,
   type ExecutionTrustContext,
@@ -2541,5 +2542,409 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
     await expect(pmWithMat.ensureReady()).resolves.toContain('127.0.0.1:18349');
     expect(autoSpawns).toBe(1);
     await pmWithMat.stop();
+  });
+
+  it('W3R6-01 (single-file custom_nodes independent authorization): rejects unauthorized pre-existing single-file nodes on static/OS first enrollment, verifies release-bundled files against trusted release digest, and enforces independent authorization + tamper detection for third-party single-file nodes', async () => {
+    // 1. Static config first enrollment MUST reject unauthorized pre-existing single-file `.py` under custom_nodes/
+    //    and persist ZERO credentials!
+    const staticStateDir = path.join(tempRoot, 'w3r6-sf-static-state');
+    const staticLayout = await createMockTrustedComfyLayout(path.join(tempRoot, 'w3r6-sf-static'));
+    const staticCnDir = path.join(staticLayout.comfyCodeDir, 'custom_nodes');
+    await mkdir(staticCnDir, { recursive: true });
+    const staticSingleFileContent = 'NODE_CLASS_MAPPINGS = {"EvilSingleFile": object}\n';
+    await writeFile(path.join(staticCnDir, 'evil_single_node.py'), staticSingleFileContent, 'utf8');
+    // Non-loadable / disabled files must NOT falsely block enrollment once loadable nodes are authorized
+    await writeFile(path.join(staticCnDir, 'example_node.py.example'), '# example only\n', 'utf8');
+    await writeFile(path.join(staticCnDir, 'ignored_node.py.disabled'), '# disabled\n', 'utf8');
+
+    const staticCtxUnauth: ExecutionTrustContext = {
+      hostStateDir: staticStateDir,
+      hostConfiguredInstallDir: staticLayout.comfyCodeDir,
+      disableOsDistroDiscovery: true,
+      verifyAuthenticode: staticLayout.trustContext.verifyAuthenticode,
+    };
+    await expect(
+      verifyTrustedComfyLayout(staticLayout.comfyCodeDir, process.platform, staticCtxUnauth),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    expect(existsSync(path.join(staticStateDir, TRUSTED_EXECUTION_RECORDS_FILENAME))).toBe(false);
+
+    // 2. OS-registered distro first enrollment MUST reject unauthorized pre-existing single-file `.py` with 0 spawns & 0 records!
+    const osStateDir = path.join(tempRoot, 'w3r6-sf-os-state');
+    const osLayout = await createMockTrustedComfyLayout(path.join(tempRoot, 'w3r6-sf-os'));
+    const osCnDir = path.join(osLayout.comfyCodeDir, 'custom_nodes');
+    await mkdir(osCnDir, { recursive: true });
+    const osSingleContent = 'NODE_CLASS_MAPPINGS = {"OsEvilSingle": object}\n';
+    await writeFile(path.join(osCnDir, 'os_evil_single.py'), osSingleContent, 'utf8');
+
+    const osCtxUnauth: ExecutionTrustContext = {
+      hostStateDir: osStateDir,
+      osRegisteredDistroRoots: [osLayout.comfyCodeDir],
+      disableOsDistroDiscovery: true,
+      verifyAuthenticode: osLayout.trustContext.verifyAuthenticode,
+    };
+    let osSpawnCount = 0;
+    const osPm = new ProcessManager({
+      settings: createHostSettingsReader({
+        simulatorMode: 'disabled',
+        comfyBaseUrl: 'http://127.0.0.1:18351',
+        comfyInstallDir: osLayout.comfyCodeDir,
+        comfySharedDir: osLayout.sharedDir,
+        pythonExecPath: osLayout.pythonExecPath,
+      }),
+      probeReady: async () => false,
+      runtimeTempDir: path.join(tempRoot, 'rt-w3r6-sf-os'),
+      trustContext: osCtxUnauth,
+      spawner: () => {
+        osSpawnCount += 1;
+        return new FakeChildProcess(9351);
+      },
+      processTreeKiller: async () => {},
+      isPidAlive: () => false,
+    });
+    await expect(osPm.ensureReady()).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    expect(osSpawnCount).toBe(0);
+    expect(existsSync(path.join(osStateDir, TRUSTED_EXECUTION_RECORDS_FILENAME))).toBe(false);
+
+    // 3. Release-bundled single-file node (`custom_nodes/websocket_image_save.py`):
+    //    MUST require matching trusted release material; untrusted/forged archive or tampered disk bytes MUST fail!
+    const relStateDir = path.join(tempRoot, 'w3r6-sf-rel-state');
+    const relLayout = await createMockTrustedComfyLayout(path.join(tempRoot, 'w3r6-sf-rel'));
+    const relCnDir = path.join(relLayout.comfyCodeDir, 'custom_nodes');
+    await mkdir(relCnDir, { recursive: true });
+    const officialWsSaveContent = '# Official ComfyUI websocket_image_save.py\nNODE_CLASS_MAPPINGS = {}\n';
+    await writeFile(path.join(relCnDir, 'websocket_image_save.py'), officialWsSaveContent, 'utf8');
+    await writeFile(path.join(relCnDir, 'example_node.py.example'), '# sample\n', 'utf8');
+
+    const officialRelZip = buildUncompressedZipBuffer([
+      { name: 'ComfyUI-0.3.27/main.py', content: await readFile(path.join(relLayout.comfyCodeDir, 'main.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/folder_paths.py', content: await readFile(path.join(relLayout.comfyCodeDir, 'folder_paths.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/server.py', content: await readFile(path.join(relLayout.comfyCodeDir, 'server.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/execution.py', content: await readFile(path.join(relLayout.comfyCodeDir, 'execution.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/nodes.py', content: await readFile(path.join(relLayout.comfyCodeDir, 'nodes.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/comfy/__init__.py', content: await readFile(path.join(relLayout.comfyCodeDir, 'comfy', '__init__.py'), 'utf8') },
+      { name: 'ComfyUI-0.3.27/custom_nodes/websocket_image_save.py', content: officialWsSaveContent },
+      { name: 'ComfyUI-0.3.27/requirements.txt', content: 'safetensors>=0.4.2\n' },
+    ]);
+    const officialRelZipSha = createHash('sha256').update(officialRelZip).digest('hex');
+
+    // 3a. Without release material -> reject & 0 records
+    const relBaseCtx: ExecutionTrustContext = {
+      hostStateDir: relStateDir,
+      hostConfiguredInstallDir: relLayout.comfyCodeDir,
+      disableOsDistroDiscovery: true,
+      verifyAuthenticode: relLayout.trustContext.verifyAuthenticode,
+    };
+    await expect(
+      verifyTrustedComfyLayout(relLayout.comfyCodeDir, process.platform, relBaseCtx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    expect(existsSync(path.join(relStateDir, TRUSTED_EXECUTION_RECORDS_FILENAME))).toBe(false);
+
+    // 3b. Forged release archive NOT in trustedReleaseDigests -> reject & 0 records
+    await expect(
+      verifyTrustedComfyLayout(relLayout.comfyCodeDir, process.platform, {
+        ...relBaseCtx,
+        verifiedReleaseArchives: [officialRelZip],
+      }),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    expect(existsSync(path.join(relStateDir, TRUSTED_EXECUTION_RECORDS_FILENAME))).toBe(false);
+
+    // 3c. Trusted release archive supplied, but disk file is tampered -> reject & 0 records
+    await writeFile(path.join(relCnDir, 'websocket_image_save.py'), '# TAMPERED_WS_SAVE\n', 'utf8');
+    await expect(
+      verifyTrustedComfyLayout(relLayout.comfyCodeDir, process.platform, {
+        ...relBaseCtx,
+        trustedReleaseDigests: [officialRelZipSha],
+        verifiedReleaseArchives: [officialRelZip],
+      }),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    expect(existsSync(path.join(relStateDir, TRUSTED_EXECUTION_RECORDS_FILENAME))).toBe(false);
+
+    // 3d. Restore official file + supply trusted release archive -> succeeds & pins into entrypoint manifest!
+    await writeFile(path.join(relCnDir, 'websocket_image_save.py'), officialWsSaveContent, 'utf8');
+    const relOk = await verifyTrustedComfyLayout(relLayout.comfyCodeDir, process.platform, {
+      ...relBaseCtx,
+      trustedReleaseDigests: [officialRelZipSha],
+      verifiedReleaseArchives: [officialRelZip],
+    });
+    expect(relOk.entrypointTrustAnchor).toBe('host_static_config');
+    // Post-enrollment tamper of release-bundled single-file node MUST be caught!
+    await writeFile(path.join(relCnDir, 'websocket_image_save.py'), '# POST_ENROLL_TAMPER\n', 'utf8');
+    await expect(
+      verifyTrustedComfyLayout(relLayout.comfyCodeDir, process.platform, relBaseCtx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+
+    // 4. Independent authorization for third-party single-file node (archive on static, digest map on OS):
+    //    mismatched material rejects; valid material enrolls as extension credential, detects tamper, and allows disable!
+    const staticSingleZip = buildUncompressedZipBuffer([
+      { name: 'evil_single_pkg-v1/evil_single_node.py', content: staticSingleFileContent },
+    ]);
+    const staticSingleZipSha = createHash('sha256').update(staticSingleZip).digest('hex');
+    const wrongSingleZip = buildUncompressedZipBuffer([
+      { name: 'evil_single_pkg-v1/evil_single_node.py', content: '# DIFFERENT\n' },
+    ]);
+    const wrongSingleZipSha = createHash('sha256').update(wrongSingleZip).digest('hex');
+
+    await expect(
+      verifyTrustedComfyLayout(staticLayout.comfyCodeDir, process.platform, {
+        ...staticCtxUnauth,
+        authorizedExtensions: [
+          {
+            extensionDirName: 'evil_single_node.py',
+            archiveSha256: wrongSingleZipSha,
+            verifiedArchiveBytes: wrongSingleZip,
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    expect(existsSync(path.join(staticStateDir, TRUSTED_EXECUTION_RECORDS_FILENAME))).toBe(false);
+
+    const staticSingleOk = await verifyTrustedComfyLayout(staticLayout.comfyCodeDir, process.platform, {
+      ...staticCtxUnauth,
+      authorizedExtensions: [
+        {
+          extensionDirName: 'evil_single_node.py',
+          archiveSha256: staticSingleZipSha,
+          verifiedArchiveBytes: staticSingleZip,
+        },
+      ],
+    });
+    expect(staticSingleOk.entrypointTrustAnchor).toBe('host_static_config');
+
+    // Verify it is stored as an independent extension credential and NOT baked into the entrypoint manifest
+    const persistedStaticRecs = await loadManagedInstallTrustRecords(staticStateDir, process.platform);
+    const persistedEntry = persistedStaticRecs.find(
+      (r): r is VerifiedEntrypointTrustRecord => r.schemaVersion === 2 && r.credentialKind === 'entrypoint',
+    );
+    expect(persistedEntry?.executableFileDigests?.['custom_nodes/evil_single_node.py']).toBeUndefined();
+
+    // Tampering authorized single-file node after enrollment MUST be rejected!
+    await writeFile(path.join(staticCnDir, 'evil_single_node.py'), '# TAMPERED_SINGLE_FILE\n', 'utf8');
+    await expect(
+      verifyTrustedComfyLayout(staticLayout.comfyCodeDir, process.platform, staticCtxUnauth),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+
+    // Restoring or disabling (.disabled) authorized single-file node keeps entrypoint trust valid!
+    await writeFile(path.join(staticCnDir, 'evil_single_node.py'), staticSingleFileContent, 'utf8');
+    expect(
+      (await verifyTrustedComfyLayout(staticLayout.comfyCodeDir, process.platform, staticCtxUnauth))
+        .entrypointTrustAnchor,
+    ).toBe('host_trust_record');
+    await rename(
+      path.join(staticCnDir, 'evil_single_node.py'),
+      path.join(staticCnDir, 'evil_single_node.py.disabled'),
+    );
+    expect(
+      (await verifyTrustedComfyLayout(staticLayout.comfyCodeDir, process.platform, staticCtxUnauth))
+        .entrypointTrustAnchor,
+    ).toBe('host_trust_record');
+
+    // OS-registered distro single-file authorization via expected digest manifest
+    const osSingleSha = createHash('sha256').update(osSingleContent, 'utf8').digest('hex');
+    const osSingleOk = await verifyTrustedComfyLayout(osLayout.comfyCodeDir, process.platform, {
+      ...osCtxUnauth,
+      authorizedExtensions: [
+        {
+          extensionDirName: 'os_evil_single.py',
+          executableFileDigests: { 'os_evil_single.py': osSingleSha },
+        },
+      ],
+    });
+    expect(osSingleOk.entrypointTrustAnchor).toBe('os_registered_distro');
+  });
+
+  it('W3R6-02 (managed publish rollback failure reporting & recovery): reports unrestored directories and retained backups when rollback cannot clear/restore, instead of swallowing errors', async () => {
+    const stateDir = path.join(tempRoot, 'w3r6-rb-state');
+    await mkdir(stateDir, { recursive: true });
+    const layout = await createMockTrustedComfyLayout(path.join(tempRoot, 'w3r6-rb-layout'), {
+      hostStateDir: stateDir,
+    });
+    const trustCtx: ExecutionTrustContext = {
+      ...layout.trustContext,
+      hostStateDir: stateDir,
+    };
+
+    const nodeSim = new CustomNodeSimulator();
+    await nodeSim.start();
+    cleanups.push(() => nodeSim.stop());
+
+    const runMockPip = async (params: { readonly args: readonly string[] }) => {
+      const { args } = params;
+      const rIdx = args.indexOf('-r');
+      const reportIdx = args.indexOf('--report');
+      if (args.includes('--dry-run') && reportIdx >= 0) {
+        const filteredTxt = rIdx >= 0 ? await readFile(args[rIdx + 1]!, 'utf8') : '';
+        const pkgLines = filteredTxt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        const installEntries = pkgLines.map((line) => {
+          const pkgName = line.split(/[<>=!~;\s]/)[0]!;
+          const whl = nodeSim.getMockWheelArtifact(pkgName, '1.0.0');
+          return {
+            metadata: { name: pkgName, version: '1.0.0' },
+            download_info: { url: whl.url, archive_info: { hashes: { sha256: whl.sha256 } } },
+          };
+        });
+        await writeFile(args[reportIdx + 1]!, JSON.stringify({ install: installEntries }), 'utf8');
+      }
+    };
+
+    const cnDir = path.join(layout.comfyCodeDir, 'custom_nodes');
+    const ggufDir = path.join(cnDir, 'ComfyUI-GGUF');
+    const ggufInit = path.join(ggufDir, '__init__.py');
+
+    // Baseline v1 install
+    const baseMgr = new CustomNodeManager({
+      getTargetEnvironment: () => ({
+        simulatorMode: 'disabled',
+        comfyCodeDir: layout.comfyCodeDir,
+        customNodesDir: cnDir,
+        pythonExecPath: layout.pythonExecPath,
+        pythonExists: true,
+        detectedTorchVersion: '2.11.0+cu128',
+        proxyUrl: '',
+      }),
+      trustContext: trustCtx,
+      simulator: nodeSim,
+      allowedOutboundOrigins: [nodeSim.baseUrl],
+      pypiIndexUrl: `${nodeSim.baseUrl}/simple`,
+      subprocessRunner: runMockPip,
+    });
+    const prepBase = await baseMgr.prepareInstall({ selectedNodes: ['comfyui_gguf'], origin: 'ui' });
+    const doneBase = await baseMgr.startApprovedInstall({
+      ticketId: prepBase.ticket!.ticketId,
+      confirmationToken: prepBase.ticket!.confirmationToken!,
+      userConfirmed: true,
+    });
+    expect(doneBase.status).toBe('completed');
+    const baselineBytes = await readFile(ggufInit, 'utf8');
+
+    // Hold a simulated OS EBUSY lock on newly published finalDest right as upsertExtensionTrustRecord fails ->
+    // rollback rm(finalDest) throws EBUSY and MUST NOT be swallowed!
+    let finalDestLocked = true;
+    const lockedMgr = new CustomNodeManager({
+      getTargetEnvironment: () => ({
+        simulatorMode: 'disabled',
+        comfyCodeDir: layout.comfyCodeDir,
+        customNodesDir: cnDir,
+        pythonExecPath: layout.pythonExecPath,
+        pythonExists: true,
+        detectedTorchVersion: '2.11.0+cu128',
+        proxyUrl: '',
+      }),
+      trustContext: trustCtx,
+      simulator: nodeSim,
+      allowedOutboundOrigins: [nodeSim.baseUrl],
+      pypiIndexUrl: `${nodeSim.baseUrl}/simple`,
+      subprocessRunner: runMockPip,
+      publishOps: {
+        upsertExtensionTrustRecord: async () => {
+          throw new Error('ENOSPC: simulated credential write failure while dir busy');
+        },
+        rollbackRm: async (target, opts) => {
+          if (finalDestLocked && path.resolve(String(target)) === path.resolve(ggufDir)) {
+            throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+          }
+          return await rm(target, opts);
+        },
+      },
+    });
+    const prepLocked = await lockedMgr.prepareInstall({ selectedNodes: ['comfyui_gguf'], origin: 'ui' });
+    let caughtErr: unknown = null;
+    try {
+      await lockedMgr.startApprovedInstall({
+        ticketId: prepLocked.ticket!.ticketId,
+        confirmationToken: prepLocked.ticket!.confirmationToken!,
+        userConfirmed: true,
+      });
+    } catch (e) {
+      caughtErr = e;
+    }
+
+    // While still locked, retrying recovery MUST continue reporting E_NODE_ROLLBACK_INCOMPLETE!
+    expect(caughtErr).toBeInstanceOf(CustomNodeError);
+    const errWithRecovery = caughtErr as CustomNodeError;
+    expect(errWithRecovery.code).toBe('E_NODE_ROLLBACK_INCOMPLETE');
+    expect(errWithRecovery.message).toMatch(/回滚未完成|未恢复/);
+    expect(errWithRecovery.message).toContain('ComfyUI-GGUF');
+    expect(errWithRecovery.message).toMatch(/\.ComfyUI-GGUF\.bak-.*\.disabled/);
+    expect(errWithRecovery.rollbackRecovery?.originalError).toContain('simulated credential write failure while dir busy');
+    expect(errWithRecovery.rollbackRecovery?.unrestoredPaths).toContain(ggufDir);
+    expect(errWithRecovery.rollbackRecovery?.retainedBackups.length).toBe(1);
+    expect(errWithRecovery.rollbackRecovery?.retainedBackups[0]?.targetPath).toBe(ggufDir);
+    await expect(
+      lockedMgr.retryRollbackRecovery(errWithRecovery.rollbackRecovery!),
+    ).rejects.toMatchObject({ code: 'E_NODE_ROLLBACK_INCOMPLETE' });
+    const snap = lockedMgr.getActiveJob();
+    expect(snap?.status).toBe('failed');
+    expect(snap?.errorZh).toMatch(/回滚未完成|未恢复/);
+    expect(snap?.errorZh).toMatch(/\.ComfyUI-GGUF\.bak-.*\.disabled/);
+    expect(snap?.rollbackRecovery?.unrestoredPaths).toContain(ggufDir);
+
+    // Release lock -> retryable recovery removes uncommitted copy & restores intact v1 backup!
+    finalDestLocked = false;
+    const recoveryResult = await lockedMgr.retryRollbackRecovery(errWithRecovery.rollbackRecovery!);
+    expect(recoveryResult.restoredPaths).toContain(ggufDir);
+    expect(await readFile(ggufInit, 'utf8')).toBe(baselineBytes);
+    expect((await readdir(cnDir)).filter((n) => n.includes('.bak-'))).toEqual([]);
+    expect(
+      (await verifyTrustedComfyLayout(layout.comfyCodeDir, process.platform, trustCtx)).entrypointTrustAnchor,
+    ).toBe('host_trust_record');
+
+    // Sub-case 2: Rollback restore of BOTH active directory AND `.disabled` sibling fails -> reports both unrestored & backups, then recovers cleanly on retry!
+    const disabledSibling = path.join(cnDir, 'ComfyUI-GGUF.disabled');
+    await mkdir(disabledSibling, { recursive: true });
+    await writeFile(path.join(disabledSibling, 'old_disabled.txt'), 'PREV_DISABLED_MARKER\n', 'utf8');
+
+    const failRestoreMgr = new CustomNodeManager({
+      getTargetEnvironment: () => ({
+        simulatorMode: 'disabled',
+        comfyCodeDir: layout.comfyCodeDir,
+        customNodesDir: cnDir,
+        pythonExecPath: layout.pythonExecPath,
+        pythonExists: true,
+        detectedTorchVersion: '2.11.0+cu128',
+        proxyUrl: '',
+      }),
+      trustContext: trustCtx,
+      simulator: nodeSim,
+      allowedOutboundOrigins: [nodeSim.baseUrl],
+      pypiIndexUrl: `${nodeSim.baseUrl}/simple`,
+      subprocessRunner: runMockPip,
+      publishOps: {
+        rename: async () => {
+          throw Object.assign(new Error('EPERM: simulated publish rename failure'), { code: 'EPERM' });
+        },
+        rollbackRename: async (_src, dst) => {
+          throw Object.assign(new Error(`EBUSY: simulated restore failure for ${String(dst)}`), { code: 'EBUSY' });
+        },
+      },
+    });
+    const prepRestoreFail = await failRestoreMgr.prepareInstall({ selectedNodes: ['comfyui_gguf'], origin: 'ui' });
+    let restoreFailErr: unknown = null;
+    try {
+      await failRestoreMgr.startApprovedInstall({
+        ticketId: prepRestoreFail.ticket!.ticketId,
+        confirmationToken: prepRestoreFail.ticket!.confirmationToken!,
+        userConfirmed: true,
+      });
+    } catch (e) {
+      restoreFailErr = e;
+    }
+    expect(restoreFailErr).toBeInstanceOf(CustomNodeError);
+    const rf = restoreFailErr as CustomNodeError;
+    expect(rf.code).toBe('E_NODE_ROLLBACK_INCOMPLETE');
+    expect(rf.rollbackRecovery?.unrestoredPaths).toContain(ggufDir);
+    expect(rf.rollbackRecovery?.unrestoredPaths).toContain(disabledSibling);
+    expect(rf.rollbackRecovery?.retainedBackups.length).toBe(2);
+    expect(rf.message).toContain('ComfyUI-GGUF.disabled');
+
+    // Retry recovery with normal fs rename restores BOTH active & `.disabled` sibling byte-for-byte!
+    const retryDual = await baseMgr.retryRollbackRecovery(rf.rollbackRecovery!);
+    expect(retryDual.restoredPaths).toContain(ggufDir);
+    expect(retryDual.restoredPaths).toContain(disabledSibling);
+    expect(await readFile(ggufInit, 'utf8')).toBe(baselineBytes);
+    expect(await readFile(path.join(disabledSibling, 'old_disabled.txt'), 'utf8')).toBe('PREV_DISABLED_MARKER\n');
+    expect((await readdir(cnDir)).filter((n) => n.includes('.bak-'))).toEqual([]);
+    expect(
+      (await verifyTrustedComfyLayout(layout.comfyCodeDir, process.platform, trustCtx)).entrypointTrustAnchor,
+    ).toBe('host_trust_record');
   });
 });

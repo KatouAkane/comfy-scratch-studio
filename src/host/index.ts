@@ -5603,6 +5603,7 @@ export function apply(
               ok: false,
               code: err.code,
               error: err.message,
+              ...(err.rollbackRecovery ? { rollbackRecovery: err.rollbackRecovery } : {}),
             });
             return;
           }

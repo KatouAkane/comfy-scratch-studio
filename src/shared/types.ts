@@ -1141,6 +1141,20 @@ export type CustomNodeJobStatus =
   | 'completed'
   | 'failed';
 
+export interface CustomNodeRollbackBackupEntry {
+  readonly backupPath: string;
+  readonly targetPath: string;
+}
+
+export interface CustomNodeRollbackRecoveryInfo {
+  readonly nodeId: CuratedCustomNodeId;
+  readonly dirName: string;
+  readonly originalError: string;
+  readonly unrestoredPaths: readonly string[];
+  readonly retainedBackups: readonly CustomNodeRollbackBackupEntry[];
+  readonly failures: readonly string[];
+}
+
 export interface CustomNodeJobSnapshot {
   readonly jobId: string;
   readonly status: CustomNodeJobStatus;
@@ -1152,6 +1166,7 @@ export interface CustomNodeJobSnapshot {
   readonly logTail: readonly string[];
   readonly ticket: CustomNodeInstallTicket | null;
   readonly errorZh: string | null;
+  readonly rollbackRecovery?: CustomNodeRollbackRecoveryInfo | null;
   readonly origin: 'ui' | 'agent_tool';
   readonly updatedAt: string;
 }

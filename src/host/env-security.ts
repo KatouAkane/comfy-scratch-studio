@@ -1407,6 +1407,8 @@ export interface VerifiedExtensionTrustRecord {
   readonly installRootReal: string;
   readonly comfyCodeDir: string;
   readonly extensionDirName: string;
+  /** Whether the authorized extension under `custom_nodes/` is a directory package or a single loadable file. */
+  readonly extensionEntryKind?: 'dir' | 'file';
   readonly nodeId?: string;
   readonly pinnedTag?: string;
   readonly archiveSha256?: string;
@@ -2020,11 +2022,13 @@ export async function collectExecutableSourceManifestForDirectory(
   options: {
     readonly platform?: NodeJS.Platform;
     readonly excludeCustomNodeSubdirs?: boolean;
+    readonly excludeCustomNodeSingleFiles?: ReadonlySet<string>;
     readonly labelZh?: string;
   } = {},
 ): Promise<ExecutableSourceManifest> {
   const platform = options.platform ?? process.platform;
   const excludeCustomNodeSubdirs = options.excludeCustomNodeSubdirs === true;
+  const excludedSingleFiles = options.excludeCustomNodeSingleFiles;
   const labelZh = options.labelZh ?? 'ComfyUI 源码目录';
 
   const validatedRoot = await validateLocalFilesystemPath(rootDir, {
@@ -2124,6 +2128,14 @@ export async function collectExecutableSourceManifestForDirectory(
 
       if (!entry.isFile()) continue;
       if (!EXECUTABLE_PYTHON_FILE_RE.test(entry.name)) continue;
+      if (
+        excludeCustomNodeSubdirs &&
+        relPrefix === 'custom_nodes' &&
+        excludedSingleFiles &&
+        excludedSingleFiles.has(normalizeManifestRelKey(entry.name, platform))
+      ) {
+        continue;
+      }
       if (insidePycache && PYCACHE_BYTECODE_FILE_RE.test(entry.name)) {
         // Managed child launches pass `-B -X pycache_prefix=...` so Python never loads/writes
         // `__pycache__/*.pyc|*.pyo` inside the code tree; still flag any `.py`/`.pyd`/`.dll` dropped there.
@@ -2179,10 +2191,20 @@ export async function collectExecutableSourceManifestForDirectory(
 export async function collectComfyExecutableSourceManifest(
   comfyCodeDir: string,
   platform: NodeJS.Platform = process.platform,
+  options?: { readonly excludeCustomNodeSingleFiles?: readonly string[] | ReadonlySet<string> },
 ): Promise<ExecutableSourceManifest> {
+  let excludedSet: ReadonlySet<string> | undefined;
+  if (options?.excludeCustomNodeSingleFiles) {
+    const normSet = new Set<string>();
+    for (const name of options.excludeCustomNodeSingleFiles) {
+      if (name) normSet.add(normalizeManifestRelKey(name, platform));
+    }
+    if (normSet.size > 0) excludedSet = normSet;
+  }
   return await collectExecutableSourceManifestForDirectory(comfyCodeDir, {
     platform,
     excludeCustomNodeSubdirs: true,
+    ...(excludedSet ? { excludeCustomNodeSingleFiles: excludedSet } : {}),
     labelZh: 'ComfyUI 发行源码目录',
   });
 }
@@ -2801,6 +2823,7 @@ export async function buildVerifiedExtensionTrustRecord(params: {
   readonly installRootDir: string;
   readonly comfyCodeDir: string;
   readonly extensionDirName: string;
+  readonly extensionEntryKind?: 'dir' | 'file';
   readonly nodeId?: string;
   readonly pinnedTag?: string;
   readonly archiveSha256?: string;
@@ -2808,9 +2831,10 @@ export async function buildVerifiedExtensionTrustRecord(params: {
   readonly platform?: NodeJS.Platform;
 }): Promise<VerifiedExtensionTrustRecord> {
   const platform = params.platform ?? process.platform;
+  const entryKind = params.extensionEntryKind ?? 'dir';
   const trimmedName = params.extensionDirName.trim();
   if (!trimmedName || trimmedName.includes('/') || trimmedName.includes('\\') || trimmedName === '.' || trimmedName === '..') {
-    throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, `扩展目录名非法：${params.extensionDirName}`);
+    throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, `扩展名称非法：${params.extensionDirName}`);
   }
   if (params.sourceKind === 'custom_node_managed' && !isValidSha256Hex(params.archiveSha256)) {
     throw new EnvSecurityError(
@@ -2831,25 +2855,35 @@ export async function buildVerifiedExtensionTrustRecord(params: {
     expectKind: 'dir',
     platform,
   });
-  const extDir = path.join(validCode.realPath, 'custom_nodes', trimmedName);
-  const validExt = await validateLocalFilesystemPath(extDir, {
-    labelZh: `ComfyUI 扩展目录 ${trimmedName}`,
+  const extTargetPath = path.join(validCode.realPath, 'custom_nodes', trimmedName);
+  const validExt = await validateLocalFilesystemPath(extTargetPath, {
+    labelZh: entryKind === 'file' ? `ComfyUI 单文件扩展 ${trimmedName}` : `ComfyUI 扩展目录 ${trimmedName}`,
     requireExists: true,
-    expectKind: 'dir',
+    expectKind: entryKind === 'file' ? 'file' : 'dir',
     platform,
   });
   if (!isPathInsideRoot(validCode.realPath, validExt.realPath)) {
     throw new EnvSecurityError(
       'E_ENV_UNTRUSTED_ENTRYPOINT',
       400,
-      `扩展目录「${trimmedName}」越出 ComfyUI 代码目录边界，已拒绝。`,
+      `扩展「${trimmedName}」越出 ComfyUI 代码目录边界，已拒绝。`,
     );
   }
-  const manifest = await collectExecutableSourceManifestForDirectory(validExt.realPath, {
-    platform,
-    excludeCustomNodeSubdirs: false,
-    labelZh: `ComfyUI 扩展「${trimmedName}」`,
-  });
+  let manifest: ExecutableSourceManifest;
+  if (entryKind === 'file') {
+    const fileSha = await computeFileSha256Hex(validExt.realPath);
+    const digests: Record<string, string> = { [trimmedName]: fileSha };
+    manifest = {
+      executableFileDigests: digests,
+      executableManifestSha256: computeExecutableManifestSha256(digests),
+    };
+  } else {
+    manifest = await collectExecutableSourceManifestForDirectory(validExt.realPath, {
+      platform,
+      excludeCustomNodeSubdirs: false,
+      labelZh: `ComfyUI 扩展「${trimmedName}」`,
+    });
+  }
   if (params.expectedManifest) {
     assertExecutableManifestExactMatch(
       manifest,
@@ -2868,6 +2902,7 @@ export async function buildVerifiedExtensionTrustRecord(params: {
     installRootReal: validInstall.realPath,
     comfyCodeDir: validCode.realPath,
     extensionDirName: trimmedName,
+    ...(entryKind === 'file' ? { extensionEntryKind: 'file' as const } : {}),
     ...(params.nodeId ? { nodeId: params.nodeId } : {}),
     ...(params.pinnedTag ? { pinnedTag: params.pinnedTag } : {}),
     ...(params.archiveSha256 ? { archiveSha256: params.archiveSha256.trim().toLowerCase() } : {}),
@@ -2954,13 +2989,98 @@ async function resolveApprovedExtensionExpectedManifest(
   );
 }
 
+async function collectTrustedReleaseCustomNodeFileDigests(
+  trustContext: ExecutionTrustContext | undefined,
+  platform: NodeJS.Platform,
+): Promise<ReadonlyMap<string, ReadonlySet<string>>> {
+  const allowedByRelKey = new Map<string, Set<string>>();
+  if (!trustContext) return allowedByRelKey;
+  const trustedReleases = collectAllowedReleaseDigests(trustContext);
+
+  const ingestDigests = (digests: Readonly<Record<string, string>>): void => {
+    for (const [rel, sha] of Object.entries(digests)) {
+      if (!rel.startsWith('custom_nodes/') || !isValidSha256Hex(sha)) continue;
+      const tail = rel.slice('custom_nodes/'.length);
+      if (!tail || tail.includes('/')) continue;
+      const key = normalizeManifestRelKey(tail, platform);
+      let set = allowedByRelKey.get(key);
+      if (!set) {
+        set = new Set<string>();
+        allowedByRelKey.set(key, set);
+      }
+      set.add(sha.trim().toLowerCase());
+    }
+  };
+
+  const registerZipIfTrusted = (zipBuf: Buffer): boolean => {
+    const archiveSha = createHash('sha256').update(zipBuf).digest('hex').toLowerCase();
+    if (!trustedReleases.has(archiveSha)) return false;
+    try {
+      const manifest = computeExecutableSourceManifestFromZipBuffer(zipBuf);
+      ingestDigests(manifest.executableFileDigests);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  let loadedAny = false;
+  for (const zipBuf of trustContext.verifiedReleaseArchives ?? []) {
+    if (registerZipIfTrusted(zipBuf)) loadedAny = true;
+  }
+  for (const zipPath of trustContext.verifiedReleaseArchivePaths ?? []) {
+    try {
+      const validZip = await validateLocalFilesystemPath(zipPath, {
+        labelZh: 'ComfyUI 发行归档文件',
+        requireExists: true,
+        expectKind: 'file',
+        platform,
+      });
+      const zipBuf = await readFile(validZip.realPath);
+      if (registerZipIfTrusted(zipBuf)) loadedAny = true;
+    } catch {
+      // Ignore unreadable or untrusted archive path
+    }
+  }
+  for (const [rawSha, digests] of Object.entries(trustContext.verifiedReleaseManifests ?? {})) {
+    const normSha = rawSha.trim().toLowerCase();
+    if (!isValidSha256Hex(normSha) || !trustedReleases.has(normSha)) continue;
+    ingestDigests(digests);
+    loadedAny = true;
+  }
+  if (!loadedAny && typeof trustContext.resolveVerifiedReleaseArchive === 'function') {
+    for (const sha of trustedReleases) {
+      try {
+        const fetchedBuf = await trustContext.resolveVerifiedReleaseArchive(sha);
+        if (fetchedBuf) {
+          const fetchedSha = createHash('sha256').update(fetchedBuf).digest('hex').toLowerCase();
+          if (sha256Equal(fetchedSha, sha)) {
+            registerZipIfTrusted(fetchedBuf);
+          }
+        }
+      } catch {
+        // Ignore unavailable resolver response
+      }
+    }
+  }
+  return allowedByRelKey;
+}
+
 /**
- * Verifies every enabled subdirectory under `<comfyCodeDir>/custom_nodes/` against an INDEPENDENT
- * authorization basis (either an already-persisted `VerifiedExtensionTrustRecord` or an explicit
- * `ApprovedExtensionAuthorization` carrying an expected manifest / verified archive).
+ * Verifies every loadable entry under `<comfyCodeDir>/custom_nodes/` — BOTH subdirectories AND
+ * top-level loadable single-file nodes (e.g. `*.py` / `EXECUTABLE_PYTHON_FILE_RE`) — against an
+ * INDEPENDENT authorization basis before any entrypoint or extension credential is minted/persisted!
  *
- * Pre-existing third-party directories without an independent authorization basis are strictly rejected
- * BEFORE any credential is minted or persisted!
+ * - Directory extensions MUST match an existing `VerifiedExtensionTrustRecord` or an explicit
+ *   `ApprovedExtensionAuthorization` (verified archive or expected digest manifest).
+ * - Single-file loadable nodes MUST match either:
+ *   1) an existing single-file `VerifiedExtensionTrustRecord`,
+ *   2) an explicit `ApprovedExtensionAuthorization` (verified archive or expected digest manifest), OR
+ *   3) an independently verified official ComfyUI release file digest (whose archive SHA-256 is in
+ *      `trustedReleaseDigests`).
+ *
+ * Pre-existing third-party directories or single-file nodes without independent material are strictly
+ * rejected BEFORE any credential is minted or persisted!
  */
 export async function enrollExistingExtensionsForComfyCodeDir(params: {
   readonly sourceKind: Exclude<ExtensionTrustSourceKind, 'custom_node_managed'>;
@@ -2969,6 +3089,7 @@ export async function enrollExistingExtensionsForComfyCodeDir(params: {
   readonly hostStateDir?: string;
   readonly existingTrustRecords?: readonly ManagedInstallTrustRecord[];
   readonly authorizedExtensions?: readonly ApprovedExtensionAuthorization[];
+  readonly trustContext?: ExecutionTrustContext;
   readonly platform?: NodeJS.Platform;
 }): Promise<readonly VerifiedExtensionTrustRecord[]> {
   const platform = params.platform ?? process.platform;
@@ -3004,6 +3125,16 @@ export async function enrollExistingExtensionsForComfyCodeDir(params: {
   const entries = await readdir(validCn.realPath, { withFileTypes: true });
   const recordsToPersist: VerifiedExtensionTrustRecord[] = [];
   const allVerifiedRecords: VerifiedExtensionTrustRecord[] = [];
+  let releaseCustomNodeDigestsPromise: Promise<ReadonlyMap<string, ReadonlySet<string>>> | null = null;
+  const getReleaseCustomNodeDigests = (): Promise<ReadonlyMap<string, ReadonlySet<string>>> => {
+    if (!releaseCustomNodeDigestsPromise) {
+      releaseCustomNodeDigestsPromise = collectTrustedReleaseCustomNodeFileDigests(
+        params.trustContext,
+        platform,
+      );
+    }
+    return releaseCustomNodeDigestsPromise;
+  };
 
   for (const entry of entries) {
     if (entry.isSymbolicLink()) {
@@ -3013,70 +3144,160 @@ export async function enrollExistingExtensionsForComfyCodeDir(params: {
         `custom_nodes 目录包含符号链接/联接「${entry.name}」，已拒绝登记。`,
       );
     }
-    if (!entry.isDirectory()) continue;
-    if (entry.name === '__pycache__' || entry.name.endsWith('.disabled')) continue;
+    if (entry.isDirectory()) {
+      if (entry.name === '__pycache__' || entry.name.endsWith('.disabled')) continue;
 
-    // 1. Already independently authorized in host trust records -> verify exact live match
-    const existingRec = existingAuthorized.find(
-      (r) => normalizePathCmp(r.extensionDirName, platform) === normalizePathCmp(entry.name, platform),
-    );
-    if (existingRec) {
-      if (existingRec.sourceKind === 'custom_node_managed' && !isValidSha256Hex(existingRec.archiveSha256)) {
+      // 1. Already independently authorized in host trust records -> verify exact live match
+      const existingRec = existingAuthorized.find(
+        (r) =>
+          (r.extensionEntryKind ?? 'dir') === 'dir' &&
+          normalizePathCmp(r.extensionDirName, platform) === normalizePathCmp(entry.name, platform),
+      );
+      if (existingRec) {
+        if (existingRec.sourceKind === 'custom_node_managed' && !isValidSha256Hex(existingRec.archiveSha256)) {
+          throw new EnvSecurityError(
+            'E_ENV_UNTRUSTED_ENTRYPOINT',
+            400,
+            `受管扩展「custom_nodes/${entry.name}」的独立授权凭据缺少归档摘要，已拒绝登记。`,
+          );
+        }
+        const liveExtManifest = await collectExecutableSourceManifestForDirectory(
+          path.join(validCn.realPath, entry.name),
+          {
+            platform,
+            excludeCustomNodeSubdirs: false,
+            labelZh: `ComfyUI 扩展「custom_nodes/${entry.name}」`,
+          },
+        );
+        assertExecutableManifestExactMatch(
+          liveExtManifest,
+          existingRec.executableFileDigests,
+          existingRec.executableManifestSha256,
+          platform,
+          `ComfyUI 扩展「custom_nodes/${entry.name}」`,
+        );
+        allVerifiedRecords.push(existingRec);
+        continue;
+      }
+
+      // 2. Must match an explicit independent authorization specification (NEVER auto-trust arbitrary disk contents!)
+      const matchedApproval = approvedList.find(
+        (a) => normalizePathCmp(a.extensionDirName.trim(), platform) === normalizePathCmp(entry.name, platform),
+      );
+      if (!matchedApproval) {
         throw new EnvSecurityError(
           'E_ENV_UNTRUSTED_ENTRYPOINT',
           400,
-          `受管扩展「custom_nodes/${entry.name}」的独立授权凭据缺少归档摘要，已拒绝登记。`,
+          `首次登记检测到缺少独立授权依据的已有第三方扩展「custom_nodes/${entry.name}」，禁止将磁盘现存扩展直接纳入可信集合；请通过独立授权清单核验或先将其停用（.disabled）后再登记。`,
         );
       }
-      const liveExtManifest = await collectExecutableSourceManifestForDirectory(
-        path.join(validCn.realPath, entry.name),
-        {
-          platform,
-          excludeCustomNodeSubdirs: false,
-          labelZh: `ComfyUI 扩展「custom_nodes/${entry.name}」`,
-        },
-      );
-      assertExecutableManifestExactMatch(
-        liveExtManifest,
-        existingRec.executableFileDigests,
-        existingRec.executableManifestSha256,
+
+      const { manifest: expectedManifest, verifiedArchiveSha256 } =
+        await resolveApprovedExtensionExpectedManifest(matchedApproval, platform);
+      const extRec = await buildVerifiedExtensionTrustRecord({
+        sourceKind: matchedApproval.sourceKind ?? params.sourceKind,
+        installRootDir: params.installRootDir,
+        comfyCodeDir: validCode.realPath,
+        extensionDirName: entry.name,
+        extensionEntryKind: 'dir',
+        ...(matchedApproval.nodeId ? { nodeId: matchedApproval.nodeId } : {}),
+        ...(matchedApproval.pinnedTag ? { pinnedTag: matchedApproval.pinnedTag } : {}),
+        ...(verifiedArchiveSha256 ? { archiveSha256: verifiedArchiveSha256 } : {}),
+        expectedManifest,
         platform,
-        `ComfyUI 扩展「custom_nodes/${entry.name}」`,
-      );
-      allVerifiedRecords.push(existingRec);
+      });
+      recordsToPersist.push(extRec);
+      allVerifiedRecords.push(extRec);
       continue;
     }
 
-    // 2. Must match an explicit independent authorization specification (NEVER auto-trust arbitrary disk contents!)
-    const matchedApproval = approvedList.find(
-      (a) => normalizePathCmp(a.extensionDirName.trim(), platform) === normalizePathCmp(entry.name, platform),
-    );
-    if (!matchedApproval) {
+    if (!entry.isFile()) continue;
+    if (entry.name.endsWith('.disabled')) continue;
+    if (!EXECUTABLE_PYTHON_FILE_RE.test(entry.name)) continue;
+
+    // W3R6-01: Top-level loadable single-file node under `custom_nodes/` (e.g., `foo.py`, `websocket_image_save.py`).
+    // ComfyUI `nodes.py` loads top-level `.py` files directly; NEVER auto-trust them into the entrypoint manifest!
+    const singleFilePath = path.join(validCn.realPath, entry.name);
+    const validSingleFile = await validateLocalFilesystemPath(singleFilePath, {
+      labelZh: `ComfyUI 单文件扩展 custom_nodes/${entry.name}`,
+      requireExists: true,
+      expectKind: 'file',
+      platform,
+    });
+    if (!isPathInsideRoot(validCn.realPath, validSingleFile.realPath)) {
       throw new EnvSecurityError(
         'E_ENV_UNTRUSTED_ENTRYPOINT',
         400,
-        `首次登记检测到缺少独立授权依据的已有第三方扩展「custom_nodes/${entry.name}」，禁止将磁盘现存扩展直接纳入可信集合；请通过独立授权清单核验或先将其停用（.disabled）后再登记。`,
+        `单文件扩展「custom_nodes/${entry.name}」越出 custom_nodes 目录边界，已拒绝登记。`,
       );
     }
+    const actualFileSha = await computeFileSha256Hex(validSingleFile.realPath);
+    const liveSingleManifest: ExecutableSourceManifest = {
+      executableFileDigests: { [entry.name]: actualFileSha },
+      executableManifestSha256: computeExecutableManifestSha256({ [entry.name]: actualFileSha }),
+    };
 
-    const { manifest: expectedManifest, verifiedArchiveSha256 } =
-      await resolveApprovedExtensionExpectedManifest(matchedApproval, platform);
-    const extRec = await buildVerifiedExtensionTrustRecord({
-      sourceKind: matchedApproval.sourceKind ?? params.sourceKind,
-      installRootDir: params.installRootDir,
-      comfyCodeDir: validCode.realPath,
-      extensionDirName: entry.name,
-      ...(matchedApproval.nodeId ? { nodeId: matchedApproval.nodeId } : {}),
-      ...(matchedApproval.pinnedTag ? { pinnedTag: matchedApproval.pinnedTag } : {}),
-      ...(verifiedArchiveSha256 ? { archiveSha256: verifiedArchiveSha256 } : {}),
-      expectedManifest,
-      platform,
-    });
-    recordsToPersist.push(extRec);
-    allVerifiedRecords.push(extRec);
+    // 1. Existing persisted single-file extension credential
+    const existingFileRec = existingAuthorized.find(
+      (r) =>
+        r.extensionEntryKind === 'file' &&
+        normalizePathCmp(r.extensionDirName, platform) === normalizePathCmp(entry.name, platform),
+    );
+    if (existingFileRec) {
+      assertExecutableManifestExactMatch(
+        liveSingleManifest,
+        existingFileRec.executableFileDigests,
+        existingFileRec.executableManifestSha256,
+        platform,
+        `ComfyUI 单文件扩展「custom_nodes/${entry.name}」`,
+      );
+      allVerifiedRecords.push(existingFileRec);
+      continue;
+    }
+
+    // 2. Explicit independent authorization for third-party single-file extension
+    const matchedSingleApproval = approvedList.find(
+      (a) => normalizePathCmp(a.extensionDirName.trim(), platform) === normalizePathCmp(entry.name, platform),
+    );
+    if (matchedSingleApproval) {
+      const { manifest: expectedManifest, verifiedArchiveSha256 } =
+        await resolveApprovedExtensionExpectedManifest(matchedSingleApproval, platform);
+      const extFileRec = await buildVerifiedExtensionTrustRecord({
+        sourceKind: matchedSingleApproval.sourceKind ?? params.sourceKind,
+        installRootDir: params.installRootDir,
+        comfyCodeDir: validCode.realPath,
+        extensionDirName: entry.name,
+        extensionEntryKind: 'file',
+        ...(matchedSingleApproval.nodeId ? { nodeId: matchedSingleApproval.nodeId } : {}),
+        ...(matchedSingleApproval.pinnedTag ? { pinnedTag: matchedSingleApproval.pinnedTag } : {}),
+        ...(verifiedArchiveSha256 ? { archiveSha256: verifiedArchiveSha256 } : {}),
+        expectedManifest,
+        platform,
+      });
+      recordsToPersist.push(extFileRec);
+      allVerifiedRecords.push(extFileRec);
+      continue;
+    }
+
+    // 3. Official release-bundled single-file node matched against trusted release material (e.g. `websocket_image_save.py`)
+    const trustedReleaseFiles = await getReleaseCustomNodeDigests();
+    const expectedReleaseDigests = trustedReleaseFiles.get(normalizeManifestRelKey(entry.name, platform));
+    if (
+      expectedReleaseDigests &&
+      [...expectedReleaseDigests].some((expectedSha) => sha256Equal(actualFileSha, expectedSha))
+    ) {
+      // Verified against trusted release archive/manifest -> eligible to be pinned inside the official entrypoint manifest!
+      continue;
+    }
+
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_ENTRYPOINT',
+      400,
+      `首次登记检测到缺少独立授权依据的单文件扩展「custom_nodes/${entry.name}」（既无独立扩展授权清单/归档，也未匹配受信发行版摘要），禁止将其直接纳入入口可信清单；请提供受信发行材料、独立扩展授权清单或先停用（.disabled）后再登记。`,
+    );
   }
 
-  // Persist ONLY after EVERY enabled subdirectory in `custom_nodes/` has passed independent verification!
+  // Persist ONLY after EVERY loadable directory and single-file node in `custom_nodes/` has passed independent verification!
   if (params.hostStateDir) {
     for (const extRec of recordsToPersist) {
       await upsertVerifiedExtensionTrustRecord(params.hostStateDir, extRec, platform);
@@ -3089,6 +3310,7 @@ async function verifyAuthorizedCustomNodes(
   comfyCodeDirReal: string,
   allTrustRecords: readonly ManagedInstallTrustRecord[],
   platform: NodeJS.Platform,
+  options?: { readonly officialCustomNodeFiles?: ReadonlySet<string> },
 ): Promise<void> {
   const customNodesDir = path.join(comfyCodeDirReal, 'custom_nodes');
   if (!existsSync(customNodesDir)) return;
@@ -3112,6 +3334,7 @@ async function verifyAuthorizedCustomNodes(
       r.credentialKind === 'extension' &&
       normalizePathCmp(r.comfyCodeDir, platform) === normalizePathCmp(comfyCodeDirReal, platform),
   );
+  const officialFiles = options?.officialCustomNodeFiles;
 
   const entries = await readdir(validCn.realPath, { withFileTypes: true });
   for (const entry of entries) {
@@ -3122,44 +3345,92 @@ async function verifyAuthorizedCustomNodes(
         `custom_nodes 包含符号链接/目录联接「${entry.name}」，已拒绝执行。`,
       );
     }
-    if (!entry.isDirectory()) {
-      // Top-level files in `custom_nodes/` (e.g. `websocket_image_save.py`, or any dropped `.py`)
-      // are already strictly verified by the official release executable manifest.
-      continue;
-    }
-    if (entry.name === '__pycache__' || entry.name.endsWith('.disabled')) {
+    if (entry.isDirectory()) {
+      if (entry.name === '__pycache__' || entry.name.endsWith('.disabled')) {
+        continue;
+      }
+
+      const matchedExt = authorizedExts.find(
+        (r) =>
+          (r.extensionEntryKind ?? 'dir') === 'dir' &&
+          normalizePathCmp(r.extensionDirName, platform) === normalizePathCmp(entry.name, platform),
+      );
+      if (!matchedExt) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_ENTRYPOINT',
+          400,
+          `检测到未经独立授权的扩展目录「custom_nodes/${entry.name}」，已拒绝执行。`,
+        );
+      }
+      if (matchedExt.sourceKind === 'custom_node_managed' && !isValidSha256Hex(matchedExt.archiveSha256)) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_ENTRYPOINT',
+          400,
+          `受管扩展「custom_nodes/${entry.name}」的独立授权凭据缺少归档摘要，已拒绝执行。`,
+        );
+      }
+      const extDirPath = path.join(validCn.realPath, entry.name);
+      const liveExtManifest = await collectExecutableSourceManifestForDirectory(extDirPath, {
+        platform,
+        excludeCustomNodeSubdirs: false,
+        labelZh: `ComfyUI 扩展「custom_nodes/${entry.name}」`,
+      });
+      assertExecutableManifestExactMatch(
+        liveExtManifest,
+        matchedExt.executableFileDigests,
+        matchedExt.executableManifestSha256,
+        platform,
+        `ComfyUI 扩展「custom_nodes/${entry.name}」`,
+      );
       continue;
     }
 
-    const matchedExt = authorizedExts.find(
-      (r) => normalizePathCmp(r.extensionDirName, platform) === normalizePathCmp(entry.name, platform),
+    if (!entry.isFile() || entry.name.endsWith('.disabled') || !EXECUTABLE_PYTHON_FILE_RE.test(entry.name)) {
+      continue;
+    }
+
+    // Release-bundled top-level files already pinned in the entrypoint manifest were strictly verified there.
+    if (officialFiles?.has(normalizeManifestRelKey(entry.name, platform))) {
+      continue;
+    }
+
+    const matchedFileExt = authorizedExts.find(
+      (r) =>
+        r.extensionEntryKind === 'file' &&
+        normalizePathCmp(r.extensionDirName, platform) === normalizePathCmp(entry.name, platform),
     );
-    if (!matchedExt) {
+    if (!matchedFileExt) {
       throw new EnvSecurityError(
         'E_ENV_UNTRUSTED_ENTRYPOINT',
         400,
-        `检测到未经独立授权的扩展目录「custom_nodes/${entry.name}」，已拒绝执行。`,
+        `检测到未经独立授权的单文件扩展「custom_nodes/${entry.name}」，已拒绝执行。`,
       );
     }
-    if (matchedExt.sourceKind === 'custom_node_managed' && !isValidSha256Hex(matchedExt.archiveSha256)) {
-      throw new EnvSecurityError(
-        'E_ENV_UNTRUSTED_ENTRYPOINT',
-        400,
-        `受管扩展「custom_nodes/${entry.name}」的独立授权凭据缺少归档摘要，已拒绝执行。`,
-      );
-    }
-    const extDirPath = path.join(validCn.realPath, entry.name);
-    const liveExtManifest = await collectExecutableSourceManifestForDirectory(extDirPath, {
+    const singleFilePath = path.join(validCn.realPath, entry.name);
+    const validSingle = await validateLocalFilesystemPath(singleFilePath, {
+      labelZh: `ComfyUI 单文件扩展 custom_nodes/${entry.name}`,
+      requireExists: true,
+      expectKind: 'file',
       platform,
-      excludeCustomNodeSubdirs: false,
-      labelZh: `ComfyUI 扩展「custom_nodes/${entry.name}」`,
     });
+    if (!isPathInsideRoot(validCn.realPath, validSingle.realPath)) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `单文件扩展「custom_nodes/${entry.name}」越出 custom_nodes 目录边界，已拒绝执行。`,
+      );
+    }
+    const actualSha = await computeFileSha256Hex(validSingle.realPath);
+    const liveSingleManifest: ExecutableSourceManifest = {
+      executableFileDigests: { [entry.name]: actualSha },
+      executableManifestSha256: computeExecutableManifestSha256({ [entry.name]: actualSha }),
+    };
     assertExecutableManifestExactMatch(
-      liveExtManifest,
-      matchedExt.executableFileDigests,
-      matchedExt.executableManifestSha256,
+      liveSingleManifest,
+      matchedFileExt.executableFileDigests,
+      matchedFileExt.executableManifestSha256,
       platform,
-      `ComfyUI 扩展「custom_nodes/${entry.name}」`,
+      `ComfyUI 单文件扩展「custom_nodes/${entry.name}」`,
     );
   }
 }
@@ -3352,6 +3623,7 @@ export async function buildVerifiedEntrypointTrustRecord(params: {
   readonly releaseArchiveSha256?: string;
   readonly releaseVerificationKind: EntrypointReleaseVerificationKind;
   readonly dependencyManifest?: ReleaseDependencyManifest;
+  readonly excludeCustomNodeSingleFiles?: readonly string[];
   readonly installState?: 'staged_extract' | 'completed';
   readonly installCompletedAt?: string;
   readonly platform?: NodeJS.Platform;
@@ -3393,7 +3665,11 @@ export async function buildVerifiedEntrypointTrustRecord(params: {
 
   assertNoPythonHijackShadowFiles(validCode.realPath, 'ComfyUI 代码目录');
   const core = await collectCoreComfyFileDigests(validCode.realPath, platform);
-  const fullManifest = await collectComfyExecutableSourceManifest(validCode.realPath, platform);
+  const fullManifest = await collectComfyExecutableSourceManifest(validCode.realPath, platform, {
+    ...(params.excludeCustomNodeSingleFiles?.length
+      ? { excludeCustomNodeSingleFiles: params.excludeCustomNodeSingleFiles }
+      : {}),
+  });
   const nowIso = new Date().toISOString();
 
   return {
@@ -3649,7 +3925,30 @@ export async function migrateLegacyTrustRecords(
         }
       }
       // Re-verify COMPLETE live executable source tree against the independently verified release content!
-      const liveManifest = await collectComfyExecutableSourceManifest(validCode.realPath, platform);
+      const officialCustomNodeFiles = new Set<string>();
+      for (const rel of Object.keys(expectedReleaseManifest.executableFileDigests)) {
+        if (rel.startsWith('custom_nodes/')) {
+          const tail = rel.slice('custom_nodes/'.length);
+          if (tail && !tail.includes('/')) {
+            officialCustomNodeFiles.add(normalizeManifestRelKey(tail, platform));
+          }
+        }
+      }
+      const authorizedSingleFilesForMigration = existing
+        .filter(
+          (r): r is VerifiedExtensionTrustRecord =>
+            r.schemaVersion === 2 &&
+            r.credentialKind === 'extension' &&
+            r.extensionEntryKind === 'file' &&
+            normalizePathCmp(r.comfyCodeDir, platform) === normalizePathCmp(validCode.realPath, platform) &&
+            !officialCustomNodeFiles.has(normalizeManifestRelKey(r.extensionDirName, platform)),
+        )
+        .map((r) => r.extensionDirName);
+      const liveManifest = await collectComfyExecutableSourceManifest(validCode.realPath, platform, {
+        ...(authorizedSingleFilesForMigration.length > 0
+          ? { excludeCustomNodeSingleFiles: authorizedSingleFilesForMigration }
+          : {}),
+      });
       assertExecutableManifestExactMatch(
         liveManifest,
         expectedReleaseManifest.executableFileDigests,
@@ -3657,7 +3956,9 @@ export async function migrateLegacyTrustRecords(
         platform,
         '旧版 ComfyUI 发行内容复核',
       );
-      await verifyAuthorizedCustomNodes(validCode.realPath, existing, platform);
+      await verifyAuthorizedCustomNodes(validCode.realPath, existing, platform, {
+        officialCustomNodeFiles,
+      });
 
       return {
         schemaVersion: 2,
@@ -4116,8 +4417,34 @@ async function verifyEntrypointAgainstTrustRecord(
     }
   }
 
-  // W3R-01: Verify COMPLETE official executable Python source manifest (detects additions, deletions, and content edits)
-  const liveOfficialManifest = await collectComfyExecutableSourceManifest(comfyCodeDirReal, platform);
+  // W3R-01 / W3R6-01: Verify COMPLETE official executable Python source manifest (detects additions,
+  // deletions, and content edits), while routing independently authorized single-file extensions
+  // (never shadowing release-pinned files) to `verifyAuthorizedCustomNodes`!
+  const officialCustomNodeFiles = new Set<string>();
+  for (const rel of Object.keys(record.executableFileDigests)) {
+    if (rel.startsWith('custom_nodes/')) {
+      const tail = rel.slice('custom_nodes/'.length);
+      if (tail && !tail.includes('/')) {
+        officialCustomNodeFiles.add(normalizeManifestRelKey(tail, platform));
+      }
+    }
+  }
+  const authorizedSingleFiles = allTrustRecords
+    .filter(
+      (r): r is VerifiedExtensionTrustRecord =>
+        r.schemaVersion === 2 &&
+        r.credentialKind === 'extension' &&
+        r.extensionEntryKind === 'file' &&
+        normalizePathCmp(r.comfyCodeDir, platform) === normalizePathCmp(comfyCodeDirReal, platform) &&
+        !officialCustomNodeFiles.has(normalizeManifestRelKey(r.extensionDirName, platform)),
+    )
+    .map((r) => r.extensionDirName);
+
+  const liveOfficialManifest = await collectComfyExecutableSourceManifest(comfyCodeDirReal, platform, {
+    ...(authorizedSingleFiles.length > 0
+      ? { excludeCustomNodeSingleFiles: authorizedSingleFiles }
+      : {}),
+  });
   assertExecutableManifestExactMatch(
     liveOfficialManifest,
     record.executableFileDigests,
@@ -4126,8 +4453,10 @@ async function verifyEntrypointAgainstTrustRecord(
     'ComfyUI 发行源码目录',
   );
 
-  // W3R-01: Separately verify independently authorized extensions under `custom_nodes/<ext>/`
-  await verifyAuthorizedCustomNodes(comfyCodeDirReal, allTrustRecords, platform);
+  // W3R-01 / W3R6-01: Separately verify independently authorized directory & single-file extensions under `custom_nodes/`
+  await verifyAuthorizedCustomNodes(comfyCodeDirReal, allTrustRecords, platform, {
+    officialCustomNodeFiles,
+  });
 
   return true;
 }
@@ -4908,7 +5237,7 @@ export async function verifyTrustedComfyLayout(
               normalizePathCmp(c, platform) === normalizePathCmp(validatedCodeDir.realPath, platform),
           )
         ) {
-          // Verify all enabled third-party custom_nodes have independent authorization BEFORE enrolling!
+          // Verify all enabled third-party custom_nodes (directories & single-file nodes) have independent authorization BEFORE enrolling!
           const verifiedExts = await enrollExistingExtensionsForComfyCodeDir({
             sourceKind: 'host_static_config',
             installRootDir: validatedInstall.realPath,
@@ -4917,8 +5246,12 @@ export async function verifyTrustedComfyLayout(
             ...(trustContext.authorizedExtensions
               ? { authorizedExtensions: trustContext.authorizedExtensions }
               : {}),
+            trustContext,
             platform,
           });
+          const authorizedSingleFileNames = verifiedExts
+            .filter((r) => r.extensionEntryKind === 'file')
+            .map((r) => r.extensionDirName);
           entrypointTrustAnchor = 'host_static_config';
           if (trustContext.hostStateDir) {
             const enrolled = await buildVerifiedEntrypointTrustRecord({
@@ -4926,6 +5259,9 @@ export async function verifyTrustedComfyLayout(
               installRootDir: validatedInstall.realPath,
               comfyCodeDir: validatedCodeDir.realPath,
               releaseVerificationKind: 'host_static_enrolled',
+              ...(authorizedSingleFileNames.length > 0
+                ? { excludeCustomNodeSingleFiles: authorizedSingleFileNames }
+                : {}),
               installState: 'completed',
               platform,
             });
@@ -4939,7 +5275,7 @@ export async function verifyTrustedComfyLayout(
     }
 
     // Anchor E3: OS-registered supported distro (ComfyUI Desktop / Stability Matrix)
-    // Independently verifies pre-existing custom_nodes BEFORE enrolling entrypoint & extension credentials!
+    // Independently verifies pre-existing custom_nodes (directories & single-file nodes) BEFORE enrolling entrypoint & extension credentials!
     if (!entrypointTrustAnchor) {
       const osCodeDirs = await collectOsRegisteredDistroCodeDirs(trustContext, platform);
       if (
@@ -4948,7 +5284,7 @@ export async function verifyTrustedComfyLayout(
             normalizePathCmp(c, platform) === normalizePathCmp(validatedCodeDir.realPath, platform),
         )
       ) {
-        // Verify all enabled third-party custom_nodes have independent authorization BEFORE enrolling!
+        // Verify all enabled third-party custom_nodes (directories & single-file nodes) have independent authorization BEFORE enrolling!
         const verifiedExts = await enrollExistingExtensionsForComfyCodeDir({
           sourceKind: 'os_registered_distro',
           installRootDir: validatedInstall.realPath,
@@ -4957,8 +5293,12 @@ export async function verifyTrustedComfyLayout(
           ...(trustContext?.authorizedExtensions
             ? { authorizedExtensions: trustContext.authorizedExtensions }
             : {}),
+          ...(trustContext ? { trustContext } : {}),
           platform,
         });
+        const authorizedSingleFileNames = verifiedExts
+          .filter((r) => r.extensionEntryKind === 'file')
+          .map((r) => r.extensionDirName);
         entrypointTrustAnchor = 'os_registered_distro';
         if (trustContext?.hostStateDir) {
           const enrolled = await buildVerifiedEntrypointTrustRecord({
@@ -4966,6 +5306,9 @@ export async function verifyTrustedComfyLayout(
             installRootDir: validatedInstall.realPath,
             comfyCodeDir: validatedCodeDir.realPath,
             releaseVerificationKind: 'os_distro_enrolled',
+            ...(authorizedSingleFileNames.length > 0
+              ? { excludeCustomNodeSingleFiles: authorizedSingleFileNames }
+              : {}),
             installState: 'completed',
             platform,
           });
