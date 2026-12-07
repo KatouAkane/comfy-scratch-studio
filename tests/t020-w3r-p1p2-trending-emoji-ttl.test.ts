@@ -233,6 +233,172 @@ describe('W3R-10 [P1]: Auto-arch trending reacts to workspace arch changes and n
     expect(store2.getSnapshot().lora.trending.isLoading).toBe(false);
     expect(store2.getSnapshot().lora.trending.candidates).toEqual([]);
   });
+
+  it('W3R-10: routes preset 409, custom preset 409, Host SSE, and Agent SSE arch replacements through unified clearing/reload and drops late old-arch responses', async () => {
+    const nowMs = 1_700_000_000_000;
+    const inflightByArch: Array<{
+      readonly arch: ModelArch;
+      readonly deferred: ReturnType<typeof createDeferred<Record<string, unknown>>>;
+    }> = [];
+
+    const kreaWs = buildPresetWorkspaceAst('break_dimension_cinema_lighting');
+    const illustriousWs = buildPresetWorkspaceAst('delicate_brush_anime_wallpaper');
+
+    const transport = {
+      fetchLoraTrending: async (params: { arch: ModelArch; category: string }) => {
+        const d = createDeferred<Record<string, unknown>>();
+        inflightByArch.push({ arch: params.arch, deferred: d });
+        return await d.promise;
+      },
+      applyPreset: async (presetId: string) =>
+        presetId === 'custom_stale_id'
+          ? {
+              ok: false,
+              status: 409,
+              code: 'E_WORKSPACE_REVISION_CONFLICT',
+              workspace: illustriousWs,
+              workspaceRevision: 6,
+            }
+          : {
+              ok: false,
+              status: 409,
+              code: 'E_WORKSPACE_REVISION_CONFLICT',
+              workspace: kreaWs,
+              workspaceRevision: 5,
+            },
+    } as unknown as StudioTransport;
+
+    const makeOkTrending = (arch: ModelArch, cardId: string) => ({
+      ok: true,
+      arch,
+      category: 'all',
+      fromCache: false,
+      cachedAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + 3600_000).toISOString(),
+      searchedSources: ['modelscope'],
+      candidates: [
+        makeCard(cardId, {
+          arch,
+          ticketExpiresAt: new Date(nowMs + 30 * 60_000).toISOString(),
+        }),
+      ],
+    });
+
+    const store = new StudioStore({
+      transport,
+      initialWorkspace: illustriousWs,
+      now: () => nowMs,
+    });
+    // Seed a custom preset so `applyCustomPreset('custom_stale_id')` executes the real Host call + 409 fallback
+    store.applyServerEnvelope({
+      seq: 1,
+      type: 'presets_updated',
+      timestamp: new Date().toISOString(),
+      payload: {
+        customPresets: [
+          {
+            presetId: 'custom_stale_id',
+            labelZh: '测试自定义预设',
+            createdAt: new Date(nowMs).toISOString(),
+            updatedAt: new Date(nowMs).toISOString(),
+            workspace: kreaWs,
+          },
+        ],
+      },
+    });
+
+    // 0. Open drawer -> loads initial illustrious card
+    store.openLoraDrawer({ autoProbe: false });
+    expect(inflightByArch).toHaveLength(1);
+    expect(inflightByArch[0]!.arch).toBe('illustrious');
+    inflightByArch[0]!.deferred.resolve(makeOkTrending('illustrious', 'init_illus'));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.getSnapshot().lora.trending.candidates.map((c) => c.candidateId)).toEqual(['init_illus']);
+
+    // 1. Built-in preset 409 replaces canvas with krea2 (from Host 409 payload!)
+    store.applyQuickPreset('delicate_brush_anime_wallpaper');
+    await new Promise((r) => setTimeout(r, 0));
+    // Immediately cleared old cards & kicked off new krea2 fetch!
+    expect(store.getSnapshot().lora.trending.candidates).toEqual([]);
+    expect(store.getSnapshot().lora.trending.isLoading).toBe(true);
+    expect(inflightByArch).toHaveLength(2);
+    expect(inflightByArch[1]!.arch).toBe('krea2');
+    const reqPreset409 = inflightByArch[1]!;
+
+    // 2. Custom preset 409 replaces canvas back to illustrious BEFORE krea2 resolves!
+    expect(store.applyCustomPreset('custom_stale_id')).toBe(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.getSnapshot().lora.trending.candidates).toEqual([]);
+    expect(store.getSnapshot().lora.trending.isLoading).toBe(true);
+    expect(inflightByArch).toHaveLength(3);
+    expect(inflightByArch[2]!.arch).toBe('illustrious');
+    const reqCustom409 = inflightByArch[2]!;
+
+    // Resolve custom-409 illustrious first, then late preset-409 krea2 -> late response MUST be dropped!
+    reqCustom409.deferred.resolve(makeOkTrending('illustrious', 'fresh_custom409_illus'));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.getSnapshot().lora.trending.candidates.map((c) => c.candidateId)).toEqual([
+      'fresh_custom409_illus',
+    ]);
+    expect(store.getSnapshot().lora.trending.isLoading).toBe(false);
+
+    reqPreset409.deferred.resolve(makeOkTrending('krea2', 'late_stale_krea2'));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.getSnapshot().lora.trending.candidates.map((c) => c.candidateId)).toEqual([
+      'fresh_custom409_illus',
+    ]);
+    expect(store.getSnapshot().lora.trending.isLoading).toBe(false);
+
+    // 3. Host HTTP SSE workspace_updated switches arch to krea2 while drawer is open!
+    store.applyServerEnvelope({
+      seq: 10,
+      type: 'workspace_updated',
+      timestamp: new Date().toISOString(),
+      payload: {
+        workspace: kreaWs,
+        workspaceRevision: 7,
+        source: 'http_api',
+      },
+    });
+    expect(store.getSnapshot().lora.trending.candidates).toEqual([]);
+    expect(store.getSnapshot().lora.trending.isLoading).toBe(true);
+    expect(inflightByArch).toHaveLength(4);
+    expect(inflightByArch[3]!.arch).toBe('krea2');
+    const reqHostSse = inflightByArch[3]!;
+
+    // 4. Agent SSE workspace_updated (`source: 'agent_tool'`) switches arch to illustrious while reqHostSse is still in flight!
+    store.applyServerEnvelope({
+      seq: 11,
+      type: 'workspace_updated',
+      timestamp: new Date().toISOString(),
+      payload: {
+        workspace: illustriousWs,
+        workspaceRevision: 8,
+        source: 'agent_tool',
+      },
+    });
+    expect(store.getSnapshot().lora.trending.candidates).toEqual([]);
+    expect(store.getSnapshot().lora.trending.isLoading).toBe(true);
+    expect(inflightByArch).toHaveLength(5);
+    expect(inflightByArch[4]!.arch).toBe('illustrious');
+    const reqAgentSse = inflightByArch[4]!;
+
+    reqAgentSse.deferred.resolve(makeOkTrending('illustrious', 'fresh_agent_illus'));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.getSnapshot().lora.trending.candidates.map((c) => c.candidateId)).toEqual([
+      'fresh_agent_illus',
+    ]);
+    expect(store.getSnapshot().lora.trending.isLoading).toBe(false);
+
+    // Late Host SSE krea2 response MUST NOT restore old cards or leave isLoading stuck!
+    reqHostSse.deferred.resolve(makeOkTrending('krea2', 'late_host_sse_krea2'));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(store.getSnapshot().lora.trending.candidates.map((c) => c.candidateId)).toEqual([
+      'fresh_agent_illus',
+    ]);
+    expect(store.getSnapshot().lora.trending.isLoading).toBe(false);
+    store.dispose();
+  });
 });
 
 describe('W3R-12 [P2]: LoraHub cold-cache coalescing, mid-flight caller-1 abort isolation & empty/failed forceRefresh cooldown', () => {

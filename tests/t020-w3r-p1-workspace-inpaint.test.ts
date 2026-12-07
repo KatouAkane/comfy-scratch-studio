@@ -364,6 +364,248 @@ describe('W3R-03 [P1]: Unified revision propagation, 409 edit reconciliation & u
 
     store.dispose();
   });
+
+  it('W3R-03: replays concrete diff across 2 clients editing different blocks, preserves recoverable conflictDraft on same-field & double 409, and guards async preset save before commit', async () => {
+    // Part 1: Two clients edit DIFFERENT blocks/fields -> 409 replays concrete local diff preserving BOTH sides!
+    const host = mountHost({ defaultGateMode: 'review_first' });
+    const init = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initWs = init.json.workspace as ScratchWorkspaceAst;
+    const rev0 = init.json.workspaceRevision as number;
+
+    const putStatuses: number[] = [];
+    const storeA = new StudioStore({
+      initialWorkspace: initWs,
+      transport: {
+        async putWorkspace(workspace, options) {
+          const r = await host.request({
+            method: 'PUT',
+            url: '/comfy-scratch/api/workspace',
+            body: {
+              workspace,
+              ...(options?.baseRevision !== undefined ? { baseRevision: options.baseRevision } : {}),
+            },
+          });
+          putStatuses.push(r.status);
+          return {
+            ok: r.status === 200 && r.json.ok === true,
+            status: r.status,
+            code: typeof r.json.code === 'string' ? r.json.code : undefined,
+            workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+            workspaceRevision: r.json.workspaceRevision as number | undefined,
+          };
+        },
+      },
+    });
+    storeA.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initWs, workspaceRevision: rev0 },
+    });
+
+    // Client A edits positive prompt at rev0
+    storeA.updateBlockParam('prompt_pos_1', 'text', 'clientA_distinct_prompt');
+
+    // Before debounce fires, Client B edits DIFFERENT blocks (latent_1.width + sampler_1.seed) on Host!
+    let clientBWs = updateBlockParam(initWs, 'latent_1', 'width', 768);
+    clientBWs = updateBlockParam(clientBWs, 'sampler_1', 'seed', 987654);
+    const clientBPut = await host.request({
+      method: 'PUT',
+      url: '/comfy-scratch/api/workspace',
+      body: { workspace: clientBWs, baseRevision: rev0 },
+    });
+    expect(clientBPut.status).toBe(200);
+    const rev1 = clientBPut.json.workspaceRevision as number;
+    expect(rev1).toBe(rev0 + 1);
+
+    // Wait for Client A 409 -> replay 200
+    await waitFor(() => putStatuses.length >= 2);
+    expect(putStatuses.slice(0, 2)).toEqual([409, 200]);
+
+    const afterMerge = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const mergedAst = afterMerge.json.workspace as ScratchWorkspaceAst;
+    expect(mergedAst.blocks.prompt_pos_1?.params.text).toBe('clientA_distinct_prompt');
+    expect(mergedAst.blocks.latent_1?.params.width).toBe(768);
+    expect(mergedAst.blocks.sampler_1?.params.seed).toBe(987654);
+    expect(storeA.getSnapshot().workspace.blocks.prompt_pos_1?.params.text).toBe(
+      'clientA_distinct_prompt',
+    );
+    expect(storeA.getSnapshot().workspace.blocks.latent_1?.params.width).toBe(768);
+    expect(storeA.getSnapshot().workspace.blocks.sampler_1?.params.seed).toBe(987654);
+    expect(storeA.getSnapshot().conflictDraft).toBeNull();
+
+    // Part 2: Same-field conflict -> adopts Host winner WITHOUT silent clobber AND preserves recoverable conflictDraft!
+    const rev2 = afterMerge.json.workspaceRevision as number;
+    storeA.updateBlockParam('prompt_pos_1', 'text', 'clientA_same_field_draft');
+    const clientBSame = updateBlockParam(mergedAst, 'prompt_pos_1', 'text', 'clientB_same_field_winner');
+    const clientBSamePut = await host.request({
+      method: 'PUT',
+      url: '/comfy-scratch/api/workspace',
+      body: { workspace: clientBSame, baseRevision: rev2 },
+    });
+    expect(clientBSamePut.status).toBe(200);
+
+    await waitFor(() => putStatuses.length >= 3);
+    expect(putStatuses[2]).toBe(409);
+    await waitFor(() => storeA.getSnapshot().conflictDraft !== null);
+    expect(storeA.getSnapshot().workspace.blocks.prompt_pos_1?.params.text).toBe(
+      'clientB_same_field_winner',
+    );
+    expect(storeA.getSnapshot().conflictDraft?.conflictingFields).toContain(
+      'blocks.prompt_pos_1.params.text',
+    );
+    expect(storeA.getSnapshot().conflictDraft?.draftWorkspace.blocks.prompt_pos_1?.params.text).toBe(
+      'clientA_same_field_draft',
+    );
+    // Recovering draft cleanly restores Client A's text onto latest revision!
+    expect(storeA.restoreConflictDraft()).toBe(true);
+    await waitFor(() => putStatuses.length >= 4);
+    expect(putStatuses[3]).toBe(200);
+    expect(storeA.getSnapshot().workspace.blocks.prompt_pos_1?.params.text).toBe(
+      'clientA_same_field_draft',
+    );
+    expect(storeA.getSnapshot().conflictDraft).toBeNull();
+    storeA.dispose();
+
+    // Part 3: Two consecutive 409 conflicts -> preserves recoverable conflictDraft with retry_conflict!
+    const curHost = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const curWs = curHost.json.workspace as ScratchWorkspaceAst;
+    const curRev = curHost.json.workspaceRevision as number;
+    let doubleConflictPutCount = 0;
+    const doubleStatuses: number[] = [];
+    const storeDouble = new StudioStore({
+      initialWorkspace: curWs,
+      transport: {
+        async putWorkspace(workspace, options) {
+          doubleConflictPutCount += 1;
+          // Right before the 2nd (replay) PUT hits Host, another client advances Host again!
+          if (doubleConflictPutCount === 2) {
+            const latest = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+            const latestAst = latest.json.workspace as ScratchWorkspaceAst;
+            const latestRev = latest.json.workspaceRevision as number;
+            const bump2 = updateBlockParam(latestAst, 'sampler_1', 'seed', 222222);
+            await host.request({
+              method: 'PUT',
+              url: '/comfy-scratch/api/workspace',
+              body: { workspace: bump2, baseRevision: latestRev },
+            });
+          }
+          const r = await host.request({
+            method: 'PUT',
+            url: '/comfy-scratch/api/workspace',
+            body: {
+              workspace,
+              ...(options?.baseRevision !== undefined ? { baseRevision: options.baseRevision } : {}),
+            },
+          });
+          doubleStatuses.push(r.status);
+          return {
+            ok: r.status === 200 && r.json.ok === true,
+            status: r.status,
+            code: typeof r.json.code === 'string' ? r.json.code : undefined,
+            workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+            workspaceRevision: r.json.workspaceRevision as number | undefined,
+          };
+        },
+      },
+    });
+    storeDouble.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: curWs, workspaceRevision: curRev },
+    });
+    storeDouble.updateBlockParam('prompt_pos_1', 'text', 'clientA_survives_double_409');
+    // 1st concurrent write on a different field causes 1st 409
+    const bump1 = updateBlockParam(curWs, 'sampler_1', 'seed', 111111);
+    await host.request({
+      method: 'PUT',
+      url: '/comfy-scratch/api/workspace',
+      body: { workspace: bump1, baseRevision: curRev },
+    });
+
+    await waitFor(() => doubleStatuses.length >= 2);
+    expect(doubleStatuses).toEqual([409, 409]);
+    await waitFor(() => storeDouble.getSnapshot().conflictDraft !== null);
+    expect(storeDouble.getSnapshot().conflictDraft?.conflictingFields.length).toBeGreaterThan(0);
+    expect(storeDouble.getSnapshot().conflictDraft?.draftWorkspace.blocks.prompt_pos_1?.params.text).toBe(
+      'clientA_survives_double_409',
+    );
+    expect(storeDouble.getSnapshot().workspace.blocks.sampler_1?.params.seed).toBe(222222);
+    // Recoverable draft can still be restored cleanly!
+    expect(storeDouble.restoreConflictDraft()).toBe(true);
+    expect(storeDouble.getSnapshot().workspace.blocks.prompt_pos_1?.params.text).toBe(
+      'clientA_survives_double_409',
+    );
+    storeDouble.dispose();
+
+    // Part 4: Async `POST /api/presets/save` checks workspaceRevision right before final commit!
+    const presetSaveEntered = createDeferred<void>();
+    const releasePresetSave = createDeferred<void>();
+    const slowHost = mountHost(
+      { defaultGateMode: 'auto_run' },
+      {
+        beforeWorkspaceCompileHook: async ({ route }) => {
+          if (route === 'presets_save') {
+            presetSaveEntered.resolve();
+            await releasePresetSave.promise;
+          }
+        },
+      },
+    );
+    const slowInit = await slowHost.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const slowInitWs = slowInit.json.workspace as ScratchWorkspaceAst;
+    const slowInitRev = slowInit.json.workspaceRevision as number;
+
+    const savePromise = slowHost.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/presets/save',
+      body: { labelZh: '并发编辑保护预设' },
+    });
+    await presetSaveEntered.promise;
+
+    // While preset save is paused mid-flight, another client edits prompt & locks review_first!
+    const concurrentEdited = updateBlockParam(
+      slowInitWs,
+      'prompt_pos_1',
+      'text',
+      'concurrent_edit_during_preset_save',
+    );
+    const concurrentPut = await slowHost.request({
+      method: 'PUT',
+      url: '/comfy-scratch/api/workspace',
+      body: { workspace: concurrentEdited, baseRevision: slowInitRev },
+    });
+    expect(concurrentPut.status).toBe(200);
+    const gateLock = await slowHost.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/workspace/gate-mode',
+      body: { gateMode: 'review_first', reason: 'inpaint_refine' },
+    });
+    expect(gateLock.status).toBe(200);
+    const revBeforeSaveCommit = gateLock.json.workspaceRevision as number;
+    const sseBeforeRelease = slowHost.sseEvents.length;
+
+    releasePresetSave.resolve();
+    const saveResult = await savePromise;
+    expect(saveResult.status).toBe(200);
+    expect(saveResult.json.ok).toBe(true);
+    expect(saveResult.json.workspaceStampSkipped).toBe(true);
+    expect(saveResult.json.workspaceRevision).toBe(revBeforeSaveCommit);
+
+    const hostAfterSave = await slowHost.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const hostAfterSaveWs = hostAfterSave.json.workspace as ScratchWorkspaceAst;
+    expect(hostAfterSave.json.workspaceRevision).toBe(revBeforeSaveCommit);
+    expect(hostAfterSaveWs.gateMode).toBe('review_first');
+    expect(hostAfterSaveWs.blocks.prompt_pos_1?.params.text).toBe(
+      'concurrent_edit_during_preset_save',
+    );
+    // Must NOT emit a stale workspace_updated SSE overwriting the concurrent edit!
+    const staleWsSse = slowHost.sseEvents
+      .slice(sseBeforeRelease)
+      .filter((e) => e.event === 'workspace_updated');
+    expect(staleWsSse).toHaveLength(0);
+  });
 });
 
 describe('W3R-08 [P1]: Single-action stage artwork/index switch and in-place same-ID workspace replacement invalidate slow mask uploads', () => {
@@ -458,6 +700,206 @@ describe('W3R-08 [P1]: Single-action stage artwork/index switch and in-place sam
       expect(ok).toBe(true);
     });
   });
+
+  async function runSingleActionEncodeAndUploadRace(
+    phase: 'encoding' | 'uploading',
+    triggerSingleChange: (
+      store: StudioStore,
+      ctx: { readonly baseWs: ScratchWorkspaceAst },
+    ) => Promise<void> | void,
+    extraTransport?: Partial<
+      NonNullable<NonNullable<ConstructorParameters<typeof StudioStore>[0]>['transport']>
+    >,
+  ) {
+    const stageReached = createDeferred<void>();
+    const releaseStage = createDeferred<void>();
+    let uploadCalls = 0;
+
+    const baseWs = buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
+      workspaceId: 'ws_same_id_w3r08',
+      gateMode: 'review_first',
+    });
+
+    const store = new StudioStore({
+      initialWorkspace: baseWs,
+      transport: {
+        async uploadInputImage() {
+          uploadCalls += 1;
+          if (phase === 'uploading') {
+            stageReached.resolve();
+            await releaseStage.promise;
+          }
+          return {
+            ok: true,
+            relativePath: 'inpaint/art_A_mask.png',
+            viewUrl: '/comfy-scratch/api/media/view?type=input&filename=inpaint/art_A_mask.png',
+            maskAreaKnown: true,
+            maskAreaRatio: 0.11,
+          };
+        },
+        ...(extraTransport ?? {}),
+      },
+    });
+    store.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: baseWs, workspaceRevision: 10 },
+    });
+    store.selectStageJob('job_initial', 0);
+
+    store.openInpaintMaskModal({
+      sourceImageUrl: '/comfy-scratch/api/media/view?filename=art_A.png',
+      sourceFilename: 'art_A.png',
+    });
+    const sessionId = store.getSnapshot().inpaintModal.sessionId;
+
+    const commitPromise =
+      phase === 'encoding'
+        ? store.encodeAndCommitInpaintMask({
+            filename: 'art_A_mask.png',
+            sourceRgba: new Uint8ClampedArray(2 * 2 * 4),
+            maskBitmap: new Uint8Array([1, 0, 0, 0]),
+            width: 2,
+            height: 2,
+            clientMaskAreaRatio: 0.11,
+            sessionId,
+            encodePng: async () => {
+              stageReached.resolve();
+              await releaseStage.promise;
+              return new Uint8Array([137, 80, 78, 71]);
+            },
+          })
+        : store.commitInpaintMaskPng({
+            filename: 'art_A_mask.png',
+            dataBase64: 'AAAA',
+            clientMaskAreaRatio: 0.11,
+            sessionId,
+          });
+
+    await stageReached.promise;
+
+    // Trigger ONLY the single isolated state change under test while the modal stays open!
+    await triggerSingleChange(store, { baseWs });
+
+    releaseStage.resolve();
+    const committed = await commitPromise;
+    expect(committed).toBe(false);
+    if (phase === 'encoding') {
+      // Stale mask aborted right after encoding MUST NEVER even hit uploadInputImage!
+      expect(uploadCalls).toBe(0);
+    }
+    expect(
+      Object.values(store.getSnapshot().workspace.blocks).some(
+        (b) => b.kind === 'image_load_inpaint_mask',
+      ),
+    ).toBe(false);
+    store.dispose();
+  }
+
+  for (const phase of ['encoding', 'uploading'] as const) {
+    it(`W3R-08 (${phase}): blocks stale mask when ONLY generation-success auto-select SSE arrives`, async () => {
+      await runSingleActionEncodeAndUploadRace(phase, (store) => {
+        store.applyServerEnvelope({
+          seq: 2,
+          type: 'job_progress',
+          timestamp: new Date().toISOString(),
+          payload: {
+            job: {
+              jobId: 'job_gen_success',
+              status: 'succeeded',
+              targetQueue: 'normal',
+              progressStep: 8,
+              totalSteps: 8,
+              outputImages: [
+                {
+                  filename: 'fresh_out.png',
+                  subfolder: '',
+                  type: 'output',
+                  url: '/comfy-scratch/api/media/view?filename=fresh_out.png',
+                },
+              ],
+            },
+          },
+        });
+      });
+    });
+
+    it(`W3R-08 (${phase}): blocks stale mask when ONLY preview_frame SSE switches stage artwork`, async () => {
+      await runSingleActionEncodeAndUploadRace(phase, (store) => {
+        store.applyServerEnvelope({
+          seq: 2,
+          type: 'preview_frame',
+          timestamp: new Date().toISOString(),
+          payload: {
+            jobId: 'job_live_preview',
+            step: 3,
+            totalSteps: 8,
+            previewDataUrl: 'data:image/png;base64,AAAA',
+          },
+        });
+      });
+    });
+
+    it(`W3R-08 (${phase}): blocks stale mask when ONLY watchdog_deadlock SSE arrives`, async () => {
+      await runSingleActionEncodeAndUploadRace(phase, (store) => {
+        store.applyServerEnvelope({
+          seq: 2,
+          type: 'watchdog_deadlock',
+          timestamp: new Date().toISOString(),
+          payload: {
+            job: {
+              jobId: 'job_deadlocked_other',
+              status: 'deadlocked_restarted',
+              targetQueue: 'normal',
+              progressStep: 2,
+              totalSteps: 8,
+              outputImages: [],
+            },
+          },
+        });
+      });
+    });
+
+    it(`W3R-08 (${phase}): blocks stale mask when ONLY 409 workspace reconciliation adopts same-ID Host canvas`, async () => {
+      const hostUpdatedWs = buildPresetWorkspaceAst('delicate_brush_anime_wallpaper', {
+        workspaceId: 'ws_same_id_w3r08',
+        gateMode: 'review_first',
+      });
+      let putCount = 0;
+      const conflictSettled = createDeferred<void>();
+      await runSingleActionEncodeAndUploadRace(
+        phase,
+        async (store) => {
+          // Trigger a single debounced edit that hits 409 -> same-ID workspace reconciliation!
+          store.updateBlockParam('prompt_pos_1', 'text', 'trigger_409_reconcile_only');
+          await conflictSettled.promise;
+          await new Promise((r) => setTimeout(r, 25));
+        },
+        {
+          async putWorkspace() {
+            putCount += 1;
+            if (putCount === 1) {
+              conflictSettled.resolve();
+              return {
+                ok: false,
+                status: 409,
+                code: 'E_WORKSPACE_REVISION_CONFLICT',
+                workspace: hostUpdatedWs,
+                workspaceRevision: 11,
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              workspace: hostUpdatedWs,
+              workspaceRevision: 12,
+            };
+          },
+        },
+      );
+    });
+  }
 });
 
 describe('W3R-14 [P2]: Real-PNG Host mask ratio boundary (0.249 vs 0.250) on POST /api/media/upload-input + /api/queue/submit', () => {
@@ -621,5 +1063,380 @@ describe('W3R-14 [P2]: Real-PNG Host mask ratio boundary (0.249 vs 0.250) on POS
     const hostWsAfter = hostAfter.json.workspace as ScratchWorkspaceAst;
     expect(hostWsAfter.gateMode).toBe('review_first');
     expect(hostWsAfter.blocks.prompt_pos_1?.params.text).toBe(editedText);
+  });
+
+  for (const pathVariant of [
+    { label: 'recipe-less stage artwork (no galleryEntryId)', galleryEntryId: undefined },
+    { label: 'archived gallery artwork (with galleryEntryId)', galleryEntryId: 'gal_archived_1' },
+  ] as const) {
+    it(`W3R-09 (${pathVariant.label}): reconciles workspaceConflict, historical gate response, and in-flight edits before opening refine, and preserves conflictDraft on unmergeable conflict`, async () => {
+      const host = mountHost({ defaultGateMode: 'auto_run' });
+      const init = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+      const initWs = init.json.workspace as ScratchWorkspaceAst;
+      const rev0 = init.json.workspaceRevision as number;
+
+      // Case 1: workspaceConflict during refine (another client edited a DIFFERENT field on Host!)
+      let restoreCalls1 = 0;
+      const store1 = new StudioStore({
+        initialWorkspace: initWs,
+        initialLearningMode: false,
+        transport: {
+          fetchWorkspace: async () => {
+            const r = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+            return r.json as never;
+          },
+          putWorkspace: async (ws, opts) => {
+            const r = await host.request({
+              method: 'PUT',
+              url: '/comfy-scratch/api/workspace',
+              body: {
+                workspace: ws,
+                ...(opts?.baseRevision !== undefined ? { baseRevision: opts.baseRevision } : {}),
+              },
+            });
+            return {
+              ok: r.status === 200 && r.json.ok === true,
+              status: r.status,
+              code: typeof r.json.code === 'string' ? r.json.code : undefined,
+              workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+              workspaceRevision: r.json.workspaceRevision as number | undefined,
+            };
+          },
+          restoreGalleryEntry: async () => {
+            restoreCalls1 += 1;
+            return { ok: true, workspace: initWs };
+          },
+          setWorkspaceGateMode: async (payload) => {
+            const r = await host.request({
+              method: 'POST',
+              url: '/comfy-scratch/api/workspace/gate-mode',
+              body: payload,
+            });
+            return r.json as never;
+          },
+        },
+      });
+      store1.applyServerEnvelope({
+        seq: 1,
+        type: 'snapshot',
+        timestamp: new Date().toISOString(),
+        payload: { workspace: initWs, workspaceRevision: rev0 },
+      });
+
+      // User edits positive prompt locally (debounced), while another client edits sampler seed on Host!
+      store1.updateBlockParam('prompt_pos_1', 'text', 'refine_survives_workspace_conflict');
+      const otherClientWs = updateBlockParam(initWs, 'sampler_1', 'seed', 424242);
+      const otherPut = await host.request({
+        method: 'PUT',
+        url: '/comfy-scratch/api/workspace',
+        body: { workspace: otherClientWs, baseRevision: rev0 },
+      });
+      expect(otherPut.status).toBe(200);
+
+      const entered1 = await store1.sendImageToInpaintRefine({
+        origin: 'stage',
+        imageUrl: '/comfy-scratch/api/media/view?filename=case1.png',
+        filename: 'case1.png',
+        ...(pathVariant.galleryEntryId ? { galleryEntryId: pathVariant.galleryEntryId } : {}),
+        seed: 424242,
+      });
+      expect(entered1).toBe(true);
+      expect(restoreCalls1).toBe(0);
+      expect(store1.getSnapshot().inpaintModal.open).toBe(true);
+
+      const hostAfter1 = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+      const hostAst1 = hostAfter1.json.workspace as ScratchWorkspaceAst;
+      const hostRev1 = hostAfter1.json.workspaceRevision as number;
+      expect(hostAst1.gateMode).toBe('review_first');
+      expect(hostAst1.blocks.prompt_pos_1?.params.text).toBe('refine_survives_workspace_conflict');
+      expect(hostAst1.blocks.sampler_1?.params.seed).toBe(424242);
+      expect(store1.getSnapshot().workspace.gateMode).toBe('review_first');
+      expect(store1.getSnapshot().workspace.blocks.prompt_pos_1?.params.text).toBe(
+        'refine_survives_workspace_conflict',
+      );
+      expect(store1.getSnapshot().workspace.blocks.sampler_1?.params.seed).toBe(424242);
+      expect(store1.getSnapshot().hostWorkspaceRevision).toBe(hostRev1);
+      store1.dispose();
+
+      // Case 2: Historical gate response + new local prompt edit made WHILE refine gate request is in flight!
+      const gateEntered = createDeferred<void>();
+      const releaseGate = createDeferred<void>();
+      const beforeCase2 = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+      const ws2 = beforeCase2.json.workspace as ScratchWorkspaceAst;
+      const rev2 = beforeCase2.json.workspaceRevision as number;
+      let restoreCalls2 = 0;
+
+      const store2 = new StudioStore({
+        initialWorkspace: ws2,
+        initialLearningMode: false,
+        transport: {
+          fetchWorkspace: async () => {
+            const r = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+            return r.json as never;
+          },
+          putWorkspace: async (ws, opts) => {
+            const r = await host.request({
+              method: 'PUT',
+              url: '/comfy-scratch/api/workspace',
+              body: {
+                workspace: ws,
+                ...(opts?.baseRevision !== undefined ? { baseRevision: opts.baseRevision } : {}),
+              },
+            });
+            return {
+              ok: r.status === 200 && r.json.ok === true,
+              status: r.status,
+              code: typeof r.json.code === 'string' ? r.json.code : undefined,
+              workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+              workspaceRevision: r.json.workspaceRevision as number | undefined,
+            };
+          },
+          restoreGalleryEntry: async () => {
+            restoreCalls2 += 1;
+            return { ok: true, workspace: ws2 };
+          },
+          setWorkspaceGateMode: async (payload) => {
+            const r = await host.request({
+              method: 'POST',
+              url: '/comfy-scratch/api/workspace/gate-mode',
+              body: payload,
+            });
+            // Delay returning this response until Host has moved to a NEWER revision (making it historical!)
+            gateEntered.resolve();
+            await releaseGate.promise;
+            return r.json as never;
+          },
+        },
+      });
+      store2.applyServerEnvelope({
+        seq: 1,
+        type: 'snapshot',
+        timestamp: new Date().toISOString(),
+        payload: { workspace: ws2, workspaceRevision: rev2 },
+      });
+
+      const refinePromise2 = store2.sendImageToInpaintRefine({
+        origin: 'stage',
+        imageUrl: '/comfy-scratch/api/media/view?filename=case2.png',
+        filename: 'case2.png',
+        ...(pathVariant.galleryEntryId ? { galleryEntryId: pathVariant.galleryEntryId } : {}),
+      });
+      await gateEntered.promise;
+
+      // While setWorkspaceGateMode response is delayed:
+      // (a) Another client advances Host on sampler_1.seed = 777777 and SSE advances hostWorkspaceRevision
+      const midHost = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+      const midWs = updateBlockParam(
+        midHost.json.workspace as ScratchWorkspaceAst,
+        'sampler_1',
+        'seed',
+        777777,
+      );
+      const midPut = await host.request({
+        method: 'PUT',
+        url: '/comfy-scratch/api/workspace',
+        body: { workspace: midWs, baseRevision: midHost.json.workspaceRevision as number },
+      });
+      expect(midPut.status).toBe(200);
+      store2.applyServerEnvelope({
+        seq: 2,
+        type: 'workspace_updated',
+        timestamp: new Date().toISOString(),
+        payload: {
+          workspace: midPut.json.workspace,
+          workspaceRevision: midPut.json.workspaceRevision,
+          source: 'http_api',
+        },
+      });
+      // (b) User also makes a brand-new local prompt edit while refine request is still awaiting!
+      store2.updateBlockParam('prompt_pos_1', 'text', 'edited_during_inflight_refine_gate');
+
+      releaseGate.resolve();
+      const entered2 = await refinePromise2;
+      expect(entered2).toBe(true);
+      expect(restoreCalls2).toBe(pathVariant.galleryEntryId ? 1 : 0);
+      expect(store2.getSnapshot().inpaintModal.open).toBe(true);
+
+      const hostAfter2 = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+      const hostAst2 = hostAfter2.json.workspace as ScratchWorkspaceAst;
+      const hostRev2 = hostAfter2.json.workspaceRevision as number;
+      expect(hostAst2.gateMode).toBe('review_first');
+      expect(hostAst2.blocks.prompt_pos_1?.params.text).toBe('edited_during_inflight_refine_gate');
+      expect(hostAst2.blocks.sampler_1?.params.seed).toBe(777777);
+      expect(store2.getSnapshot().workspace.gateMode).toBe('review_first');
+      expect(store2.getSnapshot().workspace.blocks.prompt_pos_1?.params.text).toBe(
+        'edited_during_inflight_refine_gate',
+      );
+      expect(store2.getSnapshot().workspace.blocks.sampler_1?.params.seed).toBe(777777);
+      expect(store2.getSnapshot().hostWorkspaceRevision).toBe(hostRev2);
+      store2.dispose();
+
+      // Case 3: Unmergeable same-field conflict during refine -> preserves conflictDraft and refuses to open modal on wrong canvas!
+      const beforeCase3 = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+      const ws3 = beforeCase3.json.workspace as ScratchWorkspaceAst;
+      const rev3 = beforeCase3.json.workspaceRevision as number;
+      const store3 = new StudioStore({
+        initialWorkspace: ws3,
+        initialLearningMode: false,
+        transport: {
+          fetchWorkspace: async () => {
+            const r = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+            return r.json as never;
+          },
+          putWorkspace: async (ws, opts) => {
+            const r = await host.request({
+              method: 'PUT',
+              url: '/comfy-scratch/api/workspace',
+              body: {
+                workspace: ws,
+                ...(opts?.baseRevision !== undefined ? { baseRevision: opts.baseRevision } : {}),
+              },
+            });
+            return {
+              ok: r.status === 200 && r.json.ok === true,
+              status: r.status,
+              code: typeof r.json.code === 'string' ? r.json.code : undefined,
+              workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+              workspaceRevision: r.json.workspaceRevision as number | undefined,
+            };
+          },
+          setWorkspaceGateMode: async (payload) => {
+            const r = await host.request({
+              method: 'POST',
+              url: '/comfy-scratch/api/workspace/gate-mode',
+              body: payload,
+            });
+            return r.json as never;
+          },
+        },
+      });
+      store3.applyServerEnvelope({
+        seq: 1,
+        type: 'snapshot',
+        timestamp: new Date().toISOString(),
+        payload: { workspace: ws3, workspaceRevision: rev3 },
+      });
+      store3.updateBlockParam('prompt_pos_1', 'text', 'my_conflicting_refine_draft');
+      // Another client edits the EXACT SAME prompt_pos_1.text field on Host!
+      const hostConflictWs = updateBlockParam(ws3, 'prompt_pos_1', 'text', 'remote_conflicting_prompt');
+      await host.request({
+        method: 'PUT',
+        url: '/comfy-scratch/api/workspace',
+        body: { workspace: hostConflictWs, baseRevision: rev3 },
+      });
+
+      const entered3 = await store3.sendImageToInpaintRefine({
+        origin: 'stage',
+        imageUrl: '/comfy-scratch/api/media/view?filename=case3.png',
+        filename: 'case3.png',
+        ...(pathVariant.galleryEntryId ? { galleryEntryId: pathVariant.galleryEntryId } : {}),
+      });
+      expect(entered3).toBe(false);
+      expect(store3.getSnapshot().inpaintModal.open).toBe(false);
+      expect(store3.getSnapshot().conflictDraft?.draftWorkspace.blocks.prompt_pos_1?.params.text).toBe(
+        'my_conflicting_refine_draft',
+      );
+      const hostAfter3 = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+      expect((hostAfter3.json.workspace as ScratchWorkspaceAst).gateMode).toBe('review_first');
+      expect((hostAfter3.json.workspace as ScratchWorkspaceAst).blocks.prompt_pos_1?.params.text).toBe(
+        'remote_conflicting_prompt',
+      );
+      store3.dispose();
+    });
+  }
+
+  it('W3R-09 (live echoed SSE): opens Inpaint Mask Modal cleanly without mistaking own Host SSE echoes for continuous local edits', async () => {
+    const host = mountHost({ defaultGateMode: 'auto_run' });
+    const init = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    const initWs = init.json.workspace as ScratchWorkspaceAst;
+    const rev0 = init.json.workspaceRevision as number;
+
+    let sseCursor = host.sseEvents.length;
+    const flushLiveSse = (targetStore: StudioStore) => {
+      while (sseCursor < host.sseEvents.length) {
+        const captured = host.sseEvents[sseCursor++]!;
+        targetStore.applyServerEnvelope({
+          seq: sseCursor,
+          type: captured.event as never,
+          timestamp: new Date().toISOString(),
+          payload: captured.envelope.payload,
+        });
+      }
+    };
+
+    const store = new StudioStore({
+      initialWorkspace: initWs,
+      initialLearningMode: false,
+      transport: {
+        fetchWorkspace: async () => {
+          const r = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+          return r.json as never;
+        },
+        putWorkspace: async (ws, opts) => {
+          const r = await host.request({
+            method: 'PUT',
+            url: '/comfy-scratch/api/workspace',
+            body: {
+              workspace: ws,
+              ...(opts?.baseRevision !== undefined ? { baseRevision: opts.baseRevision } : {}),
+            },
+          });
+          // Mirror real browser EventSource: Host SSE arrives BEFORE HTTP response resolves!
+          flushLiveSse(store);
+          return {
+            ok: r.status === 200 && r.json.ok === true,
+            status: r.status,
+            code: typeof r.json.code === 'string' ? r.json.code : undefined,
+            workspace: r.json.workspace as ScratchWorkspaceAst | undefined,
+            workspaceRevision: r.json.workspaceRevision as number | undefined,
+          };
+        },
+        setWorkspaceGateMode: async (payload) => {
+          const r = await host.request({
+            method: 'POST',
+            url: '/comfy-scratch/api/workspace/gate-mode',
+            body: payload,
+          });
+          // Mirror real browser EventSource: Host SSE arrives BEFORE HTTP response resolves!
+          flushLiveSse(store);
+          return r.json as never;
+        },
+      },
+    });
+    store.applyServerEnvelope({
+      seq: 1,
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      payload: { workspace: initWs, workspaceRevision: rev0 },
+    });
+
+    // User edits prompt + external client concurrently edits seed + live SSE echoes back -> refine MUST merge & OPEN modal!
+    store.updateBlockParam('prompt_pos_1', 'text', 'live_sse_refine_prompt');
+    const otherWs = updateBlockParam(initWs, 'sampler_1', 'seed', 424242);
+    await host.request({
+      method: 'PUT',
+      url: '/comfy-scratch/api/workspace',
+      body: { workspace: otherWs, baseRevision: rev0 },
+    });
+    flushLiveSse(store);
+
+    const entered = await store.sendImageToInpaintRefine({
+      origin: 'stage',
+      imageUrl: '/comfy-scratch/api/media/view?filename=live_sse.png',
+      filename: 'live_sse.png',
+    });
+    expect(entered).toBe(true);
+    expect(store.getSnapshot().inpaintModal.open).toBe(true);
+    expect(store.getSnapshot().workspace.gateMode).toBe('review_first');
+    expect(store.getSnapshot().workspace.blocks.prompt_pos_1?.params.text).toBe('live_sse_refine_prompt');
+    expect(store.getSnapshot().workspace.blocks.sampler_1?.params.seed).toBe(424242);
+    const hostFinal = await host.request({ method: 'GET', url: '/comfy-scratch/api/workspace' });
+    expect((hostFinal.json.workspace as ScratchWorkspaceAst).gateMode).toBe('review_first');
+    expect((hostFinal.json.workspace as ScratchWorkspaceAst).blocks.prompt_pos_1?.params.text).toBe(
+      'live_sse_refine_prompt',
+    );
+    expect((hostFinal.json.workspace as ScratchWorkspaceAst).blocks.sampler_1?.params.seed).toBe(424242);
+    expect(store.getSnapshot().hostWorkspaceRevision).toBe(hostFinal.json.workspaceRevision);
+    store.dispose();
   });
 });

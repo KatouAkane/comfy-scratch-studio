@@ -4,12 +4,9 @@ import type { InpaintRefineIntent, StudioStore, StudioStoreSnapshot } from '../s
 import { UiIcon } from '../scratch/UiIcons.js';
 import {
   computeMaskAreaRatio,
-  encodeNonInterlacedRgbaPng,
   invertMaskBitmap,
   stampBrushStroke,
-  synthesizeNonDestructiveRgba,
   tryDecodeRawRgbaPng,
-  uint8ArrayToBase64,
 } from './rgba-mask-synth.js';
 
 export interface InpaintMaskModalProps {
@@ -439,35 +436,35 @@ export function InpaintMaskModal({
       return;
     }
     const commitSessionId = modal.sessionId;
+    const commitWorkspaceId = modal.boundWorkspaceId ?? snapshot.workspace.workspaceId;
     const commitWorkspaceVersion = modal.boundWorkspaceVersion;
     const commitStageSelectionVersion = modal.boundStageSelectionVersion;
     setSavingMask(true);
     setErrorZh(null);
     try {
-      const mergedRgba = synthesizeNonDestructiveRgba(sourceRgba, mask);
-      const pngBytes = await encodeNonInterlacedRgbaPng(mergedRgba, imgDims.width, imgDims.height);
-      // W3-05 / W3R-08: Discard immediately if modal closed/reopened, workspace replaced, or stage artwork/index changed during PNG encoding!
-      if (
-        !isOpenRef.current ||
-        activeSessionIdRef.current !== commitSessionId ||
-        activeWorkspaceVersionRef.current !== commitWorkspaceVersion ||
-        activeStageSelectionVersionRef.current !== commitStageSelectionVersion
-      ) {
-        return;
-      }
-      const dataBase64 = uint8ArrayToBase64(pngBytes);
       const cleanStem = activeFilename
         .replace(/\.[^.]+$/, '')
         .replace(/[^a-zA-Z0-9_-]+/g, '_')
         .slice(0, 28) || 'inpaint';
-      const ok = await store.commitInpaintMaskPng({
+      const ok = await store.encodeAndCommitInpaintMask({
         filename: `${cleanStem}_mask.png`,
-        dataBase64,
+        sourceRgba,
+        maskBitmap: mask,
+        width: imgDims.width,
+        height: imgDims.height,
         clientMaskAreaRatio: maskAreaRatio,
         refineIntent,
         sessionId: commitSessionId,
       });
-      if (!isOpenRef.current || activeSessionIdRef.current !== commitSessionId) {
+      if (
+        !store.isInpaintCommitContextCurrent({
+          wasModalOpen: true,
+          sessionId: commitSessionId,
+          workspaceId: commitWorkspaceId,
+          workspaceVersion: commitWorkspaceVersion,
+          stageSelectionVersion: commitStageSelectionVersion,
+        })
+      ) {
         return;
       }
       if (!ok) {
