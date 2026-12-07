@@ -1052,6 +1052,11 @@ export interface StudioTransport {
     readonly compiled?: CompileOutput;
     readonly error?: string;
   }>;
+  readonly recoverCustomNode?: (jobId: string) => Promise<{
+    readonly ok: boolean;
+    readonly job?: CustomNodeJobSnapshot;
+    readonly error?: string;
+  }>;
   readonly toggleCustomNode?: (params: {
     readonly nodeId: CuratedCustomNodeId;
     readonly enabled: boolean;
@@ -1928,6 +1933,12 @@ export function createRelativeHostTransport(): StudioTransport {
         readonly error?: string;
       };
     },
+    async recoverCustomNode(jobId) {
+      const resp = await fetch('comfy-scratch/api/env/nodes/recover', {
+        method: 'POST', headers: JSON_WRITE_HEADERS, body: JSON.stringify({ jobId }),
+      });
+      return await resp.json();
+    },
     async toggleCustomNode(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持切换扩展节点状态' };
       const resp = await fetch('comfy-scratch/api/env/nodes/toggle', {
@@ -2471,6 +2482,7 @@ export class StudioStore {
     incoming: ScratchWorkspaceAst,
     incomingRev: number | null,
     kind: 'snapshot' | 'workspace_updated',
+    preserveDraftOnFailure = false,
   ): 'ignored' | 'deferred' | 'adopted' | 'merged' | 'conflict_draft' {
     const prevHostRev = this.hostWorkspaceRevision;
     if (incomingRev !== null && prevHostRev > 0 && incomingRev < prevHostRev) {
@@ -2551,7 +2563,7 @@ export class StudioStore {
           this.pendingEditBaseRevision = incomingRev;
         }
         if (this.transport.putWorkspace) {
-          this.scheduleWorkspaceSync(reconciledAst);
+          this.scheduleWorkspaceSync(reconciledAst, { preserveDraftOnFailure });
         }
         return 'merged';
       }
@@ -2670,6 +2682,17 @@ export class StudioStore {
         this.pendingRecoveryAfterInflightSync = false;
       }
       return;
+    }
+    const host = this.latestAuthoritativeHostSnapshot;
+    if (this.pendingAgentUpdateNotice && host && host.revision >= this.pendingAgentUpdateNotice.revision &&
+        host.revision > this.syncedBaselineRevision) {
+      const previous = this.workspace;
+      const outcome = this.reconcileIncomingAuthoritativeWorkspace(host.workspace, host.revision, 'workspace_updated', true);
+      if (outcome === 'merged' || outcome === 'adopted' || outcome === 'conflict_draft') {
+        this.consumePendingAgentUpdateNotice(host.revision, outcome, previous);
+        this.emit();
+        return;
+      }
     }
     if (!this.pendingRecoveryAfterInflightSync && !wasSupersededAttempt) {
       return;
@@ -5489,6 +5512,26 @@ export class StudioStore {
       };
       this.emit();
       return false;
+    }
+  }
+
+  async recoverCustomNodeInstall(): Promise<void> {
+    const job = this.env.customNodeJob;
+    if (!job?.rollbackRecovery || this.env.isApplying || !this.transport.recoverCustomNode) return;
+    this.env = { ...this.env, isApplying: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const res = await this.transport.recoverCustomNode(job.jobId);
+      if (!res.ok) throw new Error(res.error ?? '扩展回滚未完成');
+      if (res.job && this.env.customNodeJob?.jobId === job.jobId) {
+        this.env = { ...this.env, customNodeJob: res.job };
+      }
+      this.flashStatus('已恢复扩展安装前的状态');
+    } catch (err) {
+      this.env = { ...this.env, lastErrorZh: err instanceof Error ? err.message : '恢复扩展失败' };
+    } finally {
+      this.env = { ...this.env, isApplying: false };
+      this.emit();
     }
   }
 

@@ -1147,6 +1147,7 @@ export interface CustomNodeRollbackBackupEntry {
 }
 
 export interface CustomNodeRollbackRecoveryInfo {
+  readonly jobId: string;
   readonly nodeId: CuratedCustomNodeId;
   readonly dirName: string;
   readonly originalError: string;

@@ -1255,6 +1255,16 @@ export function EnvironmentSetupDrawer({
                           }}
                         />
                       </div>
+                      {activeNodeJob.rollbackRecovery && (
+                        <button
+                          type="button"
+                          className="cs-run-btn cs-run-btn--ready"
+                          disabled={env.isApplying}
+                          onClick={() => void store.recoverCustomNodeInstall()}
+                        >
+                          重试恢复原安装
+                        </button>
+                      )}
                       {activeNodeJob.logTail.length > 0 && (
                         <div className="cs-env-logs-wrap">
                           <button

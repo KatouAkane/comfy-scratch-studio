@@ -4157,6 +4157,15 @@ export function apply(
             return;
           }
 
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/env/nodes/recover`) {
+            const body = await readJsonBody(req);
+            const result = await runtime.customNodeManager.retryRollbackRecovery({
+              jobId: typeof body.jobId === 'string' ? body.jobId : '',
+            });
+            sendJson(res, 200, { ok: true, ...result, job: runtime.customNodeManager.getActiveJob() });
+            return;
+          }
+
           if (method === 'POST' && pathname === `${API_PREFIX}/api/env/nodes/toggle`) {
             const body = await readJsonBody(req);
             const nodes = await runtime.customNodeManager.toggleNode({

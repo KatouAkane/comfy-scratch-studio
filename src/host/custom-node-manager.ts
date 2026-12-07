@@ -46,6 +46,7 @@ import {
   type ExecutionTrustContext,
   type VerifiedExtensionTrustRecord,
   upsertVerifiedExtensionTrustRecord,
+  validateLocalFilesystemPath,
   verifyTrustedComfyLayout,
   verifyTrustedPythonInterpreter,
 } from './env-security.js';
@@ -742,7 +743,31 @@ export interface CustomNodeManagerOptions {
   readonly now?: () => number;
 }
 
+interface PendingNodeRollback {
+  info: CustomNodeRollbackRecoveryInfo;
+  readonly root: string;
+  readonly rootId: string;
+  readonly newDirectoryId: string;
+  readonly verifyRestored?: () => Promise<void>;
+  readonly backupIds: Map<string, string>;
+}
+
+async function directoryId(dir: string): Promise<string | null> {
+  try {
+    const st = await lstat(dir, { bigint: true });
+    if (!st.isDirectory() || st.isSymbolicLink()) {
+      throw new CustomNodeError('E_NODE_ZIP_SLIP', 422, '恢复路径不是实体目录：' + dir);
+    }
+    return [st.dev, st.ino, st.birthtimeNs].join('/');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
 export class CustomNodeManager {
+  private pendingRollback: PendingNodeRollback | null = null;
+  private recovering = false;
   private readonly opts: CustomNodeManagerOptions;
   private readonly now: () => number;
   private readonly subprocessRunner: BootstrapSubprocessRunner;
@@ -898,7 +923,7 @@ export class CustomNodeManager {
     readonly signal?: AbortSignal;
   }): Promise<CustomNodeJobSnapshot> {
     this.throwIfAborted(params.signal);
-    if (this.currentJob?.status === 'running') {
+    if (this.pendingRollback || this.currentJob?.status === 'running') {
       throw new CustomNodeError(
         'E_NODE_BUSY',
         409,
@@ -1016,7 +1041,7 @@ export class CustomNodeManager {
     readonly confirmationToken: string;
     readonly userConfirmed: boolean;
   }): Promise<CustomNodeJobSnapshot> {
-    if (this.currentJob?.status === 'running') {
+    if (this.pendingRollback || this.currentJob?.status === 'running') {
       throw new CustomNodeError('E_NODE_BUSY', 409, '已有扩展节点安装任务正在运行中。');
     }
 
@@ -1092,6 +1117,9 @@ export class CustomNodeManager {
     readonly nodeId: unknown;
     readonly enabled: boolean;
   }): Promise<readonly InstalledCustomNodeStatus[]> {
+    if (this.pendingRollback || this.currentJob?.status === 'running') {
+      throw new CustomNodeError('E_NODE_BUSY', 409, '请先完成扩展安装或回滚恢复。');
+    }
     if (!isCuratedCustomNodeId(params.nodeId)) {
       throw new CustomNodeError(
         'E_NODE_NOT_WHITELISTED',
@@ -1146,134 +1174,108 @@ export class CustomNodeManager {
    * and restores every retained backup back to its original path inside `custom_nodes`.
    */
   async retryRollbackRecovery(
-    recovery: CustomNodeRollbackRecoveryInfo,
+    recovery: Pick<CustomNodeRollbackRecoveryInfo, 'jobId'>,
   ): Promise<{ readonly restoredPaths: readonly string[]; readonly cleanedPaths: readonly string[] }> {
-    const env = this.opts.getTargetEnvironment();
-    const baseCustomNodesDir = path.resolve(env.customNodesDir);
+    const pending = this.pendingRollback;
+    if (!pending || pending.info.jobId !== recovery.jobId || this.recovering ||
+        this.currentJob?.jobId !== recovery.jobId) {
+      throw new CustomNodeError('E_NODE_BUSY', 409, '恢复记录已失效或正在处理。');
+    }
+    this.recovering = true;
+    try {
+      return await this.restorePendingRollback(pending);
+    } finally {
+      this.recovering = false;
+    }
+  }
+
+  private async restorePendingRollback(pending: PendingNodeRollback) {
+    const { root, info } = pending;
     const rollbackRm = this.opts.publishOps?.rollbackRm ?? rm;
     const rollbackRename = this.opts.publishOps?.rollbackRename ?? rename;
-
-    const assertSafeManagedPath = async (candidate: string, label: string): Promise<string> => {
-      const resolved = path.resolve(candidate);
-      if (!isPathInsideRoot(baseCustomNodesDir, resolved) || resolved === baseCustomNodesDir) {
-        throw new CustomNodeError(
-          'E_NODE_ZIP_SLIP',
-          422,
-          `回滚恢复目标路径越出 custom_nodes 目录边界（${label}: ${candidate}），已拒绝执行。`,
-        );
+    const checkRoot = async () => {
+      const envRoot = path.resolve(this.opts.getTargetEnvironment().customNodesDir);
+      const valid = await validateLocalFilesystemPath(envRoot, {
+        labelZh: '扩展恢复根目录', requireExists: true, expectKind: 'dir',
+      });
+      if (path.relative(root, valid.realPath) !== '' || await directoryId(root) !== pending.rootId) {
+        throw new Error('恢复根目录身份已改变');
       }
-      try {
-        const st = await lstat(resolved);
-        if (st.isSymbolicLink()) {
-          throw new CustomNodeError(
-            'E_NODE_ZIP_SLIP',
-            422,
-            `回滚恢复目标路径为符号链接或目录联接（${label}: ${candidate}），已拒绝执行。`,
-          );
-        }
-      } catch (err) {
-        if (err instanceof CustomNodeError) throw err;
-        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
-      }
-      return resolved;
     };
 
     const restoredPaths: string[] = [];
     const cleanedPaths: string[] = [];
-    const remainingUnrestored: string[] = [];
-    const remainingBackups: CustomNodeRollbackBackupEntry[] = [];
+    const unrestoredPaths: string[] = [];
+    const retainedBackups: CustomNodeRollbackBackupEntry[] = [];
     const failures: string[] = [];
-    const backupTargets = new Set<string>();
-
-    for (const entry of recovery.retainedBackups) {
-      const safeBackup = await assertSafeManagedPath(entry.backupPath, '备份目录');
-      const safeTarget = await assertSafeManagedPath(entry.targetPath, '恢复目标');
-      backupTargets.add(
-        process.platform === 'win32' ? safeTarget.toLowerCase() : safeTarget,
-      );
-      if (!existsSync(safeBackup)) {
-        if (existsSync(safeTarget)) {
-          restoredPaths.push(safeTarget);
-        } else {
-          remainingUnrestored.push(safeTarget);
-          failures.push(`保留备份已不存在且目标目录缺失：${safeBackup} -> ${safeTarget}`);
+    for (const target of info.unrestoredPaths) {
+      const backup = info.retainedBackups.find(b => b.targetPath === target);
+      try {
+        await checkRoot();
+        if (path.dirname(target) !== root || (backup && path.dirname(backup.backupPath) !== root)) {
+          throw new Error('恢复目标超出当前作业目录');
         }
-        continue;
-      }
-      if (existsSync(safeTarget)) {
-        try {
-          await rollbackRm(safeTarget, { recursive: true, force: true });
-          if (existsSync(safeTarget)) {
-            throw new Error('目录清理后仍存在于磁盘');
+        const targetId = await directoryId(target);
+        const originalId = backup && pending.backupIds.get(backup.backupPath);
+        if (backup) {
+          const backupId = await directoryId(backup.backupPath);
+          if (!backupId && originalId && targetId === originalId) {
+            restoredPaths.push(target);
+            continue;
           }
-          cleanedPaths.push(safeTarget);
-        } catch (rmErr) {
-          const msg = rmErr instanceof Error ? rmErr.message : String(rmErr);
-          remainingUnrestored.push(safeTarget);
-          remainingBackups.push({ backupPath: safeBackup, targetPath: safeTarget });
-          failures.push(`仍无法清理未提交目录「${safeTarget}」（${msg}），备份保留于「${safeBackup}」`);
-          continue;
+          if (!originalId || backupId !== originalId) throw new Error('原安装备份缺失或身份已改变');
         }
+        if (targetId) {
+          if (targetId !== pending.newDirectoryId) throw new Error('目标目录不属于本次失败的发布');
+          await checkRoot();
+          if (await directoryId(target) !== targetId) throw new Error('恢复目标已改变');
+          await rollbackRm(target, { recursive: true, force: true });
+          if (await directoryId(target) !== null) throw new Error('未提交目录仍存在');
+          cleanedPaths.push(target);
+        }
+        if (backup) {
+          await checkRoot();
+          if (await directoryId(backup.backupPath) !== originalId || await directoryId(target) !== null) {
+            throw new Error('备份或目标目录已改变');
+          }
+          await rollbackRename(backup.backupPath, target);
+          if (await directoryId(target) !== originalId || await directoryId(backup.backupPath) !== null) {
+            throw new Error('原安装目录未恢复');
+          }
+          restoredPaths.push(target);
+        }
+      } catch (err) {
+        failures.push(target + '：' + (err instanceof Error ? err.message : String(err)));
+        unrestoredPaths.push(target);
+        if (backup) retainedBackups.push(backup);
       }
+    }
+    if (!failures.length && pending.verifyRestored) {
       try {
-        await rollbackRename(safeBackup, safeTarget);
-        if (!existsSync(safeTarget) || existsSync(safeBackup)) {
-          throw new Error('重命名恢复后目标目录或备份目录状态异常');
-        }
-        restoredPaths.push(safeTarget);
-      } catch (renErr) {
-        const msg = renErr instanceof Error ? renErr.message : String(renErr);
-        remainingUnrestored.push(safeTarget);
-        remainingBackups.push({ backupPath: safeBackup, targetPath: safeTarget });
-        failures.push(`无法将备份「${safeBackup}」恢复至「${safeTarget}」（${msg}）`);
+        await checkRoot();
+        await pending.verifyRestored();
+      } catch (err) {
+        failures.push('原安装信任核验失败：' + (err instanceof Error ? err.message : String(err)));
+        unrestoredPaths.push(...info.unrestoredPaths);
+        retainedBackups.push(...info.retainedBackups);
       }
     }
-
-    for (const unrestored of recovery.unrestoredPaths) {
-      const safeTarget = await assertSafeManagedPath(unrestored, '未清理目录');
-      const normKey = process.platform === 'win32' ? safeTarget.toLowerCase() : safeTarget;
-      if (backupTargets.has(normKey)) continue;
-      if (!existsSync(safeTarget)) continue;
-      try {
-        await rollbackRm(safeTarget, { recursive: true, force: true });
-        if (existsSync(safeTarget)) {
-          throw new Error('目录清理后仍存在于磁盘');
-        }
-        cleanedPaths.push(safeTarget);
-      } catch (rmErr) {
-        const msg = rmErr instanceof Error ? rmErr.message : String(rmErr);
-        remainingUnrestored.push(safeTarget);
-        failures.push(`仍无法清理未提交新目录「${safeTarget}」（${msg}）`);
-      }
-    }
-
-    if (failures.length > 0 || remainingUnrestored.length > 0 || remainingBackups.length > 0) {
-      const nextRecovery: CustomNodeRollbackRecoveryInfo = {
-        nodeId: recovery.nodeId,
-        dirName: recovery.dirName,
-        originalError: recovery.originalError,
-        unrestoredPaths: remainingUnrestored,
-        retainedBackups: remainingBackups,
-        failures,
-      };
-      const detailMsg =
-        `扩展「${recovery.dirName}」回滚恢复仍未完成：` +
-        `未恢复目录=[${remainingUnrestored.join(', ') || '无'}]，` +
-        `保留备份=[${remainingBackups.map((b) => `${b.backupPath} -> ${b.targetPath}`).join('; ') || '无'}]。` +
-        `详情：${failures.join('；')}（原始错误：${recovery.originalError}）`;
-      throw new CustomNodeError('E_NODE_ROLLBACK_INCOMPLETE', 500, detailMsg, nextRecovery);
-    }
-
-    if (this.currentJob?.rollbackRecovery?.dirName === recovery.dirName) {
-      this.currentJob = {
-        ...this.currentJob,
-        rollbackRecovery: null,
-        updatedAt: new Date(this.now()).toISOString(),
-      };
+    if (failures.length) {
+      pending.info = { ...info, unrestoredPaths, retainedBackups, failures };
+      const recovery = structuredClone(pending.info);
+      const detail = '扩展回滚未完成（原始错误：' + info.originalError + '）：' + failures.join('；') +
+        '；保留备份：' + retainedBackups.map(b => b.backupPath).join(', ');
+      this.currentJob = { ...this.currentJob!, rollbackRecovery: recovery, errorZh: detail };
       this.emitProgress(this.currentJob);
+      throw new CustomNodeError('E_NODE_ROLLBACK_INCOMPLETE', 500, detail, recovery);
     }
-    const enabledIds = await this.getEnabledNodeIds();
-    await this.opts.onInstalledNodesChanged?.(enabledIds);
+    this.pendingRollback = null;
+    this.currentJob = {
+      ...this.currentJob!, rollbackRecovery: null, stepDetailZh: '扩展安装失败，已恢复原安装',
+      errorZh: info.originalError, updatedAt: new Date(this.now()).toISOString(),
+    };
+    this.emitProgress(this.currentJob);
+    await this.opts.onInstalledNodesChanged?.(await this.getEnabledNodeIds());
     return { restoredPaths, cleanedPaths };
   }
 
@@ -1867,20 +1869,34 @@ export class CustomNodeManager {
         const persistExtRecord =
           this.opts.publishOps?.upsertExtensionTrustRecord ?? upsertVerifiedExtensionTrustRecord;
 
-        const publishWithBackupRollback = async (afterPublish?: () => Promise<void>): Promise<void> => {
+        const publishWithBackupRollback = async (
+          afterPublish?: () => Promise<void>,
+          verifyRestored?: () => Promise<void>,
+        ): Promise<void> => {
           const bakSuffix = `bak-${randomBytes(4).toString('hex')}.disabled`;
           const backupFinalDest = path.join(baseCustomNodesDir, `.${spec.dirName}.${bakSuffix}`);
           const backupDisabledSibling = path.join(baseCustomNodesDir, `.${spec.dirName}.dis.${bakSuffix}`);
+          await validateLocalFilesystemPath(baseCustomNodesDir, {
+            labelZh: '扩展安装目录', requireExists: true, expectKind: 'dir',
+          });
+          const rootId = await directoryId(baseCustomNodesDir);
+          const newDirectoryId = await directoryId(nodeStageDir);
+          if (!rootId || !newDirectoryId) throw new Error('扩展发布目录已改变');
+          const backupIds = new Map<string, string>();
           let backedUpFinal = false;
           let backedUpDisabled = false;
           let publishedNewIntoPlace = false;
 
           try {
-            if (existsSync(disabledSibling)) {
+            const disabledSiblingId = await directoryId(disabledSibling);
+            if (disabledSiblingId) {
+              backupIds.set(backupDisabledSibling, disabledSiblingId);
               await rename(disabledSibling, backupDisabledSibling);
               backedUpDisabled = true;
             }
-            if (existsSync(finalDest)) {
+            const finalDestId = await directoryId(finalDest);
+            if (finalDestId) {
+              backupIds.set(backupFinalDest, finalDestId);
               await rename(finalDest, backupFinalDest);
               backedUpFinal = true;
             }
@@ -1931,7 +1947,7 @@ export class CustomNodeManager {
               }
             }
 
-            if (backedUpFinal && existsSync(backupFinalDest)) {
+            if (backedUpFinal) {
               if (finalDestStillOccupied || existsSync(finalDest)) {
                 unrestoredPaths.push(finalDest);
                 retainedBackups.push({ backupPath: backupFinalDest, targetPath: finalDest });
@@ -1955,7 +1971,7 @@ export class CustomNodeManager {
               }
             }
 
-            if (backedUpDisabled && existsSync(backupDisabledSibling)) {
+            if (backedUpDisabled) {
               if (existsSync(disabledSibling)) {
                 unrestoredPaths.push(disabledSibling);
                 retainedBackups.push({ backupPath: backupDisabledSibling, targetPath: disabledSibling });
@@ -1981,6 +1997,7 @@ export class CustomNodeManager {
 
             if (rollbackFailures.length > 0 || unrestoredPaths.length > 0 || retainedBackups.length > 0) {
               const recoveryInfo: CustomNodeRollbackRecoveryInfo = {
+                jobId: ticket.ticketId,
                 nodeId: spec.nodeId,
                 dirName: spec.dirName,
                 originalError,
@@ -1993,6 +2010,10 @@ export class CustomNodeManager {
                 `未恢复目录=[${unrestoredPaths.join(', ') || '无'}]，` +
                 `保留备份=[${retainedBackups.map((b) => `${b.backupPath} -> ${b.targetPath}`).join('; ') || '无'}]。` +
                 `回滚异常：${rollbackFailures.join('；')}。请解除目录占用后调用恢复重试或将保留备份移回原路径。`;
+              this.pendingRollback = {
+                info: structuredClone(recoveryInfo), root: baseCustomNodesDir, rootId, newDirectoryId,
+                backupIds, ...(verifyRestored ? { verifyRestored } : {}),
+              };
               this.pushLog(`✗ ${detailMsg}`);
               throw new CustomNodeError('E_NODE_ROLLBACK_INCOMPLETE', 500, detailMsg, recoveryInfo);
             }
@@ -2035,6 +2056,8 @@ export class CustomNodeManager {
             } else {
               sessionAuthorizedExtensions.push(extRecord);
             }
+          }, async () => {
+            await verifyTrustedComfyLayout(ticket.comfyCodeDir, process.platform, extTrustCtx);
           });
         } else {
           await publishWithBackupRollback();

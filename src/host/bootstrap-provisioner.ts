@@ -57,6 +57,7 @@ import {
   upsertVerifiedEntrypointTrustRecord,
   upsertVerifiedInterpreterTrustRecord,
   validateLocalFilesystemPath,
+  readVerifiedDependencyFiles,
   verifyAndStageTrustedReleaseDependencyFiles,
   verifyTrustedBasePythonForBootstrap,
   verifyTrustedBootstrapVenvInterpreter,
@@ -2655,6 +2656,11 @@ export class BootstrapProvisioner {
                 );
               }
               stagedDependencyManifest = computeReleaseDependencyManifestFromZipBuffer(backfillArchiveBuf);
+              await readVerifiedDependencyFiles({
+                comfyCodeDir: ticket.comfyCodeDir,
+                expectedDependencyFileDigests: stagedDependencyManifest.dependencyFileDigests,
+                expectedDependencyManifestSha256: stagedDependencyManifest.dependencyManifestSha256,
+              });
               if (trustCtx.hostStateDir && matchedEntryRec) {
                 const upgradedStagedRecord: VerifiedEntrypointTrustRecord = {
                   ...matchedEntryRec,

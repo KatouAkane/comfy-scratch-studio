@@ -3220,6 +3220,61 @@ describe('W3R-14 [P2]: Real-PNG Host mask ratio boundary (0.249 vs 0.250) on POS
     storeD.dispose();
   });
 
+  it.each([false, true])('reconciles a deferred Agent update after ordinary PUT 503 (conflict=%s)', async (conflict) => {
+    const host = mountHost();
+    const url = '/comfy-scratch/api/workspace';
+    const initial = await host.request({ method: 'GET', url });
+    const workspace = initial.json.workspace as ScratchWorkspaceAst;
+    const revision = initial.json.workspaceRevision as number;
+    const entered = createDeferred<void>();
+    const release = createDeferred<void>();
+    const bases: (number | undefined)[] = [];
+    const store = new StudioStore({
+      initialWorkspace: workspace,
+      transport: {
+        putWorkspace: async (next, opts) => {
+          bases.push(opts?.baseRevision);
+          if (bases.length === 1) {
+            entered.resolve();
+            await release.promise;
+            return { ok: false, status: 503 };
+          }
+          const res = await host.request({ method: 'PUT', url, body: { workspace: next, ...opts } });
+          return { ok: res.status === 200, workspace: res.json.workspace as ScratchWorkspaceAst,
+            workspaceRevision: res.json.workspaceRevision as number, status: res.status };
+        },
+      },
+    });
+    try {
+      store.applyServerEnvelope({ seq: 1, type: 'snapshot', timestamp: workspace.updatedAt,
+        payload: { workspace, workspaceRevision: revision } });
+      store.updateBlockParam('prompt_pos_1', 'text', 'local edit');
+      await entered.promise;
+      const remote = conflict ? updateBlockParam(workspace, 'prompt_pos_1', 'text', 'agent edit')
+        : updateBlockParam(workspace, 'sampler_1', 'seed', 778899);
+      const committed = await host.request({ method: 'PUT', url, body: { workspace: remote, baseRevision: revision } });
+      expect(committed.status).toBe(200);
+      store.applyServerEnvelope({ seq: 2, type: 'workspace_updated', timestamp: remote.updatedAt,
+        payload: { workspace: committed.json.workspace, workspaceRevision: committed.json.workspaceRevision, source: 'agent_tool' } });
+      release.resolve();
+      if (conflict) {
+        await waitFor(() => store.getSnapshot().conflictDraft !== null);
+        expect(store.getSnapshot().workspace.blocks.prompt_pos_1?.params.text).toBe('agent edit');
+        expect(store.getSnapshot().conflictDraft?.draftWorkspace.blocks.prompt_pos_1?.params.text).toBe('local edit');
+        expect(bases).toEqual([revision]);
+      } else {
+        await waitFor(() => store.getSnapshot().hostWorkspaceRevision > revision + 1);
+        const saved = (await host.request({ method: 'GET', url })).json.workspace as ScratchWorkspaceAst;
+        expect(saved.blocks.sampler_1?.params.seed).toBe(778899);
+        expect(saved.blocks.prompt_pos_1?.params.text).toBe('local edit');
+        expect(bases).toEqual([revision, revision + 1]);
+      }
+    } finally {
+      release.resolve();
+      store.dispose();
+    }
+  });
+
   it('W3R6-06 (earlier PUT in flight during failed refine): reschedules latest edit B after earlier PUT A settles (200, outage draft fallback, and 409 merge) without further user input', async () => {
     // Sub-case A (exact R5 repro): Hold PUT(A) in flight -> edit B -> immediately click refine -> gate fails ->
     //             release PUT(A) 200 -> wait with zero further typing -> B MUST reach Host cleanly!

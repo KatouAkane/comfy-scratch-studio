@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -2664,12 +2664,37 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
 
     // 3d. Restore official file + supply trusted release archive -> succeeds & pins into entrypoint manifest!
     await writeFile(path.join(relCnDir, 'websocket_image_save.py'), officialWsSaveContent, 'utf8');
-    const relOk = await verifyTrustedComfyLayout(relLayout.comfyCodeDir, process.platform, {
+    const otherRelease = buildUncompressedZipBuffer([{ name: 'Other/main.py', content: '# other release' }]);
+    const otherSha = createHash('sha256').update(otherRelease).digest('hex');
+    const mixedCtx: ExecutionTrustContext = {
       ...relBaseCtx,
-      trustedReleaseDigests: [officialRelZipSha],
-      verifiedReleaseArchives: [officialRelZip],
-    });
+      trustedReleaseDigests: [otherSha, officialRelZipSha],
+      verifiedReleaseArchives: [otherRelease],
+      resolveVerifiedReleaseArchive: async sha => sha === officialRelZipSha ? officialRelZip : null,
+    };
+    const officialPath = path.join(relCnDir, 'websocket_image_save.py');
+    await expect(verifyTrustedComfyLayout(relLayout.comfyCodeDir, process.platform, {
+      ...mixedCtx,
+      resolveVerifiedReleaseArchive: async sha => {
+        if (sha !== officialRelZipSha) return null;
+        await writeFile(officialPath, '# updated during enrollment');
+        return officialRelZip;
+      },
+    })).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    expect(existsSync(path.join(relStateDir, TRUSTED_EXECUTION_RECORDS_FILENAME))).toBe(false);
+    await writeFile(officialPath, officialWsSaveContent);
+    const relOk = await verifyTrustedComfyLayout(relLayout.comfyCodeDir, process.platform, mixedCtx);
     expect(relOk.entrypointTrustAnchor).toBe('host_static_config');
+    // An old v2 local receipt has no evidence of independent single-file enrollment.
+    const receiptFile = path.join(relStateDir, TRUSTED_EXECUTION_RECORDS_FILENAME);
+    const oldState = JSON.parse(await readFile(receiptFile, 'utf8'));
+    delete oldState.records.find((r: VerifiedEntrypointTrustRecord) => r.credentialKind === 'entrypoint').singleFileAuthorizationVersion;
+    await writeFile(receiptFile, JSON.stringify(oldState));
+    await expect(verifyTrustedComfyLayout(relLayout.comfyCodeDir, process.platform, relBaseCtx))
+      .rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    expect(JSON.parse(await readFile(receiptFile, 'utf8'))).toEqual(oldState);
+    await verifyTrustedComfyLayout(relLayout.comfyCodeDir, process.platform, mixedCtx);
+    await verifyTrustedComfyLayout(relLayout.comfyCodeDir, process.platform, relBaseCtx);
     // Post-enrollment tamper of release-bundled single-file node MUST be caught!
     await writeFile(path.join(relCnDir, 'websocket_image_save.py'), '# POST_ENROLL_TAMPER\n', 'utf8');
     await expect(
@@ -2883,8 +2908,27 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
 
     // Release lock -> retryable recovery removes uncommitted copy & restores intact v1 backup!
     finalDestLocked = false;
+    const recovery = errWithRecovery.rollbackRecovery!;
+    const backup = recovery.retainedBackups[0]!.backupPath;
+    const savedBackup = backup + '.held';
+    await rename(backup, savedBackup);
+    await expect(lockedMgr.retryRollbackRecovery(recovery)).rejects.toMatchObject({ code: 'E_NODE_ROLLBACK_INCOMPLETE' });
+    expect(lockedMgr.getActiveJob()?.rollbackRecovery?.retainedBackups[0]?.backupPath).toBe(backup);
+    await rename(savedBackup, backup);
+
+    const heldRoot = cnDir + '.held';
+    await rename(cnDir, heldRoot);
+    await symlink(heldRoot, cnDir, process.platform === 'win32' ? 'junction' : 'dir');
+    try {
+      await expect(lockedMgr.retryRollbackRecovery(recovery)).rejects.toMatchObject({ code: 'E_NODE_ROLLBACK_INCOMPLETE' });
+      expect(existsSync(backup)).toBe(true);
+    } finally {
+      await rm(cnDir);
+      await rename(heldRoot, cnDir);
+    }
     const recoveryResult = await lockedMgr.retryRollbackRecovery(errWithRecovery.rollbackRecovery!);
     expect(recoveryResult.restoredPaths).toContain(ggufDir);
+    await expect(lockedMgr.retryRollbackRecovery(recovery)).rejects.toMatchObject({ code: 'E_NODE_BUSY' });
     expect(await readFile(ggufInit, 'utf8')).toBe(baselineBytes);
     expect((await readdir(cnDir)).filter((n) => n.includes('.bak-'))).toEqual([]);
     expect(
@@ -2896,6 +2940,7 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
     await mkdir(disabledSibling, { recursive: true });
     await writeFile(path.join(disabledSibling, 'old_disabled.txt'), 'PREV_DISABLED_MARKER\n', 'utf8');
 
+    let restoreBlocked = true;
     const failRestoreMgr = new CustomNodeManager({
       getTargetEnvironment: () => ({
         simulatorMode: 'disabled',
@@ -2916,6 +2961,7 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
           throw Object.assign(new Error('EPERM: simulated publish rename failure'), { code: 'EPERM' });
         },
         rollbackRename: async (_src, dst) => {
+          if (!restoreBlocked) return rename(_src, dst);
           throw Object.assign(new Error(`EBUSY: simulated restore failure for ${String(dst)}`), { code: 'EBUSY' });
         },
       },
@@ -2940,7 +2986,9 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
     expect(rf.message).toContain('ComfyUI-GGUF.disabled');
 
     // Retry recovery with normal fs rename restores BOTH active & `.disabled` sibling byte-for-byte!
-    const retryDual = await baseMgr.retryRollbackRecovery(rf.rollbackRecovery!);
+    await expect(baseMgr.retryRollbackRecovery(rf.rollbackRecovery!)).rejects.toMatchObject({ code: 'E_NODE_BUSY' });
+    restoreBlocked = false;
+    const retryDual = await failRestoreMgr.retryRollbackRecovery(rf.rollbackRecovery!);
     expect(retryDual.restoredPaths).toContain(ggufDir);
     expect(retryDual.restoredPaths).toContain(disabledSibling);
     expect(await readFile(ggufInit, 'utf8')).toBe(baselineBytes);
@@ -3009,6 +3057,18 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
       'sub/nested_lock.txt',
       'sub/with space.txt',
     ]);
+
+    const classicLines = buildUncompressedZipBuffer([
+      { name: 'requirements.txt', content: 'wheel\r-rsub.txt\r' },
+      { name: 'sub.txt', content: 'wheel\n' },
+    ]);
+    expect(Object.keys(computeReleaseDependencyManifestFromZipBuffer(classicLines).dependencyFileDigests))
+      .toEqual(['requirements.txt', 'sub.txt']);
+    const literalEquals = buildUncompressedZipBuffer([
+      { name: 'requirements.txt', content: '-r=sub.txt\n' },
+      { name: '=sub.txt', content: 'wheel\n' },
+    ]);
+    expect(() => computeReleaseDependencyManifestFromZipBuffer(literalEquals)).toThrow(EnvSecurityError);
 
     // 2. Negative/unsupported/unsafe forms MUST be rejected cleanly before launching any installer
     const makeInvalidZip = (reqContent: string) =>
@@ -3340,6 +3400,19 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
     expect(httpNoMat.status).toBe(403);
     expect(httpNoMat.json.code).toBe('E_ENV_UNTRUSTED_ENTRYPOINT');
 
+    const diskReq = path.join(migCase.comfyDir, 'requirements.txt');
+    const reqBefore = await readFile(diskReq);
+    await writeFile(diskReq, '# changed dependencies');
+    const drift = await migrateLegacyTrustRecords(migCase.stateDir, {
+      trustContext: { trustedReleaseDigests: [legacyZipSha], verifiedReleaseArchivePaths: [legacyZipPath] },
+    });
+    expect(drift.migratedEntrypoints).toBe(0);
+    expect(drift.skippedUnverifiedLegacyEntrypoints).toBe(1);
+    const httpDrift = await legHost.request({
+      method: 'POST', url: '/comfy-scratch/api/env/reverify-trust', body: { releaseArchivePath: legacyZipPath },
+    });
+    expect(httpDrift.status).toBe(403);
+    await writeFile(diskReq, reqBefore);
     const httpWithZip = await legHost.request({
       method: 'POST',
       url: '/comfy-scratch/api/env/reverify-trust',
@@ -3479,10 +3552,13 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
     expect(offlinePipCalls).toBe(0);
 
     // B1: Tampered requirements.txt on ae0c30f breakpoint MUST fail with 0 pip calls!
+    const resumeReceipts = path.join(resumeCase.stateDir, TRUSTED_EXECUTION_RECORDS_FILENAME);
+    const recordsBeforeDrift = await readFile(resumeReceipts, 'utf8');
     await writeFile(path.join(resumeCase.comfyDir, 'requirements.txt'), `${legacyReq}evil-ae0c==1.0\n`, 'utf8');
     const tamperedResume = await runResume();
     expect(tamperedResume?.status).toBe('failed');
     expect(pipCalls).toBe(0);
+    expect(await readFile(resumeReceipts, 'utf8')).toBe(recordsBeforeDrift);
 
     // B2: Restore intact requirements.txt -> resumes (skipping create_venv & fetch_comfy) & completes cleanly!
     await writeFile(path.join(resumeCase.comfyDir, 'requirements.txt'), legacyReq, 'utf8');

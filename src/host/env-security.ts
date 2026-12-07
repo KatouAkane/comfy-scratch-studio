@@ -1374,6 +1374,7 @@ export interface VerifiedEntrypointTrustRecord {
   readonly mainPyRealPath: string;
   readonly mainPySha256: string;
   readonly coreFileDigests: Readonly<Record<string, string>>;
+  readonly singleFileAuthorizationVersion?: 1;
   readonly executableManifestVersion?: 2;
   readonly executableFileDigests?: Readonly<Record<string, string>>;
   readonly executableManifestSha256?: string;
@@ -1914,66 +1915,76 @@ export async function upsertManagedInstallTrustRecord(
   record: ManagedInstallTrustRecord,
   platform: NodeJS.Platform = process.platform,
 ): Promise<void> {
+  return upsertTrustRecords(hostStateDir, [record], platform);
+}
+
+async function upsertTrustRecords(
+  hostStateDir: string,
+  records: readonly ManagedInstallTrustRecord[],
+  platform: NodeJS.Platform,
+): Promise<void> {
   const validatedDir = await validateLocalFilesystemPath(hostStateDir, {
     labelZh: '宿主可信记录目录',
     requireExists: false,
     platform,
   });
   await mkdir(validatedDir.realPath, { recursive: true, mode: 0o700 });
-  const existing = await loadManagedInstallTrustRecords(validatedDir.realPath, platform);
+  let merged = await loadManagedInstallTrustRecords(validatedDir.realPath, platform);
+  for (const record of records) {
+    merged = [...merged.filter((r) => keepOtherTrustRecord(r, record, platform)), record];
+  }
+  await writeTrustRecordsFileAtomically(validatedDir.realPath, merged);
+}
 
-  const merged = existing.filter((r) => {
-    if (r.recordId === record.recordId) return false;
-    if (record.schemaVersion === 2 && record.credentialKind === 'interpreter') {
-      // Only replace matching interpreter credentials; NEVER touch entrypoint credentials!
-      if (r.schemaVersion === 2 && r.credentialKind === 'interpreter') {
-        const samePy =
-          normalizePathCmp(r.pythonRealPath, platform) ===
-          normalizePathCmp(record.pythonRealPath, platform);
-        const sameRoot =
-          normalizePathCmp(r.installRootReal, platform) ===
-          normalizePathCmp(record.installRootReal, platform);
-        return !(samePy && sameRoot);
-      }
-      return true;
+function keepOtherTrustRecord(r: ManagedInstallTrustRecord, record: ManagedInstallTrustRecord, platform: NodeJS.Platform): boolean {
+  if (r.recordId === record.recordId) return false;
+  if (record.schemaVersion === 2 && record.credentialKind === 'interpreter') {
+    // Only replace matching interpreter credentials; NEVER touch entrypoint credentials!
+    if (r.schemaVersion === 2 && r.credentialKind === 'interpreter') {
+      const samePy =
+        normalizePathCmp(r.pythonRealPath, platform) ===
+        normalizePathCmp(record.pythonRealPath, platform);
+      const sameRoot =
+        normalizePathCmp(r.installRootReal, platform) ===
+        normalizePathCmp(record.installRootReal, platform);
+      return !(samePy && sameRoot);
     }
-    if (record.schemaVersion === 2 && record.credentialKind === 'entrypoint') {
-      // Replace matching entrypoint credentials (and obsolete v1 records) for the same comfyCodeDir; preserve interpreter & extension credentials!
-      if (
-        (r.schemaVersion === 2 && r.credentialKind === 'entrypoint') ||
-        r.schemaVersion === 1
-      ) {
-        return (
-          normalizePathCmp(r.comfyCodeDir, platform) !==
-          normalizePathCmp(record.comfyCodeDir, platform)
-        );
-      }
-      return true;
-    }
-    if (record.schemaVersion === 2 && record.credentialKind === 'extension') {
-      // Replace matching extension credentials for the same (comfyCodeDir, extensionDirName); preserve all others!
-      if (r.schemaVersion === 2 && r.credentialKind === 'extension') {
-        const sameCode =
-          normalizePathCmp(r.comfyCodeDir, platform) ===
-          normalizePathCmp(record.comfyCodeDir, platform);
-        const sameExt =
-          normalizePathCmp(r.extensionDirName, platform) ===
-          normalizePathCmp(record.extensionDirName, platform);
-        return !(sameCode && sameExt);
-      }
-      return true;
-    }
-    // Legacy v1 fallback
-    if (r.schemaVersion === 1 && record.schemaVersion === 1) {
+    return true;
+  }
+  if (record.schemaVersion === 2 && record.credentialKind === 'entrypoint') {
+    // Replace matching entrypoint credentials (and obsolete v1 records) for the same comfyCodeDir; preserve interpreter & extension credentials!
+    if (
+      (r.schemaVersion === 2 && r.credentialKind === 'entrypoint') ||
+      r.schemaVersion === 1
+    ) {
       return (
         normalizePathCmp(r.comfyCodeDir, platform) !==
         normalizePathCmp(record.comfyCodeDir, platform)
       );
     }
     return true;
-  });
-  merged.push(record);
-  await writeTrustRecordsFileAtomically(validatedDir.realPath, merged);
+  }
+  if (record.schemaVersion === 2 && record.credentialKind === 'extension') {
+    // Replace matching extension credentials for the same (comfyCodeDir, extensionDirName); preserve all others!
+    if (r.schemaVersion === 2 && r.credentialKind === 'extension') {
+      const sameCode =
+        normalizePathCmp(r.comfyCodeDir, platform) ===
+        normalizePathCmp(record.comfyCodeDir, platform);
+      const sameExt =
+        normalizePathCmp(r.extensionDirName, platform) ===
+        normalizePathCmp(record.extensionDirName, platform);
+      return !(sameCode && sameExt);
+    }
+    return true;
+  }
+  // Legacy v1 fallback
+  if (r.schemaVersion === 1 && record.schemaVersion === 1) {
+    return (
+      normalizePathCmp(r.comfyCodeDir, platform) !==
+      normalizePathCmp(record.comfyCodeDir, platform)
+    );
+  }
+  return true;
 }
 
 export const upsertVerifiedInterpreterTrustRecord = upsertManagedInstallTrustRecord;
@@ -2504,13 +2515,40 @@ function matchPipLongOption(optName: string, labelZh: string): string {
  * options, remote URLs, absolute paths, and boundary-escaping relative paths before launching pip!
  */
 function parsePipLocalReferencedFiles(
-  content: string,
+  bytes: Buffer,
   currentRelPosix: string,
   labelZh: string,
 ): readonly string[] {
   const refs: string[] = [];
   const currentDir = path.posix.dirname(currentRelPosix);
-  const rawLines = content.split(/\r?\n/);
+  // pip decodes the file before Python splitlines(). Never silently replace undecodable bytes.
+  let encoding = 'utf-8';
+  const bom = bytes.subarray(0, 4).toString('hex');
+  if (bom.startsWith('fffe0000') || bom.startsWith('0000feff')) {
+    throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, '不支持 UTF-32 依赖清单。');
+  }
+  if (bom.startsWith('fffe') || bom.startsWith('feff')) {
+    encoding = bom.startsWith('fffe') ? 'utf-16le' : 'utf-16be';
+  } else if (!bom.startsWith('efbbbf')) {
+    const header = bytes.toString('latin1').split('\n', 2).find(line => /^#.*coding[:=]\s*[-\w.]+/.test(line));
+    const declared = header?.match(/coding[:=]\s*([-\w.]+)/)?.[1]?.toLowerCase().replace(/_/g, '-');
+    if (declared) encoding = declared;
+  }
+  let content: string;
+  try {
+    if (['latin-1', 'latin1', 'iso-8859-1'].includes(encoding)) {
+      content = bytes.toString('latin1');
+    } else {
+      if (!['utf-8', 'utf8', 'utf-16le', 'utf-16be', 'ascii', 'us-ascii'].includes(encoding) ||
+          ((encoding === 'ascii' || encoding === 'us-ascii') && bytes.some(byte => byte > 127))) {
+        throw new Error('unsupported encoding');
+      }
+      content = new TextDecoder(encoding, { fatal: true }).decode(bytes);
+    }
+  } catch {
+    throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, '依赖清单编码无法安全解析：' + encoding);
+  }
+  const rawLines = content.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/u);
   const joinedLines: string[] = [];
   let acc: string[] = [];
 
@@ -2607,6 +2645,9 @@ function parsePipLocalReferencedFiles(
         );
       }
       let val: string | undefined;
+      if ((shortFlag === 'r' || shortFlag === 'c') && tok[2] === '=') {
+        throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, '依赖清单短选项不接受等号。');
+      }
       if (tok.length > 2) {
         val = tok.slice(2);
       } else {
@@ -2809,7 +2850,7 @@ export function computeReleaseDependencyManifestFromZipBuffer(
     }
     const rawBytes = readEntryBytes(rel);
     digests[rel] = createHash('sha256').update(rawBytes).digest('hex');
-    const nestedRefs = parsePipLocalReferencedFiles(rawBytes.toString('utf8'), rel, `发行归档依赖文件「${rel}」`);
+    const nestedRefs = parsePipLocalReferencedFiles(rawBytes, rel, `发行归档依赖文件「${rel}」`);
     for (const ref of nestedRefs) {
       if (!visited.has(ref)) queue.push(ref);
     }
@@ -2830,13 +2871,14 @@ export function computeReleaseDependencyManifestFromZipBuffer(
  * against the Host-persisted release dependency manifest, and materializes a private Host-controlled
  * copy under `stagingDir` so `pip install -r` consumes ONLY verified release bytes (W3R5-02).
  */
-export async function verifyAndStageTrustedReleaseDependencyFiles(params: {
+interface DependencyVerificationInput {
   readonly comfyCodeDir: string;
   readonly expectedDependencyFileDigests: Readonly<Record<string, string>>;
   readonly expectedDependencyManifestSha256: string;
-  readonly stagingDir: string;
   readonly platform?: NodeJS.Platform;
-}): Promise<{ readonly controlledRequirementsPath: string }> {
+}
+
+export async function readVerifiedDependencyFiles(params: DependencyVerificationInput): Promise<Map<string, Buffer>> {
   const platform = params.platform ?? process.platform;
   if (!isValidSha256Hex(params.expectedDependencyManifestSha256)) {
     throw new EnvSecurityError(
@@ -2920,7 +2962,7 @@ export async function verifyAndStageTrustedReleaseDependencyFiles(params: {
       );
     }
     verifiedFiles.set(rel, rawBytes);
-    const nestedRefs = parsePipLocalReferencedFiles(rawBytes.toString('utf8'), rel, `依赖清单「${rel}」`);
+    const nestedRefs = parsePipLocalReferencedFiles(rawBytes, rel, `依赖清单「${rel}」`);
     for (const ref of nestedRefs) {
       if (!expectedMap.has(ref)) {
         throw new EnvSecurityError(
@@ -2963,6 +3005,13 @@ export async function verifyAndStageTrustedReleaseDependencyFiles(params: {
     }
   }
 
+  return verifiedFiles;
+}
+
+export async function verifyAndStageTrustedReleaseDependencyFiles(
+  params: DependencyVerificationInput & { readonly stagingDir: string },
+): Promise<{ readonly controlledRequirementsPath: string }> {
+  const verifiedFiles = await readVerifiedDependencyFiles(params);
   for (const [rel, rawBytes] of verifiedFiles) {
     const stagedTarget = path.join(params.stagingDir, ...rel.split('/'));
     await mkdir(path.dirname(stagedTarget), { recursive: true, mode: 0o700 });
@@ -3225,12 +3274,12 @@ async function resolveApprovedExtensionExpectedManifest(
   );
 }
 
-async function collectTrustedReleaseCustomNodeFileDigests(
+async function loadReleaseFileVerifier(
   trustContext: ExecutionTrustContext | undefined,
   platform: NodeJS.Platform,
-): Promise<ReadonlyMap<string, ReadonlySet<string>>> {
+): Promise<(name: string, digest: string) => Promise<boolean>> {
   const allowedByRelKey = new Map<string, Set<string>>();
-  if (!trustContext) return allowedByRelKey;
+  if (!trustContext) return async () => false;
   const trustedReleases = collectAllowedReleaseDigests(trustContext);
 
   const ingestDigests = (digests: Readonly<Record<string, string>>): void => {
@@ -3254,15 +3303,16 @@ async function collectTrustedReleaseCustomNodeFileDigests(
     try {
       const manifest = computeExecutableSourceManifestFromZipBuffer(zipBuf);
       ingestDigests(manifest.executableFileDigests);
+      loadedDigests.add(archiveSha);
       return true;
     } catch {
       return false;
     }
   };
 
-  let loadedAny = false;
+  const loadedDigests = new Set<string>();
   for (const zipBuf of trustContext.verifiedReleaseArchives ?? []) {
-    if (registerZipIfTrusted(zipBuf)) loadedAny = true;
+    registerZipIfTrusted(zipBuf);
   }
   for (const zipPath of trustContext.verifiedReleaseArchivePaths ?? []) {
     try {
@@ -3273,7 +3323,7 @@ async function collectTrustedReleaseCustomNodeFileDigests(
         platform,
       });
       const zipBuf = await readFile(validZip.realPath);
-      if (registerZipIfTrusted(zipBuf)) loadedAny = true;
+      registerZipIfTrusted(zipBuf);
     } catch {
       // Ignore unreadable or untrusted archive path
     }
@@ -3282,24 +3332,28 @@ async function collectTrustedReleaseCustomNodeFileDigests(
     const normSha = rawSha.trim().toLowerCase();
     if (!isValidSha256Hex(normSha) || !trustedReleases.has(normSha)) continue;
     ingestDigests(digests);
-    loadedAny = true;
+    loadedDigests.add(normSha);
   }
-  if (!loadedAny && typeof trustContext.resolveVerifiedReleaseArchive === 'function') {
-    for (const sha of trustedReleases) {
+  const resolver = trustContext.resolveVerifiedReleaseArchive;
+  const remaining = new Set([...trustedReleases].filter(sha => !loadedDigests.has(sha)));
+  return async (name, digest) => {
+    const key = normalizeManifestRelKey(name, platform);
+    if (allowedByRelKey.get(key)?.has(digest)) return true;
+    if (!resolver) return false;
+    for (const sha of remaining) {
+      remaining.delete(sha);
       try {
-        const fetchedBuf = await trustContext.resolveVerifiedReleaseArchive(sha);
-        if (fetchedBuf) {
-          const fetchedSha = createHash('sha256').update(fetchedBuf).digest('hex').toLowerCase();
-          if (sha256Equal(fetchedSha, sha)) {
-            registerZipIfTrusted(fetchedBuf);
-          }
+        const archive = await resolver(sha);
+        if (archive && sha256Equal(createHash('sha256').update(archive).digest('hex'), sha)) {
+          registerZipIfTrusted(archive);
+          if (allowedByRelKey.get(key)?.has(digest)) return true;
         }
       } catch {
-        // Ignore unavailable resolver response
+        // Other trusted releases may still provide the file.
       }
     }
-  }
-  return allowedByRelKey;
+    return false;
+  };
 }
 
 /**
@@ -3318,7 +3372,7 @@ async function collectTrustedReleaseCustomNodeFileDigests(
  * Pre-existing third-party directories or single-file nodes without independent material are strictly
  * rejected BEFORE any credential is minted or persisted!
  */
-export async function enrollExistingExtensionsForComfyCodeDir(params: {
+interface ExtensionEnrollmentInput {
   readonly sourceKind: Exclude<ExtensionTrustSourceKind, 'custom_node_managed'>;
   readonly installRootDir: string;
   readonly comfyCodeDir: string;
@@ -3327,10 +3381,17 @@ export async function enrollExistingExtensionsForComfyCodeDir(params: {
   readonly authorizedExtensions?: readonly ApprovedExtensionAuthorization[];
   readonly trustContext?: ExecutionTrustContext;
   readonly platform?: NodeJS.Platform;
-}): Promise<readonly VerifiedExtensionTrustRecord[]> {
+}
+
+export async function enrollExistingExtensionsForComfyCodeDir(params: ExtensionEnrollmentInput): Promise<readonly VerifiedExtensionTrustRecord[]> {
+  return (await inspectExtensionEnrollment(params)).records;
+}
+
+async function inspectExtensionEnrollment(params: ExtensionEnrollmentInput) {
+  const approvedBundled: Record<string, string> = Object.create(null);
   const platform = params.platform ?? process.platform;
   const customNodesDir = path.join(params.comfyCodeDir, 'custom_nodes');
-  if (!existsSync(customNodesDir)) return [];
+  if (!existsSync(customNodesDir)) return { records: [], approvedBundled };
   const validCode = await validateLocalFilesystemPath(params.comfyCodeDir, {
     labelZh: 'ComfyUI 代码目录',
     requireExists: true,
@@ -3361,16 +3422,7 @@ export async function enrollExistingExtensionsForComfyCodeDir(params: {
   const entries = await readdir(validCn.realPath, { withFileTypes: true });
   const recordsToPersist: VerifiedExtensionTrustRecord[] = [];
   const allVerifiedRecords: VerifiedExtensionTrustRecord[] = [];
-  let releaseCustomNodeDigestsPromise: Promise<ReadonlyMap<string, ReadonlySet<string>>> | null = null;
-  const getReleaseCustomNodeDigests = (): Promise<ReadonlyMap<string, ReadonlySet<string>>> => {
-    if (!releaseCustomNodeDigestsPromise) {
-      releaseCustomNodeDigestsPromise = collectTrustedReleaseCustomNodeFileDigests(
-        params.trustContext,
-        platform,
-      );
-    }
-    return releaseCustomNodeDigestsPromise;
-  };
+  let verifyReleaseFile: Awaited<ReturnType<typeof loadReleaseFileVerifier>> | undefined;
 
   for (const entry of entries) {
     if (entry.isSymbolicLink()) {
@@ -3516,13 +3568,9 @@ export async function enrollExistingExtensionsForComfyCodeDir(params: {
     }
 
     // 3. Official release-bundled single-file node matched against trusted release material (e.g. `websocket_image_save.py`)
-    const trustedReleaseFiles = await getReleaseCustomNodeDigests();
-    const expectedReleaseDigests = trustedReleaseFiles.get(normalizeManifestRelKey(entry.name, platform));
-    if (
-      expectedReleaseDigests &&
-      [...expectedReleaseDigests].some((expectedSha) => sha256Equal(actualFileSha, expectedSha))
-    ) {
-      // Verified against trusted release archive/manifest -> eligible to be pinned inside the official entrypoint manifest!
+    verifyReleaseFile ??= await loadReleaseFileVerifier(params.trustContext, platform);
+    if (await verifyReleaseFile(entry.name, actualFileSha)) {
+      approvedBundled['custom_nodes/' + entry.name] = actualFileSha;
       continue;
     }
 
@@ -3539,7 +3587,7 @@ export async function enrollExistingExtensionsForComfyCodeDir(params: {
       await upsertVerifiedExtensionTrustRecord(params.hostStateDir, extRec, platform);
     }
   }
-  return allVerifiedRecords;
+  return { records: allVerifiedRecords, approvedBundled };
 }
 
 async function verifyAuthorizedCustomNodes(
@@ -4200,6 +4248,14 @@ export async function migrateLegacyTrustRecords(
         officialCustomNodeFiles,
       });
 
+      if (params.requireDependencyManifest && expectedBundle.dependency) {
+        await readVerifiedDependencyFiles({
+          comfyCodeDir: validCode.realPath,
+          expectedDependencyFileDigests: expectedBundle.dependency.dependencyFileDigests,
+          expectedDependencyManifestSha256: expectedBundle.dependency.dependencyManifestSha256,
+          platform,
+        });
+      }
       return {
         schemaVersion: 2,
         credentialKind: 'entrypoint',
@@ -5412,6 +5468,50 @@ export async function verifyTrustedComfyLayout(
           typeof trustContext.resolveVerifiedReleaseArchive === 'function'),
     );
     let trustRecords = await resolveAllTrustRecords(trustContext, platform);
+    const enrollLocalEntrypoint = async (
+      sourceKind: 'host_static_config' | 'os_registered_distro',
+      existingTrustRecords: readonly ManagedInstallTrustRecord[],
+      previous?: VerifiedEntrypointTrustRecord,
+    ) => {
+      const installRootDir = previous?.installRootReal ?? validatedInstall.realPath;
+      const comfyCodeDir = validatedCodeDir.realPath;
+      const { records, approvedBundled } = await inspectExtensionEnrollment({
+        sourceKind, installRootDir, comfyCodeDir, existingTrustRecords, platform,
+        ...(trustContext ? { trustContext } : {}),
+        ...(trustContext?.authorizedExtensions ? { authorizedExtensions: trustContext.authorizedExtensions } : {}),
+      });
+      const independent = records.filter(r => r.extensionEntryKind === 'file').map(r => r.extensionDirName);
+      const candidate = await buildVerifiedEntrypointTrustRecord({
+        sourceKind, installRootDir, comfyCodeDir, platform,
+        releaseVerificationKind: sourceKind === 'host_static_config' ? 'host_static_enrolled' : 'os_distro_enrolled',
+        excludeCustomNodeSingleFiles: independent,
+      });
+      const files = candidate.executableFileDigests!;
+      const bundled = Object.fromEntries(Object.entries(files).filter(([name]) => /^custom_nodes\/[^/]+$/i.test(name)));
+      assertExecutableManifestExactMatch(
+        { executableFileDigests: bundled, executableManifestSha256: computeExecutableManifestSha256(bundled) },
+        approvedBundled, computeExecutableManifestSha256(approvedBundled), platform, '单文件发行材料',
+      );
+      const officialCustomNodeFiles = new Set(Object.keys(approvedBundled).map(
+        rel => normalizeManifestRelKey(rel.slice('custom_nodes/'.length), platform),
+      ));
+      await verifyAuthorizedCustomNodes(comfyCodeDir, records, platform, { officialCustomNodeFiles });
+      if (previous) {
+        const old = { ...previous.executableFileDigests };
+        const independentKeys = new Set(independent.map(name => normalizeManifestRelKey('custom_nodes/' + name, platform)));
+        for (const rel of Object.keys(old)) {
+          if (independentKeys.has(normalizeManifestRelKey(rel, platform))) delete old[rel];
+        }
+        assertExecutableManifestExactMatch({
+          executableFileDigests: files, executableManifestSha256: candidate.executableManifestSha256!,
+        }, old, computeExecutableManifestSha256(old), platform, '原入口凭据');
+      }
+      if (trustContext?.hostStateDir) {
+        await upsertTrustRecords(trustContext.hostStateDir, [
+          ...records, { ...candidate, singleFileAuthorizationVersion: 1 },
+        ], platform);
+      }
+    };
     const tryMatchPersistedEntrypoint = async (
       recordsToCheck: readonly ManagedInstallTrustRecord[],
     ): Promise<boolean> => {
@@ -5429,6 +5529,11 @@ export async function verifyTrustedComfyLayout(
             },
           )
         ) {
+          if (rec.schemaVersion === 2 && rec.credentialKind === 'entrypoint' &&
+              (rec.sourceKind === 'host_static_config' || rec.sourceKind === 'os_registered_distro') &&
+              rec.singleFileAuthorizationVersion !== 1) {
+            await enrollLocalEntrypoint(rec.sourceKind, recordsToCheck, rec);
+          }
           return true;
         }
       }
@@ -5484,38 +5589,8 @@ export async function verifyTrustedComfyLayout(
           )
         ) {
           // Verify all enabled third-party custom_nodes (directories & single-file nodes) have independent authorization BEFORE enrolling!
-          const verifiedExts = await enrollExistingExtensionsForComfyCodeDir({
-            sourceKind: 'host_static_config',
-            installRootDir: validatedInstall.realPath,
-            comfyCodeDir: validatedCodeDir.realPath,
-            existingTrustRecords: trustRecords,
-            ...(trustContext.authorizedExtensions
-              ? { authorizedExtensions: trustContext.authorizedExtensions }
-              : {}),
-            trustContext,
-            platform,
-          });
-          const authorizedSingleFileNames = verifiedExts
-            .filter((r) => r.extensionEntryKind === 'file')
-            .map((r) => r.extensionDirName);
+          await enrollLocalEntrypoint('host_static_config', trustRecords);
           entrypointTrustAnchor = 'host_static_config';
-          if (trustContext.hostStateDir) {
-            const enrolled = await buildVerifiedEntrypointTrustRecord({
-              sourceKind: 'host_static_config',
-              installRootDir: validatedInstall.realPath,
-              comfyCodeDir: validatedCodeDir.realPath,
-              releaseVerificationKind: 'host_static_enrolled',
-              ...(authorizedSingleFileNames.length > 0
-                ? { excludeCustomNodeSingleFiles: authorizedSingleFileNames }
-                : {}),
-              installState: 'completed',
-              platform,
-            });
-            await upsertVerifiedEntrypointTrustRecord(trustContext.hostStateDir, enrolled, platform);
-            for (const extRec of verifiedExts) {
-              await upsertVerifiedExtensionTrustRecord(trustContext.hostStateDir, extRec, platform);
-            }
-          }
         }
       }
     }
@@ -5531,38 +5606,8 @@ export async function verifyTrustedComfyLayout(
         )
       ) {
         // Verify all enabled third-party custom_nodes (directories & single-file nodes) have independent authorization BEFORE enrolling!
-        const verifiedExts = await enrollExistingExtensionsForComfyCodeDir({
-          sourceKind: 'os_registered_distro',
-          installRootDir: validatedInstall.realPath,
-          comfyCodeDir: validatedCodeDir.realPath,
-          existingTrustRecords: trustRecords,
-          ...(trustContext?.authorizedExtensions
-            ? { authorizedExtensions: trustContext.authorizedExtensions }
-            : {}),
-          ...(trustContext ? { trustContext } : {}),
-          platform,
-        });
-        const authorizedSingleFileNames = verifiedExts
-          .filter((r) => r.extensionEntryKind === 'file')
-          .map((r) => r.extensionDirName);
+        await enrollLocalEntrypoint('os_registered_distro', trustRecords);
         entrypointTrustAnchor = 'os_registered_distro';
-        if (trustContext?.hostStateDir) {
-          const enrolled = await buildVerifiedEntrypointTrustRecord({
-            sourceKind: 'os_registered_distro',
-            installRootDir: validatedInstall.realPath,
-            comfyCodeDir: validatedCodeDir.realPath,
-            releaseVerificationKind: 'os_distro_enrolled',
-            ...(authorizedSingleFileNames.length > 0
-              ? { excludeCustomNodeSingleFiles: authorizedSingleFileNames }
-              : {}),
-            installState: 'completed',
-            platform,
-          });
-          await upsertVerifiedEntrypointTrustRecord(trustContext.hostStateDir, enrolled, platform);
-          for (const extRec of verifiedExts) {
-            await upsertVerifiedExtensionTrustRecord(trustContext.hostStateDir, extRec, platform);
-          }
-        }
       }
     }
 
