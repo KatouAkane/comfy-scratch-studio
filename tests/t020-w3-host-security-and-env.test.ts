@@ -145,8 +145,18 @@ describe('W3-01 [P0]: Trusted Python interpreter identity, layout provenance & H
       {},
       {
         executionTrustContext: {
-          trustRecords: [layout.trustRecord, renamedLayout.trustRecord, venvLayout.trustRecord],
-          verifyAuthenticode: layout.trustContext.verifyAuthenticode,
+          trustRecords: [
+            ...layout.trustContext.trustRecords!,
+            ...renamedLayout.trustContext.trustRecords!,
+            ...venvLayout.trustContext.trustRecords!,
+          ],
+          verifyAuthenticode: async (exePath) => {
+            for (const ctx of [layout.trustContext, renamedLayout.trustContext, venvLayout.trustContext]) {
+              const res = await ctx.verifyAuthenticode!(exePath);
+              if (res.status === 'Valid') return res;
+            }
+            return { status: 'NotSigned', subject: '' };
+          },
           disableOsDistroDiscovery: true,
         },
       },

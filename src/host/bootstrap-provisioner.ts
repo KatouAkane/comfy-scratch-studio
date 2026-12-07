@@ -41,10 +41,14 @@ import {
 import type { BootstrapSimulator } from '../simulator/index.js';
 import { resolveDshBundledPython312 } from './distro-detector.js';
 import {
-  buildManagedInstallTrustRecord,
+  buildVerifiedEntrypointTrustRecord,
+  buildVerifiedInterpreterTrustRecord,
   type ExecutionTrustContext,
   inspectPeBinaryBuffer,
-  upsertManagedInstallTrustRecord,
+  OFFICIAL_COMFY_RELEASE_SHA256,
+  OFFICIAL_COMFY_RELEASE_VERSION,
+  upsertVerifiedEntrypointTrustRecord,
+  upsertVerifiedInterpreterTrustRecord,
   verifyTrustedBasePythonForBootstrap,
   verifyTrustedBootstrapVenvInterpreter,
   verifyTrustedComfyLayout,
@@ -71,8 +75,8 @@ const TICKET_TTL_MS = 30 * 60 * 1_000;
 const MAX_LOG_TAIL_LINES = 80;
 
 export const OFFICIAL_COMFY_RELEASE_ZIP_URLS = [
-  'https://ghfast.top/https://github.com/comfyanonymous/ComfyUI/archive/refs/tags/v0.3.27.zip',
   'https://github.com/comfyanonymous/ComfyUI/archive/refs/tags/v0.3.27.zip',
+  'https://ghfast.top/https://github.com/comfyanonymous/ComfyUI/archive/refs/tags/v0.3.27.zip',
 ] as const;
 
 export const DEFAULT_BOOTSTRAP_ALLOWED_ORIGINS = [
@@ -109,6 +113,7 @@ export type BootstrapErrorCode =
   | 'E_BOOTSTRAP_INSUFFICIENT_DISK'
   | 'E_BOOTSTRAP_ZIP_SLIP'
   | 'E_BOOTSTRAP_ZIP_BUDGET_EXCEEDED'
+  | 'E_BOOTSTRAP_ARCHIVE_HASH_MISMATCH'
   | 'E_BOOTSTRAP_BUSY'
   | 'E_BOOTSTRAP_INVALID_PACK'
   | 'E_BOOTSTRAP_INVALID_TARGET'
@@ -147,14 +152,20 @@ interface PersistedBootstrapCheckpoint {
 const SIMULATOR_VENV_STUB_CONTENT = '#!/usr/bin/env python3\n';
 const SIMULATOR_COMFY_MAIN_CONTENT = '# Simulated ComfyUI entrypoint\nprint("ComfyUI ready")\n';
 const SIMULATOR_COMFY_REQUIREMENTS_CONTENT = 'safetensors>=0.4.2\neinops\n';
-const SIMULATOR_TORCH_VERSION_STUBS = new Set<string>([
-  "__version__ = '2.11.0+cu128'\ncuda = '12.8'\nhip = None\n",
-  "__version__ = '2.9.1+rocm7.2.1'\ncuda = None\nhip = '7.2.1'\n",
-]);
+const SIMULATOR_VENV_STUB_BUFFERS: readonly Buffer[] = [Buffer.from(SIMULATOR_VENV_STUB_CONTENT, 'utf8')];
+const SIMULATOR_COMFY_MAIN_BUFFERS: readonly Buffer[] = [Buffer.from(SIMULATOR_COMFY_MAIN_CONTENT, 'utf8')];
+const SIMULATOR_COMFY_REQUIREMENTS_BUFFERS: readonly Buffer[] = [
+  Buffer.from(SIMULATOR_COMFY_REQUIREMENTS_CONTENT, 'utf8'),
+];
+const SIMULATOR_TORCH_VERSION_STUB_BUFFERS: readonly Buffer[] = [
+  Buffer.from("__version__ = '2.11.0+cu128'\ncuda = '12.8'\nhip = None\n", 'utf8'),
+  Buffer.from("__version__ = '2.9.1+rocm7.2.1'\ncuda = None\nhip = '7.2.1'\n", 'utf8'),
+];
 const SIMULATOR_MAX_STUB_FILE_BYTES = 256;
 
-function normalizeTextLineEndings(raw: string): string {
-  return raw.replace(/\r\n/g, '\n');
+function normalizeAutoHealEntryKey(relPath: string, platform: NodeJS.Platform): string {
+  // W3R-06: Preserve exact case on case-sensitive platforms (Linux / POSIX); only fold case on Windows!
+  return platform === 'win32' ? relPath.toLowerCase() : relPath;
 }
 
 function isWindowsStorePythonAliasPath(filePath: string): boolean {
@@ -243,23 +254,34 @@ type SimulatorArtifactDirStatus =
   | 'read_error'
   | 'reparse_point';
 
-type AutoHealReadFileFn = (filePath: string) => Promise<string>;
+type AutoHealReadFileFn = (filePath: string) => Promise<Buffer | Uint8Array | string>;
 
-const defaultAutoHealReadFile: AutoHealReadFileFn = (filePath) => readFile(filePath, 'utf8');
+const defaultAutoHealReadFile: AutoHealReadFileFn = (filePath) => readFile(filePath);
 
 async function verifyExactSimulatorStubFile(
   filePath: string,
-  expectedContents: ReadonlySet<string>,
-  readTextFile: AutoHealReadFileFn = defaultAutoHealReadFile,
+  expectedBuffers: readonly Buffer[],
+  readRawFile: AutoHealReadFileFn = defaultAutoHealReadFile,
 ): Promise<'exact_stub' | 'not_stub' | 'missing' | 'read_error' | 'reparse_point'> {
   try {
     const lst = await lstat(filePath);
     if (lst.isSymbolicLink()) return 'reparse_point';
     if (!lst.isFile()) return 'not_stub';
     if (lst.size === 0 || lst.size > SIMULATOR_MAX_STUB_FILE_BYTES) return 'not_stub';
-    const raw = await readTextFile(filePath);
-    const normalized = normalizeTextLineEndings(raw);
-    return expectedContents.has(normalized) ? 'exact_stub' : 'not_stub';
+    const raw = await readRawFile(filePath);
+    // W3R-06: Compare exact raw bytes (NO line-ending normalization!) so CRLF vs LF differences preserve files!
+    const actualBuf = Buffer.isBuffer(raw)
+      ? raw
+      : raw instanceof Uint8Array
+        ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength)
+        : Buffer.from(raw, 'utf8');
+    if (actualBuf.length === 0 || actualBuf.length > SIMULATOR_MAX_STUB_FILE_BYTES) {
+      return 'not_stub';
+    }
+    const matchesExact = expectedBuffers.some(
+      (exp) => exp.length === actualBuf.length && timingSafeEqual(exp, actualBuf),
+    );
+    return matchesExact ? 'exact_stub' : 'not_stub';
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return 'missing';
@@ -267,11 +289,11 @@ async function verifyExactSimulatorStubFile(
   }
 }
 
-async function inspectSimulatorVenvDirOwnership(
+export async function inspectSimulatorVenvDirOwnership(
   targetRootDir: string,
   _venvPythonPath: string,
   platform: NodeJS.Platform = process.platform,
-  readTextFile: AutoHealReadFileFn = defaultAutoHealReadFile,
+  readRawFile: AutoHealReadFileFn = defaultAutoHealReadFile,
 ): Promise<{ readonly status: SimulatorArtifactDirStatus; readonly detailZh: string }> {
   const venvDir = path.join(targetRootDir, '.venv');
   let rootReal: string;
@@ -313,9 +335,9 @@ async function inspectSimulatorVenvDirOwnership(
       : ['bin', 'lib', 'lib/python3.12', 'lib/python3.12/site-packages', 'lib/python3.12/site-packages/torch'],
   );
 
-  const expectedByRelFile = new Map<string, ReadonlySet<string>>([
-    [pyRel, new Set([SIMULATOR_VENV_STUB_CONTENT])],
-    [torchVerRel, SIMULATOR_TORCH_VERSION_STUBS],
+  const expectedByRelFile = new Map<string, readonly Buffer[]>([
+    [pyRel, SIMULATOR_VENV_STUB_BUFFERS],
+    [torchVerRel, SIMULATOR_TORCH_VERSION_STUB_BUFFERS],
   ]);
 
   let verifiedStubFileCount = 0;
@@ -336,7 +358,7 @@ async function inspectSimulatorVenvDirOwnership(
     for (const ent of entries) {
       const full = path.join(dir, ent.name);
       const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
-      const normRel = rel.toLowerCase();
+      const entryKey = normalizeAutoHealEntryKey(rel, platform);
       let st;
       try {
         st = await lstat(full);
@@ -347,7 +369,7 @@ async function inspectSimulatorVenvDirOwnership(
         return { status: 'reparse_point', detailZh: `.venv/${rel} 为符号链接/联接，禁止自动删除` };
       }
       if (st.isDirectory()) {
-        if (!allowedRelDirs.has(normRel)) {
+        if (!allowedRelDirs.has(entryKey)) {
           return {
             status: 'real_or_mixed',
             detailZh: `.venv 包含非沙盒目录「${rel}」（可能为真实虚拟环境或用户文件），已保留目录`,
@@ -356,15 +378,15 @@ async function inspectSimulatorVenvDirOwnership(
         const sub = await walk(full, rel, depth + 1);
         if (sub) return sub;
       } else if (st.isFile()) {
-        const expectedSet = expectedByRelFile.get(normRel);
-        if (!expectedSet) {
+        const expectedBufs = expectedByRelFile.get(entryKey);
+        if (!expectedBufs) {
           return {
             status: 'real_or_mixed',
             detailZh: `.venv 包含非沙盒文件「${rel}」，禁止自动删除`,
           };
         }
-        // W3R-06: Verify EXACT simulator stub bytes for EVERY single file inside `.venv`!
-        const fileStatus = await verifyExactSimulatorStubFile(full, expectedSet, readTextFile);
+        // W3R-06: Verify EXACT raw simulator stub bytes for EVERY single file inside `.venv`!
+        const fileStatus = await verifyExactSimulatorStubFile(full, expectedBufs, readRawFile);
         if (fileStatus === 'read_error') {
           return {
             status: 'read_error',
@@ -377,7 +399,7 @@ async function inspectSimulatorVenvDirOwnership(
         if (fileStatus !== 'exact_stub') {
           return {
             status: 'real_or_mixed',
-            detailZh: `.venv/${rel} 内容与沙盒占位桩不完全匹配（含真实或本地修改内容），已保留目录`,
+            detailZh: `.venv/${rel} 原始字节与沙盒占位桩不完全匹配（含真实或本地修改内容），已保留目录`,
           };
         }
         verifiedStubFileCount += 1;
@@ -396,13 +418,14 @@ async function inspectSimulatorVenvDirOwnership(
   if (verifiedStubFileCount === 0) {
     return { status: 'real_or_mixed', detailZh: '.venv 未包含可正向核验的沙盒占位文件，已保留目录' };
   }
-  return { status: 'pure_sim_stub', detailZh: '已逐文件精确核验 .venv 仅含沙盒演练占位文件' };
+  return { status: 'pure_sim_stub', detailZh: '已逐文件原始字节精确核验 .venv 仅含沙盒演练占位文件' };
 }
 
-async function inspectSimulatorComfyDirOwnership(
+export async function inspectSimulatorComfyDirOwnership(
   targetRootDir: string,
   comfyCodeDir: string,
-  readTextFile: AutoHealReadFileFn = defaultAutoHealReadFile,
+  platform: NodeJS.Platform = process.platform,
+  readRawFile: AutoHealReadFileFn = defaultAutoHealReadFile,
 ): Promise<{ readonly status: SimulatorArtifactDirStatus; readonly detailZh: string }> {
   let rootReal: string;
   try {
@@ -439,9 +462,9 @@ async function inspectSimulatorComfyDirOwnership(
     return { status: 'read_error', detailZh: `读取 ComfyUI 目录项失败（${code ?? 'IO_ERROR'}）` };
   }
 
-  const expectedComfyFiles = new Map<string, ReadonlySet<string>>([
-    ['main.py', new Set([SIMULATOR_COMFY_MAIN_CONTENT])],
-    ['requirements.txt', new Set([SIMULATOR_COMFY_REQUIREMENTS_CONTENT])],
+  const expectedComfyFiles = new Map<string, readonly Buffer[]>([
+    ['main.py', SIMULATOR_COMFY_MAIN_BUFFERS],
+    ['requirements.txt', SIMULATOR_COMFY_REQUIREMENTS_BUFFERS],
   ]);
 
   let sawExactMainStub = false;
@@ -462,16 +485,16 @@ async function inspectSimulatorComfyDirOwnership(
         detailZh: `ComfyUI 目录含子目录「${ent.name}」（可能为真实源码/插件/模型），已保留目录`,
       };
     }
-    const lower = ent.name.toLowerCase();
-    const expectedSet = expectedComfyFiles.get(lower);
-    if (!expectedSet) {
+    const entryKey = normalizeAutoHealEntryKey(ent.name, platform);
+    const expectedBufs = expectedComfyFiles.get(entryKey);
+    if (!expectedBufs) {
       return {
         status: 'real_or_mixed',
         detailZh: `ComfyUI 目录含额外本地文件「${ent.name}」，禁止自动删除`,
       };
     }
-    // W3R-06: Verify EXACT simulator stub bytes for BOTH `main.py` AND `requirements.txt`!
-    const fileStatus = await verifyExactSimulatorStubFile(full, expectedSet, readTextFile);
+    // W3R-06: Verify EXACT raw simulator stub bytes for BOTH `main.py` AND `requirements.txt`!
+    const fileStatus = await verifyExactSimulatorStubFile(full, expectedBufs, readRawFile);
     if (fileStatus === 'read_error') {
       return { status: 'read_error', detailZh: `读取 ComfyUI/${ent.name} 失败，已保留目录` };
     }
@@ -481,10 +504,10 @@ async function inspectSimulatorComfyDirOwnership(
     if (fileStatus !== 'exact_stub') {
       return {
         status: 'real_or_mixed',
-        detailZh: `ComfyUI/${ent.name} 内容与沙盒占位桩不完全一致（含真实代码或本地修改），已保留目录`,
+        detailZh: `ComfyUI/${ent.name} 原始字节与沙盒占位桩不完全一致（含真实代码或本地修改），已保留目录`,
       };
     }
-    if (lower === 'main.py') {
+    if (entryKey === 'main.py') {
       sawExactMainStub = true;
     }
   }
@@ -492,7 +515,7 @@ async function inspectSimulatorComfyDirOwnership(
   if (!sawExactMainStub) {
     return { status: 'real_or_mixed', detailZh: 'ComfyUI 目录未包含沙盒占位 main.py，已保留目录' };
   }
-  return { status: 'pure_sim_stub', detailZh: '已逐文件精确核验 ComfyUI 仅含沙盒演练占位文件' };
+  return { status: 'pure_sim_stub', detailZh: '已逐文件原始字节精确核验 ComfyUI 仅含沙盒演练占位文件' };
 }
 
 async function isSimulatorTorchStub(
@@ -506,7 +529,7 @@ async function isSimulatorTorchStub(
   const verPath = path.join(siteTorchDir, 'version.py');
   const initPath = path.join(siteTorchDir, '__init__.py');
   if (existsSync(initPath)) return false;
-  return (await verifyExactSimulatorStubFile(verPath, SIMULATOR_TORCH_VERSION_STUBS)) === 'exact_stub';
+  return (await verifyExactSimulatorStubFile(verPath, SIMULATOR_TORCH_VERSION_STUB_BUFFERS)) === 'exact_stub';
 }
 
 async function isSimulatorModelWeightStub(filePath: string): Promise<boolean> {
@@ -1285,11 +1308,13 @@ export interface BootstrapProvisionerOptions {
   readonly hostStateDir?: string;
   readonly basePythonExecPath?: string;
   readonly trustContext?: ExecutionTrustContext;
+  /** Independently obtained expected SHA-256 digest of the ComfyUI release archive (defaults to pinned OFFICIAL_COMFY_RELEASE_SHA256). */
+  readonly expectedComfyReleaseSha256?: string;
   readonly dnsLookup?: DnsLookupFn;
   readonly allowedOutboundOrigins?: readonly string[];
   readonly fetchImpl?: typeof fetch;
   /** Optional read hook for deterministic W3R-06 auto-heal IO error testing. */
-  readonly autoHealReadFile?: (filePath: string) => Promise<string>;
+  readonly autoHealReadFile?: (filePath: string) => Promise<Buffer | Uint8Array | string>;
   readonly maxResumeRetriesPerFile?: number;
   readonly now?: () => number;
 }
@@ -1366,6 +1391,7 @@ export class BootstrapProvisioner {
         comfyCodeDir,
         process.platform,
         this.resolveExecutionTrustContext(),
+        { allowStagedExtract: true },
       );
       return layout.entrypointTrustAnchor === 'host_trust_record';
     } catch {
@@ -2240,6 +2266,11 @@ export class BootstrapProvisioner {
           ? path.join(ticket.targetRootDir, '.venv', 'Scripts', 'python.exe')
           : path.join(ticket.targetRootDir, '.venv', 'bin', 'python');
 
+      let stagedReleaseArchiveSha256: string | null = null;
+      let stagedReleaseVerificationKind:
+        | 'pinned_official_release'
+        | 'independent_release_manifest' = 'pinned_official_release';
+
       if (ticket.mode === 'full_engine_and_models') {
         let cp = await this.readCheckpoint(ticket.targetRootDir);
         const mainPyTarget = path.join(ticket.comfyCodeDir, 'main.py');
@@ -2256,6 +2287,7 @@ export class BootstrapProvisioner {
             inspectSimulatorComfyDirOwnership(
               ticket.targetRootDir,
               ticket.comfyCodeDir,
+              process.platform,
               readStubFile,
             ),
           ]);
@@ -2315,18 +2347,16 @@ export class BootstrapProvisioner {
 
         // Stage 2: Create isolated `.venv` using independently verified DSH/CPython base interpreter
         const trustCtx = this.resolveExecutionTrustContext();
-        let verifiedBasePythonForRecord: string | undefined;
         let venvReusable = false;
         if (Boolean(cp?.venvCreated)) {
           if (sim) {
             venvReusable = cp?.simulated !== false && existsSync(venvPythonPath);
           } else if (existsSync(venvPythonPath)) {
-            const verifiedReuse = await verifyTrustedBootstrapVenvInterpreter({
+            await verifyTrustedBootstrapVenvInterpreter({
               venvPythonPath,
               targetRootDir: ticket.targetRootDir,
               trustContext: trustCtx,
             });
-            verifiedBasePythonForRecord = verifiedReuse.basePythonRealPath;
             venvReusable = true;
           }
         } else if (!sim && existsSync(venvPythonPath)) {
@@ -2374,7 +2404,6 @@ export class BootstrapProvisioner {
               pythonExecPath: basePythonCandidate,
               trustContext: trustCtx,
             });
-            verifiedBasePythonForRecord = verifiedBase.pythonRealPath;
             this.pushLog(`正在调用已验签/受管基础解释器创建隔离虚拟环境：${verifiedBase.pythonExecPath}`);
             await this.subprocessRunner({
               command: verifiedBase.pythonExecPath,
@@ -2388,16 +2417,17 @@ export class BootstrapProvisioner {
               targetRootDir: ticket.targetRootDir,
               trustContext: trustCtx,
             });
+            // W3R-01: At `.venv` creation stage, issue ONLY an `interpreter` credential!
+            // NEVER create `comfyCodeDir` or collect/trust any `main.py` bytes before verified release install!
             if (trustCtx.hostStateDir) {
-              await mkdir(ticket.comfyCodeDir, { recursive: true });
-              const venvRecord = await buildManagedInstallTrustRecord({
+              const venvInterpreterRecord = await buildVerifiedInterpreterTrustRecord({
                 sourceKind: 'bootstrap_managed',
                 installRootDir: ticket.targetRootDir,
                 comfyCodeDir: ticket.comfyCodeDir,
                 pythonExecPath: verifiedCreatedVenv.pythonExecPath,
                 basePythonExecPath: verifiedBase.pythonRealPath,
               });
-              await upsertManagedInstallTrustRecord(trustCtx.hostStateDir, venvRecord);
+              await upsertVerifiedInterpreterTrustRecord(trustCtx.hostStateDir, venvInterpreterRecord);
             }
             await this.subprocessRunner({
               command: verifiedCreatedVenv.pythonExecPath,
@@ -2419,7 +2449,7 @@ export class BootstrapProvisioner {
           });
         }
 
-        // Stage 3: Fetch & Safe-Extract Official ComfyUI Release ZIP (Zip-Slip Guarded + Host Trust Record)
+        // Stage 3: Fetch & Independently Verify Official ComfyUI Release ZIP (Zip-Slip Guarded + Split Entrypoint Credential)
         let comfyReusable = false;
         if (Boolean(cp?.comfyExtracted) && existsSync(mainPyTarget)) {
           if (sim) {
@@ -2429,14 +2459,23 @@ export class BootstrapProvisioner {
               ticket.comfyCodeDir,
               process.platform,
               trustCtx,
+              { allowStagedExtract: true },
             );
             if (verifiedComfy.entrypointTrustAnchor !== 'host_trust_record') {
               throw new BootstrapError(
                 'E_BOOTSTRAP_INVALID_TARGET',
                 403,
-                '检测到 ComfyUI 断点文件，但宿主受管信任记录中缺少对应入口摘要，拒绝复用未验证代码树。',
+                '检测到 ComfyUI 断点文件，但宿主受管入口凭据中缺少对应独立核验摘要，拒绝复用未验证代码树。',
               );
             }
+            const expectedReleaseSha = (
+              this.opts.expectedComfyReleaseSha256?.trim() || OFFICIAL_COMFY_RELEASE_SHA256
+            ).toLowerCase();
+            stagedReleaseArchiveSha256 = expectedReleaseSha;
+            stagedReleaseVerificationKind =
+              expectedReleaseSha === OFFICIAL_COMFY_RELEASE_SHA256.toLowerCase()
+                ? 'pinned_official_release'
+                : 'independent_release_manifest';
             comfyReusable = true;
           }
         }
@@ -2447,31 +2486,92 @@ export class BootstrapProvisioner {
           this.pushLog('✓ 跳过源码下载（ComfyUI 入口摘要已通过宿主受管记录复核）');
         } else {
           this.updateStage('fetch_comfy', 'running', 28, {
-            detailZh: '正在下载并校验官方稳定版 ComfyUI 源码归档',
+            detailZh: '正在下载并核验官方稳定版 ComfyUI 源码归档摘要',
           });
           const releaseUrls = simOrigin
             ? [`${simOrigin}/releases/comfyui-stable.zip`]
-            : [...OFFICIAL_COMFY_RELEASE_ZIP_URLS];
-          const zipBytes = await this.downloadSmallBufferWithFallback(releaseUrls, policy, proxyUrl, signal);
+            : ticket.mirrorStatus.domesticPreferred
+              ? [OFFICIAL_COMFY_RELEASE_ZIP_URLS[1], OFFICIAL_COMFY_RELEASE_ZIP_URLS[0]]
+              : [...OFFICIAL_COMFY_RELEASE_ZIP_URLS];
+          const expectedReleaseSha = simOrigin
+            ? null
+            : (this.opts.expectedComfyReleaseSha256?.trim() || OFFICIAL_COMFY_RELEASE_SHA256).toLowerCase();
+          if (expectedReleaseSha && !/^[a-f0-9]{64}$/.test(expectedReleaseSha)) {
+            throw new BootstrapError(
+              'E_BOOTSTRAP_ARCHIVE_HASH_MISMATCH',
+              422,
+              '独立 ComfyUI 发行摘要配置无效，拒绝继续下载或安装。',
+            );
+          }
+          const zipBytes = await this.downloadSmallBufferWithFallback(
+            releaseUrls,
+            policy,
+            proxyUrl,
+            signal,
+            expectedReleaseSha ?? undefined,
+          );
           const releaseArchiveSha256 = createHash('sha256').update(zipBytes).digest('hex');
-          const extracted = await extractZipBufferSafe(zipBytes, ticket.comfyCodeDir, {
-            stripSingleTopFolder: true,
-            trustedRootDir: ticket.targetRootDir,
-          });
+
+          // Refuse extracting into a pre-existing non-empty untrusted ComfyUI directory in real mode!
+          if (!sim && existsSync(ticket.comfyCodeDir)) {
+            const existingEntries = await readdir(ticket.comfyCodeDir).catch(() => ['__unreadable__']);
+            if (existingEntries.length > 0) {
+              throw new BootstrapError(
+                'E_BOOTSTRAP_INVALID_TARGET',
+                409,
+                `目标目录已存在非空且未经独立核验的 ComfyUI 代码目录（${ticket.comfyCodeDir}），拒绝覆盖或复用既有源码，请清空或改选全新目录。`,
+              );
+            }
+            await rm(ticket.comfyCodeDir, { recursive: true, force: true });
+          }
+
+          let extractedCount = 0;
+          if (!sim) {
+            const stageCodeDir = path.join(
+              ticket.targetRootDir,
+              `.comfy-stage-${process.pid}-${randomBytes(4).toString('hex')}`,
+            );
+            try {
+              const extracted = await extractZipBufferSafe(zipBytes, stageCodeDir, {
+                stripSingleTopFolder: true,
+                trustedRootDir: ticket.targetRootDir,
+              });
+              extractedCount = extracted.extractedFilesCount;
+              await rename(stageCodeDir, ticket.comfyCodeDir);
+            } catch (extractErr) {
+              await rm(stageCodeDir, { recursive: true, force: true }).catch(() => {});
+              throw extractErr;
+            }
+          } else {
+            const extracted = await extractZipBufferSafe(zipBytes, ticket.comfyCodeDir, {
+              stripSingleTopFolder: true,
+              trustedRootDir: ticket.targetRootDir,
+            });
+            extractedCount = extracted.extractedFilesCount;
+          }
+
+          stagedReleaseArchiveSha256 = releaseArchiveSha256;
+          stagedReleaseVerificationKind =
+            expectedReleaseSha === OFFICIAL_COMFY_RELEASE_SHA256.toLowerCase()
+              ? 'pinned_official_release'
+              : 'independent_release_manifest';
+
+          // W3R-01: Record ONLY `installState: 'staged_extract'` right after verified release extraction
+          // (supports secure resume if Stage 4/5 interrupts, while NOT granting runnable cold-start/custom-node trust
+          // until Stage 6 installation finishes!).
           if (!sim && trustCtx.hostStateDir) {
-            const fullRecord = await buildManagedInstallTrustRecord({
+            const stagedEntryRecord = await buildVerifiedEntrypointTrustRecord({
               sourceKind: 'bootstrap_managed',
               installRootDir: ticket.targetRootDir,
               comfyCodeDir: ticket.comfyCodeDir,
-              pythonExecPath: venvPythonPath,
-              ...(verifiedBasePythonForRecord
-                ? { basePythonExecPath: verifiedBasePythonForRecord }
-                : {}),
+              releaseVersion: OFFICIAL_COMFY_RELEASE_VERSION,
               releaseArchiveSha256,
+              releaseVerificationKind: stagedReleaseVerificationKind,
+              installState: 'staged_extract',
             });
-            await upsertManagedInstallTrustRecord(trustCtx.hostStateDir, fullRecord);
+            await upsertVerifiedEntrypointTrustRecord(trustCtx.hostStateDir, stagedEntryRecord);
           }
-          this.pushLog(`✓ 已安全校验并解压 ComfyUI 源码（${extracted.extractedFilesCount} 个文件，零路径穿越）`);
+          this.pushLog(`✓ 已独立核验发行摘要并安全解压 ComfyUI 源码（${extractedCount} 个文件，零路径穿越）`);
           cp = await this.saveCheckpoint(ticket.targetRootDir, {
             hardwareProfile: ticket.effectiveHardwareProfile,
             simulated: Boolean(sim),
@@ -2479,7 +2579,7 @@ export class BootstrapProvisioner {
           });
           this.updateStage('fetch_comfy', 'completed', 38, {
             resumableCheckpointExists: true,
-            detailZh: `已解压 ${extracted.extractedFilesCount} 个源码文件`,
+            detailZh: `已校验并解压 ${extractedCount} 个源码文件`,
           });
         }
 
@@ -2684,10 +2784,11 @@ export class BootstrapProvisioner {
         );
 
         if (!sim) {
+          const finalTrustCtx = this.resolveExecutionTrustContext();
           const verifiedSmokePy = await verifyTrustedBootstrapVenvInterpreter({
             venvPythonPath,
             targetRootDir: ticket.targetRootDir,
-            trustContext: this.resolveExecutionTrustContext(),
+            trustContext: finalTrustCtx,
           });
           await this.subprocessRunner({
             command: verifiedSmokePy.pythonExecPath,
@@ -2699,6 +2800,46 @@ export class BootstrapProvisioner {
             signal,
             onLine: (l) => this.pushLog(l),
           });
+          // W3R-01: Re-verify staged ComfyUI core digests right before final completion, then promote
+          // the split entrypoint credential from `staged_extract` -> `completed` so cold-start & custom nodes
+          // ONLY trust fully installed, independently verified releases!
+          if (finalTrustCtx.hostStateDir) {
+            const stagedVerified = await verifyTrustedComfyLayout(
+              ticket.comfyCodeDir,
+              process.platform,
+              finalTrustCtx,
+              { allowStagedExtract: true },
+            );
+            if (stagedVerified.entrypointTrustAnchor !== 'host_trust_record') {
+              throw new BootstrapError(
+                'E_BOOTSTRAP_INVALID_TARGET',
+                403,
+                '完成阶段复核 ComfyUI 源码摘要失败，拒绝签发正式入口凭据。',
+              );
+            }
+            const completedReleaseSha =
+              stagedReleaseArchiveSha256 ??
+              (
+                this.opts.expectedComfyReleaseSha256?.trim() || OFFICIAL_COMFY_RELEASE_SHA256
+              ).toLowerCase();
+            const completedVerificationKind =
+              stagedReleaseArchiveSha256 !== null
+                ? stagedReleaseVerificationKind
+                : completedReleaseSha === OFFICIAL_COMFY_RELEASE_SHA256.toLowerCase()
+                  ? 'pinned_official_release'
+                  : 'independent_release_manifest';
+            const completedEntryRecord = await buildVerifiedEntrypointTrustRecord({
+              sourceKind: 'bootstrap_managed',
+              installRootDir: ticket.targetRootDir,
+              comfyCodeDir: ticket.comfyCodeDir,
+              releaseVersion: OFFICIAL_COMFY_RELEASE_VERSION,
+              releaseArchiveSha256: completedReleaseSha,
+              releaseVerificationKind: completedVerificationKind,
+              installState: 'completed',
+              installCompletedAt: new Date(this.now()).toISOString(),
+            });
+            await upsertVerifiedEntrypointTrustRecord(finalTrustCtx.hostStateDir, completedEntryRecord);
+          }
         }
 
         if (this.opts.onActivateProvisionedEnv) {
@@ -2776,8 +2917,10 @@ export class BootstrapProvisioner {
     policy: OutboundPolicy,
     proxyUrl: string,
     signal: AbortSignal,
+    expectedSha256?: string,
   ): Promise<Buffer> {
     let lastError: unknown = null;
+    const normExpected = expectedSha256?.trim().toLowerCase() || null;
     for (const url of urls) {
       try {
         const resp = await performSafeHttpRequest({
@@ -2809,7 +2952,20 @@ export class BootstrapProvisioner {
         } finally {
           resp.dispose();
         }
-        return Buffer.concat(chunks);
+        const payload = Buffer.concat(chunks);
+        if (normExpected) {
+          const actualSha = createHash('sha256').update(payload).digest('hex');
+          const expBuf = Buffer.from(normExpected, 'utf8');
+          const actBuf = Buffer.from(actualSha, 'utf8');
+          if (expBuf.length !== actBuf.length || !timingSafeEqual(expBuf, actBuf)) {
+            throw new BootstrapError(
+              'E_BOOTSTRAP_ARCHIVE_HASH_MISMATCH',
+              422,
+              `源码归档（${url}）SHA-256 校验失败（期望 ${normExpected.slice(0, 16)}…，实测 ${actualSha.slice(0, 16)}…），已拒绝镜像篡改包。`,
+            );
+          }
+        }
+        return payload;
       } catch (err) {
         if (signal.aborted) throw err;
         lastError = err;

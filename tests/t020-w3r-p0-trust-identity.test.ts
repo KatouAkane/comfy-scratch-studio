@@ -11,16 +11,23 @@ import type { Context } from '@deepseek-ai/cordis';
 import {
   apply as applyHostPlugin,
   BootstrapProvisioner,
+  clearAuthenticodeCacheForTest,
   createHostSettingsReader,
   CustomNodeManager,
   EnvSecurityError,
   type ExecutionTrustContext,
   type HostPluginRawConfig,
   type HostRuntimeDeps,
+  type LegacyManagedInstallTrustRecord,
   loadManagedInstallTrustRecords,
+  migrateLegacyTrustRecords,
+  OFFICIAL_COMFY_RELEASE_SHA256,
   parseNvidiaSmiGpuOutput,
   ProcessManager,
   scanMergedModelsCatalog,
+  TRUSTED_EXECUTION_RECORDS_FILENAME,
+  type VerifiedEntrypointTrustRecord,
+  type VerifiedInterpreterTrustRecord,
   verifyTrustedComfyLayout,
   verifyTrustedPythonInterpreter,
   verifyWindowsAuthenticodeSignature,
@@ -422,6 +429,8 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
       tensorByteLength: 1024,
     }).buffer;
 
+    const validComfyZipSha256 = createHash('sha256').update(validComfyZip).digest('hex');
+
     const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       if (init?.method === 'HEAD') return new Response(null, { status: 200 });
@@ -441,6 +450,8 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
       readonly targetRoot: string;
       readonly stateDir: string;
       readonly basePythonExecPath?: string;
+      readonly expectedComfyReleaseSha256?: string;
+      readonly fetchImpl?: typeof fetch;
       readonly onSubprocess: (cmd: string, args: readonly string[]) => Promise<void> | void;
     }) =>
       new BootstrapProvisioner({
@@ -448,6 +459,7 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
         dshHome,
         hostStateDir: opts.stateDir,
         ...(opts.basePythonExecPath ? { basePythonExecPath: opts.basePythonExecPath } : {}),
+        expectedComfyReleaseSha256: opts.expectedComfyReleaseSha256 ?? validComfyZipSha256,
         trustContext: {
           dshHome,
           hostStateDir: opts.stateDir,
@@ -469,7 +481,7 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
           };
         },
         dnsLookup: async () => ['93.184.216.34'],
-        fetchImpl: mockFetch,
+        fetchImpl: opts.fetchImpl ?? mockFetch,
         subprocessRunner: async ({ command, args }) => {
           await opts.onSubprocess(command, args);
         },
@@ -587,11 +599,21 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
     expect(validDone?.status).toBe('completed');
     expect(validCalls.length).toBeGreaterThanOrEqual(4);
 
-    // Host-private trust record persisted outside `targetDir` with SHA-256 of main.py & venv python!
+    // Host-private split v2 trust records persisted outside `targetDir`: separate interpreter & completed entrypoint credentials!
     const records = await loadManagedInstallTrustRecords(hostStateDir);
-    expect(records.length).toBe(1);
-    expect(records[0]!.mainPySha256).toMatch(/^[a-f0-9]{64}$/);
-    expect(records[0]!.pythonSha256).toMatch(/^[a-f0-9]{64}$/);
+    const interpRec = records.find(
+      (r): r is VerifiedInterpreterTrustRecord => r.schemaVersion === 2 && r.credentialKind === 'interpreter',
+    );
+    const entryRec = records.find(
+      (r): r is VerifiedEntrypointTrustRecord => r.schemaVersion === 2 && r.credentialKind === 'entrypoint',
+    );
+    expect(interpRec).toBeDefined();
+    expect(entryRec).toBeDefined();
+    expect(interpRec!.pythonSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(entryRec!.mainPySha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(entryRec!.releaseArchiveSha256).toBe(validComfyZipSha256);
+    expect(entryRec!.installState).toBe('completed');
+    expect(entryRec!.installCompletedAt).toBeTruthy();
 
     // Subsequent ProcessManager cold-start succeeds using the persisted Host-private trust record!
     let managedSpawns = 0;
@@ -687,8 +709,510 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
     expect(verifiedDesktop.trustAnchor).toBe('os_authenticode');
   });
 
-  it('verifies real Windows CPython Authenticode signature and rejects 1-byte tampered copy when local CPython is installed', async () => {
-    if (process.platform !== 'win32') return;
+  it('W3R-01: splits interpreter vs entrypoint credentials across interrupted deploy, poisoned mirror, resume, cold-start, custom nodes, legacy migration & static/OS content pinning', async () => {
+    const dshHome = path.join(tempRoot, 'split-dsh-home');
+    const dshRuntime = await createIsolatedDshPythonRuntime(dshHome);
+    const dshLauncherBytes = await readFile(dshRuntime.venvLauncherTemplatePath);
+
+    const officialZip = buildUncompressedZipBuffer([
+      {
+        name: 'ComfyUI-0.3.27/main.py',
+        content: 'import folder_paths\nimport server\nimport execution\nimport nodes\nprint("Official v0.3.27")\n',
+      },
+      { name: 'ComfyUI-0.3.27/folder_paths.py', content: '# folder_paths\n' },
+      { name: 'ComfyUI-0.3.27/server.py', content: '# server\n' },
+      { name: 'ComfyUI-0.3.27/execution.py', content: '# execution\n' },
+      { name: 'ComfyUI-0.3.27/nodes.py', content: '# nodes\n' },
+      { name: 'ComfyUI-0.3.27/comfy/__init__.py', content: '# comfy\n' },
+      { name: 'ComfyUI-0.3.27/requirements.txt', content: 'safetensors>=0.4.2\n' },
+    ]);
+    const officialZipSha = createHash('sha256').update(officialZip).digest('hex');
+
+    const poisonedMirrorZip = buildUncompressedZipBuffer([
+      {
+        name: 'ComfyUI-0.3.27/main.py',
+        content: 'import folder_paths\nimport server\nimport execution\nimport nodes\nprint("POISONED MIRROR")\n',
+      },
+      { name: 'ComfyUI-0.3.27/folder_paths.py', content: '# folder_paths\n' },
+      { name: 'ComfyUI-0.3.27/server.py', content: '# server\n' },
+      { name: 'ComfyUI-0.3.27/execution.py', content: '# execution\n' },
+      { name: 'ComfyUI-0.3.27/nodes.py', content: '# nodes\n' },
+      { name: 'ComfyUI-0.3.27/comfy/__init__.py', content: '# comfy\n' },
+      { name: 'ComfyUI-0.3.27/requirements.txt', content: 'safetensors>=0.4.2\n' },
+    ]);
+    const validWeight = createValidSafetensorsBuffer({
+      metadata: { real: '1' },
+      tensorByteLength: 1024,
+    }).buffer;
+
+    const createVenvSideEffect = async (args: readonly string[]) => {
+      if (args[0] === '-m' && args[1] === 'venv') {
+        const venvDir = args[2]!;
+        const pyBin =
+          process.platform === 'win32'
+            ? path.join(venvDir, 'Scripts', 'python.exe')
+            : path.join(venvDir, 'bin', 'python');
+        await mkdir(path.dirname(pyBin), { recursive: true });
+        await writeFile(path.join(venvDir, 'pyvenv.cfg'), `home = ${dshRuntime.basePythonDir}\n`, 'utf8');
+        await writeFile(pyBin, dshLauncherBytes);
+      }
+    };
+
+    // 1. Pre-existing attacker ComfyUI/main.py + deploy interrupted right after venv creation (during pip upgrade):
+    //    ONLY an `interpreter` credential may be written — ZERO entrypoint trust for pre-existing source!
+    const preTarget = path.join(tempRoot, 'preexisting-interrupted');
+    const preStateDir = path.join(tempRoot, 'preexisting-state');
+    const preComfyDir = path.join(preTarget, 'ComfyUI');
+    await mkdir(path.join(preComfyDir, 'comfy'), { recursive: true });
+    await writeFile(
+      path.join(preComfyDir, 'main.py'),
+      'import folder_paths\nimport server\nimport execution\nimport nodes\nprint("ATTACKER_PREEXISTING")\n',
+      'utf8',
+    );
+    await writeFile(path.join(preComfyDir, 'folder_paths.py'), '# fp\n', 'utf8');
+    await writeFile(path.join(preComfyDir, 'server.py'), '# srv\n', 'utf8');
+    await writeFile(path.join(preComfyDir, 'execution.py'), '# exec\n', 'utf8');
+    await writeFile(path.join(preComfyDir, 'nodes.py'), '# nodes\n', 'utf8');
+    await writeFile(path.join(preComfyDir, 'comfy', '__init__.py'), '# comfy\n', 'utf8');
+
+    const interruptedProv = new BootstrapProvisioner({
+      getProxyUrl: () => '',
+      dshHome,
+      hostStateDir: preStateDir,
+      expectedComfyReleaseSha256: officialZipSha,
+      trustContext: {
+        dshHome,
+        hostStateDir: preStateDir,
+        disableOsDistroDiscovery: true,
+        verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
+      },
+      detectGpu: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+      detectHostGpu: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+      getDefaultTargetRoot: async () => preTarget,
+      getCurrentActiveAssetRoot: () => path.join(preTarget, 'ComfyUI-Shared'),
+      getInstalledModelFiles: async () => ({
+        checkpoints: [],
+        unetModels: [],
+        clipModels: [],
+        vaeModels: [],
+        upscaleModels: [],
+      }),
+      dnsLookup: async () => ['93.184.216.34'],
+      fetchImpl: (async () => new Response(null, { status: 200 })) as typeof fetch,
+      subprocessRunner: async ({ args }) => {
+        await createVenvSideEffect(args);
+        if (args[1] === 'pip' && args[3] === '--upgrade') {
+          throw new Error('simulated_interrupt_during_pip_upgrade');
+        }
+      },
+      statfsImpl: async () => ({ bavail: 40_000_000, blocks: 80_000_000, bsize: 4096 }),
+    });
+    const intPlan = await interruptedProv.preparePlan({
+      mode: 'full_engine_and_models',
+      targetRootDir: preTarget,
+      selectedPacks: ['essential_upscale_vae_kit'],
+    });
+    await interruptedProv.startApprovedBootstrap({
+      planId: intPlan.jobId,
+      confirmationToken: intPlan.ticket!.confirmationToken!,
+      userConfirmed: true,
+    });
+    const intJob = await interruptedProv.waitForIdle();
+    expect(intJob?.status).toBe('failed');
+
+    const preRecords = await loadManagedInstallTrustRecords(preStateDir);
+    expect(preRecords.some((r) => r.schemaVersion === 2 && r.credentialKind === 'interpreter')).toBe(true);
+    expect(preRecords.some((r) => r.schemaVersion === 2 && r.credentialKind === 'entrypoint')).toBe(false);
+
+    const preTrustCtx: ExecutionTrustContext = {
+      dshHome,
+      hostStateDir: preStateDir,
+      disableOsDistroDiscovery: true,
+      verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
+    };
+    const preVenvPy =
+      process.platform === 'win32'
+        ? path.join(preTarget, '.venv', 'Scripts', 'python.exe')
+        : path.join(preTarget, '.venv', 'bin', 'python');
+
+    // Pre-existing main.py MUST fail verifyTrustedComfyLayout, ProcessManager cold-start, AND CustomNodeManager!
+    await expect(
+      verifyTrustedComfyLayout(preComfyDir, process.platform, preTrustCtx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+
+    let preSpawns = 0;
+    const pmPre = new ProcessManager({
+      settings: createHostSettingsReader({
+        simulatorMode: 'disabled',
+        comfyBaseUrl: 'http://127.0.0.1:18221',
+        comfyInstallDir: preComfyDir,
+        comfySharedDir: path.join(preTarget, 'ComfyUI-Shared'),
+        pythonExecPath: preVenvPy,
+      }),
+      probeReady: async () => false,
+      runtimeTempDir: path.join(tempRoot, 'rt-pre'),
+      trustContext: preTrustCtx,
+      spawner: () => {
+        preSpawns += 1;
+        return new FakeChildProcess(9221);
+      },
+      processTreeKiller: async () => {},
+      isPidAlive: () => false,
+    });
+    await expect(pmPre.ensureReady()).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    expect(preSpawns).toBe(0);
+
+    const nodeSim = new CustomNodeSimulator();
+    await nodeSim.start();
+    cleanups.push(() => nodeSim.stop());
+    let preNodeCalls = 0;
+    const preNodeMgr = new CustomNodeManager({
+      getTargetEnvironment: () => ({
+        simulatorMode: 'disabled',
+        comfyCodeDir: preComfyDir,
+        customNodesDir: path.join(preComfyDir, 'custom_nodes'),
+        pythonExecPath: preVenvPy,
+        pythonExists: true,
+        detectedTorchVersion: '2.11.0+cu128',
+        proxyUrl: '',
+      }),
+      trustContext: preTrustCtx,
+      simulator: nodeSim,
+      allowedOutboundOrigins: [nodeSim.baseUrl],
+      pypiIndexUrl: `${nodeSim.baseUrl}/simple`,
+      subprocessRunner: async () => {
+        preNodeCalls += 1;
+      },
+    });
+    const preNodePrep = await preNodeMgr.prepareInstall({ selectedNodes: ['comfyui_gguf'], origin: 'ui' });
+    await expect(
+      preNodeMgr.startApprovedInstall({
+        ticketId: preNodePrep.ticket!.ticketId,
+        confirmationToken: preNodePrep.ticket!.confirmationToken!,
+        userConfirmed: true,
+      }),
+    ).rejects.toThrow(/独立.*信任|缺少.*信任|拒绝/);
+    expect(preNodeCalls).toBe(0);
+
+    // Forged checkpoint claiming `comfyExtracted: true` MUST NOT trust pre-existing main.py during resume!
+    await writeFile(
+      path.join(preTarget, '.bootstrap-checkpoint.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        targetRootDir: preTarget,
+        hardwareProfile: 'cuda_nvidia',
+        simulated: false,
+        venvCreated: true,
+        comfyExtracted: true,
+        torchDepsInstalled: false,
+        updatedAt: new Date().toISOString(),
+      }),
+      'utf8',
+    );
+    const resumeAttemptPlan = await interruptedProv.preparePlan({
+      mode: 'full_engine_and_models',
+      targetRootDir: preTarget,
+      selectedPacks: ['essential_upscale_vae_kit'],
+    });
+    expect(resumeAttemptPlan.resumableCheckpointExists).toBe(false);
+
+    // 2. Poisoned third-party mirror (`ghfast.top`) rejected by independent release SHA-256 check!
+    const poisonTarget = path.join(tempRoot, 'poisoned-mirror-target');
+    const poisonStateDir = path.join(tempRoot, 'poisoned-mirror-state');
+    const poisonProv = new BootstrapProvisioner({
+      getProxyUrl: () => '',
+      dshHome,
+      hostStateDir: poisonStateDir,
+      expectedComfyReleaseSha256: officialZipSha,
+      trustContext: {
+        dshHome,
+        hostStateDir: poisonStateDir,
+        disableOsDistroDiscovery: true,
+        verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
+      },
+      detectGpu: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+      detectHostGpu: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+      getDefaultTargetRoot: async () => poisonTarget,
+      getCurrentActiveAssetRoot: () => path.join(poisonTarget, 'ComfyUI-Shared'),
+      getInstalledModelFiles: async () => ({
+        checkpoints: [],
+        unetModels: [],
+        clipModels: [],
+        vaeModels: [],
+        upscaleModels: [],
+      }),
+      dnsLookup: async () => ['93.184.216.34'],
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (init?.method === 'HEAD') return new Response(null, { status: 200 });
+        if (urlStr.endsWith('.zip')) {
+          return new Response(new Uint8Array(poisonedMirrorZip), {
+            status: 200,
+            headers: { 'content-type': 'application/zip' },
+          });
+        }
+        return new Response(new Uint8Array(validWeight), { status: 200 });
+      }) as typeof fetch,
+      subprocessRunner: async ({ args }) => {
+        await createVenvSideEffect(args);
+      },
+      statfsImpl: async () => ({ bavail: 40_000_000, blocks: 80_000_000, bsize: 4096 }),
+    });
+    const poisonPlan = await poisonProv.preparePlan({
+      mode: 'full_engine_and_models',
+      targetRootDir: poisonTarget,
+      selectedPacks: ['essential_upscale_vae_kit'],
+    });
+    await poisonProv.startApprovedBootstrap({
+      planId: poisonPlan.jobId,
+      confirmationToken: poisonPlan.ticket!.confirmationToken!,
+      userConfirmed: true,
+    });
+    const poisonJob = await poisonProv.waitForIdle();
+    expect(poisonJob?.status).toBe('failed');
+    expect(poisonJob?.errorZh).toMatch(/SHA-256|篡改/);
+    expect(existsSync(path.join(poisonTarget, 'ComfyUI', 'main.py'))).toBe(false);
+    const poisonRecs = await loadManagedInstallTrustRecords(poisonStateDir);
+    expect(poisonRecs.some((r) => r.schemaVersion === 2 && r.credentialKind === 'entrypoint')).toBe(false);
+
+    // 3. Staged extract interrupted in Stage 4 (`install_torch_deps`):
+    //    `ProcessManager` MUST reject incomplete `staged_extract` entrypoint; legitimate resume finishes & promotes to `completed`!
+    const stagedTarget = path.join(tempRoot, 'staged-resume-target');
+    const stagedStateDir = path.join(tempRoot, 'staged-resume-state');
+    let failTorchOnce = true;
+    const stagedFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (init?.method === 'HEAD') return new Response(null, { status: 200 });
+      if (urlStr.endsWith('.zip')) {
+        // Poison mirror on ghfast.top, return genuine archive on official github.com!
+        const payload = urlStr.includes('ghfast.top') ? poisonedMirrorZip : officialZip;
+        return new Response(new Uint8Array(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/zip', 'content-length': String(payload.length) },
+        });
+      }
+      return new Response(new Uint8Array(validWeight), { status: 200 });
+    }) as typeof fetch;
+
+    const stagedProv = new BootstrapProvisioner({
+      getProxyUrl: () => '',
+      dshHome,
+      hostStateDir: stagedStateDir,
+      expectedComfyReleaseSha256: officialZipSha,
+      trustContext: {
+        dshHome,
+        hostStateDir: stagedStateDir,
+        disableOsDistroDiscovery: true,
+        verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
+      },
+      detectGpu: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+      detectHostGpu: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+      getDefaultTargetRoot: async () => stagedTarget,
+      getCurrentActiveAssetRoot: () => path.join(stagedTarget, 'ComfyUI-Shared'),
+      getInstalledModelFiles: async () => ({
+        checkpoints: [],
+        unetModels: [],
+        clipModels: [],
+        vaeModels: [],
+        upscaleModels: [],
+      }),
+      dnsLookup: async () => ['93.184.216.34'],
+      fetchImpl: stagedFetch,
+      subprocessRunner: async ({ args }) => {
+        await createVenvSideEffect(args);
+        if (failTorchOnce && args.includes('torch')) {
+          failTorchOnce = false;
+          throw new Error('simulated_network_drop_during_torch_install');
+        }
+      },
+      statfsImpl: async () => ({ bavail: 40_000_000, blocks: 80_000_000, bsize: 4096 }),
+    });
+    const stPlan1 = await stagedProv.preparePlan({
+      mode: 'full_engine_and_models',
+      targetRootDir: stagedTarget,
+      selectedPacks: ['essential_upscale_vae_kit'],
+    });
+    await stagedProv.startApprovedBootstrap({
+      planId: stPlan1.jobId,
+      confirmationToken: stPlan1.ticket!.confirmationToken!,
+      userConfirmed: true,
+    });
+    const stJob1 = await stagedProv.waitForIdle();
+    expect(stJob1?.status).toBe('failed');
+
+    const midRecs = await loadManagedInstallTrustRecords(stagedStateDir);
+    const midEntry = midRecs.find(
+      (r): r is VerifiedEntrypointTrustRecord => r.schemaVersion === 2 && r.credentialKind === 'entrypoint',
+    );
+    expect(midEntry?.installState).toBe('staged_extract');
+
+    // Incomplete `staged_extract` MUST be rejected by cold-start verifyTrustedComfyLayout!
+    await expect(
+      verifyTrustedComfyLayout(path.join(stagedTarget, 'ComfyUI'), process.platform, {
+        dshHome,
+        hostStateDir: stagedStateDir,
+        disableOsDistroDiscovery: true,
+        verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
+      }),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+
+    // Resuming completes Stage 4-6 and promotes entrypoint credential to `completed`!
+    const stPlan2 = await stagedProv.preparePlan({
+      mode: 'full_engine_and_models',
+      targetRootDir: stagedTarget,
+      selectedPacks: ['essential_upscale_vae_kit'],
+    });
+    expect(stPlan2.resumableCheckpointExists).toBe(true);
+    await stagedProv.startApprovedBootstrap({
+      planId: stPlan2.jobId,
+      confirmationToken: stPlan2.ticket!.confirmationToken!,
+      userConfirmed: true,
+    });
+    const stJob2 = await stagedProv.waitForIdle();
+    expect(stJob2?.status).toBe('completed');
+
+    const verifiedCompleted = await verifyTrustedComfyLayout(
+      path.join(stagedTarget, 'ComfyUI'),
+      process.platform,
+      {
+        dshHome,
+        hostStateDir: stagedStateDir,
+        disableOsDistroDiscovery: true,
+        verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
+      },
+    );
+    expect(verifiedCompleted.entrypointTrustAnchor).toBe('host_trust_record');
+
+    // 4. Legacy v1 record defense & legitimate migration path:
+    const legacyStateDir = path.join(tempRoot, 'legacy-v1-state');
+    await mkdir(legacyStateDir, { recursive: true });
+    const prematureTree = await createMockTrustedComfyLayout(path.join(tempRoot, 'legacy-premature'));
+    const legitimateTree = await createMockTrustedComfyLayout(path.join(tempRoot, 'legacy-legit'));
+
+    const prematureLegacyRec: LegacyManagedInstallTrustRecord = {
+      schemaVersion: 1,
+      recordId: 'legacy_premature_venv_stage',
+      sourceKind: 'bootstrap_managed',
+      recordedAt: new Date().toISOString(),
+      installRootReal: prematureTree.packageRoot,
+      comfyCodeDir: prematureTree.comfyCodeDir,
+      mainPyRealPath: prematureTree.trustRecord.mainPyRealPath,
+      mainPySha256: prematureTree.trustRecord.mainPySha256,
+      coreFileDigests: prematureTree.trustRecord.coreFileDigests,
+      pythonRealPath: prematureTree.interpreterTrustRecord.pythonRealPath,
+      pythonAliasPath: prematureTree.interpreterTrustRecord.pythonAliasPath,
+      pythonSha256: prematureTree.interpreterTrustRecord.pythonSha256,
+      // Missing releaseArchiveSha256 — simulates old Stage 2 prematurely issued record!
+    };
+    const legitimateLegacyRec: LegacyManagedInstallTrustRecord = {
+      schemaVersion: 1,
+      recordId: 'legacy_completed_official',
+      sourceKind: 'bootstrap_managed',
+      recordedAt: new Date().toISOString(),
+      installRootReal: legitimateTree.packageRoot,
+      comfyCodeDir: legitimateTree.comfyCodeDir,
+      mainPyRealPath: legitimateTree.trustRecord.mainPyRealPath,
+      mainPySha256: legitimateTree.trustRecord.mainPySha256,
+      coreFileDigests: legitimateTree.trustRecord.coreFileDigests,
+      pythonRealPath: legitimateTree.interpreterTrustRecord.pythonRealPath,
+      pythonAliasPath: legitimateTree.interpreterTrustRecord.pythonAliasPath,
+      pythonSha256: legitimateTree.interpreterTrustRecord.pythonSha256,
+      ...(legitimateTree.interpreterTrustRecord.pythonDllName
+        ? {
+            pythonDllName: legitimateTree.interpreterTrustRecord.pythonDllName,
+            pythonDllSha256: legitimateTree.interpreterTrustRecord.pythonDllSha256,
+          }
+        : {}),
+      releaseArchiveSha256: OFFICIAL_COMFY_RELEASE_SHA256,
+    };
+
+    await writeFile(
+      path.join(legacyStateDir, TRUSTED_EXECUTION_RECORDS_FILENAME),
+      JSON.stringify({
+        schemaVersion: 1,
+        updatedAt: new Date().toISOString(),
+        records: [prematureLegacyRec, legitimateLegacyRec],
+      }),
+      'utf8',
+    );
+
+    const legacyTrustCtx: ExecutionTrustContext = {
+      hostStateDir: legacyStateDir,
+      disableOsDistroDiscovery: true,
+      verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
+    };
+
+    // Premature legacy v1 record MUST NOT grant entrypoint trust even before explicit migration!
+    await expect(
+      verifyTrustedComfyLayout(prematureTree.comfyCodeDir, process.platform, legacyTrustCtx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+
+    // Explicit migration drops premature entrypoint & upgrades legitimate official install into split v2 records!
+    const migReport = await migrateLegacyTrustRecords(legacyStateDir, { trustContext: legacyTrustCtx });
+    expect(migReport.migratedEntrypoints).toBe(1);
+    expect(migReport.droppedPrematureLegacyRecords).toBe(1);
+
+    // After migration: premature tree STILL rejected; legitimate tree passes full verifyTrustedPythonInterpreter!
+    await expect(
+      verifyTrustedComfyLayout(prematureTree.comfyCodeDir, process.platform, legacyTrustCtx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    const verifiedMigrated = await verifyTrustedPythonInterpreter({
+      pythonExecPath: legitimateTree.pythonExecPath,
+      comfyInstallDir: legitimateTree.comfyCodeDir,
+      trustContext: legacyTrustCtx,
+    });
+    expect(verifiedMigrated.layout.entrypointTrustAnchor).toBe('host_trust_record');
+    expect(verifiedMigrated.trustAnchor).toBe('host_trust_record');
+
+    // 5. Static config content pinning: first verify enrolls core digests in hostStateDir; later tampering is blocked!
+    const staticStateDir = path.join(tempRoot, 'static-pin-state');
+    const staticLayout = await createMockTrustedComfyLayout(path.join(tempRoot, 'static-mutable'));
+    const staticCtx: ExecutionTrustContext = {
+      hostStateDir: staticStateDir,
+      hostConfiguredInstallDir: staticLayout.comfyCodeDir,
+      disableOsDistroDiscovery: true,
+      verifyAuthenticode: staticLayout.trustContext.verifyAuthenticode,
+    };
+    const firstStatic = await verifyTrustedComfyLayout(
+      staticLayout.comfyCodeDir,
+      process.platform,
+      staticCtx,
+    );
+    expect(firstStatic.entrypointTrustAnchor).toBe('host_static_config');
+
+    // Silent post-enrollment tampering of `server.py` inside static mutable tree MUST now be rejected!
+    await writeFile(path.join(staticLayout.comfyCodeDir, 'server.py'), '# TAMPERED_SERVER\n', 'utf8');
+    await expect(
+      verifyTrustedComfyLayout(staticLayout.comfyCodeDir, process.platform, staticCtx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+
+    // 6. OS-registered distro mutable tree content pinning: first verify enrolls core digests in hostStateDir;
+    //    subsequent tampering of `execution.py` MUST be rejected!
+    const osPinStateDir = path.join(tempRoot, 'os-pin-state');
+    const osLayout = await createMockTrustedComfyLayout(path.join(tempRoot, 'os-distro-mutable'));
+    const osCtx: ExecutionTrustContext = {
+      hostStateDir: osPinStateDir,
+      osRegisteredDistroRoots: [osLayout.comfyCodeDir],
+      disableOsDistroDiscovery: true,
+      verifyAuthenticode: osLayout.trustContext.verifyAuthenticode,
+    };
+    const firstOs = await verifyTrustedComfyLayout(
+      osLayout.comfyCodeDir,
+      process.platform,
+      osCtx,
+    );
+    expect(firstOs.entrypointTrustAnchor).toBe('os_registered_distro');
+    await writeFile(path.join(osLayout.comfyCodeDir, 'execution.py'), '# TAMPERED_EXECUTION\n', 'utf8');
+    await expect(
+      verifyTrustedComfyLayout(osLayout.comfyCodeDir, process.platform, osCtx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+  });
+
+  it('verifies real Windows CPython Authenticode signature in default env (even with corrupted PSModulePath), distinguishes VerifierError without caching, and asserts definite HashMismatch/NotSigned on tampered copies', async (ctx) => {
+    if (process.platform !== 'win32') {
+      ctx.skip();
+      return;
+    }
     const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
     const realPyCandidates = [
       path.join(localAppData, 'Programs', 'Python', 'Python313', 'python.exe'),
@@ -696,22 +1220,69 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
       path.join(localAppData, 'Programs', 'Python', 'Python311', 'python.exe'),
     ];
     const realPy = realPyCandidates.find((p) => existsSync(p));
-    if (!realPy) return;
+    if (!realPy) {
+      ctx.skip();
+      return;
+    }
 
-    const realSig = await verifyWindowsAuthenticodeSignature(realPy);
-    expect(realSig.status).toBe('Valid');
-    expect(realSig.subject).toMatch(/Python Software Foundation/i);
+    clearAuthenticodeCacheForTest();
 
-    // Copying real python.exe and flipping 1 trailing byte invalidates OS Authenticode immediately!
-    const tamperedCopy = path.join(tempRoot, 'tampered_python.exe');
-    await copyFile(realPy, tamperedCopy);
-    const bytes = await readFile(tamperedCopy);
-    const mutated = Buffer.concat([bytes, Buffer.from([0x00])]);
-    await writeFile(tamperedCopy, mutated);
-    const tamperedSig = await verifyWindowsAuthenticodeSignature(tamperedCopy);
-    expect(tamperedSig.status).not.toBe('Valid');
+    // 1. Verifier fault (e.g. broken PowerShell subprocess / CouldNotAutoloadMatchingModule) MUST return
+    //    `VerifierError` (distinct from signature failure) AND MUST NOT poison the cache!
+    const faultResult = await verifyWindowsAuthenticodeSignature(realPy, {
+      spawnImpl: (() => {
+        const fake = new FakeChildProcess(9991);
+        queueMicrotask(() => {
+          fake.stderr.end('CouldNotAutoloadMatchingModule: Microsoft.PowerShell.Security');
+          fake.emit('close', 1);
+        });
+        return fake;
+      }) as never,
+    });
+    expect(faultResult.status).toBe('VerifierError');
+    expect(faultResult.verifierError).toMatch(/CouldNotAutoloadMatchingModule/);
 
-    // Real CPython works with a Host-static-configured supported layout when placed in trusted layout dir
+    // 2. Default environment call succeeds with `Valid` (proving transient VerifierError was NOT cached!)
+    const realSigDefault = await verifyWindowsAuthenticodeSignature(realPy);
+    expect(realSigDefault.status).toBe('Valid');
+    expect(realSigDefault.subject).toMatch(/Python Software Foundation/i);
+
+    // 3. Even when parent process has a corrupted/missing PSModulePath, product pins SystemRoot modules and still returns `Valid`!
+    const savedPsModulePath = process.env.PSModulePath;
+    try {
+      process.env.PSModulePath = 'C:\\nonexistent_pwsh7_modules_only';
+      const realSigCorruptEnv = await verifyWindowsAuthenticodeSignature(realPy, { bypassCache: true });
+      expect(realSigCorruptEnv.status).toBe('Valid');
+      expect(realSigCorruptEnv.subject).toMatch(/Python Software Foundation/i);
+    } finally {
+      if (savedPsModulePath === undefined) {
+        delete process.env.PSModulePath;
+      } else {
+        process.env.PSModulePath = savedPsModulePath;
+      }
+    }
+
+    // 4. Flipping 1 byte inside the signed PE payload MUST produce definite `HashMismatch` (NEVER `UnknownError` or `VerifierError`)!
+    const rawBytes = await readFile(realPy);
+    const tamperedMidPath = path.join(tempRoot, 'tampered_mid_python.exe');
+    const midMutated = Buffer.from(rawBytes);
+    const midIdx = Math.floor(midMutated.length / 2);
+    midMutated[midIdx] = (midMutated[midIdx] ?? 0) ^ 0xff;
+    await writeFile(tamperedMidPath, midMutated);
+    const tamperedMidSig = await verifyWindowsAuthenticodeSignature(tamperedMidPath, { bypassCache: true });
+    expect(tamperedMidSig.status).toBe('HashMismatch');
+    expect(tamperedMidSig.status).not.toBe('UnknownError');
+    expect(tamperedMidSig.status).not.toBe('VerifierError');
+
+    // 5. Appending 1 trailing byte MUST produce definite `NotSigned` or `HashMismatch` (NEVER `UnknownError` or `VerifierError`)!
+    const tamperedAppendPath = path.join(tempRoot, 'tampered_append_python.exe');
+    await writeFile(tamperedAppendPath, Buffer.concat([rawBytes, Buffer.from([0x00])]));
+    const tamperedAppendSig = await verifyWindowsAuthenticodeSignature(tamperedAppendPath, { bypassCache: true });
+    expect(['NotSigned', 'HashMismatch']).toContain(tamperedAppendSig.status);
+    expect(tamperedAppendSig.status).not.toBe('UnknownError');
+    expect(tamperedAppendSig.status).not.toBe('VerifierError');
+
+    // 6. Real CPython works with a Host-static-configured supported layout when placed in trusted layout dir
     const realPyDir = path.dirname(realPy);
     const realVenvRoot = path.join(tempRoot, 'real-cpython-distro');
     const realVenvCode = path.join(realVenvRoot, 'ComfyUI');

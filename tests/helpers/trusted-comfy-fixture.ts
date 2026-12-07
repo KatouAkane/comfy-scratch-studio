@@ -2,11 +2,18 @@ import { createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
-  buildManagedInstallTrustRecord,
+  buildVerifiedEntrypointTrustRecord,
+  buildVerifiedInterpreterTrustRecord,
+  OFFICIAL_COMFY_RELEASE_SHA256,
+  OFFICIAL_COMFY_RELEASE_VERSION,
   type AuthenticodeSignatureInfo,
   type ExecutionTrustContext,
   type ManagedInstallTrustRecord,
-  upsertManagedInstallTrustRecord,
+  type TrustRecordSourceKind,
+  type VerifiedEntrypointTrustRecord,
+  type VerifiedInterpreterTrustRecord,
+  upsertVerifiedEntrypointTrustRecord,
+  upsertVerifiedInterpreterTrustRecord,
 } from '../../src/host/env-security.js';
 
 /**
@@ -113,7 +120,9 @@ export interface MockTrustedComfyLayout {
   readonly basePythonExecPath?: string;
   readonly dshHome?: string;
   readonly hostStateDir?: string;
-  readonly trustRecord: ManagedInstallTrustRecord;
+  readonly trustRecord: VerifiedEntrypointTrustRecord;
+  readonly interpreterTrustRecord: VerifiedInterpreterTrustRecord;
+  readonly trustRecords: readonly ManagedInstallTrustRecord[];
   readonly trustContext: ExecutionTrustContext;
 }
 
@@ -190,7 +199,7 @@ export async function createMockTrustedComfyLayout(
     readonly layoutKind?: 'akibanzu' | 'venv';
     readonly hostStateDir?: string;
     readonly dshHome?: string;
-    readonly sourceKind?: ManagedInstallTrustRecord['sourceKind'];
+    readonly sourceKind?: TrustRecordSourceKind;
     readonly signWithPublisher?: string;
   },
 ): Promise<MockTrustedComfyLayout> {
@@ -275,16 +284,39 @@ export async function createMockTrustedComfyLayout(
     await writeFile(pythonExecPath, buildSyntheticPosixElfBinary());
   }
 
-  const trustRecord = await buildManagedInstallTrustRecord({
-    sourceKind: options?.sourceKind ?? 'bootstrap_managed',
+  const resolvedSourceKind = options?.sourceKind ?? 'bootstrap_managed';
+  const interpreterTrustRecord = await buildVerifiedInterpreterTrustRecord({
+    sourceKind: resolvedSourceKind,
     installRootDir: packageRoot,
     comfyCodeDir,
     pythonExecPath,
     ...(basePythonExecPath ? { basePythonExecPath } : {}),
   });
+  const trustRecord = await buildVerifiedEntrypointTrustRecord({
+    sourceKind: resolvedSourceKind,
+    installRootDir: packageRoot,
+    comfyCodeDir,
+    ...(resolvedSourceKind === 'bootstrap_managed'
+      ? {
+          releaseVersion: OFFICIAL_COMFY_RELEASE_VERSION,
+          releaseArchiveSha256: OFFICIAL_COMFY_RELEASE_SHA256,
+          releaseVerificationKind: 'pinned_official_release' as const,
+        }
+      : {
+          releaseVerificationKind:
+            resolvedSourceKind === 'host_static_config'
+              ? ('host_static_enrolled' as const)
+              : resolvedSourceKind === 'os_registered_distro'
+                ? ('os_distro_enrolled' as const)
+                : ('operator_enrolled' as const),
+        }),
+    installState: 'completed',
+  });
+  const trustRecords: readonly ManagedInstallTrustRecord[] = [interpreterTrustRecord, trustRecord];
 
   if (options?.hostStateDir) {
-    await upsertManagedInstallTrustRecord(options.hostStateDir, trustRecord);
+    await upsertVerifiedInterpreterTrustRecord(options.hostStateDir, interpreterTrustRecord);
+    await upsertVerifiedEntrypointTrustRecord(options.hostStateDir, trustRecord);
   }
 
   const verifyAuthenticode = async (filePath: string): Promise<AuthenticodeSignatureInfo> => {
@@ -304,7 +336,7 @@ export async function createMockTrustedComfyLayout(
   const trustContext: ExecutionTrustContext = {
     ...(options?.dshHome ? { dshHome: options.dshHome } : {}),
     ...(options?.hostStateDir ? { hostStateDir: options.hostStateDir } : {}),
-    trustRecords: [trustRecord],
+    trustRecords,
     verifyAuthenticode,
     disableOsDistroDiscovery: true,
   };
@@ -319,6 +351,8 @@ export async function createMockTrustedComfyLayout(
     ...(options?.dshHome ? { dshHome: options.dshHome } : {}),
     ...(options?.hostStateDir ? { hostStateDir: options.hostStateDir } : {}),
     trustRecord,
+    interpreterTrustRecord,
+    trustRecords,
     trustContext,
   };
 }

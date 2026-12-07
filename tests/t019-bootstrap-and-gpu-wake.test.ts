@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -166,10 +167,12 @@ describe('T019: Simulator-to-Real Bootstrap Auto-Heal, DSH Python 3.12 Discovery
       simulated?: boolean;
     } | null;
 
+    const realComfyZipSha256 = createHash('sha256').update(realComfyZip).digest('hex');
     const realProvisioner = new BootstrapProvisioner({
       getProxyUrl: () => '',
       dshHome: isolatedDshHome,
       hostStateDir: isolatedHostStateDir,
+      expectedComfyReleaseSha256: realComfyZipSha256,
       trustContext: {
         dshHome: isolatedDshHome,
         hostStateDir: isolatedHostStateDir,
