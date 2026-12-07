@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   buildVerifiedEntrypointTrustRecord,
   buildVerifiedInterpreterTrustRecord,
+  enrollExistingExtensionsForComfyCodeDir,
   OFFICIAL_COMFY_RELEASE_SHA256,
   OFFICIAL_COMFY_RELEASE_VERSION,
   type AuthenticodeSignatureInfo,
@@ -312,7 +313,22 @@ export async function createMockTrustedComfyLayout(
         }),
     installState: 'completed',
   });
-  const trustRecords: readonly ManagedInstallTrustRecord[] = [interpreterTrustRecord, trustRecord];
+  const preExistingExtensions = await enrollExistingExtensionsForComfyCodeDir({
+    sourceKind:
+      resolvedSourceKind === 'host_static_config'
+        ? 'host_static_config'
+        : resolvedSourceKind === 'os_registered_distro'
+          ? 'os_registered_distro'
+          : 'operator_enrolled',
+    installRootDir: packageRoot,
+    comfyCodeDir,
+    ...(options?.hostStateDir ? { hostStateDir: options.hostStateDir } : {}),
+  });
+  const trustRecords: readonly ManagedInstallTrustRecord[] = [
+    interpreterTrustRecord,
+    trustRecord,
+    ...preExistingExtensions,
+  ];
 
   if (options?.hostStateDir) {
     await upsertVerifiedInterpreterTrustRecord(options.hostStateDir, interpreterTrustRecord);

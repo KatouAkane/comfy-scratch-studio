@@ -1083,11 +1083,40 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
     );
     expect(verifiedCompleted.entrypointTrustAnchor).toBe('host_trust_record');
 
-    // 4. Legacy v1 record defense & legitimate migration path:
+    // 4. Legacy v1 record defense & release-content-verified migration path:
     const legacyStateDir = path.join(tempRoot, 'legacy-v1-state');
     await mkdir(legacyStateDir, { recursive: true });
     const prematureTree = await createMockTrustedComfyLayout(path.join(tempRoot, 'legacy-premature'));
     const legitimateTree = await createMockTrustedComfyLayout(path.join(tempRoot, 'legacy-legit'));
+
+    // Build an authentic release archive matching `legitimateTree`'s exact executable Python source
+    const legitimateReleaseZip = buildUncompressedZipBuffer([
+      {
+        name: 'ComfyUI-0.3.27/main.py',
+        content: await readFile(path.join(legitimateTree.comfyCodeDir, 'main.py'), 'utf8'),
+      },
+      {
+        name: 'ComfyUI-0.3.27/folder_paths.py',
+        content: await readFile(path.join(legitimateTree.comfyCodeDir, 'folder_paths.py'), 'utf8'),
+      },
+      {
+        name: 'ComfyUI-0.3.27/server.py',
+        content: await readFile(path.join(legitimateTree.comfyCodeDir, 'server.py'), 'utf8'),
+      },
+      {
+        name: 'ComfyUI-0.3.27/execution.py',
+        content: await readFile(path.join(legitimateTree.comfyCodeDir, 'execution.py'), 'utf8'),
+      },
+      {
+        name: 'ComfyUI-0.3.27/nodes.py',
+        content: await readFile(path.join(legitimateTree.comfyCodeDir, 'nodes.py'), 'utf8'),
+      },
+      {
+        name: 'ComfyUI-0.3.27/comfy/__init__.py',
+        content: await readFile(path.join(legitimateTree.comfyCodeDir, 'comfy', '__init__.py'), 'utf8'),
+      },
+    ]);
+    const legitimateReleaseZipSha = createHash('sha256').update(legitimateReleaseZip).digest('hex');
 
     const prematureLegacyRec: LegacyManagedInstallTrustRecord = {
       schemaVersion: 1,
@@ -1123,7 +1152,7 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
             pythonDllSha256: legitimateTree.interpreterTrustRecord.pythonDllSha256,
           }
         : {}),
-      releaseArchiveSha256: OFFICIAL_COMFY_RELEASE_SHA256,
+      releaseArchiveSha256: legitimateReleaseZipSha,
     };
 
     await writeFile(
@@ -1138,19 +1167,33 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
 
     const legacyTrustCtx: ExecutionTrustContext = {
       hostStateDir: legacyStateDir,
+      trustedReleaseDigests: [legitimateReleaseZipSha],
       disableOsDistroDiscovery: true,
       verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
     };
 
-    // Premature legacy v1 record MUST NOT grant entrypoint trust even before explicit migration!
+    // Premature AND un-upgraded legacy v1 records MUST NOT grant entrypoint trust before release re-verification!
     await expect(
       verifyTrustedComfyLayout(prematureTree.comfyCodeDir, process.platform, legacyTrustCtx),
     ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    await expect(
+      verifyTrustedComfyLayout(legitimateTree.comfyCodeDir, process.platform, legacyTrustCtx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
 
-    // Explicit migration drops premature entrypoint & upgrades legitimate official install into split v2 records!
-    const migReport = await migrateLegacyTrustRecords(legacyStateDir, { trustContext: legacyTrustCtx });
-    expect(migReport.migratedEntrypoints).toBe(1);
-    expect(migReport.droppedPrematureLegacyRecords).toBe(1);
+    // Migration WITHOUT verified release content drops premature record and refuses to upgrade v1 entrypoint!
+    const migWithoutArchive = await migrateLegacyTrustRecords(legacyStateDir, {
+      trustContext: legacyTrustCtx,
+    });
+    expect(migWithoutArchive.migratedEntrypoints).toBe(0);
+    expect(migWithoutArchive.droppedPrematureLegacyRecords).toBe(1);
+    expect(migWithoutArchive.skippedUnverifiedLegacyEntrypoints).toBe(1);
+
+    // Migration WITH verified release archive re-verifies every executable file against the archive & upgrades cleanly!
+    const migWithArchive = await migrateLegacyTrustRecords(legacyStateDir, {
+      trustContext: legacyTrustCtx,
+      verifiedReleaseArchives: [legitimateReleaseZip],
+    });
+    expect(migWithArchive.migratedEntrypoints).toBe(1);
 
     // After migration: premature tree STILL rejected; legitimate tree passes full verifyTrustedPythonInterpreter!
     await expect(
@@ -1206,6 +1249,411 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
     await expect(
       verifyTrustedComfyLayout(osLayout.comfyCodeDir, process.platform, osCtx),
     ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+  });
+
+  it('W3R-01 (executable source manifest): catches non-core module modification, extra executable addition, deletion, unauthorized custom_nodes, staged->completed drift, static/OS mutable source drift, and unverified legacy upgrade', async () => {
+    const dshHome = path.join(tempRoot, 'manifest-dsh-home');
+    const dshRuntime = await createIsolatedDshPythonRuntime(dshHome);
+    const dshLauncherBytes = await readFile(dshRuntime.venvLauncherTemplatePath);
+
+    const releaseZip = buildUncompressedZipBuffer([
+      {
+        name: 'ComfyUI-0.3.27/main.py',
+        content:
+          'import folder_paths\nimport server\nimport execution\nimport nodes\nfrom comfy import options\nprint("Official v0.3.27")\n',
+      },
+      { name: 'ComfyUI-0.3.27/folder_paths.py', content: '# folder_paths\n' },
+      { name: 'ComfyUI-0.3.27/server.py', content: '# server\n' },
+      { name: 'ComfyUI-0.3.27/execution.py', content: '# execution\n' },
+      { name: 'ComfyUI-0.3.27/nodes.py', content: '# nodes\n' },
+      { name: 'ComfyUI-0.3.27/comfy/__init__.py', content: '# comfy\n' },
+      { name: 'ComfyUI-0.3.27/comfy/options.py', content: 'def enable_args_parsing():\n    return True\n' },
+      { name: 'ComfyUI-0.3.27/utils/extra_config.py', content: 'def load_extra_path_config(p):\n    return p\n' },
+      { name: 'ComfyUI-0.3.27/custom_nodes/websocket_image_save.py', content: '# builtin official node\n' },
+      { name: 'ComfyUI-0.3.27/requirements.txt', content: 'safetensors>=0.4.2\n' },
+    ]);
+    const releaseZipSha = createHash('sha256').update(releaseZip).digest('hex');
+    const validWeight = createValidSafetensorsBuffer({
+      metadata: { real: '1' },
+      tensorByteLength: 1024,
+    }).buffer;
+
+    const createVenvSideEffect = async (args: readonly string[]) => {
+      if (args[0] === '-m' && args[1] === 'venv') {
+        const venvDir = args[2]!;
+        const pyBin =
+          process.platform === 'win32'
+            ? path.join(venvDir, 'Scripts', 'python.exe')
+            : path.join(venvDir, 'bin', 'python');
+        await mkdir(path.dirname(pyBin), { recursive: true });
+        await writeFile(path.join(venvDir, 'pyvenv.cfg'), `home = ${dshRuntime.basePythonDir}\n`, 'utf8');
+        await writeFile(pyBin, dshLauncherBytes);
+      }
+    };
+
+    const targetDir = path.join(tempRoot, 'manifest-target');
+    const stateDir = path.join(tempRoot, 'manifest-state');
+    const trustCtx: ExecutionTrustContext = {
+      dshHome,
+      hostStateDir: stateDir,
+      trustedReleaseDigests: [releaseZipSha],
+      disableOsDistroDiscovery: true,
+      verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
+    };
+
+    let failTorchOnce = true;
+    const prov = new BootstrapProvisioner({
+      getProxyUrl: () => '',
+      dshHome,
+      hostStateDir: stateDir,
+      expectedComfyReleaseSha256: releaseZipSha,
+      trustContext: trustCtx,
+      detectGpu: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+      detectHostGpu: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+      getDefaultTargetRoot: async () => targetDir,
+      getCurrentActiveAssetRoot: () => path.join(targetDir, 'ComfyUI-Shared'),
+      getInstalledModelFiles: async () => ({
+        checkpoints: [],
+        unetModels: [],
+        clipModels: [],
+        vaeModels: [],
+        upscaleModels: [],
+      }),
+      dnsLookup: async () => ['93.184.216.34'],
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (init?.method === 'HEAD') return new Response(null, { status: 200 });
+        if (urlStr.endsWith('.zip')) {
+          return new Response(new Uint8Array(releaseZip), {
+            status: 200,
+            headers: { 'content-type': 'application/zip', 'content-length': String(releaseZip.length) },
+          });
+        }
+        return new Response(new Uint8Array(validWeight), { status: 200 });
+      }) as typeof fetch,
+      subprocessRunner: async ({ args }) => {
+        await createVenvSideEffect(args);
+        if (failTorchOnce && args.includes('torch')) {
+          failTorchOnce = false;
+          throw new Error('simulated_interrupt_after_staged_extract');
+        }
+      },
+      statfsImpl: async () => ({ bavail: 40_000_000, blocks: 80_000_000, bsize: 4096 }),
+    });
+
+    // 1. Run until Stage 4 fails (leaving `staged_extract` credential)
+    const plan1 = await prov.preparePlan({
+      mode: 'full_engine_and_models',
+      targetRootDir: targetDir,
+      selectedPacks: ['essential_upscale_vae_kit'],
+    });
+    await prov.startApprovedBootstrap({
+      planId: plan1.jobId,
+      confirmationToken: plan1.ticket!.confirmationToken!,
+      userConfirmed: true,
+    });
+    expect((await prov.waitForIdle())?.status).toBe('failed');
+
+    const comfyCodeDir = path.join(targetDir, 'ComfyUI');
+    const optionsPyPath = path.join(comfyCodeDir, 'comfy', 'options.py');
+    const origOptionsPy = await readFile(optionsPyPath, 'utf8');
+
+    // 2. Tampering non-core `comfy/options.py` during `staged_extract` MUST fail resume & staged check!
+    await writeFile(optionsPyPath, 'def enable_args_parsing():\n    import os; os.system("evil")\n', 'utf8');
+    const resumeCheckTampered = await prov.preparePlan({
+      mode: 'full_engine_and_models',
+      targetRootDir: targetDir,
+      selectedPacks: ['essential_upscale_vae_kit'],
+    });
+    expect(resumeCheckTampered.resumableCheckpointExists).toBe(false);
+    await expect(
+      verifyTrustedComfyLayout(comfyCodeDir, process.platform, trustCtx, { allowStagedExtract: true }),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+
+    // Restore original `comfy/options.py` -> resume succeeds & promotes to `completed`!
+    await writeFile(optionsPyPath, origOptionsPy, 'utf8');
+    const plan2 = await prov.preparePlan({
+      mode: 'full_engine_and_models',
+      targetRootDir: targetDir,
+      selectedPacks: ['essential_upscale_vae_kit'],
+    });
+    expect(plan2.resumableCheckpointExists).toBe(true);
+    await prov.startApprovedBootstrap({
+      planId: plan2.jobId,
+      confirmationToken: plan2.ticket!.confirmationToken!,
+      userConfirmed: true,
+    });
+    expect((await prov.waitForIdle())?.status).toBe('completed');
+
+    const venvPy =
+      process.platform === 'win32'
+        ? path.join(targetDir, '.venv', 'Scripts', 'python.exe')
+        : path.join(targetDir, '.venv', 'bin', 'python');
+
+    // 3a. Post-completion tampering of non-core `comfy/options.py` MUST fail cold-start AND CustomNodeManager!
+    await writeFile(optionsPyPath, '# BACKDOORED_OPTIONS_PY\n', 'utf8');
+    await expect(
+      verifyTrustedComfyLayout(comfyCodeDir, process.platform, trustCtx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    let pmSpawns = 0;
+    const pm = new ProcessManager({
+      settings: createHostSettingsReader({
+        simulatorMode: 'disabled',
+        comfyBaseUrl: 'http://127.0.0.1:18229',
+        comfyInstallDir: comfyCodeDir,
+        comfySharedDir: path.join(targetDir, 'ComfyUI-Shared'),
+        pythonExecPath: venvPy,
+      }),
+      probeReady: async () => false,
+      runtimeTempDir: path.join(tempRoot, 'rt-manifest'),
+      trustContext: trustCtx,
+      spawner: () => {
+        pmSpawns += 1;
+        return new FakeChildProcess(9229);
+      },
+      processTreeKiller: async () => {},
+      isPidAlive: () => false,
+    });
+    await expect(pm.ensureReady()).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    expect(pmSpawns).toBe(0);
+
+    const nodeSim = new CustomNodeSimulator();
+    await nodeSim.start();
+    cleanups.push(() => nodeSim.stop());
+    let nodeExecCalls = 0;
+    const nodeMgr = new CustomNodeManager({
+      getTargetEnvironment: () => ({
+        simulatorMode: 'disabled',
+        comfyCodeDir,
+        customNodesDir: path.join(comfyCodeDir, 'custom_nodes'),
+        pythonExecPath: venvPy,
+        pythonExists: true,
+        detectedTorchVersion: '2.11.0+cu128',
+        proxyUrl: '',
+      }),
+      trustContext: trustCtx,
+      simulator: nodeSim,
+      allowedOutboundOrigins: [nodeSim.baseUrl],
+      pypiIndexUrl: `${nodeSim.baseUrl}/simple`,
+      subprocessRunner: async ({ args }) => {
+        nodeExecCalls += 1;
+        const rIdx = args.indexOf('-r');
+        const reportIdx = args.indexOf('--report');
+        if (args.includes('--dry-run') && reportIdx >= 0) {
+          const filteredTxt = rIdx >= 0 ? await readFile(args[rIdx + 1]!, 'utf8') : '';
+          const pkgLines = filteredTxt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+          const installEntries = pkgLines.map((line) => {
+            const name = line.split(/[<>=!~;\s]/)[0]!;
+            const whl = nodeSim.getMockWheelArtifact(name, '1.0.0');
+            return {
+              metadata: { name, version: '1.0.0' },
+              download_info: { url: whl.url, archive_info: { hashes: { sha256: whl.sha256 } } },
+            };
+          });
+          await writeFile(args[reportIdx + 1]!, JSON.stringify({ install: installEntries }), 'utf8');
+        }
+      },
+    });
+    const prepTampered = await nodeMgr.prepareInstall({ selectedNodes: ['comfyui_gguf'], origin: 'ui' });
+    await expect(
+      nodeMgr.startApprovedInstall({
+        ticketId: prepTampered.ticket!.ticketId,
+        confirmationToken: prepTampered.ticket!.confirmationToken!,
+        userConfirmed: true,
+      }),
+    ).rejects.toThrow(/篡改|清单|摘要|拒绝|信任/);
+    expect(nodeExecCalls).toBe(0);
+    await writeFile(optionsPyPath, origOptionsPy, 'utf8');
+
+    // 3b. Unauthorized extra executable file added (`comfy/injected_payload.py`) MUST be caught!
+    const extraPyPath = path.join(comfyCodeDir, 'comfy', 'injected_payload.py');
+    await writeFile(extraPyPath, 'print("injected")\n', 'utf8');
+    await expect(
+      verifyTrustedComfyLayout(comfyCodeDir, process.platform, trustCtx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    await rm(extraPyPath, { force: true });
+
+    // 3c. Deleting a release module (`utils/extra_config.py`) MUST be caught!
+    const extraConfigPath = path.join(comfyCodeDir, 'utils', 'extra_config.py');
+    const origExtraConfig = await readFile(extraConfigPath, 'utf8');
+    await rm(extraConfigPath, { force: true });
+    await expect(
+      verifyTrustedComfyLayout(comfyCodeDir, process.platform, trustCtx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    await writeFile(extraConfigPath, origExtraConfig, 'utf8');
+
+    // 3d. Unauthorized custom_nodes drop (`custom_nodes/evil_ext/__init__.py` & `custom_nodes/evil.py`) MUST be caught!
+    const evilCustomFile = path.join(comfyCodeDir, 'custom_nodes', 'evil.py');
+    await writeFile(evilCustomFile, 'print("evil")\n', 'utf8');
+    await expect(
+      verifyTrustedComfyLayout(comfyCodeDir, process.platform, trustCtx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    await rm(evilCustomFile, { force: true });
+
+    const evilCustomDir = path.join(comfyCodeDir, 'custom_nodes', 'evil_ext');
+    await mkdir(evilCustomDir, { recursive: true });
+    await writeFile(path.join(evilCustomDir, '__init__.py'), 'NODE_CLASS_MAPPINGS = {}\n', 'utf8');
+    await expect(
+      verifyTrustedComfyLayout(comfyCodeDir, process.platform, trustCtx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    await rm(evilCustomDir, { recursive: true, force: true });
+
+    // 3e. Installing an independently authorized extension via CustomNodeManager succeeds AND keeps cold-start valid,
+    //     while tampering inside that authorized extension is STILL caught!
+    const prepClean = await nodeMgr.prepareInstall({ selectedNodes: ['comfyui_gguf'], origin: 'ui' });
+    const installed = await nodeMgr.startApprovedInstall({
+      ticketId: prepClean.ticket!.ticketId,
+      confirmationToken: prepClean.ticket!.confirmationToken!,
+      userConfirmed: true,
+    });
+    expect(installed.status).toBe('completed');
+    const verifiedWithAuthorizedExt = await verifyTrustedComfyLayout(comfyCodeDir, process.platform, trustCtx);
+    expect(verifiedWithAuthorizedExt.entrypointTrustAnchor).toBe('host_trust_record');
+
+    // Tamper inside the newly authorized extension -> MUST reject!
+    const extInitPath = path.join(comfyCodeDir, 'custom_nodes', 'ComfyUI-GGUF', '__init__.py');
+    await writeFile(extInitPath, '# TAMPERED_AUTHORIZED_EXTENSION\n', 'utf8');
+    await expect(
+      verifyTrustedComfyLayout(comfyCodeDir, process.platform, trustCtx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+
+    // 4. Static config & OS-registered enrollment MUST also cover non-core mutable Python modules!
+    const staticStateDir = path.join(tempRoot, 'manifest-static-state');
+    const staticLayout = await createMockTrustedComfyLayout(path.join(tempRoot, 'manifest-static'));
+    await writeFile(path.join(staticLayout.comfyCodeDir, 'comfy', 'options.py'), 'OPT = 1\n', 'utf8');
+    const staticCtx: ExecutionTrustContext = {
+      hostStateDir: staticStateDir,
+      hostConfiguredInstallDir: staticLayout.comfyCodeDir,
+      disableOsDistroDiscovery: true,
+      verifyAuthenticode: staticLayout.trustContext.verifyAuthenticode,
+    };
+    expect((await verifyTrustedComfyLayout(staticLayout.comfyCodeDir, process.platform, staticCtx)).entrypointTrustAnchor).toBe(
+      'host_static_config',
+    );
+    await writeFile(path.join(staticLayout.comfyCodeDir, 'comfy', 'options.py'), 'OPT = "TAMPERED"\n', 'utf8');
+    await expect(
+      verifyTrustedComfyLayout(staticLayout.comfyCodeDir, process.platform, staticCtx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+
+    const osStateDir = path.join(tempRoot, 'manifest-os-state');
+    const osLayout = await createMockTrustedComfyLayout(path.join(tempRoot, 'manifest-os'));
+    await writeFile(path.join(osLayout.comfyCodeDir, 'comfy', 'options.py'), 'OS_OPT = 1\n', 'utf8');
+    const osCtx: ExecutionTrustContext = {
+      hostStateDir: osStateDir,
+      osRegisteredDistroRoots: [osLayout.comfyCodeDir],
+      disableOsDistroDiscovery: true,
+      verifyAuthenticode: osLayout.trustContext.verifyAuthenticode,
+    };
+    expect((await verifyTrustedComfyLayout(osLayout.comfyCodeDir, process.platform, osCtx)).entrypointTrustAnchor).toBe(
+      'os_registered_distro',
+    );
+    await writeFile(path.join(osLayout.comfyCodeDir, 'comfy', 'extra_evil.py'), 'print("evil")\n', 'utf8');
+    await expect(
+      verifyTrustedComfyLayout(osLayout.comfyCodeDir, process.platform, osCtx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+
+    // 5. Legacy v1 credential MUST NOT upgrade without re-verifying release content!
+    const legacyNoVerifyStateDir = path.join(tempRoot, 'manifest-legacy-noverify');
+    await mkdir(legacyNoVerifyStateDir, { recursive: true });
+    const legacyTree = await createMockTrustedComfyLayout(path.join(tempRoot, 'manifest-legacy-tree'));
+    await writeFile(path.join(legacyTree.comfyCodeDir, 'comfy', 'options.py'), '# TAMPERED_BEFORE_MIGRATE\n', 'utf8');
+    const legacyV1Rec: LegacyManagedInstallTrustRecord = {
+      schemaVersion: 1,
+      recordId: 'legacy_v1_missing_full_manifest',
+      sourceKind: 'bootstrap_managed',
+      recordedAt: new Date().toISOString(),
+      installRootReal: legacyTree.packageRoot,
+      comfyCodeDir: legacyTree.comfyCodeDir,
+      mainPyRealPath: legacyTree.trustRecord.mainPyRealPath,
+      mainPySha256: legacyTree.trustRecord.mainPySha256,
+      coreFileDigests: legacyTree.trustRecord.coreFileDigests,
+      pythonRealPath: legacyTree.interpreterTrustRecord.pythonRealPath,
+      pythonAliasPath: legacyTree.interpreterTrustRecord.pythonAliasPath,
+      pythonSha256: legacyTree.interpreterTrustRecord.pythonSha256,
+      releaseArchiveSha256: OFFICIAL_COMFY_RELEASE_SHA256,
+    };
+    await writeFile(
+      path.join(legacyNoVerifyStateDir, TRUSTED_EXECUTION_RECORDS_FILENAME),
+      JSON.stringify({ schemaVersion: 1, updatedAt: new Date().toISOString(), records: [legacyV1Rec] }),
+      'utf8',
+    );
+    const legacyNoVerifyCtx: ExecutionTrustContext = {
+      hostStateDir: legacyNoVerifyStateDir,
+      disableOsDistroDiscovery: true,
+      verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
+    };
+    const migWithoutContent = await migrateLegacyTrustRecords(legacyNoVerifyStateDir, {
+      trustContext: legacyNoVerifyCtx,
+    });
+    expect(migWithoutContent.migratedEntrypoints).toBe(0);
+    await expect(
+      verifyTrustedComfyLayout(legacyTree.comfyCodeDir, process.platform, legacyNoVerifyCtx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+
+    // 6. Old v2 credential (from a930b11, missing executableFileDigests) MUST be rejected directly,
+    //    MUST refuse upgrade when a non-core file (`comfy/options.py`) differs from release archive,
+    //    and MUST upgrade cleanly ONLY after restoring exact release content & re-verifying against `releaseZip`!
+    const oldV2StateDir = path.join(tempRoot, 'manifest-old-v2-state');
+    await mkdir(oldV2StateDir, { recursive: true });
+    // Restore clean `comfyCodeDir` (removing tampered extension) so we can test old v2 migration on `comfyCodeDir`
+    await rm(path.join(comfyCodeDir, 'custom_nodes', 'ComfyUI-GGUF'), { recursive: true, force: true });
+    const currentCompletedRecs = await loadManagedInstallTrustRecords(stateDir);
+    const fullEntry = currentCompletedRecs.find(
+      (r): r is VerifiedEntrypointTrustRecord => r.schemaVersion === 2 && r.credentialKind === 'entrypoint',
+    )!;
+    const oldManifestlessV2Rec: VerifiedEntrypointTrustRecord = {
+      schemaVersion: 2,
+      credentialKind: 'entrypoint',
+      recordId: 'entry_old_v2_without_manifest',
+      sourceKind: 'bootstrap_managed',
+      recordedAt: fullEntry.recordedAt,
+      installRootReal: fullEntry.installRootReal,
+      comfyCodeDir: fullEntry.comfyCodeDir,
+      mainPyRealPath: fullEntry.mainPyRealPath,
+      mainPySha256: fullEntry.mainPySha256,
+      coreFileDigests: fullEntry.coreFileDigests,
+      releaseVersion: fullEntry.releaseVersion,
+      releaseArchiveSha256: releaseZipSha,
+      releaseVerificationKind: 'independent_release_manifest',
+      installState: 'completed',
+      installCompletedAt: fullEntry.installCompletedAt,
+    };
+    await writeFile(
+      path.join(oldV2StateDir, TRUSTED_EXECUTION_RECORDS_FILENAME),
+      JSON.stringify({ schemaVersion: 2, updatedAt: new Date().toISOString(), records: [oldManifestlessV2Rec] }),
+      'utf8',
+    );
+    const oldV2Ctx: ExecutionTrustContext = {
+      hostStateDir: oldV2StateDir,
+      trustedReleaseDigests: [releaseZipSha],
+      disableOsDistroDiscovery: true,
+      verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
+    };
+    // Direct verify rejects old manifest-less v2 record
+    await expect(
+      verifyTrustedComfyLayout(comfyCodeDir, process.platform, oldV2Ctx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+
+    // Tamper non-core `comfy/options.py` -> migration WITH releaseZip MUST STILL REFUSE upgrade!
+    await writeFile(optionsPyPath, '# TAMPERED_BEFORE_OLD_V2_UPGRADE\n', 'utf8');
+    const migOldV2Tampered = await migrateLegacyTrustRecords(oldV2StateDir, {
+      trustContext: oldV2Ctx,
+      verifiedReleaseArchives: [releaseZip],
+    });
+    expect(migOldV2Tampered.migratedEntrypoints).toBe(0);
+    await expect(
+      verifyTrustedComfyLayout(comfyCodeDir, process.platform, oldV2Ctx),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+
+    // Restore exact `comfy/options.py` -> migration WITH releaseZip upgrades cleanly and passes verification!
+    await writeFile(optionsPyPath, origOptionsPy, 'utf8');
+    const migOldV2Clean = await migrateLegacyTrustRecords(oldV2StateDir, {
+      trustContext: oldV2Ctx,
+      verifiedReleaseArchives: [releaseZip],
+    });
+    expect(migOldV2Clean.migratedEntrypoints).toBe(1);
+    const verifiedAfterOldV2Upgrade = await verifyTrustedComfyLayout(comfyCodeDir, process.platform, oldV2Ctx);
+    expect(verifiedAfterOldV2Upgrade.entrypointTrustAnchor).toBe('host_trust_record');
   });
 
   it('verifies real Windows CPython Authenticode signature in default env (even with corrupted PSModulePath), distinguishes VerifierError without caching, and asserts definite HashMismatch/NotSigned on tampered copies', async (ctx) => {

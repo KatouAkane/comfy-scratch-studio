@@ -1088,10 +1088,12 @@ export class ProcessManager {
           `启动前复核发现 ComfyUI 入口同目录存在不安全的 extra_model_paths.yaml，已阻断启动：${finalImplicitYamlAudit.reasons.slice(0, 3).join('；')}`,
         );
       }
-      const launchSpec = pinnedImpact ? {
+      // W3R-01: Always disable writing/loading in-tree `__pycache__/*.pyc` on managed spawns so
+      // bytecode caches inside `comfyCodeDir` cannot bypass the verified `.py` source manifest!
+      const launchSpec = {
         ...spec,
         args: ['-B', '-X', 'pycache_prefix=' + path.join(this.runtimeTempDir, 'pycache-' + randomUUID()), ...spec.args],
-      } : spec;
+      };
       this.lastLaunchSpec = launchSpec;
       child = this.spawner(launchSpec);
       this.pinnedImpactChild = pinnedImpact ? child : null;

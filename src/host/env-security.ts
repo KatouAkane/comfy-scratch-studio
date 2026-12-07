@@ -10,10 +10,11 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
-import { lstat, mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { inflateRawSync } from 'node:zlib';
 import {
   bytesToUint32,
   defaultDnsLookup,
@@ -59,11 +60,15 @@ const COMFY_REQUIRED_CORE_FILES = [
 ] as const;
 const COMFY_REQUIRED_CORE_DIRS = ['comfy'] as const;
 const PYTHON_HIJACK_SHADOW_FILES = ['sitecustomize.py', 'usercustomize.py'] as const;
+const EXECUTABLE_PYTHON_FILE_RE = /\.(?:py|pyw|pyc|pyo|pyd|so|dll|pth)$/i;
+const PYCACHE_BYTECODE_FILE_RE = /\.(?:pyc|pyo)$/i;
+const MAX_EXECUTABLE_MANIFEST_ENTRIES = 100_000;
+export const EXECUTABLE_MANIFEST_VERSION = 2;
 export const TRUSTED_EXECUTION_RECORDS_FILENAME = 'trusted-execution-records.json';
 export const OFFICIAL_COMFY_RELEASE_VERSION = 'v0.3.27';
 export const OFFICIAL_COMFY_RELEASE_SHA256 =
   'a855b6a96f00fd3a9504f886acfd29cba7d2dd46326c473c94b700d2d7e438e7';
-const MAX_TRUST_RECORDS_BYTES = 2 * 1024 * 1024;
+const MAX_TRUST_RECORDS_BYTES = 16 * 1024 * 1024;
 const AUTHENTICODE_CACHE_MAX = 256;
 
 export const DEFAULT_TRUSTED_AUTHENTICODE_PUBLISHERS = [
@@ -1353,9 +1358,10 @@ export interface VerifiedInterpreterTrustRecord {
 }
 
 /**
- * W3R-01 Split Credential #2: Verified ComfyUI entrypoint & core module tree digests.
+ * W3R-01 Split Credential #2: Verified ComfyUI entrypoint & full executable source manifest digests.
  * For `bootstrap_managed`, issued ONLY after verifying an independent release digest/signature.
- * Runnable cold-start / custom-node execution requires `installState === 'completed'`.
+ * Runnable cold-start / custom-node execution requires `installState === 'completed'` and a complete
+ * `executableManifestVersion: 2` manifest covering all executable Python source in the release.
  */
 export interface VerifiedEntrypointTrustRecord {
   readonly schemaVersion: 2;
@@ -1368,6 +1374,9 @@ export interface VerifiedEntrypointTrustRecord {
   readonly mainPyRealPath: string;
   readonly mainPySha256: string;
   readonly coreFileDigests: Readonly<Record<string, string>>;
+  readonly executableManifestVersion?: 2;
+  readonly executableFileDigests?: Readonly<Record<string, string>>;
+  readonly executableManifestSha256?: string;
   readonly releaseVersion?: string;
   readonly releaseArchiveSha256?: string;
   readonly releaseVerificationKind: EntrypointReleaseVerificationKind;
@@ -1375,11 +1384,38 @@ export interface VerifiedEntrypointTrustRecord {
   readonly installCompletedAt?: string;
 }
 
+export type ExtensionTrustSourceKind =
+  | 'custom_node_managed'
+  | 'host_static_config'
+  | 'os_registered_distro'
+  | 'operator_enrolled';
+
+/**
+ * W3R-01 Split Credential #3: Independently authorized extension inside `<comfyCodeDir>/custom_nodes/<dirName>`.
+ * Kept completely separate from the official ComfyUI release entrypoint manifest so authorized extensions
+ * can be installed/toggled independently while unauthorized drops or tampering inside extensions are rejected.
+ */
+export interface VerifiedExtensionTrustRecord {
+  readonly schemaVersion: 2;
+  readonly credentialKind: 'extension';
+  readonly recordId: string;
+  readonly sourceKind: ExtensionTrustSourceKind;
+  readonly recordedAt: string;
+  readonly installRootReal: string;
+  readonly comfyCodeDir: string;
+  readonly extensionDirName: string;
+  readonly nodeId?: string;
+  readonly pinnedTag?: string;
+  readonly archiveSha256?: string;
+  readonly executableManifestVersion: 2;
+  readonly executableFileDigests: Readonly<Record<string, string>>;
+  readonly executableManifestSha256: string;
+}
+
 /**
  * Legacy v1 combined record format (from prior revisions that could prematurely issue
- * records during `.venv` creation). Never grants bootstrap entrypoint trust unless its
- * `releaseArchiveSha256` matches an independently trusted release digest and all live core
- * files verify.
+ * records during `.venv` creation). Never grants bootstrap entrypoint trust unless upgraded
+ * after re-verifying the full release content against an independently trusted release archive/manifest.
  */
 export interface LegacyManagedInstallTrustRecord {
   readonly schemaVersion: 1;
@@ -1404,6 +1440,7 @@ export interface LegacyManagedInstallTrustRecord {
 export type ManagedInstallTrustRecord =
   | VerifiedInterpreterTrustRecord
   | VerifiedEntrypointTrustRecord
+  | VerifiedExtensionTrustRecord
   | LegacyManagedInstallTrustRecord;
 
 export interface ExecutionTrustContext {
@@ -1759,6 +1796,16 @@ function isValidTrustRecordObject(r: unknown): r is ManagedInstallTrustRecord {
         (rec.installState === 'completed' || rec.installState === 'staged_extract')
       );
     }
+    if (rec.credentialKind === 'extension') {
+      return (
+        typeof rec.comfyCodeDir === 'string' &&
+        typeof rec.extensionDirName === 'string' &&
+        rec.extensionDirName.trim().length > 0 &&
+        rec.executableManifestVersion === EXECUTABLE_MANIFEST_VERSION &&
+        Boolean(rec.executableFileDigests && typeof rec.executableFileDigests === 'object') &&
+        isValidSha256Hex(rec.executableManifestSha256)
+      );
+    }
     return false;
   }
   if (rec.schemaVersion === 1) {
@@ -1860,12 +1907,28 @@ export async function upsertManagedInstallTrustRecord(
       return true;
     }
     if (record.schemaVersion === 2 && record.credentialKind === 'entrypoint') {
-      // Replace matching entrypoint credentials for the same comfyCodeDir; preserve interpreter credentials!
-      if (r.schemaVersion === 2 && r.credentialKind === 'entrypoint') {
+      // Replace matching entrypoint credentials (and obsolete v1 records) for the same comfyCodeDir; preserve interpreter & extension credentials!
+      if (
+        (r.schemaVersion === 2 && r.credentialKind === 'entrypoint') ||
+        r.schemaVersion === 1
+      ) {
         return (
           normalizePathCmp(r.comfyCodeDir, platform) !==
           normalizePathCmp(record.comfyCodeDir, platform)
         );
+      }
+      return true;
+    }
+    if (record.schemaVersion === 2 && record.credentialKind === 'extension') {
+      // Replace matching extension credentials for the same (comfyCodeDir, extensionDirName); preserve all others!
+      if (r.schemaVersion === 2 && r.credentialKind === 'extension') {
+        const sameCode =
+          normalizePathCmp(r.comfyCodeDir, platform) ===
+          normalizePathCmp(record.comfyCodeDir, platform);
+        const sameExt =
+          normalizePathCmp(r.extensionDirName, platform) ===
+          normalizePathCmp(record.extensionDirName, platform);
+        return !(sameCode && sameExt);
       }
       return true;
     }
@@ -1884,6 +1947,639 @@ export async function upsertManagedInstallTrustRecord(
 
 export const upsertVerifiedInterpreterTrustRecord = upsertManagedInstallTrustRecord;
 export const upsertVerifiedEntrypointTrustRecord = upsertManagedInstallTrustRecord;
+export const upsertVerifiedExtensionTrustRecord = upsertManagedInstallTrustRecord;
+
+export interface ExecutableSourceManifest {
+  readonly executableFileDigests: Readonly<Record<string, string>>;
+  readonly executableManifestSha256: string;
+}
+
+export function computeExecutableManifestSha256(
+  digests: Readonly<Record<string, string>>,
+): string {
+  const hash = createHash('sha256');
+  const keys = Object.keys(digests).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const rel of keys) {
+    const sha = digests[rel]?.trim().toLowerCase() ?? '';
+    hash.update(`${rel}\0${sha}\n`, 'utf8');
+  }
+  return hash.digest('hex');
+}
+
+function normalizeManifestRelKey(relPosix: string, platform: NodeJS.Platform): string {
+  return platform === 'win32' ? relPosix.toLowerCase() : relPosix;
+}
+
+function isValidManifestRelPath(relPosix: string): boolean {
+  if (!relPosix || relPosix.startsWith('/') || relPosix.includes('\\') || relPosix.includes('\0')) {
+    return false;
+  }
+  const segs = relPosix.split('/');
+  return segs.every((s) => s.length > 0 && s !== '.' && s !== '..');
+}
+
+/**
+ * Collects a complete deterministic relative-path -> SHA-256 manifest for all executable Python/native
+ * files under `rootDir`. Rejects any symlink/reparse point encountered during traversal.
+ * When `excludeCustomNodeSubdirs` is true (official ComfyUI release tree), files directly under
+ * `custom_nodes/` (e.g. `custom_nodes/websocket_image_save.py`) are INCLUDED in the official manifest,
+ * while subdirectories `custom_nodes/<ext>/` are excluded so independently authorized extensions are
+ * verified via separate `VerifiedExtensionTrustRecord` credentials.
+ */
+export async function collectExecutableSourceManifestForDirectory(
+  rootDir: string,
+  options: {
+    readonly platform?: NodeJS.Platform;
+    readonly excludeCustomNodeSubdirs?: boolean;
+    readonly labelZh?: string;
+  } = {},
+): Promise<ExecutableSourceManifest> {
+  const platform = options.platform ?? process.platform;
+  const excludeCustomNodeSubdirs = options.excludeCustomNodeSubdirs === true;
+  const labelZh = options.labelZh ?? 'ComfyUI 源码目录';
+
+  const validatedRoot = await validateLocalFilesystemPath(rootDir, {
+    labelZh,
+    requireExists: true,
+    expectKind: 'dir',
+    platform,
+  });
+  const rootReal = validatedRoot.realPath;
+  const digests: Record<string, string> = Object.create(null);
+  const seenNormalizedKeys = new Set<string>();
+  let visitedEntries = 0;
+
+  const walk = async (dirPath: string, relPrefix: string, insidePycache: boolean): Promise<void> => {
+    const entries = await readdir(dirPath, { withFileTypes: true });
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+    for (const entry of entries) {
+      visitedEntries += 1;
+      if (visitedEntries > MAX_EXECUTABLE_MANIFEST_ENTRIES) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_ENTRYPOINT',
+          400,
+          `${labelZh}文件条目数超出安全扫描上限（${MAX_EXECUTABLE_MANIFEST_ENTRIES}），已拒绝核验。`,
+        );
+      }
+
+      const fullPath = path.join(dirPath, entry.name);
+      const relPosix = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+
+      if (entry.isSymbolicLink()) {
+        // Always reject any symlinked executable file or any symlink inside custom_nodes / nested code packages!
+        if (
+          EXECUTABLE_PYTHON_FILE_RE.test(entry.name) ||
+          relPrefix !== '' ||
+          COMFY_REQUIRED_CORE_DIRS.includes(entry.name as (typeof COMFY_REQUIRED_CORE_DIRS)[number]) ||
+          entry.name === 'custom_nodes' ||
+          entry.name === '__pycache__'
+        ) {
+          throw new EnvSecurityError(
+            'E_ENV_UNTRUSTED_ENTRYPOINT',
+            400,
+            `${labelZh}包含符号链接/目录联接「${relPosix}」，拒绝作为可信可执行源码。`,
+          );
+        }
+        // Top-level directory junction (e.g. Stability Matrix `models/` or `output/`):
+        // Allow ONLY if it resolves to a directory containing ZERO executable Python/loadable files!
+        let symStat: Awaited<ReturnType<typeof stat>>;
+        try {
+          symStat = await stat(fullPath);
+        } catch {
+          throw new EnvSecurityError(
+            'E_ENV_UNTRUSTED_ENTRYPOINT',
+            400,
+            `${labelZh}包含无法核验的符号链接「${relPosix}」，已拒绝。`,
+          );
+        }
+        if (symStat.isDirectory()) {
+          const checkQueue: string[] = [fullPath];
+          let symVisited = 0;
+          while (checkQueue.length > 0) {
+            const cur = checkQueue.pop()!;
+            const subEntries = await readdir(cur, { withFileTypes: true });
+            for (const sub of subEntries) {
+              symVisited += 1;
+              if (symVisited > 4096 || sub.isSymbolicLink() || EXECUTABLE_PYTHON_FILE_RE.test(sub.name)) {
+                throw new EnvSecurityError(
+                  'E_ENV_UNTRUSTED_ENTRYPOINT',
+                  400,
+                  `${labelZh}的目录联接「${relPosix}」包含可执行源码或嵌套链接，拒绝信任。`,
+                );
+              }
+              if (sub.isDirectory()) {
+                checkQueue.push(path.join(cur, sub.name));
+              }
+            }
+          }
+          continue;
+        }
+        // Non-executable non-directory symlink (e.g. `extra_model_paths.yaml`) is handled by its dedicated auditor
+        continue;
+      }
+
+      if (entry.isDirectory()) {
+        // When scanning the official ComfyUI release tree, subdirectories inside `custom_nodes/`
+        // belong to independently authorized extensions and are verified separately.
+        const isCustomNodeSubdir =
+          excludeCustomNodeSubdirs &&
+          relPrefix === 'custom_nodes' &&
+          entry.name !== '__pycache__';
+        if (isCustomNodeSubdir) {
+          continue;
+        }
+        await walk(fullPath, relPosix, insidePycache || entry.name === '__pycache__');
+        continue;
+      }
+
+      if (!entry.isFile()) continue;
+      if (!EXECUTABLE_PYTHON_FILE_RE.test(entry.name)) continue;
+      if (insidePycache && PYCACHE_BYTECODE_FILE_RE.test(entry.name)) {
+        // Managed child launches pass `-B -X pycache_prefix=...` so Python never loads/writes
+        // `__pycache__/*.pyc|*.pyo` inside the code tree; still flag any `.py`/`.pyd`/`.dll` dropped there.
+        continue;
+      }
+
+      const validFile = await validateLocalFilesystemPath(fullPath, {
+        labelZh: `${labelZh} ${relPosix}`,
+        requireExists: true,
+        expectKind: 'file',
+        platform,
+      });
+      if (!isPathInsideRoot(rootReal, validFile.realPath)) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_ENTRYPOINT',
+          400,
+          `${labelZh}文件「${relPosix}」越出根目录边界，已拒绝。`,
+        );
+      }
+      const normKey = normalizeManifestRelKey(relPosix, platform);
+      if (seenNormalizedKeys.has(normKey)) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_ENTRYPOINT',
+          400,
+          `${labelZh}存在大小写冲突的可执行文件路径「${relPosix}」，已拒绝。`,
+        );
+      }
+      seenNormalizedKeys.add(normKey);
+      digests[relPosix] = await computeFileSha256Hex(validFile.realPath);
+    }
+  };
+
+  await walk(rootReal, '', false);
+
+  const sortedDigests: Record<string, string> = {};
+  for (const key of Object.keys(digests).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+    sortedDigests[key] = digests[key]!;
+  }
+  return {
+    executableFileDigests: sortedDigests,
+    executableManifestSha256: computeExecutableManifestSha256(sortedDigests),
+  };
+}
+
+export async function collectComfyExecutableSourceManifest(
+  comfyCodeDir: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<ExecutableSourceManifest> {
+  return await collectExecutableSourceManifestForDirectory(comfyCodeDir, {
+    platform,
+    excludeCustomNodeSubdirs: true,
+    labelZh: 'ComfyUI 发行源码目录',
+  });
+}
+
+/**
+ * Computes the expected official executable Python source manifest directly from a verified
+ * ComfyUI release ZIP buffer in memory (stripping a single common top-level archive folder,
+ * matching `extractZipBufferSafe` semantics).
+ */
+export function computeExecutableSourceManifestFromZipBuffer(
+  zipBytes: Buffer,
+  options?: { readonly stripSingleTopFolder?: boolean; readonly excludeCustomNodeSubdirs?: boolean },
+): ExecutableSourceManifest {
+  const stripSingleTopFolder = options?.stripSingleTopFolder !== false;
+  const excludeCustomNodeSubdirs = options?.excludeCustomNodeSubdirs !== false;
+
+  if (zipBytes.length < 22) {
+    throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, '发行归档体积异常，无法提取可执行源码清单。');
+  }
+  let eocdOffset = -1;
+  const minSearch = Math.max(0, zipBytes.length - 65_557);
+  for (let pos = zipBytes.length - 22; pos >= minSearch; pos -= 1) {
+    if (zipBytes.readUInt32LE(pos) === 0x06054b50) {
+      eocdOffset = pos;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, '发行归档缺少有效 ZIP EOCD，无法提取可执行源码清单。');
+  }
+  const totalEntries = zipBytes.readUInt16LE(eocdOffset + 10);
+  const centralDirSize = zipBytes.readUInt32LE(eocdOffset + 12);
+  const centralDirOffset = zipBytes.readUInt32LE(eocdOffset + 16);
+  if (
+    totalEntries === 0xffff ||
+    centralDirSize === 0xffffffff ||
+    centralDirOffset === 0xffffffff ||
+    totalEntries > MAX_EXECUTABLE_MANIFEST_ENTRIES ||
+    centralDirOffset + centralDirSize > eocdOffset
+  ) {
+    throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, '发行归档中央目录越界或超限，无法核验清单。');
+  }
+
+  interface ParsedZipEntry {
+    readonly segments: readonly string[];
+    readonly isDirectory: boolean;
+    readonly method: number;
+    readonly compressedSize: number;
+    readonly uncompressedSize: number;
+    readonly localHeaderOffset: number;
+  }
+
+  const parsedEntries: ParsedZipEntry[] = [];
+  let cursor = centralDirOffset;
+  for (let i = 0; i < totalEntries; i += 1) {
+    if (cursor + 46 > centralDirOffset + centralDirSize || zipBytes.readUInt32LE(cursor) !== 0x02014b50) {
+      throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, '发行归档中央目录损坏，无法提取源码清单。');
+    }
+    const method = zipBytes.readUInt16LE(cursor + 10);
+    const compressedSize = zipBytes.readUInt32LE(cursor + 20);
+    const uncompressedSize = zipBytes.readUInt32LE(cursor + 24);
+    const nameLen = zipBytes.readUInt16LE(cursor + 28);
+    const extraLen = zipBytes.readUInt16LE(cursor + 30);
+    const commentLen = zipBytes.readUInt16LE(cursor + 32);
+    const externalAttr = zipBytes.readUInt32LE(cursor + 38);
+    const localHeaderOffset = zipBytes.readUInt32LE(cursor + 42);
+    const nameStart = cursor + 46;
+    const nameEnd = nameStart + nameLen;
+    if (nameEnd > centralDirOffset + centralDirSize) {
+      throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, '发行归档文件名越界。');
+    }
+    const rawName = zipBytes.subarray(nameStart, nameEnd).toString('utf8');
+    cursor = nameEnd + extraLen + commentLen;
+
+    // Reject Unix symlink mode (0o120000) inside release archive
+    const unixMode = (externalAttr >>> 16) & 0o170000;
+    if (unixMode === 0o120000) {
+      throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, `发行归档包含符号链接条目「${rawName}」，已拒绝。`);
+    }
+    if (rawName.includes('\0') || rawName.startsWith('/') || rawName.startsWith('\\') || /^[a-zA-Z]:/.test(rawName)) {
+      throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, `发行归档包含非法路径条目「${rawName}」。`);
+    }
+    const isDirectory = rawName.endsWith('/') || rawName.endsWith('\\');
+    const segments = rawName.replace(/\\/g, '/').split('/').filter(Boolean);
+    if (segments.some((s) => s === '.' || s === '..')) {
+      throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, `发行归档包含路径穿越条目「${rawName}」。`);
+    }
+    if (segments.length === 0) continue;
+    parsedEntries.push({
+      segments,
+      isDirectory,
+      method,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+    });
+  }
+
+  let stripTopPrefix: string | null = null;
+  if (stripSingleTopFolder && parsedEntries.length > 0) {
+    const firstRoot = parsedEntries[0]!.segments[0]!;
+    const allShareRoot = parsedEntries.every(
+      (e) => e.segments[0] === firstRoot && (e.isDirectory || e.segments.length >= 2),
+    );
+    if (allShareRoot) {
+      stripTopPrefix = firstRoot;
+    }
+  }
+
+  const digests: Record<string, string> = Object.create(null);
+  for (const item of parsedEntries) {
+    if (item.isDirectory) continue;
+    const effectiveSegs = stripTopPrefix ? item.segments.slice(1) : item.segments;
+    if (effectiveSegs.length === 0) continue;
+
+    // Exclude custom_nodes/<subdir>/** from the official release manifest
+    if (
+      excludeCustomNodeSubdirs &&
+      effectiveSegs.length >= 3 &&
+      effectiveSegs[0] === 'custom_nodes' &&
+      effectiveSegs[1] !== '__pycache__'
+    ) {
+      continue;
+    }
+    const fileName = effectiveSegs[effectiveSegs.length - 1]!;
+    if (!EXECUTABLE_PYTHON_FILE_RE.test(fileName)) continue;
+    const insidePycache = effectiveSegs.slice(0, -1).includes('__pycache__');
+    if (insidePycache && PYCACHE_BYTECODE_FILE_RE.test(fileName)) continue;
+
+    const relPosix = effectiveSegs.join('/');
+    if (item.localHeaderOffset + 30 > zipBytes.length || zipBytes.readUInt32LE(item.localHeaderOffset) !== 0x04034b50) {
+      throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, `发行归档局部头损坏：${relPosix}`);
+    }
+    const localNameLen = zipBytes.readUInt16LE(item.localHeaderOffset + 26);
+    const localExtraLen = zipBytes.readUInt16LE(item.localHeaderOffset + 28);
+    const dataStart = item.localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + item.compressedSize;
+    if (dataEnd > zipBytes.length) {
+      throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, `发行归档压缩数据越界：${relPosix}`);
+    }
+    const compressedSlice = zipBytes.subarray(dataStart, dataEnd);
+    let rawContent: Buffer;
+    if (item.method === 0) {
+      rawContent = compressedSlice;
+    } else if (item.method === 8) {
+      rawContent = inflateRawSync(compressedSlice, { maxOutputLength: Math.max(item.uncompressedSize + 1024, 64 * 1024 * 1024) });
+    } else {
+      throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, `发行归档包含不支持的压缩方式（${item.method}）：${relPosix}`);
+    }
+    digests[relPosix] = createHash('sha256').update(rawContent).digest('hex');
+  }
+
+  const sortedDigests: Record<string, string> = {};
+  for (const key of Object.keys(digests).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+    sortedDigests[key] = digests[key]!;
+  }
+  return {
+    executableFileDigests: sortedDigests,
+    executableManifestSha256: computeExecutableManifestSha256(sortedDigests),
+  };
+}
+
+export function assertExecutableManifestExactMatch(
+  actual: ExecutableSourceManifest,
+  expectedDigests: Readonly<Record<string, string>>,
+  expectedManifestSha: string,
+  platform: NodeJS.Platform,
+  labelZh: string,
+): void {
+  if (!isValidSha256Hex(expectedManifestSha)) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_ENTRYPOINT',
+      400,
+      `${labelZh}缺少合法的可执行源码清单根摘要，已拒绝执行。`,
+    );
+  }
+  const recomputedExpectedRoot = computeExecutableManifestSha256(expectedDigests);
+  if (!sha256Equal(recomputedExpectedRoot, expectedManifestSha)) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_ENTRYPOINT',
+      400,
+      `${labelZh}的可执行源码清单摘要自校验失败（疑似记录损坏），已拒绝执行。`,
+    );
+  }
+
+  const expectedByNorm = new Map<string, { readonly rel: string; readonly sha: string }>();
+  for (const [rel, sha] of Object.entries(expectedDigests)) {
+    if (!isValidManifestRelPath(rel) || !isValidSha256Hex(sha)) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `${labelZh}的可执行源码清单包含非法条目「${rel}」，已拒绝执行。`,
+      );
+    }
+    const norm = normalizeManifestRelKey(rel, platform);
+    if (expectedByNorm.has(norm)) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `${labelZh}的可执行源码清单存在重复/大小写冲突路径「${rel}」，已拒绝执行。`,
+      );
+    }
+    expectedByNorm.set(norm, { rel, sha: sha.toLowerCase() });
+  }
+
+  const actualByNorm = new Map<string, { readonly rel: string; readonly sha: string }>();
+  for (const [rel, sha] of Object.entries(actual.executableFileDigests)) {
+    actualByNorm.set(normalizeManifestRelKey(rel, platform), { rel, sha: sha.toLowerCase() });
+  }
+
+  // Detect unauthorized additions
+  for (const [norm, item] of actualByNorm) {
+    if (!expectedByNorm.has(norm)) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `${labelZh}检测到未登记的新增可执行源码文件「${item.rel}」，已拒绝执行。`,
+      );
+    }
+  }
+
+  // Detect deletions and content modifications
+  for (const [norm, exp] of expectedByNorm) {
+    const act = actualByNorm.get(norm);
+    if (!act) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `${labelZh}缺失已登记的可执行源码文件「${exp.rel}」（疑似被删除），已拒绝执行。`,
+      );
+    }
+    if (!sha256Equal(act.sha, exp.sha)) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `${labelZh}的可执行源码文件「${exp.rel}」摘要与清单不一致（疑似被篡改），已拒绝执行。`,
+      );
+    }
+  }
+}
+
+export async function buildVerifiedExtensionTrustRecord(params: {
+  readonly recordId?: string;
+  readonly sourceKind: ExtensionTrustSourceKind;
+  readonly installRootDir: string;
+  readonly comfyCodeDir: string;
+  readonly extensionDirName: string;
+  readonly nodeId?: string;
+  readonly pinnedTag?: string;
+  readonly archiveSha256?: string;
+  readonly platform?: NodeJS.Platform;
+}): Promise<VerifiedExtensionTrustRecord> {
+  const platform = params.platform ?? process.platform;
+  const trimmedName = params.extensionDirName.trim();
+  if (!trimmedName || trimmedName.includes('/') || trimmedName.includes('\\') || trimmedName === '.' || trimmedName === '..') {
+    throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 400, `扩展目录名非法：${params.extensionDirName}`);
+  }
+  if (params.sourceKind === 'custom_node_managed' && !isValidSha256Hex(params.archiveSha256)) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_ENTRYPOINT',
+      400,
+      `受管扩展「${trimmedName}」缺少独立核验的归档 SHA-256 摘要，拒绝签发扩展信任凭据。`,
+    );
+  }
+  const validInstall = await validateLocalFilesystemPath(params.installRootDir, {
+    labelZh: 'ComfyUI 安装根目录',
+    requireExists: true,
+    expectKind: 'dir',
+    platform,
+  });
+  const validCode = await validateLocalFilesystemPath(params.comfyCodeDir, {
+    labelZh: 'ComfyUI 代码目录',
+    requireExists: true,
+    expectKind: 'dir',
+    platform,
+  });
+  const extDir = path.join(validCode.realPath, 'custom_nodes', trimmedName);
+  const validExt = await validateLocalFilesystemPath(extDir, {
+    labelZh: `ComfyUI 扩展目录 ${trimmedName}`,
+    requireExists: true,
+    expectKind: 'dir',
+    platform,
+  });
+  if (!isPathInsideRoot(validCode.realPath, validExt.realPath)) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_ENTRYPOINT',
+      400,
+      `扩展目录「${trimmedName}」越出 ComfyUI 代码目录边界，已拒绝。`,
+    );
+  }
+  const manifest = await collectExecutableSourceManifestForDirectory(validExt.realPath, {
+    platform,
+    excludeCustomNodeSubdirs: false,
+    labelZh: `ComfyUI 扩展「${trimmedName}」`,
+  });
+  return {
+    schemaVersion: 2,
+    credentialKind: 'extension',
+    recordId: params.recordId ?? `ext_${randomUUID()}`,
+    sourceKind: params.sourceKind,
+    recordedAt: new Date().toISOString(),
+    installRootReal: validInstall.realPath,
+    comfyCodeDir: validCode.realPath,
+    extensionDirName: trimmedName,
+    ...(params.nodeId ? { nodeId: params.nodeId } : {}),
+    ...(params.pinnedTag ? { pinnedTag: params.pinnedTag } : {}),
+    ...(params.archiveSha256 ? { archiveSha256: params.archiveSha256.trim().toLowerCase() } : {}),
+    executableManifestVersion: EXECUTABLE_MANIFEST_VERSION,
+    executableFileDigests: manifest.executableFileDigests,
+    executableManifestSha256: manifest.executableManifestSha256,
+  };
+}
+
+export async function enrollExistingExtensionsForComfyCodeDir(params: {
+  readonly sourceKind: Exclude<ExtensionTrustSourceKind, 'custom_node_managed'>;
+  readonly installRootDir: string;
+  readonly comfyCodeDir: string;
+  readonly hostStateDir?: string;
+  readonly platform?: NodeJS.Platform;
+}): Promise<readonly VerifiedExtensionTrustRecord[]> {
+  const platform = params.platform ?? process.platform;
+  const customNodesDir = path.join(params.comfyCodeDir, 'custom_nodes');
+  if (!existsSync(customNodesDir)) return [];
+  const validCn = await validateLocalFilesystemPath(customNodesDir, {
+    labelZh: 'ComfyUI custom_nodes 目录',
+    requireExists: true,
+    expectKind: 'dir',
+    platform,
+  });
+  const entries = await readdir(validCn.realPath, { withFileTypes: true });
+  const records: VerifiedExtensionTrustRecord[] = [];
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `custom_nodes 目录包含符号链接/联接「${entry.name}」，已拒绝登记。`,
+      );
+    }
+    if (!entry.isDirectory()) continue;
+    if (entry.name === '__pycache__' || entry.name.endsWith('.disabled')) continue;
+    const extRec = await buildVerifiedExtensionTrustRecord({
+      sourceKind: params.sourceKind,
+      installRootDir: params.installRootDir,
+      comfyCodeDir: params.comfyCodeDir,
+      extensionDirName: entry.name,
+      platform,
+    });
+    if (params.hostStateDir) {
+      await upsertVerifiedExtensionTrustRecord(params.hostStateDir, extRec, platform);
+    }
+    records.push(extRec);
+  }
+  return records;
+}
+
+async function verifyAuthorizedCustomNodes(
+  comfyCodeDirReal: string,
+  allTrustRecords: readonly ManagedInstallTrustRecord[],
+  platform: NodeJS.Platform,
+): Promise<void> {
+  const customNodesDir = path.join(comfyCodeDirReal, 'custom_nodes');
+  if (!existsSync(customNodesDir)) return;
+  const validCn = await validateLocalFilesystemPath(customNodesDir, {
+    labelZh: 'ComfyUI custom_nodes 目录',
+    requireExists: true,
+    expectKind: 'dir',
+    platform,
+  });
+  if (!isPathInsideRoot(comfyCodeDirReal, validCn.realPath)) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_ENTRYPOINT',
+      400,
+      'custom_nodes 目录越出 ComfyUI 代码目录边界，已拒绝执行。',
+    );
+  }
+
+  const authorizedExts = allTrustRecords.filter(
+    (r): r is VerifiedExtensionTrustRecord =>
+      r.schemaVersion === 2 &&
+      r.credentialKind === 'extension' &&
+      normalizePathCmp(r.comfyCodeDir, platform) === normalizePathCmp(comfyCodeDirReal, platform),
+  );
+
+  const entries = await readdir(validCn.realPath, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `custom_nodes 包含符号链接/目录联接「${entry.name}」，已拒绝执行。`,
+      );
+    }
+    if (!entry.isDirectory()) {
+      // Top-level files in `custom_nodes/` (e.g. `websocket_image_save.py`, or any dropped `.py`)
+      // are already strictly verified by the official release executable manifest.
+      continue;
+    }
+    if (entry.name === '__pycache__' || entry.name.endsWith('.disabled')) {
+      continue;
+    }
+
+    const matchedExt = authorizedExts.find(
+      (r) => normalizePathCmp(r.extensionDirName, platform) === normalizePathCmp(entry.name, platform),
+    );
+    if (!matchedExt) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `检测到未经独立授权的扩展目录「custom_nodes/${entry.name}」，已拒绝执行。`,
+      );
+    }
+    if (matchedExt.sourceKind === 'custom_node_managed' && !isValidSha256Hex(matchedExt.archiveSha256)) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        `受管扩展「custom_nodes/${entry.name}」的独立授权凭据缺少归档摘要，已拒绝执行。`,
+      );
+    }
+    const extDirPath = path.join(validCn.realPath, entry.name);
+    const liveExtManifest = await collectExecutableSourceManifestForDirectory(extDirPath, {
+      platform,
+      excludeCustomNodeSubdirs: false,
+      labelZh: `ComfyUI 扩展「custom_nodes/${entry.name}」`,
+    });
+    assertExecutableManifestExactMatch(
+      liveExtManifest,
+      matchedExt.executableFileDigests,
+      matchedExt.executableManifestSha256,
+      platform,
+      `ComfyUI 扩展「custom_nodes/${entry.name}」`,
+    );
+  }
+}
 
 export async function collectCoreComfyFileDigests(
   comfyCodeDir: string,
@@ -2113,6 +2809,7 @@ export async function buildVerifiedEntrypointTrustRecord(params: {
 
   assertNoPythonHijackShadowFiles(validCode.realPath, 'ComfyUI 代码目录');
   const core = await collectCoreComfyFileDigests(validCode.realPath, platform);
+  const fullManifest = await collectComfyExecutableSourceManifest(validCode.realPath, platform);
   const nowIso = new Date().toISOString();
 
   return {
@@ -2126,6 +2823,9 @@ export async function buildVerifiedEntrypointTrustRecord(params: {
     mainPyRealPath: core.mainPyRealPath,
     mainPySha256: core.mainPySha256,
     coreFileDigests: core.coreFileDigests,
+    executableManifestVersion: EXECUTABLE_MANIFEST_VERSION,
+    executableFileDigests: fullManifest.executableFileDigests,
+    executableManifestSha256: fullManifest.executableManifestSha256,
     ...(params.releaseVersion ? { releaseVersion: params.releaseVersion } : {}),
     ...(params.releaseArchiveSha256
       ? { releaseArchiveSha256: params.releaseArchiveSha256.trim().toLowerCase() }
@@ -2152,23 +2852,34 @@ export interface LegacyTrustMigrationReport {
   readonly migratedEntrypoints: number;
   readonly migratedInterpreters: number;
   readonly droppedPrematureLegacyRecords: number;
+  readonly skippedUnverifiedLegacyEntrypoints: number;
   readonly totalRecordsAfter: number;
 }
 
+export interface MigrateLegacyTrustRecordsOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly trustContext?: ExecutionTrustContext;
+  /** Independently verified ComfyUI release ZIP buffers for re-verifying full release content prior to upgrade. */
+  readonly verifiedReleaseArchives?: readonly Buffer[];
+  /** Independently verified ComfyUI release ZIP file paths on disk. */
+  readonly verifiedReleaseArchivePaths?: readonly string[];
+  /** Independently verified expected executable file digest maps keyed by release archive SHA-256. */
+  readonly verifiedReleaseManifests?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+}
+
 /**
- * Migrates legacy `schemaVersion: 1` records in `trusted-execution-records.json` into split v2
- * `interpreter` and `entrypoint` credentials:
- * - Premature or unverified legacy v1 `bootstrap_managed` records (missing `releaseArchiveSha256`
- *   or digest not in independently trusted release digests) NEVER receive an entrypoint credential.
- * - Legitimate completed legacy installations whose archive digest matches an independently trusted
- *   release digest and whose live core files + interpreter match recorded SHA-256 migrate cleanly to v2.
+ * Upgrades legacy `schemaVersion: 1` records and older manifest-less `schemaVersion: 2` entrypoint
+ * records in `trusted-execution-records.json` ONLY AFTER re-verifying the complete live executable
+ * source tree against independently verified release content (archive buffer/path or manifest whose
+ * release archive SHA-256 is in `trustedReleaseDigests`).
+ *
+ * - Premature v1 records (missing/untrusted `releaseArchiveSha256`) are dropped and NEVER upgraded.
+ * - Old v1 or manifest-less v2 entrypoint records without verified release content (or whose live files
+ *   diverge from the verified release content by even 1 file/byte) are NOT upgraded!
  */
 export async function migrateLegacyTrustRecords(
   hostStateDir: string,
-  options?: {
-    readonly platform?: NodeJS.Platform;
-    readonly trustContext?: ExecutionTrustContext;
-  },
+  options?: MigrateLegacyTrustRecordsOptions,
 ): Promise<LegacyTrustMigrationReport> {
   const platform = options?.platform ?? process.platform;
   const validatedDir = await validateLocalFilesystemPath(hostStateDir, {
@@ -2180,106 +2891,234 @@ export async function migrateLegacyTrustRecords(
   const existing = await loadManagedInstallTrustRecords(validatedDir.realPath, platform);
   const trustedReleases = collectAllowedReleaseDigests(options?.trustContext);
 
+  // Build map of archiveSha256 -> expected executable source manifest from caller-supplied verified release content
+  const verifiedManifestByArchiveSha = new Map<string, ExecutableSourceManifest>();
+  for (const zipBuf of options?.verifiedReleaseArchives ?? []) {
+    const archiveSha = createHash('sha256').update(zipBuf).digest('hex').toLowerCase();
+    if (!trustedReleases.has(archiveSha)) continue;
+    try {
+      const manifest = computeExecutableSourceManifestFromZipBuffer(zipBuf);
+      verifiedManifestByArchiveSha.set(archiveSha, manifest);
+    } catch {
+      // Ignore corrupt archive
+    }
+  }
+  for (const zipPath of options?.verifiedReleaseArchivePaths ?? []) {
+    try {
+      const validZip = await validateLocalFilesystemPath(zipPath, {
+        labelZh: 'ComfyUI 发行归档文件',
+        requireExists: true,
+        expectKind: 'file',
+        platform,
+      });
+      const zipBuf = await readFile(validZip.realPath);
+      const archiveSha = createHash('sha256').update(zipBuf).digest('hex').toLowerCase();
+      if (!trustedReleases.has(archiveSha)) continue;
+      const manifest = computeExecutableSourceManifestFromZipBuffer(zipBuf);
+      verifiedManifestByArchiveSha.set(archiveSha, manifest);
+    } catch {
+      // Ignore unreadable or untrusted archive path
+    }
+  }
+  for (const [rawSha, digests] of Object.entries(options?.verifiedReleaseManifests ?? {})) {
+    const normSha = rawSha.trim().toLowerCase();
+    if (!isValidSha256Hex(normSha) || !trustedReleases.has(normSha)) continue;
+    verifiedManifestByArchiveSha.set(normSha, {
+      executableFileDigests: { ...digests },
+      executableManifestSha256: computeExecutableManifestSha256(digests),
+    });
+  }
+
   const nextRecords: ManagedInstallTrustRecord[] = [];
   let migratedEntrypoints = 0;
   let migratedInterpreters = 0;
   let droppedPrematureLegacyRecords = 0;
-  let sawLegacy = false;
+  let skippedUnverifiedLegacyEntrypoints = 0;
+  let mutated = false;
+
+  const tryReverifyAndUpgradeEntrypoint = async (params: {
+    readonly recordId: string;
+    readonly sourceKind: TrustRecordSourceKind;
+    readonly recordedAt: string;
+    readonly installRootReal: string;
+    readonly comfyCodeDir: string;
+    readonly mainPyRealPath?: string;
+    readonly mainPySha256?: string;
+    readonly coreFileDigests?: Readonly<Record<string, string>>;
+    readonly releaseVersion?: string;
+    readonly releaseArchiveSha256?: string;
+    readonly installState: 'staged_extract' | 'completed';
+    readonly installCompletedAt?: string;
+  }): Promise<VerifiedEntrypointTrustRecord | null> => {
+    if (
+      !params.mainPyRealPath ||
+      !isValidSha256Hex(params.mainPySha256) ||
+      !params.coreFileDigests ||
+      !existsSync(params.mainPyRealPath)
+    ) {
+      return null;
+    }
+    const archiveSha = params.releaseArchiveSha256?.trim().toLowerCase();
+    if (!isValidSha256Hex(archiveSha) || !trustedReleases.has(archiveSha)) {
+      return null;
+    }
+    const expectedReleaseManifest = verifiedManifestByArchiveSha.get(archiveSha);
+    if (!expectedReleaseManifest) {
+      return null;
+    }
+    try {
+      const validCode = await validateLocalFilesystemPath(params.comfyCodeDir, {
+        labelZh: 'ComfyUI 代码目录',
+        requireExists: true,
+        expectKind: 'dir',
+        platform,
+      });
+      const validMain = await validateLocalFilesystemPath(params.mainPyRealPath, {
+        labelZh: 'ComfyUI main.py',
+        requireExists: true,
+        expectKind: 'file',
+        platform,
+      });
+      assertNoPythonHijackShadowFiles(validCode.realPath, 'ComfyUI 代码目录');
+      const hasAllCore = COMFY_REQUIRED_CORE_FILES.every((f) =>
+        isValidSha256Hex(params.coreFileDigests?.[f]),
+      );
+      if (
+        !hasAllCore ||
+        !isPathInsideRoot(validCode.realPath, validMain.realPath) ||
+        !sha256Equal(await computeFileSha256Hex(validMain.realPath), params.mainPySha256)
+      ) {
+        return null;
+      }
+      for (const [rel, expectedSha] of Object.entries(params.coreFileDigests)) {
+        const target = path.join(validCode.realPath, rel);
+        const validCore = await validateLocalFilesystemPath(target, {
+          labelZh: `ComfyUI 核心模块 ${rel}`,
+          requireExists: true,
+          expectKind: 'file',
+          platform,
+        });
+        if (
+          !isPathInsideRoot(validCode.realPath, validCore.realPath) ||
+          !sha256Equal(await computeFileSha256Hex(validCore.realPath), expectedSha)
+        ) {
+          return null;
+        }
+      }
+      // Re-verify COMPLETE live executable source tree against the independently verified release content!
+      const liveManifest = await collectComfyExecutableSourceManifest(validCode.realPath, platform);
+      assertExecutableManifestExactMatch(
+        liveManifest,
+        expectedReleaseManifest.executableFileDigests,
+        expectedReleaseManifest.executableManifestSha256,
+        platform,
+        '旧版 ComfyUI 发行内容复核',
+      );
+      await verifyAuthorizedCustomNodes(validCode.realPath, existing, platform);
+
+      return {
+        schemaVersion: 2,
+        credentialKind: 'entrypoint',
+        recordId: params.recordId.startsWith('entry_') ? params.recordId : `entry_mig_${params.recordId}`,
+        sourceKind: params.sourceKind,
+        recordedAt: params.recordedAt,
+        installRootReal: params.installRootReal,
+        comfyCodeDir: validCode.realPath,
+        mainPyRealPath: validMain.realPath,
+        mainPySha256: params.mainPySha256.toLowerCase(),
+        coreFileDigests: { ...params.coreFileDigests },
+        executableManifestVersion: EXECUTABLE_MANIFEST_VERSION,
+        executableFileDigests: liveManifest.executableFileDigests,
+        executableManifestSha256: liveManifest.executableManifestSha256,
+        ...(params.releaseVersion ? { releaseVersion: params.releaseVersion } : {}),
+        releaseArchiveSha256: archiveSha,
+        releaseVerificationKind:
+          params.sourceKind === 'bootstrap_managed'
+            ? sha256Equal(archiveSha, OFFICIAL_COMFY_RELEASE_SHA256)
+              ? 'pinned_official_release'
+              : 'independent_release_manifest'
+            : params.sourceKind === 'host_static_config'
+              ? 'host_static_enrolled'
+              : params.sourceKind === 'os_registered_distro'
+                ? 'os_distro_enrolled'
+                : 'operator_enrolled',
+        installState: params.installState,
+        ...(params.installState === 'completed'
+          ? { installCompletedAt: params.installCompletedAt ?? params.recordedAt }
+          : {}),
+      };
+    } catch {
+      return null;
+    }
+  };
 
   for (const rec of existing) {
     if (rec.schemaVersion === 2) {
+      if (
+        rec.credentialKind === 'entrypoint' &&
+        (rec.executableManifestVersion !== EXECUTABLE_MANIFEST_VERSION ||
+          !rec.executableFileDigests ||
+          !isValidSha256Hex(rec.executableManifestSha256))
+      ) {
+        const upgraded = await tryReverifyAndUpgradeEntrypoint({
+          recordId: rec.recordId,
+          sourceKind: rec.sourceKind,
+          recordedAt: rec.recordedAt,
+          installRootReal: rec.installRootReal,
+          comfyCodeDir: rec.comfyCodeDir,
+          mainPyRealPath: rec.mainPyRealPath,
+          mainPySha256: rec.mainPySha256,
+          coreFileDigests: rec.coreFileDigests,
+          ...(rec.releaseVersion ? { releaseVersion: rec.releaseVersion } : {}),
+          ...(rec.releaseArchiveSha256 ? { releaseArchiveSha256: rec.releaseArchiveSha256 } : {}),
+          installState: rec.installState,
+          ...(rec.installCompletedAt ? { installCompletedAt: rec.installCompletedAt } : {}),
+        });
+        if (upgraded) {
+          nextRecords.push(upgraded);
+          migratedEntrypoints += 1;
+          mutated = true;
+        } else {
+          // Retain un-upgraded old record (which verifyEntrypointAgainstTrustRecord refuses) so re-verification can retry once archive is provided
+          nextRecords.push(rec);
+          skippedUnverifiedLegacyEntrypoints += 1;
+        }
+        continue;
+      }
       nextRecords.push(rec);
       continue;
     }
-    sawLegacy = true;
+
+    mutated = true;
+    const isPrematureLegacy =
+      rec.sourceKind === 'bootstrap_managed' &&
+      (!isValidSha256Hex(rec.releaseArchiveSha256) ||
+        !trustedReleases.has(rec.releaseArchiveSha256.trim().toLowerCase()));
 
     let entryVerified = false;
-    if (
-      rec.mainPyRealPath &&
-      isValidSha256Hex(rec.mainPySha256) &&
-      rec.coreFileDigests &&
-      existsSync(rec.mainPyRealPath)
-    ) {
-      const releaseTrusted =
-        rec.sourceKind !== 'bootstrap_managed' ||
-        (isValidSha256Hex(rec.releaseArchiveSha256) &&
-          trustedReleases.has(rec.releaseArchiveSha256.trim().toLowerCase()));
-
-      if (releaseTrusted) {
-        try {
-          const validCode = await validateLocalFilesystemPath(rec.comfyCodeDir, {
-            labelZh: 'ComfyUI 代码目录',
-            requireExists: true,
-            expectKind: 'dir',
-            platform,
-          });
-          const validMain = await validateLocalFilesystemPath(rec.mainPyRealPath, {
-            labelZh: 'ComfyUI main.py',
-            requireExists: true,
-            expectKind: 'file',
-            platform,
-          });
-          const hasAllCore = COMFY_REQUIRED_CORE_FILES.every((f) =>
-            isValidSha256Hex(rec.coreFileDigests?.[f]),
-          );
-          if (
-            hasAllCore &&
-            isPathInsideRoot(validCode.realPath, validMain.realPath) &&
-            sha256Equal(await computeFileSha256Hex(validMain.realPath), rec.mainPySha256)
-          ) {
-            let allCoreMatch = true;
-            for (const [rel, expectedSha] of Object.entries(rec.coreFileDigests)) {
-              const target = path.join(validCode.realPath, rel);
-              const validCore = await validateLocalFilesystemPath(target, {
-                labelZh: `ComfyUI 核心模块 ${rel}`,
-                requireExists: true,
-                expectKind: 'file',
-                platform,
-              });
-              if (
-                !isPathInsideRoot(validCode.realPath, validCore.realPath) ||
-                !sha256Equal(await computeFileSha256Hex(validCore.realPath), expectedSha)
-              ) {
-                allCoreMatch = false;
-                break;
-              }
-            }
-            if (allCoreMatch) {
-              const v2Entry: VerifiedEntrypointTrustRecord = {
-                schemaVersion: 2,
-                credentialKind: 'entrypoint',
-                recordId: `entry_mig_${rec.recordId}`,
-                sourceKind: rec.sourceKind,
-                recordedAt: rec.recordedAt,
-                installRootReal: rec.installRootReal,
-                comfyCodeDir: validCode.realPath,
-                mainPyRealPath: validMain.realPath,
-                mainPySha256: rec.mainPySha256.toLowerCase(),
-                coreFileDigests: { ...rec.coreFileDigests },
-                ...(rec.releaseArchiveSha256
-                  ? { releaseArchiveSha256: rec.releaseArchiveSha256.toLowerCase() }
-                  : {}),
-                releaseVerificationKind:
-                  rec.sourceKind === 'bootstrap_managed'
-                    ? sha256Equal(rec.releaseArchiveSha256, OFFICIAL_COMFY_RELEASE_SHA256)
-                      ? 'pinned_official_release'
-                      : 'independent_release_manifest'
-                    : rec.sourceKind === 'host_static_config'
-                      ? 'host_static_enrolled'
-                      : rec.sourceKind === 'os_registered_distro'
-                        ? 'os_distro_enrolled'
-                        : 'operator_enrolled',
-                installState: 'completed',
-                installCompletedAt: rec.recordedAt,
-              };
-              nextRecords.push(v2Entry);
-              migratedEntrypoints += 1;
-              entryVerified = true;
-            }
-          }
-        } catch {
-          entryVerified = false;
-        }
+    if (!isPrematureLegacy) {
+      const upgraded = await tryReverifyAndUpgradeEntrypoint({
+        recordId: rec.recordId,
+        sourceKind: rec.sourceKind,
+        recordedAt: rec.recordedAt,
+        installRootReal: rec.installRootReal,
+        comfyCodeDir: rec.comfyCodeDir,
+        ...(rec.mainPyRealPath ? { mainPyRealPath: rec.mainPyRealPath } : {}),
+        ...(rec.mainPySha256 ? { mainPySha256: rec.mainPySha256 } : {}),
+        ...(rec.coreFileDigests ? { coreFileDigests: rec.coreFileDigests } : {}),
+        ...(rec.releaseArchiveSha256 ? { releaseArchiveSha256: rec.releaseArchiveSha256 } : {}),
+        installState: 'completed',
+        installCompletedAt: rec.recordedAt,
+      });
+      if (upgraded) {
+        nextRecords.push(upgraded);
+        migratedEntrypoints += 1;
+        entryVerified = true;
+      } else {
+        // Keep legacy v1 record only if it had a trusted releaseArchiveSha256 awaiting release content verification;
+        // verifyEntrypointAgainstTrustRecord strictly rejects v1 records until upgraded!
+        skippedUnverifiedLegacyEntrypoints += 1;
+        nextRecords.push(rec);
       }
     }
 
@@ -2320,19 +3159,22 @@ export async function migrateLegacyTrustRecords(
       }
     }
 
-    if (!entryVerified) {
+    if (isPrematureLegacy) {
       droppedPrematureLegacyRecords += 1;
+      void interpMigrated;
+    } else if (!entryVerified) {
       void interpMigrated;
     }
   }
 
-  if (sawLegacy) {
+  if (mutated) {
     await writeTrustRecordsFileAtomically(validatedDir.realPath, nextRecords);
   }
   return {
     migratedEntrypoints,
     migratedInterpreters,
     droppedPrematureLegacyRecords,
+    skippedUnverifiedLegacyEntrypoints,
     totalRecordsAfter: nextRecords.length,
   };
 }
@@ -2520,64 +3362,64 @@ async function verifyEntrypointAgainstTrustRecord(
   comfyCodeDirReal: string,
   mainPyRealPath: string,
   platform: NodeJS.Platform,
+  allTrustRecords: readonly ManagedInstallTrustRecord[],
   options?: {
     readonly allowStagedExtract?: boolean;
     readonly trustedReleaseDigests?: ReadonlySet<string>;
   },
 ): Promise<boolean> {
-  // Split Credential Law: an `interpreter` credential NEVER grants entrypoint trust!
-  if (record.schemaVersion === 2) {
-    if (record.credentialKind !== 'entrypoint') {
-      return false;
-    }
+  // Split Credential Law: `interpreter` and `extension` credentials NEVER grant entrypoint trust!
+  if (record.schemaVersion !== 2) {
+    // Legacy v1 record lacks a full executable source manifest; MUST be upgraded only after re-verifying release content!
     if (
-      normalizePathCmp(record.comfyCodeDir, platform) !== normalizePathCmp(comfyCodeDirReal, platform) ||
-      normalizePathCmp(record.mainPyRealPath, platform) !== normalizePathCmp(mainPyRealPath, platform)
+      normalizePathCmp(record.comfyCodeDir, platform) === normalizePathCmp(comfyCodeDirReal, platform)
+    ) {
+      throw new EnvSecurityError(
+        'E_ENV_UNTRUSTED_ENTRYPOINT',
+        400,
+        '检测到旧版 v1 入口凭据缺少完整可执行源码清单，必须重新核验发行内容并完成升级后才允许执行。',
+      );
+    }
+    return false;
+  }
+  if (record.credentialKind !== 'entrypoint') {
+    return false;
+  }
+  if (
+    normalizePathCmp(record.comfyCodeDir, platform) !== normalizePathCmp(comfyCodeDirReal, platform) ||
+    normalizePathCmp(record.mainPyRealPath, platform) !== normalizePathCmp(mainPyRealPath, platform)
+  ) {
+    return false;
+  }
+  if (record.installState !== 'completed' && options?.allowStagedExtract !== true) {
+    return false;
+  }
+  if (record.sourceKind === 'bootstrap_managed') {
+    if (
+      !isValidSha256Hex(record.releaseArchiveSha256) ||
+      (record.releaseVerificationKind !== 'pinned_official_release' &&
+        record.releaseVerificationKind !== 'independent_release_manifest')
     ) {
       return false;
     }
-    if (record.installState !== 'completed' && options?.allowStagedExtract !== true) {
-      return false;
-    }
-    if (record.sourceKind === 'bootstrap_managed') {
-      if (
-        !isValidSha256Hex(record.releaseArchiveSha256) ||
-        (record.releaseVerificationKind !== 'pinned_official_release' &&
-          record.releaseVerificationKind !== 'independent_release_manifest')
-      ) {
-        return false;
-      }
-    }
-  } else {
-    // Legacy v1 record: NEVER trust prematurely-issued bootstrap records (missing releaseArchiveSha256
-    // or digest not in independently trusted release digests)!
     if (
-      normalizePathCmp(record.comfyCodeDir, platform) !== normalizePathCmp(comfyCodeDirReal, platform)
+      record.releaseVerificationKind === 'pinned_official_release' &&
+      !sha256Equal(record.releaseArchiveSha256, OFFICIAL_COMFY_RELEASE_SHA256)
     ) {
       return false;
     }
-    if (
-      !record.mainPyRealPath ||
-      !isValidSha256Hex(record.mainPySha256) ||
-      normalizePathCmp(record.mainPyRealPath, platform) !== normalizePathCmp(mainPyRealPath, platform)
-    ) {
-      return false;
-    }
-    if (record.sourceKind === 'bootstrap_managed') {
-      if (!isValidSha256Hex(record.releaseArchiveSha256)) {
-        return false;
-      }
-      const allowed = options?.trustedReleaseDigests ?? new Set<string>([OFFICIAL_COMFY_RELEASE_SHA256]);
-      if (!allowed.has(record.releaseArchiveSha256.trim().toLowerCase())) {
-        return false;
-      }
-    }
-    if (
-      !record.coreFileDigests ||
-      !COMFY_REQUIRED_CORE_FILES.every((f) => isValidSha256Hex(record.coreFileDigests?.[f]))
-    ) {
-      return false;
-    }
+  }
+  // W3R-01: Require complete executable source manifest (old v2 records missing full manifest MUST re-verify release content!)
+  if (
+    record.executableManifestVersion !== EXECUTABLE_MANIFEST_VERSION ||
+    !record.executableFileDigests ||
+    !isValidSha256Hex(record.executableManifestSha256)
+  ) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_ENTRYPOINT',
+      400,
+      '检测到旧版入口凭据缺少完整可执行源码清单，必须重新核验发行内容并升级凭据后才允许执行。',
+    );
   }
 
   const actualMainSha = await computeFileSha256Hex(mainPyRealPath);
@@ -2614,6 +3456,20 @@ async function verifyEntrypointAgainstTrustRecord(
       }
     }
   }
+
+  // W3R-01: Verify COMPLETE official executable Python source manifest (detects additions, deletions, and content edits)
+  const liveOfficialManifest = await collectComfyExecutableSourceManifest(comfyCodeDirReal, platform);
+  assertExecutableManifestExactMatch(
+    liveOfficialManifest,
+    record.executableFileDigests,
+    record.executableManifestSha256,
+    platform,
+    'ComfyUI 发行源码目录',
+  );
+
+  // W3R-01: Separately verify independently authorized extensions under `custom_nodes/<ext>/`
+  await verifyAuthorizedCustomNodes(comfyCodeDirReal, allTrustRecords, platform);
+
   return true;
 }
 
@@ -3310,9 +4166,8 @@ export async function verifyTrustedComfyLayout(
     let entrypointTrustAnchor: EntrypointTrustAnchorKind | null = null;
     const trustedReleaseDigests = collectAllowedReleaseDigests(trustContext);
 
-    // Anchor E1: Host-private entrypoint credential with live SHA-256 verification of main.py & core modules
+    // Anchor E1: Host-private entrypoint credential with live SHA-256 verification of COMPLETE executable source manifest & authorized extensions
     const trustRecords = await resolveAllTrustRecords(trustContext, platform);
-    let matchedLegacyV1 = false;
     for (const rec of trustRecords) {
       if (
         await verifyEntrypointAgainstTrustRecord(
@@ -3320,6 +4175,7 @@ export async function verifyTrustedComfyLayout(
           validatedCodeDir.realPath,
           validatedMainPy.realPath,
           platform,
+          trustRecords,
           {
             ...(options?.allowStagedExtract ? { allowStagedExtract: true } : {}),
             trustedReleaseDigests,
@@ -3327,18 +4183,12 @@ export async function verifyTrustedComfyLayout(
         )
       ) {
         entrypointTrustAnchor = 'host_trust_record';
-        if (rec.schemaVersion === 1) {
-          matchedLegacyV1 = true;
-        }
         break;
       }
     }
-    if (matchedLegacyV1 && trustContext?.hostStateDir) {
-      await migrateLegacyTrustRecords(trustContext.hostStateDir, { platform, trustContext }).catch(() => {});
-    }
 
     // Anchor E2: Host-configured static install directory (cordis.patch.yml / Host startup config)
-    // Pins core file digests into hostStateDir upon first verification so later silent code-tree tampering is caught!
+    // Pins COMPLETE executable source manifest + separate extension manifests into hostStateDir upon first verification!
     if (!entrypointTrustAnchor && trustContext?.hostConfiguredInstallDir?.trim()) {
       const staticRoot = resolveSafeLocalRealDirSync(
         trustContext.hostConfiguredInstallDir.trim(),
@@ -3370,13 +4220,20 @@ export async function verifyTrustedComfyLayout(
               platform,
             });
             await upsertVerifiedEntrypointTrustRecord(trustContext.hostStateDir, enrolled, platform);
+            await enrollExistingExtensionsForComfyCodeDir({
+              sourceKind: 'host_static_config',
+              installRootDir: validatedInstall.realPath,
+              comfyCodeDir: validatedCodeDir.realPath,
+              hostStateDir: trustContext.hostStateDir,
+              platform,
+            });
           }
         }
       }
     }
 
     // Anchor E3: OS-registered supported distro (ComfyUI Desktop / Stability Matrix)
-    // Pins core file digests into hostStateDir upon first verification so mutable tree tampering is caught!
+    // Pins COMPLETE executable source manifest + separate extension manifests into hostStateDir upon first verification!
     if (!entrypointTrustAnchor) {
       const osCodeDirs = await collectOsRegisteredDistroCodeDirs(trustContext, platform);
       if (
@@ -3396,6 +4253,13 @@ export async function verifyTrustedComfyLayout(
             platform,
           });
           await upsertVerifiedEntrypointTrustRecord(trustContext.hostStateDir, enrolled, platform);
+          await enrollExistingExtensionsForComfyCodeDir({
+            sourceKind: 'os_registered_distro',
+            installRootDir: validatedInstall.realPath,
+            comfyCodeDir: validatedCodeDir.realPath,
+            hostStateDir: trustContext.hostStateDir,
+            platform,
+          });
         }
       }
     }

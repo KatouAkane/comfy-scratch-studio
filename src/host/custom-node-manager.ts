@@ -37,7 +37,11 @@ import {
   type OutboundPolicy,
 } from './network-security.js';
 import {
+  buildVerifiedExtensionTrustRecord,
   type ExecutionTrustContext,
+  type VerifiedExtensionTrustRecord,
+  upsertVerifiedExtensionTrustRecord,
+  verifyTrustedComfyLayout,
   verifyTrustedPythonInterpreter,
 } from './env-security.js';
 
@@ -1261,6 +1265,27 @@ export class CustomNodeManager {
       await mkdir(baseCustomNodesDir, { recursive: true });
       await mkdir(stagingParent, { recursive: true });
 
+      const sessionAuthorizedExtensions: VerifiedExtensionTrustRecord[] = [];
+      const buildMergedNodeTrustContext = (): ExecutionTrustContext | undefined => {
+        if (!this.opts.trustContext && !this.opts.dshHome && sessionAuthorizedExtensions.length === 0) {
+          return undefined;
+        }
+        return {
+          ...this.opts.trustContext,
+          ...(this.opts.dshHome && !this.opts.trustContext?.dshHome
+            ? { dshHome: this.opts.dshHome }
+            : {}),
+          ...(sessionAuthorizedExtensions.length > 0
+            ? {
+                trustRecords: [
+                  ...(this.opts.trustContext?.trustRecords ?? []),
+                  ...sessionAuthorizedExtensions,
+                ],
+              }
+            : {}),
+        };
+      };
+
       const totalCount = ticket.selectedNodes.length;
       for (let i = 0; i < totalCount; i += 1) {
         const nodeId = ticket.selectedNodes[i]!;
@@ -1326,15 +1351,7 @@ export class CustomNodeManager {
           const rawReqTxt = await readFile(reqFilePath, 'utf8');
           const pyCmd =
             ticket.pythonExecPath || (process.platform === 'win32' ? 'python.exe' : 'python3');
-          const mergedNodeTrustCtx: ExecutionTrustContext | undefined =
-            this.opts.trustContext || this.opts.dshHome
-              ? {
-                  ...this.opts.trustContext,
-                  ...(this.opts.dshHome && !this.opts.trustContext?.dshHome
-                    ? { dshHome: this.opts.dshHome }
-                    : {}),
-                }
-              : undefined;
+          const mergedNodeTrustCtx = buildMergedNodeTrustContext();
           let verifiedPyCmd = pyCmd;
           if (env.simulatorMode !== 'rx9070xt_twin') {
             const verifiedPy = await verifyTrustedPythonInterpreter({
@@ -1672,9 +1689,34 @@ export class CustomNodeManager {
           'utf8',
         );
 
-        await rm(disabledSibling, { recursive: true, force: true }).catch(() => {});
-        await rm(finalDest, { recursive: true, force: true }).catch(() => {});
-        await rename(nodeStageDir, finalDest);
+        // W3R-01: Re-verify the complete official executable source manifest & existing authorized
+        // extensions right BEFORE publishing into `custom_nodes/` (covers packs with or without `requirements.txt`),
+        // then separately record an independently authorized extension credential (`credentialKind: 'extension'`)!
+        if (env.simulatorMode !== 'rx9070xt_twin') {
+          const extTrustCtx = buildMergedNodeTrustContext();
+          await verifyTrustedComfyLayout(ticket.comfyCodeDir, process.platform, extTrustCtx);
+          await rm(disabledSibling, { recursive: true, force: true }).catch(() => {});
+          await rm(finalDest, { recursive: true, force: true }).catch(() => {});
+          await rename(nodeStageDir, finalDest);
+          const extRecord = await buildVerifiedExtensionTrustRecord({
+            sourceKind: 'custom_node_managed',
+            installRootDir: path.dirname(ticket.comfyCodeDir),
+            comfyCodeDir: ticket.comfyCodeDir,
+            extensionDirName: spec.dirName,
+            nodeId: spec.nodeId,
+            pinnedTag: expectedBinding.pinnedTag,
+            archiveSha256: expectedBinding.archiveSha256,
+          });
+          if (extTrustCtx?.hostStateDir) {
+            await upsertVerifiedExtensionTrustRecord(extTrustCtx.hostStateDir, extRecord);
+          } else {
+            sessionAuthorizedExtensions.push(extRecord);
+          }
+        } else {
+          await rm(disabledSibling, { recursive: true, force: true }).catch(() => {});
+          await rm(finalDest, { recursive: true, force: true }).catch(() => {});
+          await rename(nodeStageDir, finalDest);
+        }
 
         this.pushLog(`✓ 扩展节点包安装就绪：${spec.titleZh}`);
       }

@@ -41,12 +41,17 @@ import {
 import type { BootstrapSimulator } from '../simulator/index.js';
 import { resolveDshBundledPython312 } from './distro-detector.js';
 import {
+  assertExecutableManifestExactMatch,
   buildVerifiedEntrypointTrustRecord,
   buildVerifiedInterpreterTrustRecord,
+  collectComfyExecutableSourceManifest,
+  computeExecutableSourceManifestFromZipBuffer,
   type ExecutionTrustContext,
   inspectPeBinaryBuffer,
+  loadManagedInstallTrustRecords,
   OFFICIAL_COMFY_RELEASE_SHA256,
   OFFICIAL_COMFY_RELEASE_VERSION,
+  type VerifiedEntrypointTrustRecord,
   upsertVerifiedEntrypointTrustRecord,
   upsertVerifiedInterpreterTrustRecord,
   verifyTrustedBasePythonForBootstrap,
@@ -1337,6 +1342,12 @@ export class BootstrapProvisioner {
   }
 
   private resolveExecutionTrustContext(): ExecutionTrustContext {
+    const extraReleaseSha = this.opts.expectedComfyReleaseSha256?.trim().toLowerCase();
+    const existingDigests = this.opts.trustContext?.trustedReleaseDigests ?? [];
+    const mergedDigests =
+      extraReleaseSha && /^[a-f0-9]{64}$/.test(extraReleaseSha) && !existingDigests.includes(extraReleaseSha)
+        ? [...existingDigests, extraReleaseSha]
+        : existingDigests;
     return {
       ...this.opts.trustContext,
       ...(this.opts.dshHome && !this.opts.trustContext?.dshHome
@@ -1345,6 +1356,7 @@ export class BootstrapProvisioner {
       ...(this.opts.hostStateDir && !this.opts.trustContext?.hostStateDir
         ? { hostStateDir: this.opts.hostStateDir }
         : {}),
+      ...(mergedDigests.length > 0 ? { trustedReleaseDigests: mergedDigests } : {}),
     };
   }
 
@@ -2526,7 +2538,11 @@ export class BootstrapProvisioner {
           }
 
           let extractedCount = 0;
+          let expectedArchiveManifest:
+            | ReturnType<typeof computeExecutableSourceManifestFromZipBuffer>
+            | null = null;
           if (!sim) {
+            expectedArchiveManifest = computeExecutableSourceManifestFromZipBuffer(zipBytes);
             const stageCodeDir = path.join(
               ticket.targetRootDir,
               `.comfy-stage-${process.pid}-${randomBytes(4).toString('hex')}`,
@@ -2537,6 +2553,18 @@ export class BootstrapProvisioner {
                 trustedRootDir: ticket.targetRootDir,
               });
               extractedCount = extracted.extractedFilesCount;
+              // Cross-check extracted executable Python files against the verified release archive manifest before publish!
+              const stagedDiskManifest = await collectComfyExecutableSourceManifest(
+                stageCodeDir,
+                process.platform,
+              );
+              assertExecutableManifestExactMatch(
+                stagedDiskManifest,
+                expectedArchiveManifest.executableFileDigests,
+                expectedArchiveManifest.executableManifestSha256,
+                process.platform,
+                'ComfyUI 发行解压暂存目录',
+              );
               await rename(stageCodeDir, ticket.comfyCodeDir);
             } catch (extractErr) {
               await rm(stageCodeDir, { recursive: true, force: true }).catch(() => {});
@@ -2557,8 +2585,8 @@ export class BootstrapProvisioner {
               : 'independent_release_manifest';
 
           // W3R-01: Record ONLY `installState: 'staged_extract'` right after verified release extraction
-          // (supports secure resume if Stage 4/5 interrupts, while NOT granting runnable cold-start/custom-node trust
-          // until Stage 6 installation finishes!).
+          // with the full executable source manifest (supports secure resume if Stage 4/5 interrupts,
+          // while NOT granting runnable cold-start/custom-node trust until Stage 6 promotion finishes!).
           if (!sim && trustCtx.hostStateDir) {
             const stagedEntryRecord = await buildVerifiedEntrypointTrustRecord({
               sourceKind: 'bootstrap_managed',
@@ -2569,6 +2597,17 @@ export class BootstrapProvisioner {
               releaseVerificationKind: stagedReleaseVerificationKind,
               installState: 'staged_extract',
             });
+            if (
+              expectedArchiveManifest &&
+              stagedEntryRecord.executableManifestSha256 !==
+                expectedArchiveManifest.executableManifestSha256
+            ) {
+              throw new BootstrapError(
+                'E_BOOTSTRAP_INVALID_TARGET',
+                403,
+                '解压后的 ComfyUI 可执行源码清单与已核验发行归档不一致，已拒绝签发暂存入口凭据。',
+              );
+            }
             await upsertVerifiedEntrypointTrustRecord(trustCtx.hostStateDir, stagedEntryRecord);
           }
           this.pushLog(`✓ 已独立核验发行摘要并安全解压 ComfyUI 源码（${extractedCount} 个文件，零路径穿越）`);
@@ -2785,6 +2824,22 @@ export class BootstrapProvisioner {
 
         if (!sim) {
           const finalTrustCtx = this.resolveExecutionTrustContext();
+          // W3R-01: Verify staged ComfyUI full executable source manifest BEFORE running ANY Python smoke command in `comfyCodeDir`!
+          if (finalTrustCtx.hostStateDir) {
+            const preSmokeVerified = await verifyTrustedComfyLayout(
+              ticket.comfyCodeDir,
+              process.platform,
+              finalTrustCtx,
+              { allowStagedExtract: true },
+            );
+            if (preSmokeVerified.entrypointTrustAnchor !== 'host_trust_record') {
+              throw new BootstrapError(
+                'E_BOOTSTRAP_INVALID_TARGET',
+                403,
+                '自检前复核 ComfyUI 源码清单失败，拒绝执行验证命令。',
+              );
+            }
+          }
           const verifiedSmokePy = await verifyTrustedBootstrapVenvInterpreter({
             venvPythonPath,
             targetRootDir: ticket.targetRootDir,
@@ -2800,9 +2855,8 @@ export class BootstrapProvisioner {
             signal,
             onLine: (l) => this.pushLog(l),
           });
-          // W3R-01: Re-verify staged ComfyUI core digests right before final completion, then promote
-          // the split entrypoint credential from `staged_extract` -> `completed` so cold-start & custom nodes
-          // ONLY trust fully installed, independently verified releases!
+          // W3R-01: Re-verify staged ComfyUI FULL executable source manifest right before final completion,
+          // and confirm the promoted `completed` manifest matches the `staged_extract` manifest identically!
           if (finalTrustCtx.hostStateDir) {
             const stagedVerified = await verifyTrustedComfyLayout(
               ticket.comfyCodeDir,
@@ -2817,17 +2871,42 @@ export class BootstrapProvisioner {
                 '完成阶段复核 ComfyUI 源码摘要失败，拒绝签发正式入口凭据。',
               );
             }
+            const persistedRecords = await loadManagedInstallTrustRecords(
+              finalTrustCtx.hostStateDir,
+              process.platform,
+            );
+            const normCodeDir =
+              process.platform === 'win32'
+                ? path.normalize(stagedVerified.comfyCodeDir).toLowerCase()
+                : path.normalize(stagedVerified.comfyCodeDir);
+            const matchedStagedRec = persistedRecords.find(
+              (r): r is VerifiedEntrypointTrustRecord =>
+                r.schemaVersion === 2 &&
+                r.credentialKind === 'entrypoint' &&
+                r.sourceKind === 'bootstrap_managed' &&
+                Boolean(r.executableFileDigests) &&
+                Boolean(r.executableManifestSha256) &&
+                (process.platform === 'win32'
+                  ? path.normalize(r.comfyCodeDir).toLowerCase() === normCodeDir
+                  : path.normalize(r.comfyCodeDir) === normCodeDir),
+            );
+            if (!matchedStagedRec?.executableFileDigests || !matchedStagedRec.executableManifestSha256) {
+              throw new BootstrapError(
+                'E_BOOTSTRAP_INVALID_TARGET',
+                403,
+                '完成阶段未找到带完整可执行源码清单的暂存入口凭据，拒绝晋升为 completed。',
+              );
+            }
             const completedReleaseSha =
               stagedReleaseArchiveSha256 ??
+              matchedStagedRec.releaseArchiveSha256 ??
               (
                 this.opts.expectedComfyReleaseSha256?.trim() || OFFICIAL_COMFY_RELEASE_SHA256
               ).toLowerCase();
             const completedVerificationKind =
               stagedReleaseArchiveSha256 !== null
                 ? stagedReleaseVerificationKind
-                : completedReleaseSha === OFFICIAL_COMFY_RELEASE_SHA256.toLowerCase()
-                  ? 'pinned_official_release'
-                  : 'independent_release_manifest';
+                : matchedStagedRec.releaseVerificationKind;
             const completedEntryRecord = await buildVerifiedEntrypointTrustRecord({
               sourceKind: 'bootstrap_managed',
               installRootDir: ticket.targetRootDir,
@@ -2838,6 +2917,18 @@ export class BootstrapProvisioner {
               installState: 'completed',
               installCompletedAt: new Date(this.now()).toISOString(),
             });
+            if (
+              completedEntryRecord.executableManifestSha256 !==
+                matchedStagedRec.executableManifestSha256 ||
+              (matchedStagedRec.releaseArchiveSha256 &&
+                completedEntryRecord.releaseArchiveSha256 !== matchedStagedRec.releaseArchiveSha256)
+            ) {
+              throw new BootstrapError(
+                'E_BOOTSTRAP_INVALID_TARGET',
+                403,
+                '完成阶段复核的 ComfyUI 可执行源码清单与暂存阶段不一致（疑似并发篡改），拒绝晋升。',
+              );
+            }
             await upsertVerifiedEntrypointTrustRecord(finalTrustCtx.hostStateDir, completedEntryRecord);
           }
         }
