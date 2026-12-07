@@ -31,9 +31,9 @@
 - [x] **T019** 沙盒转真机部署自动自愈、DSH Python 3.12 深度探测与双显卡笔电独显唤醒保护（PE 魔数与 `WindowsApps` 假别名校验自动清理仿真残留桩文件、冷启动 `unknown` GPU 防永久锁死缓存及非仿真激活隔离；冷态 25 套件通过）
 - [x] **T020-W1** `v0.2.3` Wave 1 后端四大底座（保护真实 `ComfyUI-Shared` 路径 + `%APPDATA%\Comfy Desktop` 与运行态 `/system_stats` `argv` 双权威模型路径合并、`last-workspace.json` `150ms` 防抖单飞原子持久化、`290` 词条中英 Danbooru 词表与 Illustrious 带权中文编译映射、`LoraHub.getTrendingFeed` 6h 元数据缓存与确认票据续签及 19 组新番/二游角色别名扩词；`npm run check` 26 套件 156 通过 + `Carbon High` 盲审 `PASS`）
 - [x] **T020-W2B** `v0.2.3` Wave 2B 前端交互与词典体验（一键「萌新学习模式」口语化外号 + `?` 积木/参数百科 + 待接插槽虚影一键补件、`644` 词条双语词典与前缀+子串联想、英文主词/中文副标胶囊与中文回车转英文、N 连抽/X-Y 单格与画廊/舞台一键「局部精修」（恢复配方锁 Seed、强制先审积木再跑、修手/改表情提示词、Krea 2 25% 红线保持）、热门角色/画风榜单（封面人工确认）与环境抽屉手动路径直改，吸收 Wave 2A 三项 P2 并清除存量系统 emoji；`npm run check` 27 套件 170 通过 + 亮/暗色与 460px 浏览器视觉验收）
-- [x] **T020-W3 / W3R2-FIX** `v0.2.3` 两轮终审返修全量闭环（基线 `25f013a` → `316c5bc` → 二轮 `177c372..8ad770b`：`W3R-01` 独立执行信任锚点/Authenticode/Host 私有摘要库覆盖冷启+部署续跑+扩展节点；`W3R-02`/`03`/`09` Host 门禁权威+统一 revision 传播+409 调和+精修保编辑；`W3R-04` 环境切换与队列/扫参准入门禁+停机后进程/工作区/磁盘回滚；`W3R-05`/`11` 二进制 IPv4/IPv6+DNS 钉扎+3xx 阻断+IPv6 回环/静态远端/POSIX venv 别名；`W3R-06`/`07` 自愈逐文件精确桩校验+单一清洗启动 YAML；`W3R-08`/`10`/`12`/`13`/`14`/`15` 仅切作品上传失效、`auto` 架构榜单联动、冷读/首中止合并、零诊断 emoji、缺 TTL 判过期及 6 套 W3R 专项回归；`npm run check` 36 套件 232 通过 + 真实浏览器双轨零报错）
+- [x] **T020-W3 / W3R2 / W3R3-FIX** `v0.2.3` 三轮终审返修全量闭环（基线 `25f013a` → `cbe0553` → R3 修复 11 项未闭环项并保留 `W3R-11/12/13/15`：`W3R-01` 解释器/入口双凭据拆分、独立发行摘要校验、旧版迁移/静态与 OS 内容钉扎及默认环境 Windows CPython 验签；`W3R-02` `auto_run` 条件提交与真实路由竞争；`W3R-03` 409 三路 diff 重放/同字段与双 409 草稿保留及预设异步提交前核对；`W3R-04` 水合单次递增回滚与按原 `ownershipMode` 强校验；`W3R-05` 钉扎 IP 纯 Node RFC6455 WS+TLS SNI 与传输对等；`W3R-06` 原始字节自愈与 POSIX 大小写精确比对；`W3R-07` 阻断 ComfyUI v0.3.27 隐式 `extra_model_paths.yaml` 旁路；`W3R-08/09/10` 统一舞台/工作区版本、实时 SSE 回显防误判精修及开放抽屉架构联动；`W3R-14` 全补测；默认环境 `npm run check` 与真实浏览器双轨验收全绿）
 
 ## 当前指针
 
-- **最新完成**：`T020-W3R2-FIX`（`v0.2.3` Wave 3 二轮返修 `W3R-01`～`W3R-15` 全量闭环，原 `_handoff/REVIEW.md` 与 `REVIEW_W3_REAUDIT.md` 原样保留）
-- **下一阶段**：**Wave 3-R2 AUDIT**（Codex 只读复验提交区间 `316c5bc..HEAD`，产出 `_handoff/REVIEW_W3_REAUDIT_R2.md`）→ **Wave 4**（独立复验 PASS 后再执行 `v0.2.3` 发版）
+- **最新完成**：`T020-W3R3-FIX`（`v0.2.3` Wave 3 第三轮返修 11/11 全量闭环，保留 `W3R-11/12/13/15` 与三份历史评审原件）
+- **下一阶段**：**Wave 3-R3 AUDIT**（Codex 只读复验提交区间 `cbe0553..HEAD`，产出 `_handoff/REVIEW_W3_REAUDIT_R3.md`）→ **Wave 4**（独立复验 PASS 后再执行 `v0.2.3` 发版）
