@@ -402,7 +402,7 @@ describe('R1 Concurrency, Lifecycle & Reliability Regression Suite (R1-08..R1-20
     const entry = { status: { status_str: 'success', completed: true }, outputs: {} };
     let payload: unknown = {};
     const client = new ComfyClient({
-      getBaseUrl: () => 'http://localhost',
+      getBaseUrl: () => 'http://127.0.0.1',
       fetchImpl: async () => Object.assign(new Response(), { json: async () => payload }),
     });
     expect(await client.getHistory('constructor')).toBeNull();

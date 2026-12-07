@@ -1,13 +1,16 @@
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   BootstrapProvisioner,
+  inspectSimulatorComfyDirOwnership,
+  inspectSimulatorVenvDirOwnership,
   parseExtraModelPathsYaml,
   parseNvidiaSmiGpuOutput,
   prepareComfyLaunchSpec,
+  ProcessManager,
   resolveDistroLayout,
 } from '../src/host/index.js';
 import { createMockTrustedComfyLayout } from './helpers/trusted-comfy-fixture.js';
@@ -30,7 +33,7 @@ afterEach(async () => {
 async function runRealBootstrap(
   targetDir: string,
   options?: {
-    readonly autoHealReadFile?: (filePath: string) => Promise<string>;
+    readonly autoHealReadFile?: (filePath: string) => Promise<Buffer>;
   },
 ) {
   const provisioner = new BootstrapProvisioner({
@@ -136,7 +139,7 @@ describe('W3R-06 [P1]: Auto-heal verifies exact stub bytes for every file in .ve
         if (path.resolve(filePath).toLowerCase() === path.resolve(torchVersionPath).toLowerCase()) {
           throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
         }
-        return await readFile(filePath, 'utf8');
+        return await readFile(filePath);
       },
     });
     expect(job?.status).toBe('failed');
@@ -202,14 +205,219 @@ describe('W3R-06 [P1]: Auto-heal verifies exact stub bytes for every file in .ve
     expect(job?.errorZh).toContain('完整保留');
     expect(existsSync(extraDir)).toBe(true);
   });
+
+  it('W3R-06: preserves original dirs & exact raw bytes on CRLF-only diff, unknown ComfyUI subdir, unreadable main.py, and exact case sensitivity on POSIX', async () => {
+    // 1. CRLF-only difference in ComfyUI/main.py MUST NOT be normalized away -> preserve original bytes!
+    const crlfComfyRoot = await makeTempDir('w3r06-crlf-comfy-');
+    const crlfComfyDir = path.join(crlfComfyRoot, 'ComfyUI');
+    const crlfMainPath = path.join(crlfComfyDir, 'main.py');
+    const crlfReqPath = path.join(crlfComfyDir, 'requirements.txt');
+    await mkdir(crlfComfyDir, { recursive: true });
+    const crlfMainBytes = Buffer.from('# Simulated ComfyUI entrypoint\r\nprint("ComfyUI ready")\r\n', 'utf8');
+    await writeFile(crlfMainPath, crlfMainBytes);
+    await writeFile(crlfReqPath, Buffer.from('safetensors>=0.4.2\neinops\n', 'utf8'));
+    await writeStaleSimulatedCheckpoint(crlfComfyRoot);
+
+    const jobCrlfComfy = await runRealBootstrap(crlfComfyRoot);
+    expect(jobCrlfComfy?.status).toBe('failed');
+    expect(jobCrlfComfy?.errorZh).toContain('完整保留');
+    expect((await readFile(crlfMainPath)).equals(crlfMainBytes)).toBe(true);
+
+    // 2. CRLF-only difference in .venv/torch/version.py MUST preserve original .venv and raw bytes!
+    const crlfVenvRoot = await makeTempDir('w3r06-crlf-venv-');
+    const { pyPath, torchVersionPath } = venvPaths(crlfVenvRoot);
+    await mkdir(path.dirname(pyPath), { recursive: true });
+    await mkdir(path.dirname(torchVersionPath), { recursive: true });
+    await writeFile(pyPath, Buffer.from('#!/usr/bin/env python3\n', 'utf8'));
+    const crlfTorchBytes = Buffer.from("__version__ = '2.11.0+cu128'\r\ncuda = '12.8'\r\nhip = None\r\n", 'utf8');
+    await writeFile(torchVersionPath, crlfTorchBytes);
+    await writeStaleSimulatedCheckpoint(crlfVenvRoot);
+
+    const jobCrlfVenv = await runRealBootstrap(crlfVenvRoot);
+    expect(jobCrlfVenv?.status).toBe('failed');
+    expect(jobCrlfVenv?.errorZh).toContain('完整保留');
+    expect((await readFile(torchVersionPath)).equals(crlfTorchBytes)).toBe(true);
+
+    // 3. Unknown subdirectory inside ComfyUI/ MUST preserve ComfyUI and its contents!
+    const unknownDirRoot = await makeTempDir('w3r06-unknown-comfy-dir-');
+    const unknownComfyDir = path.join(unknownDirRoot, 'ComfyUI');
+    const userCustomSubdir = path.join(unknownComfyDir, 'my_custom_work');
+    await mkdir(userCustomSubdir, { recursive: true });
+    await writeFile(path.join(unknownComfyDir, 'main.py'), '# Simulated ComfyUI entrypoint\nprint("ComfyUI ready")\n', 'utf8');
+    await writeFile(path.join(unknownComfyDir, 'requirements.txt'), 'safetensors>=0.4.2\neinops\n', 'utf8');
+    await writeFile(path.join(userCustomSubdir, 'notes.txt'), 'do not delete', 'utf8');
+    await writeStaleSimulatedCheckpoint(unknownDirRoot);
+
+    const jobUnknownSubdir = await runRealBootstrap(unknownDirRoot);
+    expect(jobUnknownSubdir?.status).toBe('failed');
+    expect(jobUnknownSubdir?.errorZh).toContain('完整保留');
+    expect(await readFile(path.join(userCustomSubdir, 'notes.txt'), 'utf8')).toBe('do not delete');
+
+    // 4. Unreadable ComfyUI/main.py (EACCES) MUST preserve ComfyUI!
+    const unreadableRoot = await makeTempDir('w3r06-unreadable-main-');
+    const unreadableComfy = path.join(unreadableRoot, 'ComfyUI');
+    const unreadableMain = path.join(unreadableComfy, 'main.py');
+    await mkdir(unreadableComfy, { recursive: true });
+    await writeFile(unreadableMain, '# Simulated ComfyUI entrypoint\nprint("ComfyUI ready")\n', 'utf8');
+    await writeFile(path.join(unreadableComfy, 'requirements.txt'), 'safetensors>=0.4.2\neinops\n', 'utf8');
+    await writeStaleSimulatedCheckpoint(unreadableRoot);
+
+    const jobUnreadable = await runRealBootstrap(unreadableRoot, {
+      autoHealReadFile: async (filePath) => {
+        if (path.resolve(filePath).toLowerCase() === path.resolve(unreadableMain).toLowerCase()) {
+          throw Object.assign(new Error('EACCES: locked main.py'), { code: 'EACCES' });
+        }
+        return await readFile(filePath);
+      },
+    });
+    expect(jobUnreadable?.status).toBe('failed');
+    expect(jobUnreadable?.errorZh).toContain('完整保留');
+    expect(existsSync(unreadableMain)).toBe(true);
+
+    // 5. Case-sensitive platform (`linux`) MUST reject differently-cased entry names (MAIN.PY / Bin/python)
+    //    while still recognizing exact lowercase simulator stubs!
+    const posixWrongComfyRoot = await makeTempDir('w3r06-posix-case-comfy-');
+    const posixWrongComfy = path.join(posixWrongComfyRoot, 'ComfyUI');
+    await mkdir(posixWrongComfy, { recursive: true });
+    await writeFile(path.join(posixWrongComfy, 'MAIN.PY'), '# Simulated ComfyUI entrypoint\nprint("ComfyUI ready")\n', 'utf8');
+    await writeFile(path.join(posixWrongComfy, 'requirements.txt'), 'safetensors>=0.4.2\neinops\n', 'utf8');
+    const linuxWrongComfyRes = await inspectSimulatorComfyDirOwnership(
+      posixWrongComfyRoot,
+      posixWrongComfy,
+      'linux',
+      readFile,
+    );
+    expect(linuxWrongComfyRes.status).toBe('real_or_mixed');
+
+    const posixExactComfyRoot = await makeTempDir('w3r06-posix-exact-comfy-');
+    const posixExactComfy = path.join(posixExactComfyRoot, 'ComfyUI');
+    await mkdir(posixExactComfy, { recursive: true });
+    await writeFile(path.join(posixExactComfy, 'main.py'), '# Simulated ComfyUI entrypoint\nprint("ComfyUI ready")\n', 'utf8');
+    await writeFile(path.join(posixExactComfy, 'requirements.txt'), 'safetensors>=0.4.2\neinops\n', 'utf8');
+    const linuxExactComfyRes = await inspectSimulatorComfyDirOwnership(
+      posixExactComfyRoot,
+      posixExactComfy,
+      'linux',
+      readFile,
+    );
+    expect(linuxExactComfyRes.status).toBe('pure_sim_stub');
+
+    const posixWrongVenvRoot = await makeTempDir('w3r06-posix-case-venv-');
+    const posixWrongVenv = path.join(posixWrongVenvRoot, '.venv');
+    await mkdir(path.join(posixWrongVenv, 'Bin'), { recursive: true });
+    await writeFile(path.join(posixWrongVenv, 'Bin', 'python'), '#!/usr/bin/env python3\n', 'utf8');
+    const linuxWrongVenvRes = await inspectSimulatorVenvDirOwnership(
+      posixWrongVenvRoot,
+      path.join(posixWrongVenv, 'bin', 'python'),
+      'linux',
+      readFile,
+    );
+    expect(linuxWrongVenvRes.status).toBe('real_or_mixed');
+
+    const posixExactVenvRoot = await makeTempDir('w3r06-posix-exact-venv-');
+    const posixExactVenv = path.join(posixExactVenvRoot, '.venv');
+    await mkdir(path.join(posixExactVenv, 'bin'), { recursive: true });
+    await mkdir(path.join(posixExactVenv, 'lib', 'python3.12', 'site-packages', 'torch'), { recursive: true });
+    await writeFile(path.join(posixExactVenv, 'bin', 'python'), '#!/usr/bin/env python3\n', 'utf8');
+    await writeFile(
+      path.join(posixExactVenv, 'lib', 'python3.12', 'site-packages', 'torch', 'version.py'),
+      "__version__ = '2.11.0+cu128'\ncuda = '12.8'\nhip = None\n",
+      'utf8',
+    );
+    const linuxExactVenvRes = await inspectSimulatorVenvDirOwnership(
+      posixExactVenvRoot,
+      path.join(posixExactVenv, 'bin', 'python'),
+      'linux',
+      readFile,
+    );
+    expect(linuxExactVenvRes.status).toBe('pure_sim_stub');
+  });
 });
 
-describe('W3R-07 [P1]: Managed launch consumes ONLY Host-sanitized extra_model_paths.yaml and enforces non-reparse on all YAML sources', () => {
-  it('never passes raw install-root extra_model_paths.yaml to ComfyUI and excludes escaped/junction/UNC entries from generated launch YAML', async () => {
-    const root = await makeTempDir('w3r07-launch-yaml-');
+/**
+ * Faithful mirror of pinned ComfyUI v0.3.27 `main.py` (`apply_custom_paths()`, lines 21-28):
+ * 1. Unconditionally loads `<os.path.dirname(os.path.realpath(main.py))>/extra_model_paths.yaml` if `os.path.isfile(...)` (follows symlinks!).
+ * 2. Then loads every `--extra-model-paths-config <path>` passed in `argv`.
+ */
+async function simulateComfyV0327BackendLoadedPaths(spec: {
+  readonly cwd: string;
+  readonly args: readonly string[];
+}): Promise<{ readonly loadedYamlFiles: readonly string[]; readonly checkpointsDirs: readonly string[]; readonly lorasDirs: readonly string[] }> {
+  const loadedYamlFiles: string[] = [];
+  const checkpointsDirs: string[] = [];
+  const lorasDirs: string[] = [];
+
+  const loadOneYamlLikeComfyBackend = async (yamlPath: string) => {
+    loadedYamlFiles.push(path.resolve(yamlPath));
+    const raw = await readFile(yamlPath, 'utf8');
+    // Unlike Host's strict sanitizer, real ComfyUI backend trusts whatever base_path / relative dirs are in YAML!
+    const yamlDir = path.dirname(path.resolve(yamlPath));
+    let currentBase = yamlDir;
+    let activeKey: 'checkpoints' | 'loras' | null = null;
+    for (const rawLine of raw.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const indent = rawLine.length - rawLine.trimStart().length;
+      if (indent === 0 && trimmed.endsWith(':')) {
+        currentBase = yamlDir;
+        activeKey = null;
+        continue;
+      }
+      if (activeKey && indent >= 4 && !trimmed.includes(':')) {
+        const unquoted = trimmed.replace(/^['"]|['"]$/g, '').trim();
+        const resolved = path.isAbsolute(unquoted) ? path.normalize(unquoted) : path.resolve(currentBase, unquoted);
+        if (activeKey === 'checkpoints') checkpointsDirs.push(resolved);
+        else lorasDirs.push(resolved);
+        continue;
+      }
+      const colonIdx = trimmed.indexOf(':');
+      if (colonIdx <= 0) continue;
+      const k = trimmed.slice(0, colonIdx).trim();
+      const rawV = trimmed.slice(colonIdx + 1).trim();
+      const v = rawV.replace(/^['"]|['"]$/g, '').trim();
+      if (k === 'base_path' && v) {
+        currentBase = path.isAbsolute(v) ? path.normalize(v) : path.resolve(yamlDir, v);
+        activeKey = null;
+      } else if (k === 'checkpoints' || k === 'loras') {
+        if (rawV === '|' || rawV === '>') {
+          activeKey = k;
+        } else if (v) {
+          activeKey = null;
+          const resolved = path.isAbsolute(v) ? path.normalize(v) : path.resolve(currentBase, v);
+          if (k === 'checkpoints') checkpointsDirs.push(resolved);
+          else lorasDirs.push(resolved);
+        }
+      } else {
+        activeKey = null;
+      }
+    }
+  };
+
+  // Step 1: Implicit `<comfyCodeDir>/extra_model_paths.yaml` autoload by ComfyUI v0.3.27 main.py!
+  const implicitPath = path.join(spec.cwd, 'extra_model_paths.yaml');
+  try {
+    if (statSync(implicitPath).isFile()) {
+      await loadOneYamlLikeComfyBackend(implicitPath);
+    }
+  } catch {
+    // not present
+  }
+
+  // Step 2: Explicit `--extra-model-paths-config` CLI arguments
+  for (let i = 0; i < spec.args.length; i += 1) {
+    if (spec.args[i] === '--extra-model-paths-config' && spec.args[i + 1]) {
+      await loadOneYamlLikeComfyBackend(spec.args[i + 1]!);
+    }
+  }
+
+  return { loadedYamlFiles, checkpointsDirs, lorasDirs };
+}
+
+describe('W3R-07 [P1]: Prevents ComfyUI v0.3.27 implicit main.py extra_model_paths.yaml bypass while keeping legitimate model dirs compatible', () => {
+  it('blocks launch when <comfyCodeDir>/extra_model_paths.yaml contains Host-filtered entries (escaped/junction/UNC) so ComfyUI v0.3.27 can NEVER implicitly load them', async () => {
+    const root = await makeTempDir('w3r07-implicit-unsafe-');
     const layout = await createMockTrustedComfyLayout(path.join(root, 'pkg'));
 
-    // Create 1 valid external local dir, 1 escaped parent dir, and 1 junctioned dir
     const validExtraLoras = path.join(root, 'valid-external-models', 'loras');
     const validExtraCkpts = path.join(root, 'valid-external-models', 'checkpoints');
     const secretOutsideDir = path.join(root, 'secret-outside-models');
@@ -225,9 +433,11 @@ describe('W3R-07 [P1]: Managed launch consumes ONLY Host-sanitized extra_model_p
       process.platform === 'win32' ? 'junction' : 'dir',
     );
 
-    const rawInstallYamlPath = path.join(layout.comfyCodeDir, 'extra_model_paths.yaml');
+    // Placing unsafe entries inside `<comfyCodeDir>/extra_model_paths.yaml` would be auto-loaded
+    // by ComfyUI v0.3.27 main.py BEFORE `--extra-model-paths-config`! Host MUST refuse launch!
+    const implicitYamlPath = path.join(layout.comfyCodeDir, 'extra_model_paths.yaml');
     await writeFile(
-      rawInstallYamlPath,
+      implicitYamlPath,
       [
         'mixed_user_config:',
         `  checkpoints: ${validExtraCkpts.replace(/\\/g, '/')}`,
@@ -241,69 +451,109 @@ describe('W3R-07 [P1]: Managed launch consumes ONLY Host-sanitized extra_model_p
       'utf8',
     );
 
-    const runtimeTempDir = path.join(root, 'rt');
-    const spec = await prepareComfyLaunchSpec({
+    const runtimeTempDir = path.join(root, 'rt-unsafe');
+    await expect(
+      prepareComfyLaunchSpec({
+        comfyBaseUrl: 'http://127.0.0.1:8188',
+        comfyInstallDir: layout.comfyCodeDir,
+        comfySharedDir: layout.sharedDir,
+        runtimeTempDir,
+        pythonExecPath: layout.pythonExecPath,
+        trustContext: layout.trustContext,
+        appDataDir: '',
+      }),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNSAFE_EXTRA_MODEL_PATHS' });
+
+    // Also verify ProcessManager.ensureReady() refuses to spawn ANY process!
+    let spawnCount = 0;
+    const pm = new ProcessManager({
+      settings: {
+        comfyBaseUrl: 'http://127.0.0.1:18388',
+        comfyInstallDir: layout.comfyCodeDir,
+        comfySharedDir: layout.sharedDir,
+        simulatorMode: 'disabled',
+        belowNormalPriority: false,
+        pythonExecPath: layout.pythonExecPath,
+      },
+      probeReady: async () => false,
+      spawner: () => {
+        spawnCount += 1;
+        throw new Error('must not spawn when implicit extra_model_paths.yaml is unsafe');
+      },
+      trustContext: layout.trustContext,
+      runtimeTempDir,
+    });
+    await expect(pm.ensureReady()).rejects.toMatchObject({ code: 'E_ENV_UNSAFE_EXTRA_MODEL_PATHS' });
+    expect(spawnCount).toBe(0);
+
+    // Replace `<comfyCodeDir>/extra_model_paths.yaml` with a CLEAN config containing ONLY legitimate local dirs:
+    // Launch MUST succeed AND simulated ComfyUI v0.3.27 backend actually loads legitimate dirs + sharedDir!
+    await writeFile(
+      implicitYamlPath,
+      [
+        'legit_user_config:',
+        `  checkpoints: ${validExtraCkpts.replace(/\\/g, '/')}`,
+        `  loras: ${validExtraLoras.replace(/\\/g, '/')}`,
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const cleanSpec = await prepareComfyLaunchSpec({
       comfyBaseUrl: 'http://127.0.0.1:8188',
       comfyInstallDir: layout.comfyCodeDir,
       comfySharedDir: layout.sharedDir,
-      runtimeTempDir,
+      runtimeTempDir: path.join(root, 'rt-clean'),
       pythonExecPath: layout.pythonExecPath,
       trustContext: layout.trustContext,
       appDataDir: '',
     });
-
-    // Must pass ONLY ONE `--extra-model-paths-config`, pointing strictly to the sanitized runtimeTempDir YAML!
-    const configFlagIndices: number[] = [];
-    spec.args.forEach((arg, idx) => {
-      if (arg === '--extra-model-paths-config') configFlagIndices.push(idx);
-    });
-    expect(configFlagIndices).toHaveLength(1);
-    const passedYamlPath = spec.args[configFlagIndices[0]! + 1]!;
-    expect(path.resolve(passedYamlPath)).toBe(
-      path.resolve(path.join(runtimeTempDir, 'extra_model_paths.yaml')),
-    );
-    expect(path.resolve(passedYamlPath)).not.toBe(path.resolve(rawInstallYamlPath));
-
-    // Generated sanitized YAML must contain the verified safe dirs AND zero escaped/junction/UNC entries!
-    const sanitizedYaml = await readFile(passedYamlPath, 'utf8');
-    expect(sanitizedYaml).toContain(validExtraCkpts.replace(/\\/g, '/'));
-    expect(sanitizedYaml).toContain(validExtraLoras.replace(/\\/g, '/'));
-    expect(sanitizedYaml).not.toContain('secret-outside-models');
-    expect(sanitizedYaml).not.toContain('linked_loras');
-    expect(sanitizedYaml).not.toContain('junction-outside-target');
-    expect(sanitizedYaml).not.toContain('attacker-share');
-
-    // Re-parsing the generated launch YAML recovers ONLY verified safe directories
-    const reparsed = parseExtraModelPathsYaml(sanitizedYaml, passedYamlPath);
-    expect(reparsed.checkpointsDirs.map((d) => path.resolve(d))).toContain(
+    const cleanBackendLoaded = await simulateComfyV0327BackendLoadedPaths(cleanSpec);
+    expect(cleanBackendLoaded.checkpointsDirs.map((d) => path.resolve(d))).toContain(
       path.resolve(validExtraCkpts),
     );
-    expect(reparsed.lorasDirs.map((d) => path.resolve(d))).toContain(
+    expect(cleanBackendLoaded.lorasDirs.map((d) => path.resolve(d))).toContain(
       path.resolve(validExtraLoras),
     );
-    expect(reparsed.lorasDirs.some((d) => d.includes('junction-outside-target'))).toBe(false);
-    expect(reparsed.lorasDirs.some((d) => d.includes('secret-outside-models'))).toBe(false);
+    expect(cleanBackendLoaded.checkpointsDirs.map((d) => path.resolve(d))).toContain(
+      path.resolve(path.join(layout.sharedDir, 'models', 'checkpoints')),
+    );
   });
 
-  it('sanitizes Desktop instance-model-paths YAML without forwarding raw Desktop YAML path to ComfyUI, and ignores symlinked install-root YAML', async () => {
-    const root = await makeTempDir('w3r07-desktop-and-symlink-');
+  it('sanitizes package-root & Desktop YAMLs so simulated ComfyUI v0.3.27 backend loads ONLY verified dirs (zero filtered paths), and blocks symlinked implicit <comfyCodeDir>/extra_model_paths.yaml', async () => {
+    const root = await makeTempDir('w3r07-backend-loaded-paths-');
     const layout = await createMockTrustedComfyLayout(path.join(root, 'pkg'));
 
-    // Build fake AppData Desktop instance-model-paths YAML with valid + escaping entries
-    const fakeAppData = path.join(root, 'appdata');
-    const instanceYamlDir = path.join(fakeAppData, 'ComfyUI', 'instance-model-paths');
+    // Package-root (parent of ComfyUI/, NOT auto-loaded by main.py) + Desktop instance-model-paths YAML
+    const validPkgLoras = path.join(root, 'pkg-valid-loras');
     const validDesktopLoras = path.join(root, 'desktop-valid-loras');
+    const secretPkgOutside = path.join(root, 'pkg-secret-outside');
     const secretDesktopOutside = path.join(root, 'desktop-secret');
-    await mkdir(instanceYamlDir, { recursive: true });
+    await mkdir(validPkgLoras, { recursive: true });
     await mkdir(validDesktopLoras, { recursive: true });
+    await mkdir(secretPkgOutside, { recursive: true });
     await mkdir(secretDesktopOutside, { recursive: true });
 
-    const desktopYamlPath = path.join(instanceYamlDir, 'default.yaml');
     await writeFile(
-      desktopYamlPath,
+      path.join(layout.packageRoot, 'extra_model_paths.yaml'),
+      [
+        'pkg_mixed:',
+        '  loras: |',
+        `    ${validPkgLoras.replace(/\\/g, '/')}`,
+        '    ../pkg-secret-outside',
+        '    \\\\attacker-share\\evil-models',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const fakeAppData = path.join(root, 'appdata');
+    const instanceYamlDir = path.join(fakeAppData, 'ComfyUI', 'instance-model-paths');
+    await mkdir(instanceYamlDir, { recursive: true });
+    await writeFile(
+      path.join(instanceYamlDir, 'default.yaml'),
       [
         'comfy_desktop:',
-        `  loras: |`,
+        '  loras: |',
         `    ${validDesktopLoras.replace(/\\/g, '/')}`,
         '    ../../../desktop-secret',
         '',
@@ -316,7 +566,37 @@ describe('W3R-07 [P1]: Managed launch consumes ONLY Host-sanitized extra_model_p
       'utf8',
     );
 
-    // Also test non-reparse guard on install-root extra_model_paths.yaml when file symlink is supported
+    const runtimeTempDir = path.join(root, 'rt-desktop');
+    const spec = await prepareComfyLaunchSpec({
+      comfyBaseUrl: 'http://127.0.0.1:8188',
+      comfyInstallDir: layout.comfyCodeDir,
+      comfySharedDir: layout.sharedDir,
+      runtimeTempDir,
+      pythonExecPath: layout.pythonExecPath,
+      trustContext: layout.trustContext,
+      appDataDir: fakeAppData,
+    });
+
+    // Verify ACTUAL ComfyUI v0.3.27 backend loaded paths (implicit + explicit `--extra-model-paths-config`)!
+    expect(spec.args.some((a) => a.includes('instance-model-paths'))).toBe(false);
+    const backendLoaded = await simulateComfyV0327BackendLoadedPaths(spec);
+    expect(backendLoaded.loadedYamlFiles).toEqual([path.resolve(spec.extraModelPathsFile)]);
+    expect(backendLoaded.lorasDirs.map((d) => path.resolve(d))).toContain(path.resolve(validPkgLoras));
+    expect(backendLoaded.lorasDirs.map((d) => path.resolve(d))).toContain(
+      path.resolve(path.join(layout.sharedDir, 'models', 'loras')),
+    );
+    expect(backendLoaded.lorasDirs.some((d) => d.includes('pkg-secret-outside'))).toBe(false);
+    expect(backendLoaded.lorasDirs.some((d) => d.includes('desktop-secret'))).toBe(false);
+    expect(backendLoaded.lorasDirs.some((d) => d.includes('attacker-share'))).toBe(false);
+
+    // Re-parsing generated YAML also recovers ONLY verified directories
+    const generated = await readFile(spec.extraModelPathsFile, 'utf8');
+    const reparsed = parseExtraModelPathsYaml(generated, spec.extraModelPathsFile);
+    expect(reparsed.lorasDirs.map((d) => path.resolve(d))).toContain(path.resolve(validPkgLoras));
+    expect(reparsed.lorasDirs.some((d) => d.includes('desktop-secret'))).toBe(false);
+
+    // If `<comfyCodeDir>/extra_model_paths.yaml` is a file symlink (which ComfyUI v0.3.27 os.path.isfile() WOULD follow!),
+    // Host MUST BOTH ignore it in resolveDistroLayout AND refuse launch with E_ENV_UNSAFE_EXTRA_MODEL_PATHS!
     const externalYamlTarget = path.join(root, 'external-yaml-target.yaml');
     const externalOnlyDir = path.join(root, 'external-only-ckpts');
     await mkdir(externalOnlyDir, { recursive: true });
@@ -330,36 +610,28 @@ describe('W3R-07 [P1]: Managed launch consumes ONLY Host-sanitized extra_model_p
       await symlink(externalYamlTarget, path.join(layout.comfyCodeDir, 'extra_model_paths.yaml'), 'file');
       fileSymlinkCreated = true;
     } catch {
-      // Unprivileged Windows without Developer Mode may disallow file symlinks; skip only the symlink sub-assertion
+      // Unprivileged Windows without Developer Mode may disallow file symlinks
     }
-
     if (fileSymlinkCreated) {
       const resolved = resolveDistroLayout({
         comfyInstallDir: layout.comfyCodeDir,
         comfySharedDir: layout.sharedDir,
         appDataDir: '',
       });
-      // Symlinked install-root extra_model_paths.yaml MUST be ignored!
-      expect(resolved.extraModelPaths).toBeNull();
-    }
-
-    const runtimeTempDir = path.join(root, 'rt-desktop');
-    const spec = await prepareComfyLaunchSpec({
-      comfyBaseUrl: 'http://127.0.0.1:8188',
-      comfyInstallDir: layout.comfyCodeDir,
-      comfySharedDir: layout.sharedDir,
-      runtimeTempDir,
-      pythonExecPath: layout.pythonExecPath,
-      trustContext: layout.trustContext,
-      appDataDir: fakeAppData,
-    });
-
-    // Raw Desktop YAML path MUST NOT appear in launch args!
-    expect(spec.args.some((a) => a.includes('instance-model-paths'))).toBe(false);
-    const generated = await readFile(spec.extraModelPathsFile, 'utf8');
-    expect(generated).not.toContain('desktop-secret');
-    if (fileSymlinkCreated) {
-      expect(generated).not.toContain('external-only-ckpts');
+      expect(resolved.extraModelPaths?.checkpointsDirs.some((d) => d.includes('external-only-ckpts'))).not.toBe(
+        true,
+      );
+      await expect(
+        prepareComfyLaunchSpec({
+          comfyBaseUrl: 'http://127.0.0.1:8188',
+          comfyInstallDir: layout.comfyCodeDir,
+          comfySharedDir: layout.sharedDir,
+          runtimeTempDir: path.join(root, 'rt-symlink'),
+          pythonExecPath: layout.pythonExecPath,
+          trustContext: layout.trustContext,
+          appDataDir: '',
+        }),
+      ).rejects.toMatchObject({ code: 'E_ENV_UNSAFE_EXTRA_MODEL_PATHS' });
     }
   });
 });

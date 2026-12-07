@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { readdir, statfs } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,6 +19,7 @@ import {
   isUncOrDevicePath,
   resolveSafeLocalRealDirSync,
   resolveSafeLocalRealFileSync,
+  validateLocalFilesystemPathSync,
 } from './env-security.js';
 
 const GB = 1024 * 1024 * 1024;
@@ -141,6 +142,302 @@ export function getDistroKindLabelZh(kind: ComfyDistroKind): string {
  * Safely parses ComfyUI `extra_model_paths.yaml` (2-level YAML mapping + `|` multiline path lists)
  * without executing code or traversing UNC shares / out-of-base relative escapes.
  */
+export interface ImplicitExtraModelPathsAuditResult {
+  readonly exists: boolean;
+  readonly yamlPath: string;
+  readonly isSafe: boolean;
+  readonly reasons: readonly string[];
+}
+
+const SAFE_EXTRA_MODEL_PATHS_ALLOWED_KEYS = new Set<string>([
+  'base_path',
+  'is_default',
+  'checkpoints',
+  'unet',
+  'diffusion_models',
+  'clip',
+  'text_encoders',
+  'vae',
+  'loras',
+  'controlnet',
+  'upscale_models',
+  'embeddings',
+  'vae_approx',
+  'clip_vision',
+  'configs',
+  'style_models',
+  'hypernetworks',
+  'gligen',
+  'photomaker',
+  'classifiers',
+  'diffusers',
+  'model_patches',
+  'audio_encoders',
+  'latent_upscale_models',
+]);
+
+const MAX_IMPLICIT_EXTRA_MODEL_YAML_BYTES = 256 * 1024;
+
+/**
+ * W3R-07: ComfyUI v0.3.27 `main.py` lines 21-28 unconditionally auto-loads
+ * `os.path.join(os.path.dirname(os.path.realpath(__file__)), "extra_model_paths.yaml")`
+ * BEFORE processing `--extra-model-paths-config`.
+ *
+ * This strict auditor inspects `<comfyCodeDir>/extra_model_paths.yaml` (if present) and confirms
+ * whether ComfyUI implicitly loading it would consume ONLY verified safe local model directories
+ * (zero symlinks/junctions, zero UNC/remote shares, zero `..` escapes, zero YAML metasyntax, and
+ * zero executable keys such as `custom_nodes`). Any filtered or unverifiable entry causes managed
+ * launch to reject rather than letting ComfyUI silently consume what Host filtered out!
+ */
+export function auditImplicitComfyExtraModelPathsYaml(
+  comfyCodeDir: string,
+  platform: NodeJS.Platform = process.platform,
+): ImplicitExtraModelPathsAuditResult {
+  const yamlPath = path.join(comfyCodeDir, 'extra_model_paths.yaml');
+  let lst: ReturnType<typeof lstatSync>;
+  try {
+    lst = lstatSync(yamlPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return { exists: false, yamlPath, isSafe: true, reasons: [] };
+    }
+    return {
+      exists: true,
+      yamlPath,
+      isSafe: false,
+      reasons: [`无法检查安装目录 extra_model_paths.yaml 状态（${code ?? 'IO_ERROR'}）`],
+    };
+  }
+
+  if (lst.isSymbolicLink()) {
+    return {
+      exists: true,
+      yamlPath,
+      isSafe: false,
+      reasons: ['安装目录 extra_model_paths.yaml 为符号链接/重解析点，ComfyUI v0.3.27 会隐式跟随读取'],
+    };
+  }
+  if (!lst.isFile()) {
+    return {
+      exists: true,
+      yamlPath,
+      isSafe: false,
+      reasons: ['安装目录 extra_model_paths.yaml 不是普通文件'],
+    };
+  }
+  if (lst.size > MAX_IMPLICIT_EXTRA_MODEL_YAML_BYTES) {
+    return {
+      exists: true,
+      yamlPath,
+      isSafe: false,
+      reasons: [`安装目录 extra_model_paths.yaml 体积超出 ${MAX_IMPLICIT_EXTRA_MODEL_YAML_BYTES} 字节安全上限`],
+    };
+  }
+
+  const realCodeDir = resolveSafeLocalRealDirSync(comfyCodeDir, platform);
+  const realYaml = resolveSafeLocalRealFileSync(yamlPath, platform);
+  if (!realCodeDir || !realYaml || !isPathInsideRoot(realCodeDir, realYaml, { allowEqual: false })) {
+    return {
+      exists: true,
+      yamlPath,
+      isSafe: false,
+      reasons: ['安装目录 extra_model_paths.yaml 未通过非重解析本地路径核验'],
+    };
+  }
+
+  let content: string;
+  try {
+    const rawBuf = readFileSync(realYaml);
+    if (rawBuf.includes(0)) {
+      return {
+        exists: true,
+        yamlPath: realYaml,
+        isSafe: false,
+        reasons: ['安装目录 extra_model_paths.yaml 包含非法二进制空字节'],
+      };
+    }
+    content = rawBuf.toString('utf8');
+  } catch (err) {
+    return {
+      exists: true,
+      yamlPath: realYaml,
+      isSafe: false,
+      reasons: [`读取安装目录 extra_model_paths.yaml 失败：${err instanceof Error ? err.message : String(err)}`],
+    };
+  }
+
+  const reasons: string[] = [];
+  const sections = new Map<string, Record<string, string[]>>();
+  let currentSection: string | null = null;
+  let multilineKey: string | null = null;
+  let multilineIndent = 0;
+
+  const lines = content.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNo = i + 1;
+    const rawLine = lines[i]!;
+    const withoutComment = rawLine.replace(/\s+#.*$/, '').replace(/^#.*$/, '');
+    if (!withoutComment.trim()) continue;
+
+    const trimmed = withoutComment.trim();
+    if (
+      trimmed === '---' ||
+      trimmed === '...' ||
+      /(?:^|\s)[&*!][^\s]+/.test(trimmed) ||
+      /(?:^|\s)<<\s*:/.test(trimmed) ||
+      /[{}[\]]/.test(trimmed)
+    ) {
+      reasons.push(`第 ${lineNo} 行包含高级 YAML 语法（锚点/标签/流式结构），无法保证与后端 PyYAML 解析一致`);
+      continue;
+    }
+
+    const indentMatch = /^(\s*)/.exec(withoutComment);
+    const indent = indentMatch ? indentMatch[1]!.length : 0;
+
+    if (multilineKey && currentSection && indent > multilineIndent) {
+      const cleanedVal = trimmed.replace(/^['"]|['"]$/g, '').trim();
+      if (cleanedVal) {
+        const bucket = sections.get(currentSection)!;
+        bucket[multilineKey] = [...(bucket[multilineKey] ?? []), cleanedVal];
+      }
+      continue;
+    }
+    multilineKey = null;
+
+    if (indent === 0 && trimmed.endsWith(':')) {
+      currentSection = trimmed.slice(0, -1).trim();
+      if (!currentSection) {
+        reasons.push(`第 ${lineNo} 行存在空配置段名`);
+        continue;
+      }
+      if (!sections.has(currentSection)) {
+        sections.set(currentSection, Object.create(null));
+      }
+      continue;
+    }
+
+    if (currentSection && indent > 0) {
+      const colonIdx = trimmed.indexOf(':');
+      if (colonIdx <= 0) {
+        reasons.push(`第 ${lineNo} 行 YAML 键值对语法无法严格核验：${trimmed}`);
+        continue;
+      }
+      const key = trimmed.slice(0, colonIdx).trim();
+      const rawVal = trimmed.slice(colonIdx + 1).trim();
+      const bucket = sections.get(currentSection)!;
+      if (rawVal === '|' || rawVal === '>' || rawVal === '|-' || rawVal === '>-') {
+        multilineKey = key;
+        multilineIndent = indent;
+        bucket[key] = bucket[key] ?? [];
+      } else {
+        const unquoted = rawVal.replace(/^['"]|['"]$/g, '').trim();
+        if (unquoted) {
+          bucket[key] = [...(bucket[key] ?? []), unquoted];
+        }
+      }
+      continue;
+    }
+
+    reasons.push(`第 ${lineNo} 行存在游离或无法核验的 YAML 行：${trimmed}`);
+  }
+
+  for (const [sectionName, kv] of sections) {
+    const rawBase = kv.base_path?.[0]?.trim() ?? '';
+    let baseDir = realCodeDir;
+    if (rawBase) {
+      if (isUncOrRemotePath(rawBase) || hasParentTraversalSegment(rawBase)) {
+        reasons.push(`段「${sectionName}」的 base_path 非法（UNC 或父目录穿越）：${rawBase}`);
+        continue;
+      }
+      if (path.isAbsolute(rawBase)) {
+        const trustedBase = resolveSafeLocalRealDirSync(rawBase, platform);
+        if (!trustedBase) {
+          reasons.push(`段「${sectionName}」的绝对 base_path 未通过本地非符号链接校验：${rawBase}`);
+          continue;
+        }
+        baseDir = trustedBase;
+      } else {
+        const lexicalBase = path.resolve(realCodeDir, rawBase);
+        const trustedRelBase = resolveSafeLocalRealDirSync(lexicalBase, platform);
+        if (
+          !isPathInsideRoot(realCodeDir, lexicalBase, { allowEqual: true }) ||
+          !trustedRelBase ||
+          !isPathInsideRoot(realCodeDir, trustedRelBase, { allowEqual: true })
+        ) {
+          reasons.push(`段「${sectionName}」的相对 base_path 越界或包含符号链接：${rawBase}`);
+          continue;
+        }
+        baseDir = trustedRelBase;
+      }
+    }
+
+    for (const [key, values] of Object.entries(kv)) {
+      if (key === 'base_path') continue;
+      if (key === 'is_default') {
+        const flagVal = (values[0] ?? '').toLowerCase();
+        if (flagVal && flagVal !== 'true' && flagVal !== 'false') {
+          reasons.push(`段「${sectionName}」的 is_default 值非法：${flagVal}`);
+        }
+        continue;
+      }
+      if (!SAFE_EXTRA_MODEL_PATHS_ALLOWED_KEYS.has(key)) {
+        reasons.push(`段「${sectionName}」包含禁止隐式加载的配置键「${key}」`);
+        continue;
+      }
+      for (const rawEntry of values) {
+        for (const sub of rawEntry.split(/\r?\n/)) {
+          const cleaned = sub.trim();
+          if (!cleaned) continue;
+          if (isUncOrRemotePath(cleaned) || hasParentTraversalSegment(cleaned)) {
+            reasons.push(`段「${sectionName}」键「${key}」含 UNC/父目录穿越条目：${cleaned}`);
+            continue;
+          }
+          if (path.isAbsolute(cleaned)) {
+            const trustedAbs = resolveSafeLocalRealDirSync(cleaned, platform);
+            if (!trustedAbs) {
+              reasons.push(`段「${sectionName}」键「${key}」绝对路径未通过安全目录校验：${cleaned}`);
+            }
+            continue;
+          }
+          const resolved = path.resolve(baseDir, cleaned);
+          if (!isPathInsideRoot(baseDir, resolved, { allowEqual: true })) {
+            reasons.push(`段「${sectionName}」键「${key}」相对路径越出 base_path 边界：${cleaned}`);
+            continue;
+          }
+          if (existsSync(resolved)) {
+            const trustedRel = resolveSafeLocalRealDirSync(resolved, platform);
+            if (!trustedRel || !isPathInsideRoot(baseDir, trustedRel, { allowEqual: true })) {
+              reasons.push(`段「${sectionName}」键「${key}」指向符号链接/联接或越界目录：${cleaned}`);
+            }
+          } else {
+            // Nonexistent relative subdir: still ensure no existing ancestor segment is a symlink/reparse point!
+            try {
+              const checked = validateLocalFilesystemPathSync(resolved, {
+                labelZh: `extra_model_paths ${key}`,
+                requireExists: false,
+                platform,
+              });
+              if (!isPathInsideRoot(baseDir, checked.realPath, { allowEqual: true })) {
+                reasons.push(`段「${sectionName}」键「${key}」祖先解析越出 base_path 边界：${cleaned}`);
+              }
+            } catch {
+              reasons.push(`段「${sectionName}」键「${key}」包含非法或重解析祖先路径：${cleaned}`);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    exists: true,
+    yamlPath: realYaml,
+    isSafe: reasons.length === 0,
+    reasons,
+  };
+}
+
 export function parseExtraModelPathsYaml(
   yamlContent: string,
   configFilePath: string,

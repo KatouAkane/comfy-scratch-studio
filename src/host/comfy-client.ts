@@ -1,8 +1,10 @@
+import { createHash, randomBytes } from 'node:crypto';
 import { access, open, readdir, stat } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
+import type { Duplex } from 'node:stream';
 import type { ComfyPromptGraph, ComfySystemStatsPayload } from '../shared/index.js';
 import { extractRuntimeModelPathsFromArgv, mergeParsedExtraModelPaths, type ParsedExtraModelPaths } from './distro-detector.js';
 import {
@@ -97,6 +99,8 @@ export interface ComfyWsSession {
   readonly clientId: string;
   readonly wsUrl: string;
   readonly isOpen: boolean;
+  /** Observed TCP peer IP address connected by the pinned socket (W3R-05). */
+  readonly connectedPeerAddress?: string;
   close(): void;
 }
 
@@ -112,12 +116,35 @@ export interface SharedModelsCatalog {
   readonly controlnetModels: readonly string[];
 }
 
+export interface ComfyPinnedHttpRequestParams {
+  readonly targetUrl: URL;
+  readonly dest: ResolvedComfyDestination;
+  readonly method: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body?: string | Uint8Array | Buffer;
+  readonly signal?: AbortSignal;
+  readonly tlsServername?: string;
+}
+
+export type ComfyPinnedHttpTransport = (
+  params: ComfyPinnedHttpRequestParams,
+) => Promise<Response>;
+
 export interface ComfyClientOptions {
   readonly getBaseUrl: () => string;
   readonly getTrustedRemoteOrigins?: () => ReadonlySet<string>;
   readonly dnsLookup?: DnsLookupFn;
   readonly defaultTimeoutMs?: number;
+  /**
+   * Legacy fetch override (permitted ONLY when resolved target hostname is already an IP literal;
+   * non-IP hostnames require `pinnedHttpTransport` or the default pinned Node HTTP/HTTPS client
+   * so DNS pinning + preserved Host + TLS SNI/identity checks can never be bypassed).
+   */
   readonly fetchImpl?: typeof fetch;
+  /** Pinned-IP aware HTTP transport receiving validated `dest.pinnedIp`, `Host`, and `tlsServername`. */
+  readonly pinnedHttpTransport?: ComfyPinnedHttpTransport;
+  /** Optional trusted CA certificate(s) for HTTPS/WSS connections (rejectUnauthorized always remains true). */
+  readonly tlsCa?: string | Buffer | ReadonlyArray<string | Buffer>;
 }
 
 function normalizeBaseUrl(rawBaseUrl: string): string {
@@ -575,6 +602,298 @@ function createTimeoutSignal(timeoutMs: number, externalSignal?: AbortSignal): {
   };
 }
 
+const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const MAX_WS_FRAME_BYTES = 64 * 1024 * 1024;
+
+function buildPinnedLookupFn(dest: ResolvedComfyDestination): NonNullable<http.RequestOptions['lookup']> {
+  return ((
+    _hostname: string,
+    optionsOrCb: unknown,
+    maybeCb?: (...args: unknown[]) => void,
+  ) => {
+    const cb = typeof optionsOrCb === 'function' ? (optionsOrCb as (...args: unknown[]) => void) : maybeCb;
+    const opts = typeof optionsOrCb === 'object' && optionsOrCb !== null ? (optionsOrCb as { all?: boolean }) : {};
+    if (!cb) return;
+    if (opts.all) {
+      cb(null, [{ address: dest.pinnedIp, family: dest.pinnedFamily }]);
+    } else {
+      cb(null, dest.pinnedIp, dest.pinnedFamily);
+    }
+  }) as unknown as NonNullable<http.RequestOptions['lookup']>;
+}
+
+function writeMaskedWsControlFrame(socket: Duplex, opcode: number, payload: Buffer): void {
+  if (socket.destroyed || !socket.writable) return;
+  const trimmed = payload.subarray(0, 125);
+  const maskKey = randomBytes(4);
+  const frame = Buffer.allocUnsafe(2 + 4 + trimmed.length);
+  frame[0] = 0x80 | (opcode & 0x0f);
+  frame[1] = 0x80 | trimmed.length;
+  maskKey.copy(frame, 2);
+  for (let i = 0; i < trimmed.length; i += 1) {
+    frame[6 + i] = trimmed[i]! ^ maskKey[i & 3]!;
+  }
+  try {
+    socket.write(frame);
+  } catch {
+    // ignore write on closing socket
+  }
+}
+
+async function connectPinnedNodeWebSocket(params: {
+  readonly targetUrl: URL;
+  readonly dest: ResolvedComfyDestination;
+  readonly clientId: string;
+  readonly connectTimeoutMs: number;
+  readonly tlsCa?: string | Buffer | ReadonlyArray<string | Buffer>;
+  readonly onEvent: (event: ComfyWsMessageEvent) => void;
+  readonly onClose?: () => void;
+  readonly onError?: (err: Error) => void;
+}): Promise<ComfyWsSession> {
+  const isWss = params.targetUrl.protocol === 'wss:';
+  const wsKey = randomBytes(16).toString('base64');
+  const expectedAccept = createHash('sha1').update(`${wsKey}${WS_MAGIC_GUID}`).digest('base64');
+  const tlsServername = net.isIP(params.dest.hostname) === 0 ? params.dest.hostname : undefined;
+
+  const requestOpts: https.RequestOptions = {
+    protocol: isWss ? 'https:' : 'http:',
+    hostname: params.dest.hostname,
+    port: params.dest.port,
+    path: `${params.targetUrl.pathname}${params.targetUrl.search}`,
+    method: 'GET',
+    headers: {
+      Host: params.targetUrl.host,
+      Upgrade: 'websocket',
+      Connection: 'Upgrade',
+      'Sec-WebSocket-Key': wsKey,
+      'Sec-WebSocket-Version': '13',
+    },
+    lookup: buildPinnedLookupFn(params.dest),
+    ...(isWss
+      ? {
+          rejectUnauthorized: true,
+          ...(tlsServername ? { servername: tlsServername } : {}),
+          ...(params.tlsCa ? { ca: params.tlsCa as string | Buffer | Array<string | Buffer> } : {}),
+        }
+      : {}),
+  };
+
+  let closedByCaller = false;
+  let closeNotified = false;
+  let upgradedSocket: net.Socket | null = null;
+  let peerAddress: string | undefined;
+
+  const notifyClose = (): void => {
+    if (closeNotified) return;
+    closeNotified = true;
+    params.onClose?.();
+  };
+
+  let rxBuffer: Buffer = Buffer.alloc(0);
+  let fragOpcode = 0;
+  let fragChunks: Buffer[] = [];
+  let fragBytes = 0;
+
+  const dispatchDataFrame = (opcode: number, payload: Buffer): void => {
+    if (opcode === 0x1) {
+      const decoded = parseComfyJsonFrame(payload.toString('utf8'));
+      if (decoded) params.onEvent(decoded);
+    } else if (opcode === 0x2) {
+      const preview = parseComfyBinaryFrame(payload);
+      if (preview) {
+        params.onEvent({ kind: 'preview_binary', preview });
+      }
+    }
+  };
+
+  const pumpFrames = (chunk: Buffer, socket: net.Socket): void => {
+    if (chunk.length > 0) {
+      rxBuffer = rxBuffer.length > 0 ? Buffer.concat([rxBuffer, chunk]) : chunk;
+    }
+    while (rxBuffer.length >= 2) {
+      const b0 = rxBuffer[0]!;
+      const b1 = rxBuffer[1]!;
+      const fin = (b0 & 0x80) !== 0;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let payloadLen = b1 & 0x7f;
+      let offset = 2;
+
+      if (payloadLen === 126) {
+        if (rxBuffer.length < 4) return;
+        payloadLen = rxBuffer.readUInt16BE(2);
+        offset = 4;
+      } else if (payloadLen === 127) {
+        if (rxBuffer.length < 10) return;
+        const bigLen = rxBuffer.readBigUInt64BE(2);
+        if (bigLen > BigInt(MAX_WS_FRAME_BYTES)) {
+          socket.destroy(new Error('ComfyUI WebSocket frame exceeded safety limit'));
+          return;
+        }
+        payloadLen = Number(bigLen);
+        offset = 10;
+      }
+      if (payloadLen > MAX_WS_FRAME_BYTES) {
+        socket.destroy(new Error('ComfyUI WebSocket frame exceeded safety limit'));
+        return;
+      }
+
+      const maskLen = masked ? 4 : 0;
+      const totalFrameLen = offset + maskLen + payloadLen;
+      if (rxBuffer.length < totalFrameLen) return;
+
+      let payload = Buffer.from(rxBuffer.subarray(offset + maskLen, totalFrameLen));
+      if (masked) {
+        const maskKey = rxBuffer.subarray(offset, offset + 4);
+        for (let i = 0; i < payload.length; i += 1) {
+          payload[i] = payload[i]! ^ maskKey[i & 3]!;
+        }
+      }
+      rxBuffer = rxBuffer.subarray(totalFrameLen);
+
+      if (opcode === 0x8) {
+        writeMaskedWsControlFrame(socket, 0x8, payload.subarray(0, 2));
+        socket.end();
+        return;
+      }
+      if (opcode === 0x9) {
+        writeMaskedWsControlFrame(socket, 0xa, payload);
+        continue;
+      }
+      if (opcode === 0xa) {
+        continue;
+      }
+
+      if (opcode === 0x1 || opcode === 0x2) {
+        if (fin) {
+          dispatchDataFrame(opcode, payload);
+        } else {
+          fragOpcode = opcode;
+          fragChunks = [payload];
+          fragBytes = payload.length;
+        }
+      } else if (opcode === 0x0 && fragOpcode !== 0) {
+        fragBytes += payload.length;
+        if (fragBytes > MAX_WS_FRAME_BYTES) {
+          socket.destroy(new Error('ComfyUI WebSocket fragmented message exceeded safety limit'));
+          return;
+        }
+        fragChunks.push(payload);
+        if (fin) {
+          const full = Buffer.concat(fragChunks);
+          const op = fragOpcode;
+          fragOpcode = 0;
+          fragChunks = [];
+          fragBytes = 0;
+          dispatchDataFrame(op, full);
+        }
+      }
+    }
+  };
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const req = (isWss ? https.request : http.request)(requestOpts);
+
+    const failHandshake = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        req.destroy();
+      } catch {
+        // ignore
+      }
+      reject(err);
+    };
+
+    const timer = setTimeout(() => {
+      failHandshake(new Error(`ComfyUI WebSocket handshake timed out after ${params.connectTimeoutMs}ms`));
+    }, params.connectTimeoutMs);
+
+    req.on('response', (res) => {
+      const status = res.statusCode ?? 0;
+      const loc = Array.isArray(res.headers.location) ? res.headers.location[0] : res.headers.location;
+      res.resume();
+      if (status >= 300 && status < 400) {
+        failHandshake(
+          new EnvSecurityError(
+            'E_ENV_REDIRECT_BLOCKED',
+            403,
+            `ComfyUI WebSocket 握手返回重定向（HTTP ${status} -> ${loc ?? '未指定'}），已拒绝跟随。`,
+          ),
+        );
+        return;
+      }
+      failHandshake(new Error(`ComfyUI WebSocket upgrade rejected with HTTP ${status}`));
+    });
+
+    req.on('upgrade', (res, socket, head) => {
+      const acceptHeader = res.headers['sec-websocket-accept'];
+      const upgradeHeader = String(res.headers.upgrade ?? '').toLowerCase();
+      if (
+        res.statusCode !== 101 ||
+        upgradeHeader !== 'websocket' ||
+        acceptHeader !== expectedAccept
+      ) {
+        socket.destroy();
+        failHandshake(new Error('ComfyUI WebSocket handshake failed Sec-WebSocket-Accept validation'));
+        return;
+      }
+      if (settled) {
+        socket.destroy();
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      upgradedSocket = socket;
+      peerAddress = socket.remoteAddress || params.dest.pinnedIp;
+
+      socket.on('data', (chunk: Buffer) => {
+        pumpFrames(chunk, socket);
+      });
+      socket.on('close', () => {
+        notifyClose();
+      });
+      socket.on('error', (err) => {
+        if (!closedByCaller) {
+          params.onError?.(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+
+      if (head && head.length > 0) {
+        pumpFrames(head, socket);
+      }
+      resolve();
+    });
+
+    req.on('error', (err) => {
+      failHandshake(err instanceof Error ? err : new Error(String(err)));
+    });
+
+    req.end();
+  });
+
+  return {
+    clientId: params.clientId,
+    wsUrl: params.targetUrl.toString(),
+    ...(peerAddress ? { connectedPeerAddress: peerAddress } : {}),
+    get isOpen(): boolean {
+      return !closedByCaller && Boolean(upgradedSocket && !upgradedSocket.destroyed);
+    },
+    close(): void {
+      if (closedByCaller) return;
+      closedByCaller = true;
+      if (upgradedSocket && !upgradedSocket.destroyed) {
+        writeMaskedWsControlFrame(upgradedSocket, 0x8, Buffer.alloc(0));
+        upgradedSocket.end();
+        upgradedSocket.destroy();
+      }
+      notifyClose();
+    },
+  };
+}
+
 async function sendPinnedNodeComfyHttpRequest(params: {
   readonly targetUrl: URL;
   readonly dest: ResolvedComfyDestination;
@@ -582,6 +901,7 @@ async function sendPinnedNodeComfyHttpRequest(params: {
   readonly headers?: Record<string, string>;
   readonly body?: string | Uint8Array | Buffer;
   readonly signal?: AbortSignal;
+  readonly tlsCa?: string | Buffer | ReadonlyArray<string | Buffer>;
 }): Promise<Response> {
   if (params.signal?.aborted) {
     throw params.signal.reason ?? new Error('Aborted');
@@ -605,30 +925,21 @@ async function sendPinnedNodeComfyHttpRequest(params: {
     reqHeaders['content-length'] = String(bodyBuf.byteLength);
   }
 
-  const pinnedLookup = ((
-    _hostname: string,
-    optionsOrCb: unknown,
-    maybeCb?: (...args: unknown[]) => void,
-  ) => {
-    const cb = typeof optionsOrCb === 'function' ? (optionsOrCb as (...args: unknown[]) => void) : maybeCb;
-    const opts = typeof optionsOrCb === 'object' && optionsOrCb !== null ? (optionsOrCb as { all?: boolean }) : {};
-    if (!cb) return;
-    if (opts.all) {
-      cb(null, [{ address: params.dest.pinnedIp, family: params.dest.pinnedFamily }]);
-    } else {
-      cb(null, params.dest.pinnedIp, params.dest.pinnedFamily);
-    }
-  }) as unknown as NonNullable<http.RequestOptions['lookup']>;
-
-  const requestOpts: http.RequestOptions & { servername?: string } = {
+  const requestOpts: https.RequestOptions = {
     protocol: params.targetUrl.protocol,
     hostname: params.dest.hostname,
     port: params.dest.port,
     path: `${params.targetUrl.pathname}${params.targetUrl.search}`,
     method: params.method,
     headers: reqHeaders,
-    lookup: pinnedLookup,
-    ...(isHttps && net.isIP(params.dest.hostname) === 0 ? { servername: params.dest.hostname } : {}),
+    lookup: buildPinnedLookupFn(params.dest),
+    ...(isHttps
+      ? {
+          rejectUnauthorized: true,
+          ...(net.isIP(params.dest.hostname) === 0 ? { servername: params.dest.hostname } : {}),
+          ...(params.tlsCa ? { ca: params.tlsCa as string | Buffer | Array<string | Buffer> } : {}),
+        }
+      : {}),
   };
 
   return await new Promise<Response>((resolve, reject) => {
@@ -724,6 +1035,8 @@ export class ComfyClient {
   private readonly defaultTimeoutMs: number;
   private readonly fetchFn: typeof fetch;
   private readonly hasCustomFetchImpl: boolean;
+  private readonly pinnedHttpTransport?: ComfyPinnedHttpTransport;
+  private readonly tlsCa?: string | Buffer | ReadonlyArray<string | Buffer>;
 
   constructor(options: ComfyClientOptions) {
     this.getBaseUrlFn = options.getBaseUrl;
@@ -736,6 +1049,12 @@ export class ComfyClient {
     this.defaultTimeoutMs = Math.max(250, options.defaultTimeoutMs ?? 10_000);
     this.hasCustomFetchImpl = Boolean(options.fetchImpl);
     this.fetchFn = options.fetchImpl ?? fetch;
+    if (options.pinnedHttpTransport) {
+      this.pinnedHttpTransport = options.pinnedHttpTransport;
+    }
+    if (options.tlsCa) {
+      this.tlsCa = options.tlsCa;
+    }
   }
 
   get baseUrl(): string {
@@ -769,22 +1088,52 @@ export class ComfyClient {
       );
     }
 
-    const resp = this.hasCustomFetchImpl
-      ? await this.fetchFn(targetUrl.toString(), {
-          method: init.method,
-          ...(init.headers ? { headers: init.headers } : {}),
-          ...(init.body !== undefined ? { body: init.body as BodyInit } : {}),
-          redirect: 'manual',
-          ...(init.signal ? { signal: init.signal } : {}),
-        })
-      : await sendPinnedNodeComfyHttpRequest({
-          targetUrl,
-          dest,
-          method: init.method,
-          ...(init.headers ? { headers: init.headers } : {}),
-          ...(init.body !== undefined ? { body: init.body } : {}),
-          ...(init.signal ? { signal: init.signal } : {}),
-        });
+    const reqHeaders: Record<string, string> = { ...(init.headers ?? {}) };
+    if (!Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'host')) {
+      reqHeaders.host = targetUrl.host;
+    }
+    const tlsServername =
+      targetUrl.protocol === 'https:' && net.isIP(dest.hostname) === 0 ? dest.hostname : undefined;
+
+    let resp: Response;
+    if (this.pinnedHttpTransport) {
+      resp = await this.pinnedHttpTransport({
+        targetUrl,
+        dest,
+        method: init.method,
+        headers: reqHeaders,
+        ...(init.body !== undefined ? { body: init.body } : {}),
+        ...(init.signal ? { signal: init.signal } : {}),
+        ...(tlsServername ? { tlsServername } : {}),
+      });
+    } else if (this.hasCustomFetchImpl) {
+      // W3R-05: A plain Fetch API implementation cannot bind socket IP lookup + TLS SNI for domain names.
+      // Permit legacy `fetchImpl` ONLY when hostname is already an IP literal matching `dest.pinnedIp`!
+      if (net.isIP(dest.hostname) === 0) {
+        throw new EnvSecurityError(
+          'E_ENV_UNPINNED_TRANSPORT',
+          403,
+          `自定义 fetchImpl 无法对域名端点「${dest.hostname}」强制绑定已核验 IP（${dest.pinnedIp}）与 TLS 身份校验，已拒绝未钉扎传输；请改用默认钉扎传输或 pinnedHttpTransport。`,
+        );
+      }
+      resp = await this.fetchFn(targetUrl.toString(), {
+        method: init.method,
+        ...(init.headers ? { headers: init.headers } : {}),
+        ...(init.body !== undefined ? { body: init.body as BodyInit } : {}),
+        redirect: 'manual',
+        ...(init.signal ? { signal: init.signal } : {}),
+      });
+    } else {
+      resp = await sendPinnedNodeComfyHttpRequest({
+        targetUrl,
+        dest,
+        method: init.method,
+        ...(init.headers ? { headers: init.headers } : {}),
+        ...(init.body !== undefined ? { body: init.body } : {}),
+        ...(init.signal ? { signal: init.signal } : {}),
+        ...(this.tlsCa ? { tlsCa: this.tlsCa } : {}),
+      });
+    }
 
     if (
       (resp.status >= 300 && resp.status < 400) ||
@@ -1277,105 +1626,18 @@ export class ComfyClient {
   }): Promise<ComfyWsSession> {
     const dest = await this.resolveValidatedDestination();
     const wsUrl = deriveComfyWsUrl(dest.origin, params.clientId);
+    const targetUrl = new URL(wsUrl);
     const connectTimeoutMs = Math.max(250, params.connectTimeoutMs ?? 5_000);
-    const ws = new WebSocket(wsUrl);
-    ws.binaryType = 'arraybuffer';
-
-    let closedByCaller = false;
-    let closeNotified = false;
-
-    const notifyClose = (): void => {
-      if (closeNotified) return;
-      closeNotified = true;
-      params.onClose?.();
-    };
-
-    ws.addEventListener('message', (ev) => {
-      if (typeof ev.data === 'string') {
-        const decoded = parseComfyJsonFrame(ev.data);
-        if (decoded) params.onEvent(decoded);
-        return;
-      }
-      if (ev.data instanceof ArrayBuffer) {
-        const preview = parseComfyBinaryFrame(Buffer.from(ev.data));
-        if (preview) {
-          params.onEvent({ kind: 'preview_binary', preview });
-        }
-        return;
-      }
-      if (typeof Blob !== 'undefined' && ev.data instanceof Blob) {
-        void ev.data.arrayBuffer().then((ab) => {
-          const preview = parseComfyBinaryFrame(Buffer.from(ab));
-          if (preview) {
-            params.onEvent({ kind: 'preview_binary', preview });
-          }
-        });
-      }
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-        reject(new Error(`ComfyUI WebSocket handshake timed out after ${connectTimeoutMs}ms`));
-      }, connectTimeoutMs);
-
-      ws.addEventListener(
-        'open',
-        () => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolve();
-        },
-        { once: true },
-      );
-
-      ws.addEventListener(
-        'error',
-        () => {
-          if (!settled) {
-            settled = true;
-            clearTimeout(timer);
-            reject(new Error(`ComfyUI WebSocket failed to connect to ${wsUrl}`));
-          }
-        },
-        { once: true },
-      );
-    });
-
-    ws.addEventListener('close', () => {
-      notifyClose();
-    });
-    ws.addEventListener('error', () => {
-      if (!closedByCaller) {
-        params.onError?.(new Error('ComfyUI WebSocket stream error'));
-      }
-    });
-
-    return {
+    return await connectPinnedNodeWebSocket({
+      targetUrl,
+      dest,
       clientId: params.clientId,
-      wsUrl,
-      get isOpen(): boolean {
-        return !closedByCaller && ws.readyState === WebSocket.OPEN;
-      },
-      close(): void {
-        if (closedByCaller) return;
-        closedByCaller = true;
-        try {
-          ws.close();
-        } catch {
-          // ignore
-        }
-        notifyClose();
-      },
-    };
+      connectTimeoutMs,
+      ...(this.tlsCa ? { tlsCa: this.tlsCa } : {}),
+      onEvent: params.onEvent,
+      ...(params.onClose ? { onClose: params.onClose } : {}),
+      ...(params.onError ? { onError: params.onError } : {}),
+    });
   }
 
   async discoverModels(

@@ -13,8 +13,13 @@ import type {
   SimulatorMode,
 } from '../shared/index.js';
 import { Rx9070XtSimulator } from '../simulator/index.js';
-import { resolveDistroLayout, type ParsedExtraModelPaths } from './distro-detector.js';
 import {
+  auditImplicitComfyExtraModelPathsYaml,
+  resolveDistroLayout,
+  type ParsedExtraModelPaths,
+} from './distro-detector.js';
+import {
+  EnvSecurityError,
   type ExecutionTrustContext,
   formatUrlOriginFromParts,
   resolveSafeLocalRealDirSync,
@@ -274,6 +279,21 @@ export async function prepareComfyLaunchSpec(params: {
     ...(effectiveTrustContext ? { trustContext: effectiveTrustContext } : {}),
   });
   const pythonCommand = verifiedPython.pythonExecPath;
+
+  // W3R-07: ComfyUI v0.3.27 `main.py` lines 21-28 unconditionally auto-loads `<comfyCodeDir>/extra_model_paths.yaml`
+  // BEFORE processing `--extra-model-paths-config`! Refuse managed launch if an implicit YAML next to `main.py`
+  // contains ANY filtered/unsafe/symlink/UNC/traversal entry or is itself a symlink, so filtered config can NEVER
+  // be silently consumed by the backend!
+  const implicitYamlAudit = auditImplicitComfyExtraModelPathsYaml(effectiveCodeDir);
+  if (implicitYamlAudit.exists && !implicitYamlAudit.isSafe) {
+    throw new EnvSecurityError(
+      'E_ENV_UNSAFE_EXTRA_MODEL_PATHS',
+      400,
+      `检测到 ComfyUI 入口同目录存在未通过安全校验的 extra_model_paths.yaml（${implicitYamlAudit.yamlPath}），` +
+        `固定版本 ComfyUI v0.3.27 启动时会先隐式加载该文件，已拒绝托管启动以防消费被过滤条目：` +
+        `${implicitYamlAudit.reasons.slice(0, 3).join('；')}。请清理该文件中的非法/越界/联接条目后重试。`,
+    );
+  }
 
   // W3R-07: Materialize ONE dedicated Host-sanitized launch YAML containing ONLY verified safe
   // directories; NEVER pass raw install-root or Desktop `extra_model_paths.yaml` directly to ComfyUI!
@@ -771,9 +791,15 @@ export class ProcessManager {
    * critical section so concurrent `ensureReady()` calls when an external backend drops can NEVER
    * race past `probeReadyFn` to spawn duplicate processes!
    */
-  async ensureReady(): Promise<string> {
+  async ensureReady(options?: { readonly requireManagedChild?: boolean }): Promise<string> {
     if (this.transitionPromise) {
-      return this.transitionPromise;
+      const baseUrl = await this.transitionPromise;
+      if (options?.requireManagedChild && this.ownershipMode !== 'managed_child') {
+        throw new Error(
+          `当前后端归属为 ${this.ownershipMode}，未满足 managed_child 独占子进程恢复要求。`,
+        );
+      }
+      return baseUrl;
     }
 
     const runEnsureFlow = async (): Promise<string> => {
@@ -781,10 +807,15 @@ export class ProcessManager {
         (this.currentState === 'ready_idle' || this.currentState === 'executing') &&
         (await this.probeReadyFn(1_200))
       ) {
+        if (options?.requireManagedChild && this.ownershipMode !== 'managed_child') {
+          throw new Error(
+            `当前已运行实例归属为 ${this.ownershipMode}，无法作为 managed_child 恢复。`,
+          );
+        }
         await this.syncPriorityPolicy();
         return this.activeBaseUrl;
       }
-      return await this.performColdStart();
+      return await this.performColdStart(options);
     };
 
     const work = runEnsureFlow();
@@ -946,10 +977,15 @@ export class ProcessManager {
     );
   }
 
-  private async performColdStart(): Promise<string> {
+  private async performColdStart(options?: {
+    readonly requireManagedChild?: boolean;
+  }): Promise<string> {
     this.setState('starting');
     try {
       if (this.settings.simulatorMode === 'rx9070xt_twin') {
+        if (options?.requireManagedChild) {
+          throw new Error('当前处于仿真模式，无法以 managed_child 归属启动真实子进程。');
+        }
         const sim = this.getOrCreateSimulator();
         if (this.prepareSimulatorBeforeStart) {
           await this.prepareSimulatorBeforeStart(sim);
@@ -975,6 +1011,14 @@ export class ProcessManager {
       });
       this.resolvedBaseUrl = validatedTarget.normalizedUrl;
       if (await this.probeReadyFn(1_000)) {
+        // W3R-04: When caller explicitly requires restoring a `managed_child` ownership,
+        // NEVER silently degrade into `external_attached`!
+        if (options?.requireManagedChild) {
+          this.managedExternalInstance = false;
+          throw new Error(
+            `目标地址（${this.resolvedBaseUrl}）已被外部实例占用，无法恢复原 managed_child 受管子进程归属。`,
+          );
+        }
         this.managedExternalInstance = true;
         this.currentGeneration += 1;
         this.setState('ready_idle');
@@ -1035,6 +1079,15 @@ export class ProcessManager {
         ...(this.dshHome ? { dshHome: this.dshHome } : {}),
         ...(effectiveTrustContext ? { trustContext: effectiveTrustContext } : {}),
       });
+      // W3R-07: Final pre-spawn TOCTOU guard against implicit `<comfyCodeDir>/extra_model_paths.yaml`
+      const finalImplicitYamlAudit = auditImplicitComfyExtraModelPathsYaml(spec.cwd);
+      if (finalImplicitYamlAudit.exists && !finalImplicitYamlAudit.isSafe) {
+        throw new EnvSecurityError(
+          'E_ENV_UNSAFE_EXTRA_MODEL_PATHS',
+          400,
+          `启动前复核发现 ComfyUI 入口同目录存在不安全的 extra_model_paths.yaml，已阻断启动：${finalImplicitYamlAudit.reasons.slice(0, 3).join('；')}`,
+        );
+      }
       const launchSpec = pinnedImpact ? {
         ...spec,
         args: ['-B', '-X', 'pycache_prefix=' + path.join(this.runtimeTempDir, 'pycache-' + randomUUID()), ...spec.args],
