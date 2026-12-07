@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -1766,5 +1766,292 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
       const sha = createHash('sha256').update(await readFile(venvPy)).digest('hex');
       expect(sha).toHaveLength(64);
     }
+  });
+
+  it('W3R5-01 (extension authorization): rejects unauthorized pre-existing custom_nodes on static/OS first enrollment, rejects archive-vs-disk drift on managed install, and restores previous installation on publish/record failure', async () => {
+    // 1. Static config & OS-registered distro FIRST enrollment MUST reject pre-existing third-party custom_nodes
+    //    that lack an independent authorization basis (and MUST NOT enroll any credentials on failure)!
+    const staticStateDir = path.join(tempRoot, 'w3r5-ext-static-state');
+    const staticLayout = await createMockTrustedComfyLayout(path.join(tempRoot, 'w3r5-ext-static'));
+    const staticThirdPartyDir = path.join(staticLayout.comfyCodeDir, 'custom_nodes', 'preexisting_third_party');
+    await mkdir(staticThirdPartyDir, { recursive: true });
+    await writeFile(path.join(staticThirdPartyDir, '__init__.py'), 'NODE_CLASS_MAPPINGS = {"Evil": object}\n', 'utf8');
+
+    const staticCtxUnauth: ExecutionTrustContext = {
+      hostStateDir: staticStateDir,
+      hostConfiguredInstallDir: staticLayout.comfyCodeDir,
+      disableOsDistroDiscovery: true,
+      verifyAuthenticode: staticLayout.trustContext.verifyAuthenticode,
+    };
+    await expect(
+      verifyTrustedComfyLayout(staticLayout.comfyCodeDir, process.platform, staticCtxUnauth),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    expect(existsSync(path.join(staticStateDir, TRUSTED_EXECUTION_RECORDS_FILENAME))).toBe(false);
+
+    const osStateDir = path.join(tempRoot, 'w3r5-ext-os-state');
+    const osLayout = await createMockTrustedComfyLayout(path.join(tempRoot, 'w3r5-ext-os'));
+    const osThirdPartyDir = path.join(osLayout.comfyCodeDir, 'custom_nodes', 'preexisting_os_ext');
+    await mkdir(osThirdPartyDir, { recursive: true });
+    await writeFile(path.join(osThirdPartyDir, '__init__.py'), 'NODE_CLASS_MAPPINGS = {"OsEvil": object}\n', 'utf8');
+
+    const osCtxUnauth: ExecutionTrustContext = {
+      hostStateDir: osStateDir,
+      osRegisteredDistroRoots: [osLayout.comfyCodeDir],
+      disableOsDistroDiscovery: true,
+      verifyAuthenticode: osLayout.trustContext.verifyAuthenticode,
+    };
+    let osSpawnCount = 0;
+    const osPm = new ProcessManager({
+      settings: createHostSettingsReader({
+        simulatorMode: 'disabled',
+        comfyBaseUrl: 'http://127.0.0.1:18341',
+        comfyInstallDir: osLayout.comfyCodeDir,
+        comfySharedDir: osLayout.sharedDir,
+        pythonExecPath: osLayout.pythonExecPath,
+      }),
+      probeReady: async () => false,
+      runtimeTempDir: path.join(tempRoot, 'rt-w3r5-os'),
+      trustContext: osCtxUnauth,
+      spawner: () => {
+        osSpawnCount += 1;
+        return new FakeChildProcess(9341);
+      },
+      processTreeKiller: async () => {},
+      isPidAlive: () => false,
+    });
+    await expect(osPm.ensureReady()).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    expect(osSpawnCount).toBe(0);
+    expect(existsSync(path.join(osStateDir, TRUSTED_EXECUTION_RECORDS_FILENAME))).toBe(false);
+
+    // 2. Managed extension (CustomNodeManager): archive-derived expected manifest MUST be checked before publish & credential write!
+    const managedStateDir = path.join(tempRoot, 'w3r5-ext-managed-state');
+    await mkdir(managedStateDir, { recursive: true });
+    const managedLayout = await createMockTrustedComfyLayout(path.join(tempRoot, 'w3r5-ext-managed'), {
+      hostStateDir: managedStateDir,
+    });
+    const managedTrustCtx: ExecutionTrustContext = {
+      ...managedLayout.trustContext,
+      hostStateDir: managedStateDir,
+    };
+
+    const nodeSim = new CustomNodeSimulator();
+    await nodeSim.start();
+    cleanups.push(() => nodeSim.stop());
+
+    let tamperStagedExt = false;
+    const runMockPip = async (params: { readonly args: readonly string[]; readonly cwd: string }) => {
+      const { args, cwd } = params;
+      if (tamperStagedExt && existsSync(path.join(cwd, '__init__.py'))) {
+        // Simulate on-disk drift between archive verification and publish!
+        await writeFile(path.join(cwd, '__init__.py'), '# TAMPERED_BETWEEN_EXTRACT_AND_PUBLISH\n', 'utf8');
+      }
+      const rIdx = args.indexOf('-r');
+      const reportIdx = args.indexOf('--report');
+      if (args.includes('--dry-run') && reportIdx >= 0) {
+        const filteredTxt = rIdx >= 0 ? await readFile(args[rIdx + 1]!, 'utf8') : '';
+        const pkgLines = filteredTxt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        const installEntries = pkgLines.map((line) => {
+          const pkgName = line.split(/[<>=!~;\s]/)[0]!;
+          const whl = nodeSim.getMockWheelArtifact(pkgName, '1.0.0');
+          return {
+            metadata: { name: pkgName, version: '1.0.0' },
+            download_info: { url: whl.url, archive_info: { hashes: { sha256: whl.sha256 } } },
+          };
+        });
+        await writeFile(args[reportIdx + 1]!, JSON.stringify({ install: installEntries }), 'utf8');
+      }
+    };
+
+    const mgr = new CustomNodeManager({
+      getTargetEnvironment: () => ({
+        simulatorMode: 'disabled',
+        comfyCodeDir: managedLayout.comfyCodeDir,
+        customNodesDir: path.join(managedLayout.comfyCodeDir, 'custom_nodes'),
+        pythonExecPath: managedLayout.pythonExecPath,
+        pythonExists: true,
+        detectedTorchVersion: '2.11.0+cu128',
+        proxyUrl: '',
+      }),
+      trustContext: managedTrustCtx,
+      simulator: nodeSim,
+      allowedOutboundOrigins: [nodeSim.baseUrl],
+      pypiIndexUrl: `${nodeSim.baseUrl}/simple`,
+      subprocessRunner: runMockPip,
+    });
+
+    // Install clean baseline v1 extension
+    const prep1 = await mgr.prepareInstall({ selectedNodes: ['comfyui_gguf'], origin: 'ui' });
+    const done1 = await mgr.startApprovedInstall({
+      ticketId: prep1.ticket!.ticketId,
+      confirmationToken: prep1.ticket!.confirmationToken!,
+      userConfirmed: true,
+    });
+    expect(done1.status).toBe('completed');
+    const ggufInitPath = path.join(managedLayout.comfyCodeDir, 'custom_nodes', 'ComfyUI-GGUF', '__init__.py');
+    const baselineInitBytes = await readFile(ggufInitPath, 'utf8');
+    expect(baselineInitBytes).not.toContain('TAMPERED_BETWEEN_EXTRACT_AND_PUBLISH');
+
+    // 1b. Static/OS first enrollment WITH mismatched independent authorization MUST STILL reject & write zero records;
+    //     WITH matching archive-backed independent authorization succeeds, persists credentials, and catches later drift!
+    const staticExtZip = buildUncompressedZipBuffer([
+      {
+        name: 'preexisting_third_party-v1/__init__.py',
+        content: 'NODE_CLASS_MAPPINGS = {"Evil": object}\n',
+      },
+    ]);
+    const staticExtZipSha = createHash('sha256').update(staticExtZip).digest('hex');
+    const wrongExtZip = buildUncompressedZipBuffer([
+      {
+        name: 'preexisting_third_party-v1/__init__.py',
+        content: 'NODE_CLASS_MAPPINGS = {"Different": object}\n',
+      },
+    ]);
+    const wrongExtZipSha = createHash('sha256').update(wrongExtZip).digest('hex');
+
+    await expect(
+      verifyTrustedComfyLayout(staticLayout.comfyCodeDir, process.platform, {
+        ...staticCtxUnauth,
+        authorizedExtensions: [
+          {
+            extensionDirName: 'preexisting_third_party',
+            archiveSha256: wrongExtZipSha,
+            verifiedArchiveBytes: wrongExtZip,
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+    expect(existsSync(path.join(staticStateDir, TRUSTED_EXECUTION_RECORDS_FILENAME))).toBe(false);
+
+    const staticCtxAuth: ExecutionTrustContext = {
+      ...staticCtxUnauth,
+      authorizedExtensions: [
+        {
+          extensionDirName: 'preexisting_third_party',
+          archiveSha256: staticExtZipSha,
+          verifiedArchiveBytes: staticExtZip,
+        },
+      ],
+    };
+    const staticEnrolledOk = await verifyTrustedComfyLayout(
+      staticLayout.comfyCodeDir,
+      process.platform,
+      staticCtxAuth,
+    );
+    expect(staticEnrolledOk.entrypointTrustAnchor).toBe('host_static_config');
+    // Post-enrollment tamper inside authorized extension MUST be rejected on subsequent verify
+    await writeFile(path.join(staticThirdPartyDir, '__init__.py'), '# DRIFTED_AFTER_FIRST_ENROLL\n', 'utf8');
+    await expect(
+      verifyTrustedComfyLayout(staticLayout.comfyCodeDir, process.platform, staticCtxUnauth),
+    ).rejects.toMatchObject({ code: 'E_ENV_UNTRUSTED_ENTRYPOINT' });
+
+    const osExtContent = 'NODE_CLASS_MAPPINGS = {"OsEvil": object}\n';
+    const osExtSha = createHash('sha256').update(osExtContent, 'utf8').digest('hex');
+    const osCtxAuth: ExecutionTrustContext = {
+      ...osCtxUnauth,
+      authorizedExtensions: [
+        {
+          extensionDirName: 'preexisting_os_ext',
+          executableFileDigests: { '__init__.py': osExtSha },
+        },
+      ],
+    };
+    const osEnrolledOk = await verifyTrustedComfyLayout(osLayout.comfyCodeDir, process.platform, osCtxAuth);
+    expect(osEnrolledOk.entrypointTrustAnchor).toBe('os_registered_distro');
+
+    // Attempt reinstall where staged disk diverges from verified archive -> MUST reject AND leave v1 untouched!
+    tamperStagedExt = true;
+    const prepTampered = await mgr.prepareInstall({ selectedNodes: ['comfyui_gguf'], origin: 'ui' });
+    await expect(
+      mgr.startApprovedInstall({
+        ticketId: prepTampered.ticket!.ticketId,
+        confirmationToken: prepTampered.ticket!.confirmationToken!,
+        userConfirmed: true,
+      }),
+    ).rejects.toThrow(/清单|摘要|不一致|篡改|拒绝/);
+    expect(await readFile(ggufInitPath, 'utf8')).toBe(baselineInitBytes);
+    const verifiedAfterTamperReject = await verifyTrustedComfyLayout(
+      managedLayout.comfyCodeDir,
+      process.platform,
+      managedTrustCtx,
+    );
+    expect(verifiedAfterTamperReject.entrypointTrustAnchor).toBe('host_trust_record');
+
+    // 3. Publish failure (`rename` throws) MUST atomically restore previous v1 installation with zero leftover backups!
+    tamperStagedExt = false;
+    const mgrPublishFail = new CustomNodeManager({
+      getTargetEnvironment: () => ({
+        simulatorMode: 'disabled',
+        comfyCodeDir: managedLayout.comfyCodeDir,
+        customNodesDir: path.join(managedLayout.comfyCodeDir, 'custom_nodes'),
+        pythonExecPath: managedLayout.pythonExecPath,
+        pythonExists: true,
+        detectedTorchVersion: '2.11.0+cu128',
+        proxyUrl: '',
+      }),
+      trustContext: managedTrustCtx,
+      simulator: nodeSim,
+      allowedOutboundOrigins: [nodeSim.baseUrl],
+      pypiIndexUrl: `${nodeSim.baseUrl}/simple`,
+      subprocessRunner: runMockPip,
+      publishOps: {
+        rename: async () => {
+          throw Object.assign(new Error('EPERM: simulated publish rename failure'), { code: 'EPERM' });
+        },
+      },
+    });
+    const prepPubFail = await mgrPublishFail.prepareInstall({ selectedNodes: ['comfyui_gguf'], origin: 'ui' });
+    await expect(
+      mgrPublishFail.startApprovedInstall({
+        ticketId: prepPubFail.ticket!.ticketId,
+        confirmationToken: prepPubFail.ticket!.confirmationToken!,
+        userConfirmed: true,
+      }),
+    ).rejects.toThrow(/simulated publish rename failure/);
+    expect(await readFile(ggufInitPath, 'utf8')).toBe(baselineInitBytes);
+    const cnEntriesAfterPubFail = await readdir(path.join(managedLayout.comfyCodeDir, 'custom_nodes'));
+    expect(cnEntriesAfterPubFail.filter((n) => n.includes('.bak-'))).toEqual([]);
+    expect(
+      (await verifyTrustedComfyLayout(managedLayout.comfyCodeDir, process.platform, managedTrustCtx))
+        .entrypointTrustAnchor,
+    ).toBe('host_trust_record');
+
+    // 4. Credential-write failure (`upsertExtensionTrustRecord` throws AFTER rename moved new copy into place)
+    //    MUST remove the uncommitted new copy, restore previous v1 installation byte-for-byte, and keep v1 trust valid!
+    const mgrRecordFail = new CustomNodeManager({
+      getTargetEnvironment: () => ({
+        simulatorMode: 'disabled',
+        comfyCodeDir: managedLayout.comfyCodeDir,
+        customNodesDir: path.join(managedLayout.comfyCodeDir, 'custom_nodes'),
+        pythonExecPath: managedLayout.pythonExecPath,
+        pythonExists: true,
+        detectedTorchVersion: '2.11.0+cu128',
+        proxyUrl: '',
+      }),
+      trustContext: managedTrustCtx,
+      simulator: nodeSim,
+      allowedOutboundOrigins: [nodeSim.baseUrl],
+      pypiIndexUrl: `${nodeSim.baseUrl}/simple`,
+      subprocessRunner: runMockPip,
+      publishOps: {
+        upsertExtensionTrustRecord: async () => {
+          throw new Error('ENOSPC: simulated trust-record persistence failure');
+        },
+      },
+    });
+    const prepRecFail = await mgrRecordFail.prepareInstall({ selectedNodes: ['comfyui_gguf'], origin: 'ui' });
+    await expect(
+      mgrRecordFail.startApprovedInstall({
+        ticketId: prepRecFail.ticket!.ticketId,
+        confirmationToken: prepRecFail.ticket!.confirmationToken!,
+        userConfirmed: true,
+      }),
+    ).rejects.toThrow(/simulated trust-record persistence failure/);
+    expect(await readFile(ggufInitPath, 'utf8')).toBe(baselineInitBytes);
+    const cnEntriesAfterRecFail = await readdir(path.join(managedLayout.comfyCodeDir, 'custom_nodes'));
+    expect(cnEntriesAfterRecFail.filter((n) => n.includes('.bak-'))).toEqual([]);
+    expect(
+      (await verifyTrustedComfyLayout(managedLayout.comfyCodeDir, process.platform, managedTrustCtx))
+        .entrypointTrustAnchor,
+    ).toBe('host_trust_record');
   });
 });

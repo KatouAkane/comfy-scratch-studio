@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   buildVerifiedEntrypointTrustRecord,
+  buildVerifiedExtensionTrustRecord,
   buildVerifiedInterpreterTrustRecord,
-  enrollExistingExtensionsForComfyCodeDir,
   OFFICIAL_COMFY_RELEASE_SHA256,
   OFFICIAL_COMFY_RELEASE_VERSION,
   type AuthenticodeSignatureInfo,
@@ -12,8 +13,10 @@ import {
   type ManagedInstallTrustRecord,
   type TrustRecordSourceKind,
   type VerifiedEntrypointTrustRecord,
+  type VerifiedExtensionTrustRecord,
   type VerifiedInterpreterTrustRecord,
   upsertVerifiedEntrypointTrustRecord,
+  upsertVerifiedExtensionTrustRecord,
   upsertVerifiedInterpreterTrustRecord,
 } from '../../src/host/env-security.js';
 
@@ -313,17 +316,31 @@ export async function createMockTrustedComfyLayout(
         }),
     installState: 'completed',
   });
-  const preExistingExtensions = await enrollExistingExtensionsForComfyCodeDir({
-    sourceKind:
-      resolvedSourceKind === 'host_static_config'
-        ? 'host_static_config'
-        : resolvedSourceKind === 'os_registered_distro'
-          ? 'os_registered_distro'
-          : 'operator_enrolled',
-    installRootDir: packageRoot,
-    comfyCodeDir,
-    ...(options?.hostStateDir ? { hostStateDir: options.hostStateDir } : {}),
-  });
+  const extSourceKind =
+    resolvedSourceKind === 'host_static_config'
+      ? ('host_static_config' as const)
+      : resolvedSourceKind === 'os_registered_distro'
+        ? ('os_registered_distro' as const)
+        : ('operator_enrolled' as const);
+  const preExistingExtensions: VerifiedExtensionTrustRecord[] = [];
+  const customNodesDir = path.join(comfyCodeDir, 'custom_nodes');
+  if (existsSync(customNodesDir)) {
+    const cnEntries = await readdir(customNodesDir, { withFileTypes: true });
+    for (const entry of cnEntries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      if (entry.name === '__pycache__' || entry.name.endsWith('.disabled')) continue;
+      const extRec = await buildVerifiedExtensionTrustRecord({
+        sourceKind: extSourceKind,
+        installRootDir: packageRoot,
+        comfyCodeDir,
+        extensionDirName: entry.name,
+      });
+      if (options?.hostStateDir) {
+        await upsertVerifiedExtensionTrustRecord(options.hostStateDir, extRec);
+      }
+      preExistingExtensions.push(extRec);
+    }
+  }
   const trustRecords: readonly ManagedInstallTrustRecord[] = [
     interpreterTrustRecord,
     trustRecord,

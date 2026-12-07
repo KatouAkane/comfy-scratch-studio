@@ -37,7 +37,10 @@ import {
   type OutboundPolicy,
 } from './network-security.js';
 import {
+  assertExecutableManifestExactMatch,
   buildVerifiedExtensionTrustRecord,
+  collectExecutableSourceManifestForDirectory,
+  computeExecutableSourceManifestFromZipBuffer,
   type ExecutionTrustContext,
   type VerifiedExtensionTrustRecord,
   upsertVerifiedExtensionTrustRecord,
@@ -717,6 +720,11 @@ export interface CustomNodeManagerOptions {
     readonly cwd: string;
     readonly signal: AbortSignal;
   }) => Promise<void>;
+  /** Optional atomic publish / trust-record hooks for deterministic rollback testing (W3R5-01). */
+  readonly publishOps?: {
+    readonly rename?: typeof rename;
+    readonly upsertExtensionTrustRecord?: typeof upsertVerifiedExtensionTrustRecord;
+  };
   readonly now?: () => number;
 }
 
@@ -1327,6 +1335,15 @@ export class CustomNodeManager {
           candidateUrls[0] ?? spec.fallbackZipUrl,
         );
 
+        // W3R5-01: Derive the expected executable source manifest directly from the verified archive in memory!
+        const expectedArchiveExtManifest =
+          env.simulatorMode !== 'rx9070xt_twin'
+            ? computeExecutableSourceManifestFromZipBuffer(zipBytes, {
+                stripSingleTopFolder: true,
+                excludeCustomNodeSubdirs: false,
+              })
+            : null;
+
         const nodeStageDir = path.join(stagingParent, spec.dirName);
 
         try {
@@ -1689,33 +1706,97 @@ export class CustomNodeManager {
           'utf8',
         );
 
-        // W3R-01: Re-verify the complete official executable source manifest & existing authorized
-        // extensions right BEFORE publishing into `custom_nodes/` (covers packs with or without `requirements.txt`),
-        // then separately record an independently authorized extension credential (`credentialKind: 'extension'`)!
+        // W3R-01 / W3R5-01:
+        // 1) Cross-check staged executable source tree against the expected manifest derived from the verified archive BEFORE publish!
+        // 2) Re-verify official executable source manifest & existing authorized extensions right BEFORE touching `finalDest`!
+        // 3) Back up any existing `finalDest` / `disabledSibling` so publish or credential-write failures atomically restore the previous installation!
+        const publishRename = this.opts.publishOps?.rename ?? rename;
+        const persistExtRecord =
+          this.opts.publishOps?.upsertExtensionTrustRecord ?? upsertVerifiedExtensionTrustRecord;
+
+        const publishWithBackupRollback = async (afterPublish?: () => Promise<void>): Promise<void> => {
+          const bakSuffix = `bak-${randomBytes(4).toString('hex')}.disabled`;
+          const backupFinalDest = path.join(baseCustomNodesDir, `.${spec.dirName}.${bakSuffix}`);
+          const backupDisabledSibling = path.join(baseCustomNodesDir, `.${spec.dirName}.dis.${bakSuffix}`);
+          let backedUpFinal = false;
+          let backedUpDisabled = false;
+          let publishedNewIntoPlace = false;
+
+          try {
+            if (existsSync(disabledSibling)) {
+              await rename(disabledSibling, backupDisabledSibling);
+              backedUpDisabled = true;
+            }
+            if (existsSync(finalDest)) {
+              await rename(finalDest, backupFinalDest);
+              backedUpFinal = true;
+            }
+            await publishRename(nodeStageDir, finalDest);
+            publishedNewIntoPlace = true;
+
+            if (afterPublish) {
+              await afterPublish();
+            }
+
+            // Commit succeeded -> clean up backup snapshots
+            if (backedUpFinal) {
+              await rm(backupFinalDest, { recursive: true, force: true }).catch(() => {});
+            }
+            if (backedUpDisabled) {
+              await rm(backupDisabledSibling, { recursive: true, force: true }).catch(() => {});
+            }
+          } catch (pubErr) {
+            // Roll back partially published destination and restore previous installation intact!
+            if (publishedNewIntoPlace && existsSync(finalDest)) {
+              await rm(finalDest, { recursive: true, force: true }).catch(() => {});
+            }
+            if (backedUpFinal && existsSync(backupFinalDest)) {
+              await rename(backupFinalDest, finalDest).catch(() => {});
+            }
+            if (backedUpDisabled && existsSync(backupDisabledSibling)) {
+              await rename(backupDisabledSibling, disabledSibling).catch(() => {});
+            }
+            throw pubErr;
+          }
+        };
+
         if (env.simulatorMode !== 'rx9070xt_twin') {
+          if (expectedArchiveExtManifest) {
+            const stagedExtManifest = await collectExecutableSourceManifestForDirectory(nodeStageDir, {
+              platform: process.platform,
+              excludeCustomNodeSubdirs: false,
+              labelZh: `受管扩展暂存目录「${spec.dirName}」`,
+            });
+            assertExecutableManifestExactMatch(
+              stagedExtManifest,
+              expectedArchiveExtManifest.executableFileDigests,
+              expectedArchiveExtManifest.executableManifestSha256,
+              process.platform,
+              `受管扩展暂存目录「${spec.dirName}」`,
+            );
+          }
           const extTrustCtx = buildMergedNodeTrustContext();
           await verifyTrustedComfyLayout(ticket.comfyCodeDir, process.platform, extTrustCtx);
-          await rm(disabledSibling, { recursive: true, force: true }).catch(() => {});
-          await rm(finalDest, { recursive: true, force: true }).catch(() => {});
-          await rename(nodeStageDir, finalDest);
-          const extRecord = await buildVerifiedExtensionTrustRecord({
-            sourceKind: 'custom_node_managed',
-            installRootDir: path.dirname(ticket.comfyCodeDir),
-            comfyCodeDir: ticket.comfyCodeDir,
-            extensionDirName: spec.dirName,
-            nodeId: spec.nodeId,
-            pinnedTag: expectedBinding.pinnedTag,
-            archiveSha256: expectedBinding.archiveSha256,
+
+          await publishWithBackupRollback(async () => {
+            const extRecord = await buildVerifiedExtensionTrustRecord({
+              sourceKind: 'custom_node_managed',
+              installRootDir: path.dirname(ticket.comfyCodeDir),
+              comfyCodeDir: ticket.comfyCodeDir,
+              extensionDirName: spec.dirName,
+              nodeId: spec.nodeId,
+              pinnedTag: expectedBinding.pinnedTag,
+              archiveSha256: expectedBinding.archiveSha256,
+              ...(expectedArchiveExtManifest ? { expectedManifest: expectedArchiveExtManifest } : {}),
+            });
+            if (extTrustCtx?.hostStateDir) {
+              await persistExtRecord(extTrustCtx.hostStateDir, extRecord);
+            } else {
+              sessionAuthorizedExtensions.push(extRecord);
+            }
           });
-          if (extTrustCtx?.hostStateDir) {
-            await upsertVerifiedExtensionTrustRecord(extTrustCtx.hostStateDir, extRecord);
-          } else {
-            sessionAuthorizedExtensions.push(extRecord);
-          }
         } else {
-          await rm(disabledSibling, { recursive: true, force: true }).catch(() => {});
-          await rm(finalDest, { recursive: true, force: true }).catch(() => {});
-          await rename(nodeStageDir, finalDest);
+          await publishWithBackupRollback();
         }
 
         this.pushLog(`✓ 扩展节点包安装就绪：${spec.titleZh}`);
