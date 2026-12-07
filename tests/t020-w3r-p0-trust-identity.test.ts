@@ -3064,6 +3064,16 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
     ]);
     expect(Object.keys(computeReleaseDependencyManifestFromZipBuffer(classicLines).dependencyFileDigests))
       .toEqual(['requirements.txt', 'sub.txt']);
+    const leadingBackslashJoin = buildUncompressedZipBuffer([
+      {
+        name: 'requirements.txt',
+        content: '--config-settings "a=\\\n\\" -r sub.txt --config-settings "\\\n\\"=v\\\n\n',
+      },
+      { name: 'sub.txt', content: 'wheel\n' },
+    ]);
+    expect(
+      Object.keys(computeReleaseDependencyManifestFromZipBuffer(leadingBackslashJoin).dependencyFileDigests),
+    ).toEqual(['requirements.txt', 'sub.txt']);
     const literalEquals = buildUncompressedZipBuffer([
       { name: 'requirements.txt', content: '-r=sub.txt\n' },
       { name: '=sub.txt', content: 'wheel\n' },

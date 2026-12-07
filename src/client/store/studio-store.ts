@@ -2684,11 +2684,22 @@ export class StudioStore {
       return;
     }
     const host = this.latestAuthoritativeHostSnapshot;
-    if (this.pendingAgentUpdateNotice && host && host.revision >= this.pendingAgentUpdateNotice.revision &&
-        host.revision > this.syncedBaselineRevision) {
+    if (
+      host &&
+      host.revision > this.syncedBaselineRevision &&
+      (!this.pendingAgentUpdateNotice || host.revision >= this.pendingAgentUpdateNotice.revision)
+    ) {
       const previous = this.workspace;
-      const outcome = this.reconcileIncomingAuthoritativeWorkspace(host.workspace, host.revision, 'workspace_updated', true);
+      const outcome = this.reconcileIncomingAuthoritativeWorkspace(
+        host.workspace,
+        host.revision,
+        'workspace_updated',
+        true,
+      );
       if (outcome === 'merged' || outcome === 'adopted' || outcome === 'conflict_draft') {
+        if (outcome === 'adopted' || outcome === 'conflict_draft') {
+          this.pendingRecoveryAfterInflightSync = false;
+        }
         this.consumePendingAgentUpdateNotice(host.revision, outcome, previous);
         this.emit();
         return;

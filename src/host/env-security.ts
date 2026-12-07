@@ -2564,7 +2564,7 @@ function parsePipLocalReferencedFiles(
         joinedLines.push(normalizedLine);
       }
     } else {
-      acc.push(rawLine.replace(/\\+$/, ''));
+      acc.push(rawLine.replace(/^\\+|\\+$/g, ''));
     }
   }
   if (acc.length > 0) {
