@@ -56,6 +56,7 @@ import {
   type VerifiedEntrypointTrustRecord,
   upsertVerifiedEntrypointTrustRecord,
   upsertVerifiedInterpreterTrustRecord,
+  validateLocalFilesystemPath,
   verifyAndStageTrustedReleaseDependencyFiles,
   verifyTrustedBasePythonForBootstrap,
   verifyTrustedBootstrapVenvInterpreter,
@@ -2543,6 +2544,28 @@ export class BootstrapProvisioner {
                   ? path.normalize(r.comfyCodeDir).toLowerCase() === normCodeDir
                   : path.normalize(r.comfyCodeDir) === normCodeDir),
             );
+            const allowedDigests = new Set<string>([OFFICIAL_COMFY_RELEASE_SHA256.toLowerCase()]);
+            for (const d of trustCtx.trustedReleaseDigests ?? []) {
+              const norm = d.trim().toLowerCase();
+              if (/^[a-f0-9]{64}$/.test(norm)) allowedDigests.add(norm);
+            }
+            const originalArchiveSha = matchedEntryRec?.releaseArchiveSha256?.trim().toLowerCase();
+            if (!originalArchiveSha || !/^[a-f0-9]{64}$/.test(originalArchiveSha) || !allowedDigests.has(originalArchiveSha)) {
+              throw new BootstrapError(
+                'E_BOOTSTRAP_INVALID_TARGET',
+                403,
+                '受管断点入口凭据缺少在宿主受信白名单内的发行归档摘要，拒绝复用或续跑。',
+              );
+            }
+            stagedReleaseArchiveSha256 = originalArchiveSha;
+            stagedReleaseVerificationKind =
+              matchedEntryRec?.releaseVerificationKind === 'pinned_official_release' ||
+              matchedEntryRec?.releaseVerificationKind === 'independent_release_manifest'
+                ? matchedEntryRec.releaseVerificationKind
+                : originalArchiveSha === OFFICIAL_COMFY_RELEASE_SHA256.toLowerCase()
+                  ? 'pinned_official_release'
+                  : 'independent_release_manifest';
+
             if (
               matchedEntryRec?.dependencyFileDigests &&
               matchedEntryRec.dependencyManifestSha256
@@ -2551,15 +2574,97 @@ export class BootstrapProvisioner {
                 dependencyFileDigests: matchedEntryRec.dependencyFileDigests,
                 dependencyManifestSha256: matchedEntryRec.dependencyManifestSha256,
               };
+            } else {
+              // W3R6-04: Legacy baseline (`ae0c30f`) `staged_extract` credential already pins the full
+              // executable source manifest & trusted `releaseArchiveSha256` without `dependencyFileDigests`.
+              // Backfill the dependency manifest strictly from the verified release archive matching
+              // the ORIGINAL credential's `releaseArchiveSha256` before Stage 4 disk verification!
+              let backfillArchiveBuf: Buffer | null = null;
+              for (const buf of trustCtx.verifiedReleaseArchives ?? []) {
+                const sha = createHash('sha256').update(buf).digest('hex').toLowerCase();
+                if (sha === originalArchiveSha) {
+                  backfillArchiveBuf = buf;
+                  break;
+                }
+              }
+              if (!backfillArchiveBuf) {
+                for (const zipPath of trustCtx.verifiedReleaseArchivePaths ?? []) {
+                  try {
+                    const validZip = await validateLocalFilesystemPath(zipPath, {
+                      labelZh: 'ComfyUI 发行归档文件',
+                      requireExists: true,
+                      expectKind: 'file',
+                      platform: process.platform,
+                    });
+                    const buf = await readFile(validZip.realPath);
+                    const sha = createHash('sha256').update(buf).digest('hex').toLowerCase();
+                    if (sha === originalArchiveSha) {
+                      backfillArchiveBuf = buf;
+                      break;
+                    }
+                  } catch {
+                    // Try next candidate path
+                  }
+                }
+              }
+              if (!backfillArchiveBuf && typeof trustCtx.resolveVerifiedReleaseArchive === 'function') {
+                try {
+                  const resolvedBuf = await trustCtx.resolveVerifiedReleaseArchive(originalArchiveSha);
+                  if (resolvedBuf) {
+                    const sha = createHash('sha256').update(resolvedBuf).digest('hex').toLowerCase();
+                    if (sha === originalArchiveSha) {
+                      backfillArchiveBuf = resolvedBuf;
+                    }
+                  }
+                } catch {
+                  backfillArchiveBuf = null;
+                }
+              }
+              if (!backfillArchiveBuf) {
+                const backfillUrls = ticket.mirrorStatus.domesticPreferred
+                  ? [OFFICIAL_COMFY_RELEASE_ZIP_URLS[1], OFFICIAL_COMFY_RELEASE_ZIP_URLS[0]]
+                  : [...OFFICIAL_COMFY_RELEASE_ZIP_URLS];
+                try {
+                  backfillArchiveBuf = await this.downloadSmallBufferWithFallback(
+                    backfillUrls,
+                    policy,
+                    proxyUrl,
+                    signal,
+                    originalArchiveSha,
+                  );
+                } catch {
+                  backfillArchiveBuf = null;
+                }
+              }
+              if (!backfillArchiveBuf) {
+                throw new BootstrapError(
+                  'E_BOOTSTRAP_INVALID_TARGET',
+                  403,
+                  `检测到旧版解压断点缺少依赖清单摘要，且未能取得与原凭据发行摘要（${originalArchiveSha.slice(0, 12)}…）匹配的受信发行归档，已拒绝执行 pip 安装器。`,
+                );
+              }
+              const archiveExecManifest = computeExecutableSourceManifestFromZipBuffer(backfillArchiveBuf);
+              if (
+                !matchedEntryRec?.executableManifestSha256 ||
+                archiveExecManifest.executableManifestSha256 !== matchedEntryRec.executableManifestSha256
+              ) {
+                throw new BootstrapError(
+                  'E_BOOTSTRAP_INVALID_TARGET',
+                  403,
+                  '补齐依赖清单时发行归档可执行源码清单与原断点凭据不一致，已拒绝续跑。',
+                );
+              }
+              stagedDependencyManifest = computeReleaseDependencyManifestFromZipBuffer(backfillArchiveBuf);
+              if (trustCtx.hostStateDir && matchedEntryRec) {
+                const upgradedStagedRecord: VerifiedEntrypointTrustRecord = {
+                  ...matchedEntryRec,
+                  dependencyFileDigests: stagedDependencyManifest.dependencyFileDigests,
+                  dependencyManifestSha256: stagedDependencyManifest.dependencyManifestSha256,
+                };
+                await upsertVerifiedEntrypointTrustRecord(trustCtx.hostStateDir, upgradedStagedRecord);
+              }
+              this.pushLog('✓ 已按原断点凭据的受信发行归档摘要补齐 pip 依赖清单绑定');
             }
-            const expectedReleaseSha = (
-              this.opts.expectedComfyReleaseSha256?.trim() || OFFICIAL_COMFY_RELEASE_SHA256
-            ).toLowerCase();
-            stagedReleaseArchiveSha256 = expectedReleaseSha;
-            stagedReleaseVerificationKind =
-              expectedReleaseSha === OFFICIAL_COMFY_RELEASE_SHA256.toLowerCase()
-                ? 'pinned_official_release'
-                : 'independent_release_manifest';
             comfyReusable = true;
           }
         }

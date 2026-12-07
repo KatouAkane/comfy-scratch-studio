@@ -2372,8 +2372,137 @@ export interface ReleaseDependencyManifest {
   readonly dependencyManifestSha256: string;
 }
 
-const PIP_REF_DIRECTIVE_RE = /^(?:-r|--requirement|-c|--constraint)(?:\s+|=)(.+)$/i;
+const PIP_COMMENT_RE = /(?:^|\s+)#.*$/;
+const PIP_ENV_VAR_RE = /\$\{[A-Z0-9_]+\}/;
 
+const PIP_SHORT_VALUE_OPTIONS = new Set(['r', 'c', 'i', 'e', 'f', 'C']);
+const PIP_LONG_VALUE_OPTIONS = [
+  '--requirement',
+  '--constraint',
+  '--index-url',
+  '--pypi-url',
+  '--extra-index-url',
+  '--editable',
+  '--find-links',
+  '--no-binary',
+  '--only-binary',
+  '--all-releases',
+  '--only-final',
+  '--trusted-host',
+  '--use-feature',
+  '--hash',
+  '--config-settings',
+] as const;
+const PIP_LONG_FLAG_OPTIONS = [
+  '--no-index',
+  '--prefer-binary',
+  '--require-hashes',
+  '--no-require-hashes',
+  '--pre',
+] as const;
+const PIP_ALL_LONG_OPTIONS: readonly string[] = [
+  ...PIP_LONG_VALUE_OPTIONS,
+  ...PIP_LONG_FLAG_OPTIONS,
+];
+const PIP_LONG_FLAG_SET = new Set<string>(PIP_LONG_FLAG_OPTIONS);
+
+function shlexSplitPipOptions(input: string, labelZh: string): readonly string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let hasToken = false;
+  let quote: "'" | '"' | null = null;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      } else if (ch === '\\' && i + 1 < input.length) {
+        const next = input[i + 1]!;
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          current += next;
+          i += 1;
+        } else {
+          current += ch;
+        }
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      if (hasToken) {
+        tokens.push(current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    hasToken = true;
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === '\\') {
+      if (i + 1 >= input.length) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_ENTRYPOINT',
+          400,
+          `${labelZh}包含未闭合转义符的 pip 选项行，已拒绝执行。`,
+        );
+      }
+      current += input[i + 1]!;
+      i += 1;
+    } else {
+      current += ch;
+    }
+  }
+
+  if (quote !== null) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_ENTRYPOINT',
+      400,
+      `${labelZh}包含未闭合引号的 pip 选项行，已拒绝执行。`,
+    );
+  }
+  if (hasToken) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function matchPipLongOption(optName: string, labelZh: string): string {
+  if (PIP_ALL_LONG_OPTIONS.includes(optName)) return optName;
+  const matches = PIP_ALL_LONG_OPTIONS.filter((candidate) => candidate.startsWith(optName));
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1) {
+    throw new EnvSecurityError(
+      'E_ENV_UNTRUSTED_ENTRYPOINT',
+      400,
+      `${labelZh}包含存在歧义的 pip 长选项「${optName}」（可能匹配 ${matches.join(', ')}），已拒绝执行。`,
+    );
+  }
+  throw new EnvSecurityError(
+    'E_ENV_UNTRUSTED_ENTRYPOINT',
+    400,
+    `${labelZh}包含不受支持的 pip 选项「${optName}」，已拒绝执行。`,
+  );
+}
+
+/**
+ * Parses transitive local `-r`/`--requirement` and `-c`/`--constraint` file references using the same
+ * preprocessing (`join_lines` + `ignore_comments`), `break_args_options`, POSIX `shlex`, and `optparse`
+ * option table (`SUPPORTED_OPTIONS` + `SUPPORTED_OPTIONS_REQ`) as pip's `req_file.py` (W3R6-03).
+ *
+ * Explicitly rejects environment variable expansion (`${VAR}`), unclosed quotes, unknown/ambiguous
+ * options, remote URLs, absolute paths, and boundary-escaping relative paths before launching pip!
+ */
 function parsePipLocalReferencedFiles(
   content: string,
   currentRelPosix: string,
@@ -2382,43 +2511,150 @@ function parsePipLocalReferencedFiles(
   const refs: string[] = [];
   const currentDir = path.posix.dirname(currentRelPosix);
   const rawLines = content.split(/\r?\n/);
-  for (let i = 0; i < rawLines.length; i += 1) {
-    // Join backslash line continuations safely so split directives cannot evade parsing
-    let combined = rawLines[i]!;
-    while (combined.endsWith('\\') && i + 1 < rawLines.length) {
-      i += 1;
-      combined = combined.slice(0, -1) + rawLines[i]!;
+  const joinedLines: string[] = [];
+  let acc: string[] = [];
+
+  for (const rawLine of rawLines) {
+    const isCommentOnly = /^\s*#/.test(rawLine);
+    if (!rawLine.endsWith('\\') || isCommentOnly) {
+      const normalizedLine = isCommentOnly ? ` ${rawLine}` : rawLine;
+      if (acc.length > 0) {
+        acc.push(normalizedLine);
+        joinedLines.push(acc.join(''));
+        acc = [];
+      } else {
+        joinedLines.push(normalizedLine);
+      }
+    } else {
+      acc.push(rawLine.replace(/\\+$/, ''));
     }
-    const stripped = combined.replace(/(?:^|\s)#.*$/, '').trim();
+  }
+  if (acc.length > 0) {
+    joinedLines.push(acc.join(''));
+  }
+
+  for (const line of joinedLines) {
+    const stripped = line.replace(PIP_COMMENT_RE, '').trim();
     if (!stripped) continue;
-    const m = PIP_REF_DIRECTIVE_RE.exec(stripped);
-    if (!m) continue;
-    const rawTarget = m[1]!.trim().replace(/^['"]|['"]$/g, '');
-    if (
-      !rawTarget ||
-      /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(rawTarget) ||
-      rawTarget.startsWith('/') ||
-      rawTarget.startsWith('\\') ||
-      /^[a-zA-Z]:/.test(rawTarget) ||
-      rawTarget.includes('\0')
-    ) {
+
+    if (PIP_ENV_VAR_RE.test(stripped)) {
       throw new EnvSecurityError(
         'E_ENV_UNTRUSTED_ENTRYPOINT',
         400,
-        `${labelZh}包含非本目录相对路径的依赖引用（${rawTarget}），已拒绝执行。`,
+        `${labelZh}包含环境变量展开语法（\${...}），无法静态核验依赖清单边界，已拒绝执行。`,
       );
     }
-    const normRel = path.posix.normalize(
-      currentDir === '.' ? rawTarget.replace(/\\/g, '/') : path.posix.join(currentDir, rawTarget.replace(/\\/g, '/')),
-    );
-    if (!normRel || normRel === '.' || normRel === '..' || normRel.startsWith('../') || normRel.startsWith('/')) {
-      throw new EnvSecurityError(
-        'E_ENV_UNTRUSTED_ENTRYPOINT',
-        400,
-        `${labelZh}的依赖引用越出发行目录边界（${rawTarget}），已拒绝执行。`,
-      );
+
+    // Exact pip `break_args_options(line)` semantics: split on ASCII space until first `-` option token
+    const spaceTokens = stripped.split(' ');
+    const firstOptIdx = spaceTokens.findIndex((tok) => tok.startsWith('-'));
+    if (firstOptIdx < 0) continue;
+    const optionsStr = spaceTokens.slice(firstOptIdx).join(' ');
+    const optionTokens = shlexSplitPipOptions(optionsStr, labelZh);
+
+    const rawTargets: string[] = [];
+    for (let idx = 0; idx < optionTokens.length; idx += 1) {
+      const tok = optionTokens[idx]!;
+      if (!tok.startsWith('-') || tok === '-' || tok === '--') {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_ENTRYPOINT',
+          400,
+          `${labelZh}包含不支持的 pip 选项位置参数「${tok}」，已拒绝执行。`,
+        );
+      }
+      if (tok.startsWith('--')) {
+        const eqIdx = tok.indexOf('=');
+        const optName = eqIdx >= 0 ? tok.slice(0, eqIdx) : tok;
+        const inlineVal = eqIdx >= 0 ? tok.slice(eqIdx + 1) : undefined;
+        const resolvedLong = matchPipLongOption(optName, labelZh);
+        if (PIP_LONG_FLAG_SET.has(resolvedLong)) {
+          if (inlineVal !== undefined) {
+            throw new EnvSecurityError(
+              'E_ENV_UNTRUSTED_ENTRYPOINT',
+              400,
+              `${labelZh}为布尔 pip 选项「${resolvedLong}」提供了非法参数，已拒绝执行。`,
+            );
+          }
+          continue;
+        }
+        let val: string | undefined;
+        if (inlineVal !== undefined) {
+          val = inlineVal;
+        } else {
+          idx += 1;
+          val = optionTokens[idx];
+        }
+        if (val === undefined) {
+          throw new EnvSecurityError(
+            'E_ENV_UNTRUSTED_ENTRYPOINT',
+            400,
+            `${labelZh}的 pip 选项「${resolvedLong}」缺少参数，已拒绝执行。`,
+          );
+        }
+        if (resolvedLong === '--requirement' || resolvedLong === '--constraint') {
+          rawTargets.push(val);
+        }
+        continue;
+      }
+
+      // Short option (`-r`, `-c`, `-rsub/base.txt`, `-csub/lock.txt`, etc.)
+      const shortFlag = tok[1]!;
+      if (!PIP_SHORT_VALUE_OPTIONS.has(shortFlag)) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_ENTRYPOINT',
+          400,
+          `${labelZh}包含不受支持的 pip 短选项「-${shortFlag}」，已拒绝执行。`,
+        );
+      }
+      let val: string | undefined;
+      if (tok.length > 2) {
+        val = tok.slice(2);
+      } else {
+        idx += 1;
+        val = optionTokens[idx];
+      }
+      if (val === undefined) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_ENTRYPOINT',
+          400,
+          `${labelZh}的 pip 短选项「-${shortFlag}」缺少参数，已拒绝执行。`,
+        );
+      }
+      if (shortFlag === 'r' || shortFlag === 'c') {
+        rawTargets.push(val);
+      }
     }
-    refs.push(normRel);
+
+    for (const rawTarget of rawTargets) {
+      if (
+        !rawTarget ||
+        /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(rawTarget) ||
+        /^file:/i.test(rawTarget) ||
+        rawTarget.startsWith('/') ||
+        rawTarget.startsWith('\\') ||
+        /^[a-zA-Z]:/.test(rawTarget) ||
+        rawTarget.includes('\0')
+      ) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_ENTRYPOINT',
+          400,
+          `${labelZh}包含非本目录相对路径的依赖引用（${rawTarget}），已拒绝执行。`,
+        );
+      }
+      const normRel = path.posix.normalize(
+        currentDir === '.'
+          ? rawTarget.replace(/\\/g, '/')
+          : path.posix.join(currentDir, rawTarget.replace(/\\/g, '/')),
+      );
+      if (!normRel || normRel === '.' || normRel === '..' || normRel.startsWith('../') || normRel.startsWith('/')) {
+        throw new EnvSecurityError(
+          'E_ENV_UNTRUSTED_ENTRYPOINT',
+          400,
+          `${labelZh}的依赖引用越出发行目录边界（${rawTarget}），已拒绝执行。`,
+        );
+      }
+      refs.push(normRel);
+    }
   }
   return refs;
 }
@@ -3853,6 +4089,7 @@ export async function migrateLegacyTrustRecords(
     readonly releaseArchiveSha256?: string;
     readonly installState: 'staged_extract' | 'completed';
     readonly installCompletedAt?: string;
+    readonly requireDependencyManifest?: boolean;
   }): Promise<VerifiedEntrypointTrustRecord | null> => {
     if (
       !params.mainPyRealPath ||
@@ -3867,7 +4104,7 @@ export async function migrateLegacyTrustRecords(
       return null;
     }
     let expectedBundle = verifiedManifestByArchiveSha.get(archiveSha);
-    if (!expectedBundle && archiveResolver) {
+    if ((!expectedBundle || (params.requireDependencyManifest && !expectedBundle.dependency)) && archiveResolver) {
       try {
         const fetchedBuf = await archiveResolver(archiveSha);
         if (fetchedBuf) {
@@ -3882,6 +4119,9 @@ export async function migrateLegacyTrustRecords(
       }
     }
     if (!expectedBundle) {
+      return null;
+    }
+    if (params.requireDependencyManifest && !expectedBundle.dependency) {
       return null;
     }
     const expectedReleaseManifest = expectedBundle.executable;
@@ -4004,12 +4244,17 @@ export async function migrateLegacyTrustRecords(
 
   for (const rec of existing) {
     if (rec.schemaVersion === 2) {
-      if (
+      const missingExecutableManifest =
         rec.credentialKind === 'entrypoint' &&
         (rec.executableManifestVersion !== EXECUTABLE_MANIFEST_VERSION ||
           !rec.executableFileDigests ||
-          !isValidSha256Hex(rec.executableManifestSha256))
-      ) {
+          !isValidSha256Hex(rec.executableManifestSha256));
+      const missingStagedDependencyManifest =
+        rec.credentialKind === 'entrypoint' &&
+        rec.sourceKind === 'bootstrap_managed' &&
+        rec.installState === 'staged_extract' &&
+        (!rec.dependencyFileDigests || !isValidSha256Hex(rec.dependencyManifestSha256));
+      if (rec.credentialKind === 'entrypoint' && (missingExecutableManifest || missingStagedDependencyManifest)) {
         const upgraded = await tryReverifyAndUpgradeEntrypoint({
           recordId: rec.recordId,
           sourceKind: rec.sourceKind,
@@ -4023,6 +4268,7 @@ export async function migrateLegacyTrustRecords(
           ...(rec.releaseArchiveSha256 ? { releaseArchiveSha256: rec.releaseArchiveSha256 } : {}),
           installState: rec.installState,
           ...(rec.installCompletedAt ? { installCompletedAt: rec.installCompletedAt } : {}),
+          ...(missingStagedDependencyManifest ? { requireDependencyManifest: true } : {}),
         });
         if (upgraded) {
           nextRecords.push(upgraded);

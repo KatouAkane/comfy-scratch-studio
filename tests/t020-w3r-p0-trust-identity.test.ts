@@ -12,6 +12,9 @@ import {
   apply as applyHostPlugin,
   BootstrapProvisioner,
   clearAuthenticodeCacheForTest,
+  collectComfyExecutableSourceManifest,
+  collectCoreComfyFileDigests,
+  computeReleaseDependencyManifestFromZipBuffer,
   createHostSettingsReader,
   CustomNodeError,
   CustomNodeManager,
@@ -2945,6 +2948,560 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
     expect((await readdir(cnDir)).filter((n) => n.includes('.bak-'))).toEqual([]);
     expect(
       (await verifyTrustedComfyLayout(layout.comfyCodeDir, process.platform, trustCtx)).entrypointTrustAnchor,
+    ).toBe('host_trust_record');
+  });
+
+  it('W3R6-03 (pip compact include syntax & nested dependency chains): captures compact -r/-c, quoted/multi-option/nested includes into manifest & private staging dir, rejects tampered nested files with 0 pip calls, and rejects unsupported/unsafe syntax before installer runs', async () => {
+    const dshHome = path.join(tempRoot, 'w3r6-pip-dsh');
+    const dshRuntime = await createIsolatedDshPythonRuntime(dshHome);
+    const dshLauncherBytes = await readFile(dshRuntime.venvLauncherTemplatePath);
+
+    const rootReq = [
+      '# root requirements with compact and multi-option directives',
+      '-rsub/base.txt',
+      '-csub/lock.txt',
+      '--pre -r "sub/with space.txt"',
+      'safetensors>=0.4.2 -c sub/inline_lock.txt',
+      '',
+    ].join('\n');
+    const subBase = [
+      'einops>=0.7.0',
+      '-r../shared.txt',
+      '--constraint=nested_lock.txt',
+      '',
+    ].join('\n');
+    const sharedReq = 'pillow>=10.0.0\n';
+    const subLock = 'safetensors==0.4.5\n';
+    const nestedLock = 'einops==0.8.0\n';
+    const spaceReq = 'pyyaml>=6.0\n';
+    const inlineLock = 'safetensors==0.4.5\n';
+
+    const compactZip = buildUncompressedZipBuffer([
+      {
+        name: 'ComfyUI-0.3.27/main.py',
+        content:
+          'import folder_paths\nimport server\nimport execution\nimport nodes\nfrom comfy import options\nprint("Official compact pip")\n',
+      },
+      { name: 'ComfyUI-0.3.27/folder_paths.py', content: '# folder_paths\n' },
+      { name: 'ComfyUI-0.3.27/server.py', content: '# server\n' },
+      { name: 'ComfyUI-0.3.27/execution.py', content: '# execution\n' },
+      { name: 'ComfyUI-0.3.27/nodes.py', content: '# nodes\n' },
+      { name: 'ComfyUI-0.3.27/comfy/__init__.py', content: '# comfy\n' },
+      { name: 'ComfyUI-0.3.27/comfy/options.py', content: 'OPT = 1\n' },
+      { name: 'ComfyUI-0.3.27/requirements.txt', content: rootReq },
+      { name: 'ComfyUI-0.3.27/sub/base.txt', content: subBase },
+      { name: 'ComfyUI-0.3.27/sub/lock.txt', content: subLock },
+      { name: 'ComfyUI-0.3.27/sub/nested_lock.txt', content: nestedLock },
+      { name: 'ComfyUI-0.3.27/sub/with space.txt', content: spaceReq },
+      { name: 'ComfyUI-0.3.27/sub/inline_lock.txt', content: inlineLock },
+      { name: 'ComfyUI-0.3.27/shared.txt', content: sharedReq },
+    ]);
+    const compactZipSha = createHash('sha256').update(compactZip).digest('hex');
+
+    // 1. Archive dependency manifest MUST capture EVERY compact/nested/quoted/constraint include!
+    const depManifest = computeReleaseDependencyManifestFromZipBuffer(compactZip);
+    expect(Object.keys(depManifest.dependencyFileDigests).sort()).toEqual([
+      'requirements.txt',
+      'shared.txt',
+      'sub/base.txt',
+      'sub/inline_lock.txt',
+      'sub/lock.txt',
+      'sub/nested_lock.txt',
+      'sub/with space.txt',
+    ]);
+
+    // 2. Negative/unsupported/unsafe forms MUST be rejected cleanly before launching any installer
+    const makeInvalidZip = (reqContent: string) =>
+      buildUncompressedZipBuffer([
+        { name: 'ComfyUI-0.3.27/requirements.txt', content: reqContent },
+        { name: 'ComfyUI-0.3.27/sub/base.txt', content: 'einops>=0.7.0\n' },
+      ]);
+    const invalidCases: readonly string[] = [
+      '--req sub/base.txt\n', // ambiguous optparse abbreviation (--require-hashes vs --requirement)
+      '-z sub/base.txt\n', // unknown short option
+      '--unknown-flag sub/base.txt\n', // unknown long option
+      '-r ${EVIL_REQ_PATH}\n', // env-var expansion
+      '-rhttps://evil.example/req.txt\n', // compact remote URL
+      '-c../escape.txt\n', // compact path traversal
+      '-r "sub/base.txt\n', // unclosed quote
+      '-r=sub/base.txt\n', // malformed short-option `=` (pip opens literal `=sub/base.txt` which is absent)
+      '-rsub/missing.txt\n', // compact reference to missing file
+    ];
+    for (const badReq of invalidCases) {
+      expect(() => computeReleaseDependencyManifestFromZipBuffer(makeInvalidZip(badReq))).toThrow(
+        EnvSecurityError,
+      );
+    }
+
+    // 3. Real BootstrapProvisioner resume flow: tampering a compact-included `-rsub/base.txt`, `-csub/lock.txt`,
+    //    or nested `shared.txt` MUST reject with 0 pip calls; clean resume stages ALL 7 files privately for pip!
+    const targetDir = path.join(tempRoot, 'w3r6-pip-target');
+    const stateDir = path.join(tempRoot, 'w3r6-pip-state');
+    const trustCtx: ExecutionTrustContext = {
+      dshHome,
+      hostStateDir: stateDir,
+      trustedReleaseDigests: [compactZipSha],
+      disableOsDistroDiscovery: true,
+      verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
+    };
+
+    let phase: 'interrupt' | 'tampered' | 'clean' = 'interrupt';
+    let tamperedPipCalls = 0;
+    const stagedSnapshot: Record<string, string> = {};
+
+    const prov = new BootstrapProvisioner({
+      getProxyUrl: () => '',
+      dshHome,
+      hostStateDir: stateDir,
+      expectedComfyReleaseSha256: compactZipSha,
+      trustContext: trustCtx,
+      detectGpu: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+      detectHostGpu: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+      getDefaultTargetRoot: async () => targetDir,
+      getCurrentActiveAssetRoot: () => path.join(targetDir, 'ComfyUI-Shared'),
+      getInstalledModelFiles: async () => ({
+        checkpoints: [],
+        unetModels: [],
+        clipModels: [],
+        vaeModels: [],
+        upscaleModels: [],
+      }),
+      dnsLookup: async () => ['93.184.216.34'],
+      fetchImpl: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === 'HEAD') return new Response(null, { status: 200 });
+        return new Response(new Uint8Array(compactZip), {
+          status: 200,
+          headers: { 'content-type': 'application/zip', 'content-length': String(compactZip.length) },
+        });
+      }) as typeof fetch,
+      statfsImpl: async () => ({ bavail: 40_000_000, blocks: 80_000_000, bsize: 4096 }),
+      subprocessRunner: async ({ args }) => {
+        if (args[0] === '-m' && args[1] === 'venv') {
+          const venvDir = args[2]!;
+          const pyBin =
+            process.platform === 'win32'
+              ? path.join(venvDir, 'Scripts', 'python.exe')
+              : path.join(venvDir, 'bin', 'python');
+          await mkdir(path.dirname(pyBin), { recursive: true });
+          await writeFile(path.join(venvDir, 'pyvenv.cfg'), `home = ${dshRuntime.basePythonDir}\n`, 'utf8');
+          await writeFile(pyBin, dshLauncherBytes);
+          return;
+        }
+        if (phase === 'interrupt' && args.includes('torch')) {
+          throw new Error('simulated_interrupt_before_compact_pip');
+        }
+        if (phase === 'tampered') {
+          tamperedPipCalls += 1;
+          return;
+        }
+        if (phase === 'clean' && args.includes('-r')) {
+          const reqPath = args[args.indexOf('-r') + 1]!;
+          const stageDir = path.dirname(reqPath);
+          for (const rel of [
+            'requirements.txt',
+            'sub/base.txt',
+            'sub/lock.txt',
+            'sub/nested_lock.txt',
+            'sub/with space.txt',
+            'sub/inline_lock.txt',
+            'shared.txt',
+          ]) {
+            stagedSnapshot[rel] = await readFile(path.join(stageDir, ...rel.split('/')), 'utf8');
+          }
+        }
+      },
+    });
+
+    const runOnce = async () => {
+      const plan = await prov.preparePlan({
+        mode: 'full_engine_and_models',
+        targetRootDir: targetDir,
+        hardwareProfile: 'cuda_nvidia',
+        selectedPacks: [],
+        origin: 'ui',
+      });
+      await prov.startApprovedBootstrap({
+        planId: plan.jobId,
+        confirmationToken: plan.ticket!.confirmationToken!,
+        userConfirmed: true,
+      });
+      return await prov.waitForIdle();
+    };
+
+    const r1 = await runOnce();
+    expect(r1?.status).toBe('failed');
+
+    const comfyDir = path.join(targetDir, 'ComfyUI');
+    // Tamper compact `-rsub/base.txt` -> 0 pip calls!
+    phase = 'tampered';
+    await writeFile(path.join(comfyDir, 'sub', 'base.txt'), `${subBase}evil-pkg==1.0\n`, 'utf8');
+    const rTamperBase = await runOnce();
+    expect(rTamperBase?.status).toBe('failed');
+    expect(tamperedPipCalls).toBe(0);
+    await writeFile(path.join(comfyDir, 'sub', 'base.txt'), subBase, 'utf8');
+
+    // Tamper compact `-csub/lock.txt` -> 0 pip calls!
+    await writeFile(path.join(comfyDir, 'sub', 'lock.txt'), 'safetensors==9.9.9\n', 'utf8');
+    const rTamperLock = await runOnce();
+    expect(rTamperLock?.status).toBe('failed');
+    expect(tamperedPipCalls).toBe(0);
+    await writeFile(path.join(comfyDir, 'sub', 'lock.txt'), subLock, 'utf8');
+
+    // Tamper nested transitive `shared.txt` -> 0 pip calls!
+    await writeFile(path.join(comfyDir, 'shared.txt'), 'evil-nested==1.0\n', 'utf8');
+    const rTamperNested = await runOnce();
+    expect(rTamperNested?.status).toBe('failed');
+    expect(tamperedPipCalls).toBe(0);
+    await writeFile(path.join(comfyDir, 'shared.txt'), sharedReq, 'utf8');
+
+    // Clean resume -> succeeds and stages ALL 7 files into private staging dir!
+    phase = 'clean';
+    const rClean = await runOnce();
+    expect(rClean?.status).toBe('completed');
+    expect(stagedSnapshot['requirements.txt']).toBe(rootReq);
+    expect(stagedSnapshot['sub/base.txt']).toBe(subBase);
+    expect(stagedSnapshot['sub/lock.txt']).toBe(subLock);
+    expect(stagedSnapshot['sub/nested_lock.txt']).toBe(nestedLock);
+    expect(stagedSnapshot['sub/with space.txt']).toBe(spaceReq);
+    expect(stagedSnapshot['sub/inline_lock.txt']).toBe(inlineLock);
+    expect(stagedSnapshot['shared.txt']).toBe(sharedReq);
+  });
+
+  it('W3R6-04 (real ae0c30f legacy staged_extract credential resume & migration): backfills dependency manifest from original credential trusted release archive, rejects tampered requirements.txt with 0 pip calls, and completes resume + Host reverify-trust cleanly', async () => {
+    const dshHome = path.join(tempRoot, 'w3r6-leg-dsh');
+    const dshRuntime = await createIsolatedDshPythonRuntime(dshHome);
+    const dshLauncherBytes = await readFile(dshRuntime.venvLauncherTemplatePath);
+
+    const legacyReq = '-rsub/base.txt\nsafetensors>=0.4.2\n';
+    const legacySubBase = 'einops>=0.7.0\n';
+    const legacyMainPy =
+      'import folder_paths\nimport server\nimport execution\nimport nodes\nfrom comfy import options\nprint("ae0c30f legacy staged")\n';
+    const legacyZip = buildUncompressedZipBuffer([
+      { name: 'ComfyUI-0.3.27/main.py', content: legacyMainPy },
+      { name: 'ComfyUI-0.3.27/folder_paths.py', content: '# folder_paths\n' },
+      { name: 'ComfyUI-0.3.27/server.py', content: '# server\n' },
+      { name: 'ComfyUI-0.3.27/execution.py', content: '# execution\n' },
+      { name: 'ComfyUI-0.3.27/nodes.py', content: '# nodes\n' },
+      { name: 'ComfyUI-0.3.27/comfy/__init__.py', content: '# comfy\n' },
+      { name: 'ComfyUI-0.3.27/comfy/options.py', content: 'LEGACY_OPT = 1\n' },
+      { name: 'ComfyUI-0.3.27/requirements.txt', content: legacyReq },
+      { name: 'ComfyUI-0.3.27/sub/base.txt', content: legacySubBase },
+    ]);
+    const legacyZipSha = createHash('sha256').update(legacyZip).digest('hex');
+    const legacyZipPath = path.join(tempRoot, 'ae0c30f-trusted-release.zip');
+    await writeFile(legacyZipPath, legacyZip);
+
+    // Helper to materialize an exact ae0c30f staged_extract install tree + credential (FULL executable manifest, NO dependency manifest!)
+    const seedAe0c30fStagedCheckpoint = async (slug: string) => {
+      const targetDir = path.join(tempRoot, `${slug}-target`);
+      const stateDir = path.join(tempRoot, `${slug}-state`);
+      const comfyDir = path.join(targetDir, 'ComfyUI');
+      const venvDir = path.join(targetDir, '.venv');
+      await mkdir(path.join(comfyDir, 'comfy'), { recursive: true });
+      await mkdir(path.join(comfyDir, 'sub'), { recursive: true });
+      await mkdir(stateDir, { recursive: true });
+      const pyBin =
+        process.platform === 'win32'
+          ? path.join(venvDir, 'Scripts', 'python.exe')
+          : path.join(venvDir, 'bin', 'python');
+      await mkdir(path.dirname(pyBin), { recursive: true });
+      await writeFile(path.join(venvDir, 'pyvenv.cfg'), `home = ${dshRuntime.basePythonDir}\n`, 'utf8');
+      await writeFile(pyBin, dshLauncherBytes);
+
+      await writeFile(path.join(comfyDir, 'main.py'), legacyMainPy, 'utf8');
+      await writeFile(path.join(comfyDir, 'folder_paths.py'), '# folder_paths\n', 'utf8');
+      await writeFile(path.join(comfyDir, 'server.py'), '# server\n', 'utf8');
+      await writeFile(path.join(comfyDir, 'execution.py'), '# execution\n', 'utf8');
+      await writeFile(path.join(comfyDir, 'nodes.py'), '# nodes\n', 'utf8');
+      await writeFile(path.join(comfyDir, 'comfy', '__init__.py'), '# comfy\n', 'utf8');
+      await writeFile(path.join(comfyDir, 'comfy', 'options.py'), 'LEGACY_OPT = 1\n', 'utf8');
+      await writeFile(path.join(comfyDir, 'requirements.txt'), legacyReq, 'utf8');
+      await writeFile(path.join(comfyDir, 'sub', 'base.txt'), legacySubBase, 'utf8');
+
+      const core = await collectCoreComfyFileDigests(comfyDir, process.platform);
+      const fullExec = await collectComfyExecutableSourceManifest(comfyDir, process.platform);
+      const pySha = createHash('sha256').update(dshLauncherBytes).digest('hex');
+      const basePySha = createHash('sha256').update(await readFile(dshRuntime.basePythonExecPath)).digest('hex');
+      const dllSha = dshRuntime.pythonDllPath
+        ? createHash('sha256').update(await readFile(dshRuntime.pythonDllPath)).digest('hex')
+        : undefined;
+
+      // Exact ae0c30f credential shape: schemaVersion=2, executableManifestVersion=2, installState='staged_extract', NO dependencyFileDigests/dependencyManifestSha256!
+      const ae0c30fInterpRec: VerifiedInterpreterTrustRecord = {
+        schemaVersion: 2,
+        credentialKind: 'interpreter',
+        recordId: `interp_ae0c30f_${slug}`,
+        sourceKind: 'bootstrap_managed',
+        recordedAt: '2026-12-07T05:00:00.000Z',
+        installRootReal: targetDir,
+        comfyCodeDir: comfyDir,
+        pythonRealPath: pyBin,
+        pythonAliasPath: pyBin,
+        pythonSha256: pySha,
+        basePythonRealPath: dshRuntime.basePythonExecPath,
+        basePythonSha256: basePySha,
+        ...(dshRuntime.pythonDllPath && dllSha
+          ? { pythonDllName: path.basename(dshRuntime.pythonDllPath), pythonDllSha256: dllSha }
+          : {}),
+      };
+      const ae0c30fStagedEntryRec: VerifiedEntrypointTrustRecord = {
+        schemaVersion: 2,
+        credentialKind: 'entrypoint',
+        recordId: `entry_ae0c30f_${slug}`,
+        sourceKind: 'bootstrap_managed',
+        recordedAt: '2026-12-07T05:00:01.000Z',
+        installRootReal: targetDir,
+        comfyCodeDir: comfyDir,
+        mainPyRealPath: core.mainPyRealPath,
+        mainPySha256: core.mainPySha256,
+        coreFileDigests: core.coreFileDigests,
+        executableManifestVersion: 2,
+        executableFileDigests: fullExec.executableFileDigests,
+        executableManifestSha256: fullExec.executableManifestSha256,
+        releaseVersion: 'v0.3.27',
+        releaseArchiveSha256: legacyZipSha,
+        releaseVerificationKind: 'independent_release_manifest',
+        installState: 'staged_extract',
+      };
+      await writeFile(
+        path.join(stateDir, TRUSTED_EXECUTION_RECORDS_FILENAME),
+        JSON.stringify(
+          { schemaVersion: 2, updatedAt: '2026-12-07T05:00:01.000Z', records: [ae0c30fInterpRec, ae0c30fStagedEntryRec] },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+      await writeFile(
+        path.join(targetDir, '.bootstrap-checkpoint.json'),
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            targetRootDir: targetDir,
+            hardwareProfile: 'cuda_nvidia',
+            simulated: false,
+            venvCreated: true,
+            comfyExtracted: true,
+            torchDepsInstalled: false,
+            updatedAt: '2026-12-07T05:00:01.000Z',
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+      return { targetDir, stateDir, comfyDir };
+    };
+
+    // Part A: Explicit `migrateLegacyTrustRecords` & Host `POST /api/env/reverify-trust` MUST recognize
+    //         real ae0c30f `staged_extract` credential missing dependency manifest!
+    const migCase = await seedAe0c30fStagedCheckpoint('mig');
+    // Without release material -> refuses to mark migrated & reports skippedUnverifiedLegacyEntrypoints === 1
+    const noMatReport = await migrateLegacyTrustRecords(migCase.stateDir, {
+      platform: process.platform,
+      trustContext: {
+        dshHome,
+        hostStateDir: migCase.stateDir,
+        trustedReleaseDigests: [legacyZipSha],
+        disableOsDistroDiscovery: true,
+      },
+    });
+    expect(noMatReport.migratedEntrypoints).toBe(0);
+    expect(noMatReport.skippedUnverifiedLegacyEntrypoints).toBe(1);
+
+    // Via real Host HTTP `POST /comfy-scratch/api/env/reverify-trust`:
+    const hostRtDir = path.join(tempRoot, 'w3r6-leg-host-rt');
+    await mkdir(path.join(hostRtDir, 'plugin-state'), { recursive: true });
+    await copyFile(
+      path.join(migCase.stateDir, TRUSTED_EXECUTION_RECORDS_FILENAME),
+      path.join(hostRtDir, 'plugin-state', TRUSTED_EXECUTION_RECORDS_FILENAME),
+    );
+    const legHost = mountIsolatedHost(
+      { simulatorMode: 'rx9070xt_twin' },
+      {
+        runtimeTempDir: hostRtDir,
+        gpuDetector: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+        diskScanner: async () => [],
+        distroScanner: async () => [],
+        dnsLookup: async () => ['93.184.216.34'],
+        executionTrustContext: {
+          dshHome,
+          hostStateDir: path.join(hostRtDir, 'plugin-state'),
+          trustedReleaseDigests: [legacyZipSha],
+          disableOsDistroDiscovery: true,
+        },
+      },
+    );
+    const httpNoMat = await legHost.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/env/reverify-trust',
+      body: {},
+    });
+    expect(httpNoMat.status).toBe(403);
+    expect(httpNoMat.json.code).toBe('E_ENV_UNTRUSTED_ENTRYPOINT');
+
+    const httpWithZip = await legHost.request({
+      method: 'POST',
+      url: '/comfy-scratch/api/env/reverify-trust',
+      body: { releaseArchivePath: legacyZipPath },
+    });
+    expect(httpWithZip.status).toBe(200);
+    expect(httpWithZip.json.upgraded).toBe(true);
+
+    // Direct `migrateLegacyTrustRecords` with verified release archive matching original `releaseArchiveSha256`
+    // upgrades dependency manifest while preserving `staged_extract`!
+    const withMatReport = await migrateLegacyTrustRecords(migCase.stateDir, {
+      platform: process.platform,
+      trustContext: {
+        dshHome,
+        hostStateDir: migCase.stateDir,
+        trustedReleaseDigests: [legacyZipSha],
+        verifiedReleaseArchivePaths: [legacyZipPath],
+        disableOsDistroDiscovery: true,
+      },
+    });
+    expect(withMatReport.migratedEntrypoints).toBe(1);
+    const upgradedRecs = await loadManagedInstallTrustRecords(migCase.stateDir, process.platform);
+    const upgradedEntry = upgradedRecs.find(
+      (r): r is VerifiedEntrypointTrustRecord => r.schemaVersion === 2 && r.credentialKind === 'entrypoint',
+    );
+    expect(upgradedEntry?.installState).toBe('staged_extract');
+    expect(upgradedEntry?.dependencyFileDigests?.['requirements.txt']).toBeTruthy();
+    expect(upgradedEntry?.dependencyFileDigests?.['sub/base.txt']).toBeTruthy();
+    expect(upgradedEntry?.dependencyManifestSha256).toMatch(/^[a-f0-9]{64}$/);
+
+    // Part B: Direct BootstrapProvisioner resume on an un-migrated ae0c30f staged_extract credential!
+    //         Even when `expectedComfyReleaseSha256` differs from the original credential's `releaseArchiveSha256`,
+    //         backfill MUST bind to the original credential's trusted `releaseArchiveSha256`!
+    const resumeCase = await seedAe0c30fStagedCheckpoint('resume');
+    let pipCalls = 0;
+    let stagedReqOnResume = '';
+    const differentExpectedSha = '1'.repeat(64);
+    const resumeTrustCtx: ExecutionTrustContext = {
+      dshHome,
+      hostStateDir: resumeCase.stateDir,
+      trustedReleaseDigests: [legacyZipSha, differentExpectedSha],
+      verifiedReleaseArchivePaths: [legacyZipPath],
+      disableOsDistroDiscovery: true,
+      verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
+    };
+    const resumeProv = new BootstrapProvisioner({
+      getProxyUrl: () => '',
+      dshHome,
+      hostStateDir: resumeCase.stateDir,
+      expectedComfyReleaseSha256: differentExpectedSha,
+      trustContext: resumeTrustCtx,
+      detectGpu: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+      detectHostGpu: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+      getDefaultTargetRoot: async () => resumeCase.targetDir,
+      getCurrentActiveAssetRoot: () => path.join(resumeCase.targetDir, 'ComfyUI-Shared'),
+      getInstalledModelFiles: async () => ({
+        checkpoints: [],
+        unetModels: [],
+        clipModels: [],
+        vaeModels: [],
+        upscaleModels: [],
+      }),
+      dnsLookup: async () => ['93.184.216.34'],
+      fetchImpl: (async () => new Response('offline', { status: 503 })) as typeof fetch,
+      statfsImpl: async () => ({ bavail: 40_000_000, blocks: 80_000_000, bsize: 4096 }),
+      subprocessRunner: async ({ args }) => {
+        pipCalls += 1;
+        if (args.includes('-r')) {
+          stagedReqOnResume = await readFile(args[args.indexOf('-r') + 1]!, 'utf8');
+        }
+      },
+    });
+
+    const runResume = async () => {
+      const plan = await resumeProv.preparePlan({
+        mode: 'full_engine_and_models',
+        targetRootDir: resumeCase.targetDir,
+        hardwareProfile: 'cuda_nvidia',
+        selectedPacks: [],
+        origin: 'ui',
+      });
+      await resumeProv.startApprovedBootstrap({
+        planId: plan.jobId,
+        confirmationToken: plan.ticket!.confirmationToken!,
+        userConfirmed: true,
+      });
+      return await resumeProv.waitForIdle();
+    };
+
+    // B0: Offline & no matching archive for original `releaseArchiveSha256` -> fails BEFORE Stage 4 with 0 pip calls!
+    const offlineCase = await seedAe0c30fStagedCheckpoint('offline');
+    let offlinePipCalls = 0;
+    const offlineProv = new BootstrapProvisioner({
+      getProxyUrl: () => '',
+      dshHome,
+      hostStateDir: offlineCase.stateDir,
+      expectedComfyReleaseSha256: differentExpectedSha,
+      trustContext: {
+        dshHome,
+        hostStateDir: offlineCase.stateDir,
+        trustedReleaseDigests: [legacyZipSha, differentExpectedSha],
+        disableOsDistroDiscovery: true,
+        verifyAuthenticode: async () => ({ status: 'NotSigned', subject: '' }),
+      },
+      detectGpu: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+      detectHostGpu: async () => parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8151, 12.0')!,
+      getDefaultTargetRoot: async () => offlineCase.targetDir,
+      getCurrentActiveAssetRoot: () => path.join(offlineCase.targetDir, 'ComfyUI-Shared'),
+      getInstalledModelFiles: async () => ({
+        checkpoints: [],
+        unetModels: [],
+        clipModels: [],
+        vaeModels: [],
+        upscaleModels: [],
+      }),
+      dnsLookup: async () => ['93.184.216.34'],
+      fetchImpl: (async () => new Response('offline', { status: 503 })) as typeof fetch,
+      statfsImpl: async () => ({ bavail: 40_000_000, blocks: 80_000_000, bsize: 4096 }),
+      subprocessRunner: async () => {
+        offlinePipCalls += 1;
+      },
+    });
+    const offlinePlan = await offlineProv.preparePlan({
+      mode: 'full_engine_and_models',
+      targetRootDir: offlineCase.targetDir,
+      hardwareProfile: 'cuda_nvidia',
+      selectedPacks: [],
+      origin: 'ui',
+    });
+    await offlineProv.startApprovedBootstrap({
+      planId: offlinePlan.jobId,
+      confirmationToken: offlinePlan.ticket!.confirmationToken!,
+      userConfirmed: true,
+    });
+    const offlineResult = await offlineProv.waitForIdle();
+    expect(offlineResult?.status).toBe('failed');
+    expect(offlinePipCalls).toBe(0);
+
+    // B1: Tampered requirements.txt on ae0c30f breakpoint MUST fail with 0 pip calls!
+    await writeFile(path.join(resumeCase.comfyDir, 'requirements.txt'), `${legacyReq}evil-ae0c==1.0\n`, 'utf8');
+    const tamperedResume = await runResume();
+    expect(tamperedResume?.status).toBe('failed');
+    expect(pipCalls).toBe(0);
+
+    // B2: Restore intact requirements.txt -> resumes (skipping create_venv & fetch_comfy) & completes cleanly!
+    await writeFile(path.join(resumeCase.comfyDir, 'requirements.txt'), legacyReq, 'utf8');
+    const cleanResume = await runResume();
+    expect(cleanResume?.status).toBe('completed');
+    expect(cleanResume?.stages.find((s) => s.stageId === 'create_venv')?.status).toBe('skipped');
+    expect(cleanResume?.stages.find((s) => s.stageId === 'fetch_comfy')?.status).toBe('skipped');
+    expect(stagedReqOnResume).toBe(legacyReq);
+    expect(pipCalls).toBeGreaterThanOrEqual(2);
+    const finalRecs = await loadManagedInstallTrustRecords(resumeCase.stateDir, process.platform);
+    const finalEntry = finalRecs.find(
+      (r): r is VerifiedEntrypointTrustRecord => r.schemaVersion === 2 && r.credentialKind === 'entrypoint',
+    );
+    expect(finalEntry?.installState).toBe('completed');
+    expect(finalEntry?.releaseArchiveSha256).toBe(legacyZipSha);
+    expect(finalEntry?.dependencyManifestSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(
+      (await verifyTrustedComfyLayout(resumeCase.comfyDir, process.platform, resumeTrustCtx))
+        .entrypointTrustAnchor,
     ).toBe('host_trust_record');
   });
 });
