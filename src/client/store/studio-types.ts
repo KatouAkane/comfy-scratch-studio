@@ -217,7 +217,7 @@ export interface GalleryDrawerState {
   readonly isLoading: boolean;
   readonly entries: readonly GalleryArtworkRecord[];
   readonly query: string;
-  readonly archFilter: 'all' | 'krea2' | 'illustrious';
+  readonly archFilter: 'all' | 'krea2' | 'illustrious' | 'flux';
   readonly starredOnly: boolean;
   readonly lastErrorZh: string | null;
 }
@@ -361,12 +361,18 @@ export interface StudioStoreSnapshot {
   readonly inpaintModal: InpaintMaskModalState;
   readonly sweep: BatchSweepDrawerState;
   readonly learningMode: boolean;
+  readonly learningTier: import('../../shared/types.js').LearningTier;
   readonly hostCapabilities: HostCapabilities;
   readonly hostSettings: HostSettingsDrawerState;
 }
 
 export interface StudioTransport {
-  readonly storyboard?: (route:'list'|'create'|'switch'|'update-meta'|'duplicate'|'close'|'run-batch'|'import-visual-dna'|'export-ecosystem',body?:Record<string,unknown>)=>Promise<Partial<import('../../shared/types.js').StoryboardState>&{ok:boolean;status?:string}>;
+  readonly fetchGalleryRecipe?: (entryId:string) => Promise<GalleryArtworkRecord>;
+  readonly exportNative?: (workspace: ScratchWorkspaceAst) => Promise<{ filename:string; litegraphJson:unknown }>;
+  readonly inspectLocal?: (arch: ModelArch) => Promise<import('../../shared/types.js').LocalInspectItem[]>;
+  readonly exportColabBundle?: (sessionId:string) => Promise<import('../../shared/types.js').ColabBundle>;
+  readonly renderParallax?: (body: Record<string,unknown>) => Promise<string>;
+  readonly storyboard?: (route:'list'|'create'|'switch'|'update-meta'|'duplicate'|'close'|'run-batch'|'import-visual-dna'|'export-ecosystem',body?:Record<string,unknown>)=>Promise<Partial<import('../../shared/types.js').StoryboardState>&{ok:boolean;status?:string;error?:string;accepted?:boolean}>;
   readonly fetchWorkspace?: () => Promise<{
     readonly workspace?: ScratchWorkspaceAst;
     readonly workspaceRevision?: number;
@@ -493,6 +499,7 @@ export interface StudioTransport {
   }) => Promise<{
     readonly ok: boolean;
     readonly blockId?: string;
+    readonly workspaceRevision?: number;
     readonly workspace?: ScratchWorkspaceAst;
     readonly error?: string;
   }>;

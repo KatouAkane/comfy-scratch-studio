@@ -65,7 +65,33 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
       body,
     });
 
+  async function checked(response: Response) {
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error(data.error ?? data.status ?? '请求失败');
+    return data;
+  }
+
   return {
+    async fetchGalleryRecipe(entryId) {
+      return (await checked(await fetchGet('api/gallery/recipe?entryId=' + encodeURIComponent(entryId)))).entry;
+    },
+    async inspectLocal(arch) {
+      return (await checked(await fetchGet('api/lora/local-inspect?arch=' + arch))).localInspectItems;
+    },
+    async exportColabBundle(sessionId) {
+      return checked(await fetchWrite('api/train/export-colab-bundle','POST',JSON.stringify({sessionId})));
+    },
+    async exportNative(workspace) {
+      return checked(await fetchWrite('api/workspace/export-native','POST',JSON.stringify({workspace})));
+    },
+    async renderParallax(body) {
+      const res = await fetchWrite('api/motion/render-parallax','POST',JSON.stringify({...body, archive:true}));
+      if (!res.ok) throw new Error((await res.json()).error ?? '渲染失败');
+      const id = res.headers.get('X-Gallery-Entry-Id');
+      await res.blob();
+      if (!id) throw new Error('动效未归档');
+      return id;
+    },
     async fetchWorkspace() {
       if (typeof fetch !== 'function') return null;
       const resp = await fetchGet('api/workspace');

@@ -40,6 +40,9 @@ import {
   type DragSessionState,
 } from './ScratchCanvas.js';
 import { UiIcon } from './UiIcons.js';
+import { getCoachContext, useCoachValue, LearningQuestsPanel, SymptomDoctorModal } from './LearningCoach.js';
+import { CommandPaletteModal } from './CommandPaletteModal.js';
+import { StoryboardTabsBar } from './StoryboardTabsBar.js';
 import { getLearningModeContext } from './LearningMode.js';
 import { stripEmoji, stripLeadingEmoji } from './display-copy.js';
 
@@ -119,7 +122,13 @@ export function ComfyScratchWorkbench({
   const resizeStateRef = useRef<{ startY: number; startHeight: number } | null>(null);
   const broadcastRef = useRef<StageBroadcastBridge | null>(null);
 
+  const root = useRef<HTMLDivElement>(null);
+  const [dialog,setDialog] = useState<'search'|'doctor'>();
+  const [peek,setPeek] = useState(false);
+  const Coach = getCoachContext();
+  const coach = useCoachValue({store,snapshot});
   const hasModalDrawerOpen =
+    !!dialog ||
     snapshot.lora.open ||
     snapshot.training.open ||
     snapshot.env.open ||
@@ -171,7 +180,7 @@ export function ComfyScratchWorkbench({
   }, [runMenuOpen, hasModalDrawerOpen]);
 
   useEffect(() => {
-    if (mode !== 'right-dock' || !paletteOpenInCompact) return undefined;
+    if (!paletteOpenInCompact) return undefined;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
       if (hasModalDrawerOpen || computeMenuOpen || runMenuOpen) return;
@@ -185,7 +194,7 @@ export function ComfyScratchWorkbench({
   const dragFromPaletteActive =
     dragSession?.active === true && dragSession.payload.source === 'palette';
   useEffect(() => {
-    if (mode === 'right-dock' && dragFromPaletteActive) setPaletteOpenInCompact(false);
+    if (dragFromPaletteActive) setPaletteOpenInCompact(false);
   }, [mode, dragFromPaletteActive]);
 
   // Connect reference-counted Host SSE stream while mounted
@@ -261,14 +270,33 @@ export function ComfyScratchWorkbench({
   // Global keyboard shortcuts for Undo (Ctrl+Z) & Redo (Ctrl+Y / Ctrl+Shift+Z)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      const el = root.current;
+      if (!el || !el.getClientRects().length || e.defaultPrevented || e.isComposing) return;
+      const target = document.activeElement as HTMLElement | null;
+      if (target===document.body && [...document.querySelectorAll<HTMLElement>('.cs-studio-root')]
+        .find(node=>node.getClientRects().length && getComputedStyle(node).visibility!=='hidden')!==el) return;
+      if (target && target !== document.body && !el.contains(target)) return;
+      if (dialog && e.key==='Escape') { setDialog(undefined); return; }
+      if (hasModalDrawerOpen || saveFormOpen || el.querySelector('[role="dialog"]')) return;
+      if (target?.closest('input,textarea,select,[contenteditable]')) return;
+      if (e.code==='Space' && !target?.closest('button,summary') && !paletteOpenInCompact && !computeMenuOpen && !runMenuOpen) {
+        e.preventDefault();setPeek(true);return;
+      }
       if (!(e.ctrlKey || e.metaKey)) return;
-      const activeEl = document.activeElement as HTMLElement | null;
-      const isTextInput =
-        activeEl &&
-        (activeEl.tagName === 'INPUT' ||
-          activeEl.tagName === 'TEXTAREA' ||
-          activeEl.isContentEditable);
-      if (isTextInput) return;
+      if (e.key.toLowerCase()==='k') { e.preventDefault();setDialog('search');return; }
+      if (e.key.toLowerCase()==='d') {
+        e.preventDefault();
+        if (!e.repeat) store.cloneSelected(target?.closest<HTMLElement>('[data-block-id]')?.dataset.blockId);
+        return;
+      }
+      if (e.key==='Enter') {
+        e.preventDefault();
+        const current=store.getSnapshot();
+        if (!e.repeat && current.compiled.ok && !current.isSubmitting && !current.training.open && !current.lora.open)
+          void store.submitGenerate();
+        else if (!current.compiled.ok) store.notifyStatus('请先解决主链阻断项');
+        return;
+      }
 
       const lower = e.key.toLowerCase();
       if (lower === 'z' && !e.shiftKey) {
@@ -282,8 +310,16 @@ export function ComfyScratchWorkbench({
       }
     };
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [store]);
+    const reset = () => setPeek(false);
+    const up = (e:KeyboardEvent) => { if(e.code==='Space') reset(); };
+    window.addEventListener('keyup',up);
+    window.addEventListener('blur',reset);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup',up);
+      window.removeEventListener('blur',reset);
+    };
+  }, [store,dialog,hasModalDrawerOpen,saveFormOpen,paletteOpenInCompact,computeMenuOpen,runMenuOpen]);
 
   const { workspace, compiled, health, idleState } = snapshot;
   const activeTier = useMemo(
@@ -365,7 +401,8 @@ export function ComfyScratchWorkbench({
 
   return (
     <LearningModeContext.Provider value={snapshot.learningMode}>
-    <div
+    <Coach.Provider value={coach}>
+    <div ref={root}
       className={`cs-studio-root cs-studio-root--${mode}`}
       data-cs-mode={mode}
       data-cs-arch={activeChainArch}
@@ -488,14 +525,14 @@ export function ComfyScratchWorkbench({
             className={`cs-learn-toggle ${snapshot.learningMode ? 'cs-learn-toggle--on' : ''}`}
             title={
               snapshot.learningMode
-                ? '关闭萌新学习模式（收起大白话说明与引导虚影）'
+                ? '关闭学习模式（收起说明与引导虚影）'
                 : '开启萌新学习模式：每块积木用大白话介绍自己，空槽口会告诉你该接什么'
             }
             aria-label="萌新学习模式"
             onClick={() => store.toggleLearningMode()}
           >
             <UiIcon name="graduation" size={13} />
-            <span className="cs-learn-toggle-label">萌新学习</span>
+            <span className="cs-learn-toggle-label">{snapshot.learningTier==='advanced_bilingual'?'进阶双语':'萌新学习'}</span>
             <span className="cs-learn-toggle-switch" aria-hidden="true">
               <span className="cs-learn-toggle-knob" />
             </span>
@@ -832,7 +869,6 @@ export function ComfyScratchWorkbench({
 
           {/* Window / Stage Controls */}
           <div className="cs-window-actions">
-            {mode === 'right-dock' && (
               <button
                 type="button"
                 data-header-action="toggle-palette"
@@ -844,7 +880,6 @@ export function ComfyScratchWorkbench({
               >
                 <UiIcon name="grid" size={14} />
               </button>
-            )}
             <button
               type="button"
               className={`cs-icon-head-btn ${snapshot.pipStageOpen ? 'cs-icon-head-btn--active' : ''}`}
@@ -880,6 +915,11 @@ export function ComfyScratchWorkbench({
           </div>
         </div>
       </header>
+      <StoryboardTabsBar store={store} snapshot={snapshot} search={()=>setDialog('search')}/>
+      {snapshot.learningMode && <LearningQuestsPanel store={store} snapshot={snapshot} onDoctor={()=>setDialog('doctor')}/>}
+      {dialog==='doctor' && <SymptomDoctorModal store={store} snapshot={snapshot} close={()=>setDialog(undefined)}/>}
+      {dialog==='search' && <CommandPaletteModal store={store} snapshot={snapshot} doctor={()=>setDialog('doctor')}
+        close={()=>setDialog(old=>old==='search'?undefined:old)}/>}
 
       {/* T011: Smart Non-Intrusive First-Time Local Onboarding Guidance Banner */}
       {health.simulatorMode === 'rx9070xt_twin' &&
@@ -1129,7 +1169,7 @@ export function ComfyScratchWorkbench({
           className={`cs-stage-host ${stageCollapsedInDock ? 'cs-stage-host--collapsed' : ''}`}
           style={{ '--cs-dock-stage-h': `${dockStageHeight}px` } as React.CSSProperties}
         >
-          <PreviewStagePanel
+          <PreviewStagePanel peek={peek} onDoctor={()=>setDialog('doctor')}
             variant={mode === 'right-dock' ? 'dock' : 'wide'}
             store={store}
             snapshot={snapshot}
@@ -1156,8 +1196,8 @@ export function ComfyScratchWorkbench({
 
         <div
           className={`cs-palette-host ${
-            mode === 'right-dock' && !paletteOpenInCompact ? 'cs-palette-host--collapsed-narrow' : ''
-          } ${mode === 'right-dock' && paletteOpenInCompact ? 'cs-palette-host--sheet-open' : ''}`}
+            !paletteOpenInCompact ? 'cs-palette-host--collapsed-narrow' : ''
+          } ${paletteOpenInCompact ? 'cs-palette-host--sheet-open' : ''}`}
         >
           <BlockPalette
             activeCategory={snapshot.paletteCategory}
@@ -1177,7 +1217,7 @@ export function ComfyScratchWorkbench({
           />
         </div>
 
-        {mode === 'right-dock' && paletteOpenInCompact && (
+        {paletteOpenInCompact && (
           <div
             className="cs-palette-scrim"
             aria-hidden="true"
@@ -1225,6 +1265,7 @@ export function ComfyScratchWorkbench({
       {/* T015: Non-Destructive RGBA Canvas Inpaint Mask Painter Modal */}
       <InpaintMaskModal store={store} snapshot={snapshot} />
     </div>
+    </Coach.Provider>
     </LearningModeContext.Provider>
   );
 }

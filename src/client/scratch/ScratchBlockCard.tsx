@@ -26,6 +26,9 @@ import {
   getDefaultClientRuntimeBridge,
   resolveRuntimeAssetUrl,
 } from '../runtime-bridge.js';
+import { BlockCoach, useCoach } from './LearningCoach.js';
+import { CreativeBlockControls } from './CreativeBlockControls.js';
+import { PromptSlotBuilder } from './PromptSlotBuilder.js';
 import { DanbooruTagEditor } from './DanbooruTagEditor.js';
 import {
   BlockLearningStrip,
@@ -188,6 +191,7 @@ export function ScratchBlockCard({
   const cardRef = useRef<HTMLDivElement | null>(null);
   const promptAreaRef = useRef<HTMLTextAreaElement | null>(null);
   const learningMode = useLearningMode();
+  const coach = useCoach();
   const [learnCardOpen, setLearnCardOpen] = useState(false);
   const [boxSize, setBoxSize] = useState<{ width: number; height: number }>({
     width: 440,
@@ -245,6 +249,8 @@ export function ScratchBlockCard({
   return (
     <div
       ref={cardRef}
+      data-executing-pulse={coach?.active===block.id ? 'true' : undefined}
+      tabIndex={0}
       data-block-id={block.id}
       data-block-kind={block.kind}
       data-block-category={block.category}
@@ -373,7 +379,7 @@ export function ScratchBlockCard({
             )}
 
             <span className={`cs-arch-pill cs-arch-pill--${block.arch}`}>
-              {getArchBadgeText(block.arch)}
+              {block.arch==='flux' ? 'FLUX · 多模态/KONTEXT' : getArchBadgeText(block.arch)}
             </span>
 
             <div className="cs-block-actions" onPointerDown={(e) => e.stopPropagation()}>
@@ -460,6 +466,7 @@ export function ScratchBlockCard({
           />
         )}
 
+        <BlockCoach block={block}/>
         {/* Rejection Floating Bubble (for stack-level rejection targeting this block) */}
         {isBlockRejectedTarget && rejectedFeedback && (
           <div className="cs-reject-bubble" role="alert">
@@ -746,45 +753,7 @@ function renderBlockControls({
     case 'regional_multi_subject':
     case 'image_instruction_edit':
     case 'video_motion_i2v': {
-      const labels: Record<string, string> = {
-        unetName: '主模型', weightDtype: '权重精度', clipName1: '编码器一', clipName2: '编码器二',
-        vaeName: 'VAE 文件', fluxVariant: '模型版本', guidance: '引导强度',
-        imagePath: '参考图文件', weight: '特征权重', weightMode: '参考类型', engineMode: '引擎',
-        startAt: '开始比例', endAt: '结束比例', identityTags: '角色特征词',
-        clipVisionName: '视觉编码器', ipadapterFile: '适配器文件（可选）',
-        layoutMode: '分区布局', overlapFeatherPx: '交叠像素', customBoxesJson: '自定义区域',
-        secondaryImagePath: '第二参考图（可选）', instructionText: '修改指令', preserveStrength: '保留强度',
-        motionPreset: '运镜方式', frameCount: '总帧数', fps: '帧率', loopSeamless: '无缝循环',
-        motionAmplitude: '运动幅度', sourceImagePath: '起始图文件', videoModelName: '视频模型',
-        videoTextEncoderName: '视频编码器', videoVaeName: '视频 VAE', motionPrompt: '动作描述',
-      };
-      const choices: Record<string, string[]> = {
-        weightDtype: ['default', 'fp8_e4m3fn', 'fp8_e4m3fn_fast'],
-        fluxVariant: ['dev', 'schnell', 'kontext'],
-        weightMode: ['face_and_style', 'style_transfer', 'composition'],
-        engineMode: block.kind === 'video_motion_i2v' ? ['parallax_25d', 'wan_i2v']
-          : ['auto', 'ipadapter_plus', 'native_latent_guide'],
-        layoutMode: ['left_right', 'top_bottom', 'left_center_right', 'custom_boxes'],
-        motionPreset: ['gentle_breath', 'slow_push_in', 'pan_horizontal', 'cinematic_drift'],
-      };
-      return <div className="cs-ctrl-stack">
-        {Object.entries(BLOCK_CATALOG[block.kind].defaultParams).map(([key, fallback]) => {
-          const value = block.params[key] ?? fallback;
-          const options = choices[key];
-          const region = /^region(\d)(Prompt|Strength)$/.exec(key);
-          return <label key={key} className="cs-ctrl-label cs-ctrl-label--grow">
-            <span>{region ? '区域' + region[1] + (region[2] === 'Prompt' ? '描述' : '强度') : labels[key]}</span>
-            {options ? <select className="cs-well-select" value={String(value)}
-              onChange={ev => onUpdateParam(block.id, key, ev.target.value)}>
-              {options.map(option => <option key={option}>{option}</option>)}
-            </select> : typeof fallback === 'boolean'
-              ? <input type="checkbox" checked={Boolean(value)} onChange={ev => onUpdateParam(block.id, key, ev.target.checked)} />
-              : <input className="cs-well-input" type={typeof fallback === 'number' ? 'number' : 'text'}
-                  step="any" value={String(value)} onChange={ev => onUpdateParam(block.id, key,
-                    typeof fallback === 'number' ? Number(ev.target.value) : ev.target.value)} />}
-          </label>;
-        })}
-      </div>;
+      return <CreativeBlockControls {...{block,onUpdateParam,localModels,installedCustomNodes}}/>;
     }
 
     case 'model_krea2_loader': {
@@ -1064,9 +1033,14 @@ function renderBlockControls({
             .map((t) => t.trim())
             .filter(Boolean);
 
+      const wizard = block.kind==='prompt_positive' && <PromptSlotBuilder arch={isIllustriousMode ? 'illustrious' : effectiveArch}
+        text={isIllustriousMode ? rawTags.join(', ') : (textVal || rawTags.join(', '))}
+        onApply={next=>isIllustriousMode
+          ? onUpdateParam(block.id,'tags',next.split(/,\s*/).map(t=>t.trim()).filter(Boolean))
+          : onUpdateParam(block.id,'text',next)}/>;
       if (isIllustriousMode) {
         return (
-          <DanbooruTagEditor
+          <>{wizard}<DanbooruTagEditor
             inputId={`cs-${block.id}-tags`}
             tags={rawTags}
             autoFocus={shouldFocusPrompt}
@@ -1077,12 +1051,13 @@ function renderBlockControls({
                 : '输入负向防崩标签…'
             }
             onChange={(nextTags) => onUpdateParam(block.id, 'tags', nextTags)}
-          />
+          /></>
         );
       }
 
       return (
         <div className="cs-ctrl-stack">
+          {wizard}
           <textarea
             ref={promptAreaRef}
             id={`cs-${block.id}-text`}

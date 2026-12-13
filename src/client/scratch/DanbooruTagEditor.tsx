@@ -78,6 +78,21 @@ export function resolveDanbooruEnterAction(params: {
  * - Typing Chinese or English opens prefix + substring suggestions; Enter converts to English
  * - Clicking a capsule toggles emphasis weight `(tag:1.15)`; clicking × removes it
  */
+export function detectDanbooruTagConflicts(tags: readonly string[]) {
+  const rules = [
+    [['solo'],['2girls','2boys','multiple girls','multiple boys','crowd','3girls']],
+    [['short hair'],['long hair','very long hair']],
+    [['day','sunlight'],['night','starry sky']],
+    [['standing'],['sitting','lying']],
+    [['open mouth'],['closed mouth']],
+    [['smile'],['expressionless']],
+    [['monochrome'],['colorful']],
+  ] as const;
+  const normalized = tags.map(t=>splitWeightedTag(t).body.trim().toLowerCase().replace(/_/g,' '));
+  const matches = (group: readonly string[]) => tags.filter((_,i)=>group.includes(normalized[i]!));
+  return rules.flatMap(([left,right])=>matches(left).flatMap(a=>matches(right).map(b=>[a,b])));
+}
+
 export function DanbooruTagEditor({
   inputId = 'cs-danbooru-tags',
   tags,
@@ -332,6 +347,10 @@ export function DanbooruTagEditor({
           ))}
         </ul>
       )}
+      {detectDanbooruTagConflicts(tags).map(pair=><div key={pair.join('/')} className="cs-w4" data-tag-conflict-bar="true">
+        标签可能冲突，可移除其一
+        {pair.map(tag=><button type="button" key={tag} onClick={()=>handleRemove(tags.indexOf(tag))}>移除 {tag}</button>)}
+      </div>)}
       <div className="cs-tag-hint">
         中文直接打也行，回车自动换成英文标签 · 点胶囊加强权重 · ↑↓ 选联想词
       </div>

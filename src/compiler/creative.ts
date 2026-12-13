@@ -27,8 +27,9 @@ export function regionBoxes(block: ScratchBlockNode): Box[] {
 export function applyCreativeBlocks(blocks: readonly ScratchBlockNode[], arch: ModelArch,
   loader: ScratchBlockNode, width: number, height: number, clip: Link, vae: Link,
   model: Link, conditioning: Link, text: string, options: ValidateAstGuardrailsOptions | undefined,
-  emit: (type: string, inputs: Record<string, unknown>) => string) {
-  const node = (type: string, inputs: Record<string, unknown>): Link => [emit(type, inputs), 0];
+  emit: (type: string, inputs: Record<string, unknown>, owner: ScratchBlockNode) => string) {
+  let owner = loader;
+  const node = (type: string, inputs: Record<string, unknown>): Link => [emit(type, inputs, owner), 0];
   const load = (id: string, raw: unknown) => node('LoadImage', {
     image: options?.measuredInputImages?.[id]?.frozenRelPath ?? String(raw).trim(),
   });
@@ -39,6 +40,7 @@ export function applyCreativeBlocks(blocks: readonly ScratchBlockNode[], arch: M
   let denoise: number | undefined;
   const edit = blocks.find(b => b.kind === 'image_instruction_edit');
   if (edit) {
+    owner = edit;
     const p = edit.params;
     const image = load(edit.id, p.imagePath);
     const second = String(p.secondaryImagePath ?? '').trim()
@@ -57,6 +59,7 @@ export function applyCreativeBlocks(blocks: readonly ScratchBlockNode[], arch: M
     }
   }
   for (const block of blocks) {
+    owner = block;
     const p = { ...BLOCK_CATALOG[block.kind].defaultParams, ...block.params };
     if (block.kind === 'reference_character_lock') {
       const image = load(block.id, p.imagePath);
@@ -96,6 +99,7 @@ export function applyCreativeBlocks(blocks: readonly ScratchBlockNode[], arch: M
     }
   }
   if (arch === 'flux') {
+    owner = loader;
     const schnell = loader.params.fluxVariant === 'schnell';
     const guidance = schnell && loader.params.guidance === 3.5 ? 1 : Number(loader.params.guidance ?? (schnell ? 1 : 3.5));
     if (!schnell || guidance > 1) conditioning = node('FluxGuidance', { conditioning, guidance });

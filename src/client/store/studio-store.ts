@@ -28,6 +28,7 @@ import {
   type WorkflowInspectionReport,
 } from '../../shared/index.js';
 import type { IdlePolicyView } from './studio-types.js';
+import * as workspaceOps from './workspace-ops.js';
 import { GalleryStore } from './gallery-store.js';
 
 export * from './studio-types.js';
@@ -37,6 +38,166 @@ export { applyInpaintRefineIntentHints } from './refine-hints.js';
 export { reconcileWorkspaceEditsFromBaseline } from './workspace-reconcile.js';
 
 export class StudioStore extends GalleryStore {
+  private readonly recipes = new Map<string,Promise<GalleryArtworkRecord>>();
+  fetchGalleryRecipe(id: string) {
+    const cached = this.recipes.get(id);
+    if (cached) return cached;
+    if (!this.transport.fetchGalleryRecipe) return Promise.reject(new Error('无法获取完整配方'));
+    const pending = this.transport.fetchGalleryRecipe(id).catch(error => {
+      this.recipes.delete(id);
+      throw error;
+    });
+    if (this.recipes.size >= 48) this.recipes.delete(this.recipes.keys().next().value!);
+    this.recipes.set(id,pending);
+    return pending;
+  }
+
+  async exportNative() {
+    try {
+      if (!this.transport.exportNative) throw new Error('当前宿主不支持教学导出');
+      const result = await this.transport.exportNative(this.workspace);
+      if (typeof document !== 'undefined') {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([JSON.stringify(result.litegraphJson,null,2)],{type:'application/json'}));
+        a.download = result.filename;
+        a.click();
+        setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+      }
+      return result;
+    } catch (error) { this.notifyStatus(String(error)); }
+  }
+
+  async uploadCreative(blockId:string, key:string, file: File) {
+    const version = this.localWorkspaceVersion;
+    try {
+      if (!this.transport.uploadInputImage) throw new Error('当前宿主不支持上传');
+      const base64 = await new Promise<string>((resolve,reject)=>{
+        const reader = new FileReader();
+        reader.onload = ()=>resolve(String(reader.result).split(',')[1]!);
+        reader.onerror = ()=>reject(reader.error);
+        reader.readAsDataURL(file);
+      });
+      const res = await this.transport.uploadInputImage({filename:file.name,dataBase64:base64});
+      const name = res.relativePath || res.filename;
+      if (!res.ok || !name) throw new Error(res.error ?? '上传失败');
+      if (this.localWorkspaceVersion !== version) throw new Error('上传期间画布已变化，请重新选择图片');
+      this.updateBlockParam(blockId,key,name);
+      return res.viewUrl;
+    } catch (error) { this.notifyStatus(String(error)); }
+  }
+
+  async mountInspected(item:import('../../shared/types.js').LocalInspectItem, arch:ModelArch) {
+    if (!item.compatibleWithActiveArch || !/\.safetensors$/i.test(item.filename)
+      || (item.detectedArch!=='universal' && item.detectedArch!==arch)) return false;
+    try {
+      await this.awaitCanvasSync();
+      if (this.compiled.arch!==arch || !this.transport.mountLocalLora) return false;
+      const editSeq=this.localUserEditSeq;
+      const result=await this.transport.mountLocalLora({loraName:item.filename,arch,triggerWords:item.triggerWords});
+      if (!result.ok || !result.workspace) throw new Error(result.error ?? '无法挂载本机模型');
+      if (this.localUserEditSeq!==editSeq || this.workspace.workspaceId!==result.workspace.workspaceId ||
+        (result.workspaceRevision && this.hostWorkspaceRevision>result.workspaceRevision)) {
+        await this.syncWorkspaceFromHost();
+        throw new Error('挂载期间画布已更新，请复核触发词');
+      }
+      const {getActiveChainIds,updateBlockParam} = workspaceOps;
+      let next=result.workspace;
+      const positive=getActiveChainIds(next).map(id=>next.blocks[id]).find(b=>b?.kind==='prompt_positive');
+      if (positive) {
+        if (arch==='illustrious' || positive.arch==='illustrious') {
+          const existingTags=Array.isArray(positive.params.tags)
+            ? positive.params.tags.map(t=>String(t).trim()).filter(Boolean)
+            : String(positive.params.text ?? '').split(/[,，\n]+/).map(t=>t.trim()).filter(Boolean);
+          const seen=new Set(existingTags.map(t=>t.toLowerCase()));
+          const words=item.triggerWords.map(t=>t.trim()).filter(t=>t && !seen.has(t.toLowerCase()));
+          if (words.length) next=updateBlockParam(next,positive.id,'tags',[...existingTags,...words]);
+        } else {
+          const old=String(positive.params.text || (Array.isArray(positive.params.tags) ? positive.params.tags.join(', ') : ''));
+          const words=item.triggerWords.filter(t=>!old.toLowerCase().includes(t.toLowerCase()));
+          next=updateBlockParam(next,positive.id,'text',[old,...words].filter(Boolean).join(', '));
+        }
+      }
+      this.recordAuthoritativeHostSnapshot(result.workspace,result.workspaceRevision);
+      this.syncedBaselineWorkspace=result.workspace;
+      this.syncedBaselineRevision=result.workspaceRevision ?? 0;
+      this.applyLesson(next,'挂载本机 LoRA 和触发词');
+      return true;
+    } catch(error) { this.notifyStatus(String(error)); return false; }
+  }
+
+  async inspectLocal(arch:ModelArch) {
+    if (!this.transport.inspectLocal) throw new Error('当前宿主不支持本机自省');
+    return this.transport.inspectLocal(arch);
+  }
+
+  async exportColabBundle() {
+    const session = this.training.session;
+    if (!session?.gridConfirmed || !this.transport.exportColabBundle) throw new Error('请先完成上方人工网格筛图确认');
+    return this.transport.exportColabBundle(session.sessionId);
+  }
+
+  private async awaitCanvasSync() {
+    // Let the normal revision-aware PUT finish before the host captures the active shot.
+    for (let i=0; i<200 && (this.syncTimer || this.pendingWorkspaceSyncCount); i++)
+      await new Promise(resolve=>setTimeout(resolve,25));
+    if (this.conflictDraft || this.pendingWorkspaceSyncCount || this.syncTimer || this.hasUncommittedLocalWorkspaceEdits())
+      throw new Error('画布尚未完成同步，请处理冲突或稍后重试');
+  }
+
+  async renderParallax(blockId:string) {
+    try {
+      await this.awaitCanvasSync();
+      const p = this.workspace.blocks[blockId]?.params;
+      if (!p || p.engineMode !== 'parallax_25d' || !this.transport.renderParallax) throw new Error('请先选择视差引擎');
+      const entryId=this.selectedGalleryEntryId ??
+        this.gallery.entries.find(g=>g.jobId===this.selectedStageJobId)?.entryId;
+      if (!p.sourceImagePath && !entryId) throw new Error('请上传起始图或选择一张画廊成图');
+      const id = await this.transport.renderParallax({...p, ...(!p.sourceImagePath && {entryId})});
+      await this.refreshGallery();
+      this.selectGalleryArtworkOnStage(id);
+    } catch (error) { this.notifyStatus(String(error)); }
+  }
+
+  private storyboardBusy = false;
+  async manageStoryboard(route: Parameters<NonNullable<import('./studio-types.js').StudioTransport['storyboard']>>[0],
+    body: Record<string,unknown> = {}) {
+    if (this.storyboardBusy) return false;
+    this.storyboardBusy = true;
+    try {
+      if (!this.transport.storyboard) throw new Error('当前宿主不支持分镜');
+      if (route === 'run-batch' && body.userApproved !== true) throw new Error('请先确认串行批跑清单');
+      const previous = this.storyboard?.activeTabId;
+      if (route !== 'list') await this.awaitCanvasSync();
+      if (previous !== this.storyboard?.activeTabId) throw new Error('当前镜头已切换，请重新确认');
+      const result = await this.transport.storyboard(route,body);
+      if (!result.ok || result.accepted === false) throw new Error(result.error ?? result.status ?? '分镜操作失败');
+      if (result.tabs && result.activeTabId) {
+        this.storyboard = {tabs:result.tabs,activeTabId:result.activeTabId};
+        const next = result.tabs.find(t=>t.tabId===result.activeTabId);
+        if (next && route !== 'list' && previous !== next.tabId) {
+          if (this.hasUncommittedLocalWorkspaceEdits()) {
+            await this.syncWorkspaceFromHost();
+            throw new Error('切镜期间画布已编辑，请检查同步状态');
+          }
+          this.past = [];
+          this.future = [];
+          this.dismissUndoToast();
+          this.adoptAuthoritativeWorkspace(next.workspace);
+          this.selectedBlockId = null;
+          if (next.lastGalleryEntryId) this.selectGalleryArtworkOnStage(next.lastGalleryEntryId);
+          else this.selectStageJob(next.lastJobId);
+          await this.syncWorkspaceFromHost();
+        }
+        this.emit();
+      }
+      this.notifyStatus(route==='run-batch' ? '已加入串行队列' : route==='export-ecosystem' ? '资产已导出' : '分镜已同步');
+      return true;
+    } catch (error) {
+      this.notifyStatus(String(error));
+      return false;
+    } finally { this.storyboardBusy = false; }
+  }
+
   /* ------------------------------------------------------------------------ */
   /* T016: Serial Safe Seed N-Draw & X/Y Parameter Grid Studio                */
   /* ------------------------------------------------------------------------ */

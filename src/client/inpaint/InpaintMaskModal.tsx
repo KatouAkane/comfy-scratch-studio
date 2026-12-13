@@ -10,12 +10,23 @@ import {
   tryDecodeRawRgbaPng,
 } from './rgba-mask-synth.js';
 
+function rememberMask(mask:Uint8Array,history:Uint8Array[]) {
+  history.push(mask.slice());
+  if (history.length>MAX_UNDO_SNAPSHOTS) history.shift();
+}
+
+export function invertWithHistory(mask:Uint8Array,history:Uint8Array[]) {
+  rememberMask(mask,history);
+  return invertMaskBitmap(mask);
+}
+
 export interface InpaintMaskModalProps {
   readonly store: StudioStore;
   readonly snapshot: StudioStoreSnapshot;
 }
 
-type PaintTool = 'brush' | 'eraser';
+import { buildFeatheredOverlayAlpha, featheredAreaRatio, fillPolygonOnMask, fillRectOnMask, type Point } from './mask-geometry.js';
+type PaintTool = 'brush' | 'eraser' | 'lasso_free' | 'lasso_poly' | 'rect';
 
 const REFINE_INTENT_OPTIONS: ReadonlyArray<{
   readonly id: InpaintRefineIntent;
@@ -59,8 +70,15 @@ export function InpaintMaskModal({
   const isKrea2 = snapshot.compiled.arch === 'krea2';
 
   const [tool, setTool] = useState<PaintTool>('brush');
+  const toolRef = useRef(tool);
+  toolRef.current=tool;
   const [refineIntent, setRefineIntent] = useState<InpaintRefineIntent>('free');
   const refineContext = modal.refineContext;
+  const [feather,setFeather] = useState(0);
+  const radius = useRef(0);
+  const coverage = useRef(0);
+  const path = useRef<Point[]>([]);
+  const subtract = useRef(false);
   const [brushSize, setBrushSize] = useState(44);
   const [maskAreaRatio, setMaskAreaRatio] = useState(0);
   const [paintedPixels, setPaintedPixels] = useState(0);
@@ -99,7 +117,7 @@ export function InpaintMaskModal({
       return;
     }
     const metrics = computeMaskAreaRatio(mask);
-    setMaskAreaRatio(metrics.maskAreaRatio);
+    setMaskAreaRatio(radius.current ? coverage.current : metrics.maskAreaRatio);
     setPaintedPixels(metrics.paintedPixels);
     setTotalPixels(metrics.totalPixels);
   }, []);
@@ -115,17 +133,32 @@ export function InpaintMaskModal({
     if (!ctx) return;
     const imgData = ctx.createImageData(w, h);
     const dst = imgData.data;
+    const alpha = radius.current ? buildFeatheredOverlayAlpha(mask,w,h,radius.current) : null;
+    if (alpha) coverage.current = featheredAreaRatio(alpha);
     for (let i = 0; i < mask.length; i += 1) {
-      if (mask[i]) {
+      if (alpha ? alpha[i] : mask[i]) {
         const p = i * 4;
         // High-visibility coral-orange translucent wash (never alters sourceRgbaRef)
         dst[p] = 234;
         dst[p + 1] = 88;
         dst[p + 2] = 12;
-        dst[p + 3] = 132;
+        dst[p + 3] = alpha ? alpha[i]! * 132 / 255 : 132;
       }
     }
     ctx.putImageData(imgData, 0, 0);
+    const first=path.current[0];
+    const last=path.current.at(-1);
+    if(first && last) {
+      ctx.strokeStyle='#EA580C';
+      ctx.lineWidth=2;
+      ctx.beginPath();
+      ctx.moveTo(first.x,first.y);
+      if (toolRef.current==='rect') ctx.rect(first.x,first.y,last.x-first.x,last.y-first.y);
+      else for(const point of path.current) ctx.lineTo(point.x,point.y);
+      ctx.stroke();
+      ctx.fillStyle='#EA580C';
+      ctx.fillRect(first.x-3,first.y-3,6,6);
+    }
   }, []);
 
   const hydrateBuffersIntoCanvases = useCallback(
@@ -259,6 +292,9 @@ export function InpaintMaskModal({
   useEffect(() => {
     setSavingMask(false);
     if (!isOpen) return;
+    path.current=[];
+    radius.current=Number(snapshot.workspace.blocks[modal.targetBlockId ?? '']?.params.featherPx ?? 0);
+    setFeather(radius.current);
     setTool('brush');
     setRefineIntent('free');
     setErrorZh(null);
@@ -281,6 +317,11 @@ export function InpaintMaskModal({
   }, [isOpen, modal.sessionId, modal.sourceImageUrl, modal.sourceFilename, loadFromRawBytesOrUrl]);
 
   const handleUndoStroke = useCallback(() => {
+    if (path.current.length) {
+      path.current.pop();
+      repaintOverlayCanvas();
+      return;
+    }
     const stack = undoStackRef.current;
     if (stack.length === 0) return;
     const prev = stack.pop()!;
@@ -294,9 +335,13 @@ export function InpaintMaskModal({
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key==='Enter' && path.current.length && tool==='lasso_poly') {
+        e.preventDefault(); e.stopPropagation(); finishSelection(); return;
+      }
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        if(path.current.length) { cancelSelection(); return; }
         store.closeInpaintMaskModal();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
@@ -306,24 +351,39 @@ export function InpaintMaskModal({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [isOpen, store, handleUndoStroke]);
+  }, [isOpen, store, handleUndoStroke,tool,imgDims]);
 
   const pushUndoSnapshot = useCallback(() => {
     const mask = maskBitmapRef.current;
     if (!mask) return;
-    const copy = new Uint8Array(mask.length);
-    copy.set(mask);
-    const stack = undoStackRef.current;
-    stack.push(copy);
-    if (stack.length > MAX_UNDO_SNAPSHOTS) {
-      stack.shift();
-    }
-    setUndoDepth(stack.length);
+    rememberMask(mask,undoStackRef.current);
+    setUndoDepth(undoStackRef.current.length);
   }, []);
+
+  function cancelSelection() {
+    path.current=[];
+    drawingRef.current.active=false;
+    repaintOverlayCanvas();
+  }
+
+  function finishSelection() {
+    const points=path.current;
+    const mask=maskBitmapRef.current;
+    if (!mask || !imgDims || points.length<(tool==='rect'?2:3)) return cancelSelection();
+    pushUndoSnapshot();
+    const {width,height}=imgDims;
+    const first=points[0]!, last=points.at(-1)!;
+    const value=subtract.current ? 0 : 1;
+    if (tool==='rect') fillRectOnMask(mask,width,height,first.x,first.y,last.x,last.y,value);
+    else fillPolygonOnMask(mask,width,height,points,value);
+    cancelSelection();
+    syncMaskMetrics();
+  }
 
   const handleClearMask = (): void => {
     const mask = maskBitmapRef.current;
     if (!mask) return;
+    path.current=[];
     pushUndoSnapshot();
     mask.fill(0);
     repaintOverlayCanvas();
@@ -333,8 +393,9 @@ export function InpaintMaskModal({
   const handleInvertMask = (): void => {
     const mask = maskBitmapRef.current;
     if (!mask) return;
-    pushUndoSnapshot();
-    maskBitmapRef.current = invertMaskBitmap(mask);
+    path.current=[];
+    maskBitmapRef.current = invertWithHistory(mask,undoStackRef.current);
+    setUndoDepth(undoStackRef.current.length);
     repaintOverlayCanvas();
     syncMaskMetrics();
   };
@@ -363,6 +424,20 @@ export function InpaintMaskModal({
     }
     const pt = mapPointerToCanvasCoords(e);
     if (!pt) return;
+    if (tool==='lasso_poly') {
+      const first=path.current[0];
+      if (!first) subtract.current=e.altKey;
+      if (first && path.current.length>=3 && Math.hypot(first.x-pt.x,first.y-pt.y)<6*pt.scale) finishSelection();
+      else { path.current.push(pt); repaintOverlayCanvas(); }
+      return;
+    }
+    if (tool==='rect'||tool==='lasso_free') {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      path.current=[pt];
+      subtract.current=e.altKey;
+      drawingRef.current.active=true;
+      return;
+    }
     pushUndoSnapshot();
     drawingRef.current = { active: true, lastX: pt.x, lastY: pt.y };
     try {
@@ -397,6 +472,9 @@ export function InpaintMaskModal({
     if (!drawingRef.current.active || !maskBitmapRef.current || !imgDims) return;
     const pt = mapPointerToCanvasCoords(e);
     if (!pt) return;
+    if (tool==='rect'||tool==='lasso_free') {
+      path.current.push(pt);repaintOverlayCanvas();return;
+    }
     stampBrushStroke(
       maskBitmapRef.current,
       imgDims.width,
@@ -414,7 +492,12 @@ export function InpaintMaskModal({
     syncMaskMetrics();
   };
 
-  const handlePointerUp = (): void => {
+  const handlePointerUp = (event: React.PointerEvent<HTMLCanvasElement>): void => {
+    if (drawingRef.current.active && (tool==='rect'||tool==='lasso_free')) {
+      const pt=mapPointerToCanvasCoords(event);
+      if (pt) path.current.push(pt);
+      finishSelection();
+    }
     drawingRef.current.active = false;
   };
 
@@ -457,6 +540,7 @@ export function InpaintMaskModal({
         width: imgDims.width,
         height: imgDims.height,
         clientMaskAreaRatio: maskAreaRatio,
+        featherPx: feather,
         refineIntent,
         sessionId: commitSessionId,
       });
@@ -546,7 +630,7 @@ export function InpaintMaskModal({
               data-inpaint-tool="brush"
               aria-pressed={tool === 'brush'}
               className={`cs-inpaint-tool-btn ${tool === 'brush' ? 'cs-inpaint-tool-btn--active' : ''}`}
-              onClick={() => setTool('brush')}
+              onClick={()=>{cancelSelection();setTool('brush')}}
             >
               <UiIcon name="brush" size={13} />
               <span>画笔</span>
@@ -556,13 +640,23 @@ export function InpaintMaskModal({
               data-inpaint-tool="eraser"
               aria-pressed={tool === 'eraser'}
               className={`cs-inpaint-tool-btn ${tool === 'eraser' ? 'cs-inpaint-tool-btn--active' : ''}`}
-              onClick={() => setTool('eraser')}
+              onClick={()=>{cancelSelection();setTool('eraser')}}
             >
               <UiIcon name="eraser" size={13} />
               <span>橡皮擦</span>
             </button>
+            {(['lasso_free','lasso_poly','rect'] as const).map((value,i)=><button key={value}
+              type="button" className="cs-inpaint-tool-btn" aria-pressed={tool===value} data-inpaint-tool={value}
+              onClick={()=>{cancelSelection();setTool(value)}}>{['自由套索','多边形套索','矩形框选'][i]}</button>)}
+            <small>Alt 减选 · 双击或回车闭合 · Esc 取消</small>
           </div>
 
+          <label className="cs-mono">羽化 {feather}px
+            <input type="range" min={0} max={48} value={feather} onChange={e=>{
+              radius.current=Number(e.target.value);
+              setFeather(radius.current);repaintOverlayCanvas();syncMaskMetrics();
+            }}/>
+          </label>
           <label className="cs-inpaint-size-ctrl">
             <span>笔刷</span>
             <input
@@ -593,13 +687,13 @@ export function InpaintMaskModal({
             <button
               type="button"
               className="cs-inpaint-op-btn"
-              data-inpaint-action="invert"
+              data-inpaint-action="invert-mask"
               disabled={!imgDims}
               title="反选重绘与保留区域"
               onClick={handleInvertMask}
             >
               <UiIcon name="invert" size={13} />
-              <span>反选</span>
+              <span data-inpaint-action="invert">反选</span>
             </button>
             <button
               type="button"
@@ -705,7 +799,8 @@ export function InpaintMaskModal({
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
-                onPointerCancel={handlePointerUp}
+                onPointerCancel={cancelSelection}
+                onDoubleClick={()=>{if(tool==='lasso_poly')finishSelection()}}
               />
             </div>
           ) : (
@@ -729,7 +824,7 @@ export function InpaintMaskModal({
             </div>
           )}
 
-          {cursorPos.visible && imgDims && (
+          {cursorPos.visible && (tool==='brush'||tool==='eraser') && imgDims && (
             <div
               className={`cs-inpaint-brush-cursor ${
                 tool === 'eraser' ? 'cs-inpaint-brush-cursor--eraser' : ''

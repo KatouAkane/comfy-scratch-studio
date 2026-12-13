@@ -140,6 +140,7 @@ export abstract class WorkspaceStore {
   protected inpaintModal: InpaintMaskModalState = DEFAULT_INPAINT_MODAL_STATE;
   protected sweep: BatchSweepDrawerState = DEFAULT_SWEEP_STATE;
   protected learningMode: boolean;
+  private lastTier: Exclude<import('../../shared/types.js').LearningTier,'pro_compact'> = 'beginner_colloquial';
   protected hostCapabilities: HostCapabilities;
   protected lastServerHostCapabilities: HostCapabilities | null = null;
   protected loadedRecipeContext: {
@@ -446,6 +447,7 @@ export abstract class WorkspaceStore {
       inpaintModal: this.inpaintModal,
       sweep: this.sweep,
       learningMode: this.learningMode,
+      learningTier: this.learningMode ? this.lastTier : 'pro_compact',
       hostCapabilities: this.hostCapabilities,
       hostSettings: this.hostSettings,
     };
@@ -1836,13 +1838,35 @@ export abstract class WorkspaceStore {
   /* v0.2.3 Wave 2B: 萌新学习模式                                              */
   /* ------------------------------------------------------------------------ */
 
+  setLearningTier(tier: import('../../shared/types.js').LearningTier) {
+    if (tier !== 'pro_compact') this.lastTier = tier;
+    if (this.learningMode === (tier !== 'pro_compact')) this.emit();
+    else this.setLearningMode(tier !== 'pro_compact');
+  }
+
+  applyLesson(next: ScratchWorkspaceAst, label: string) {
+    this.commitWorkspace(setWorkspaceGateMode(next,'review_first'),label,{
+      markDirty:true, showUndoToastMessage:label,
+    });
+  }
+
+  cloneSelected(id = this.selectedBlockId) {
+    const block = id && this.workspace.blocks[id];
+    if (!block) return this.notifyStatus('请先选择积木');
+    const options = {arch:block.arch, params:block.params, collapsed:block.collapsed};
+    if (this.workspace.detachedRootIds.includes(block.id)) this.addDetachedBlock(block.kind,options);
+    else if (block.kind === 'lora_stack_item' || block.kind === 'image_pixel_upscale')
+      this.addBlockAfter(block.kind,block.id,options);
+    else this.notifyStatus('此积木在单链中只需一份，可复制整个分镜');
+  }
+
   setLearningMode(on: boolean): void {
     if (this.learningMode === on) return;
     this.learningMode = on;
     writeLearningModePreference(on);
     this.flashStatus(
       on
-        ? '已开启萌新学习模式：积木会用大白话介绍自己，点「?」看小百科'
+        ? this.lastTier === 'advanced_bilingual' ? '已开启进阶双语节点透视镜' : '已开启萌新学习模式：积木会用大白话介绍自己，点「?」看小百科'
         : '已关闭萌新学习模式，恢复精简界面',
     );
     this.emit();

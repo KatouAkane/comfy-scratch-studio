@@ -277,7 +277,11 @@ export interface MeasuredInputImageInfo {
   readonly reasonZh?: string;
 }
 
+export type LearningTier = 'beginner_colloquial' | 'advanced_bilingual' | 'pro_compact';
+
 export interface CompileOutput {
+  readonly nodeToBlockId?: Readonly<Record<string, string>>;
+  readonly blockToNodeTypes?: Readonly<Record<string, readonly string[]>>;
   readonly ok: boolean;
   readonly arch: ModelArch;
   readonly tier: HardwareTierId;
@@ -359,6 +363,8 @@ export type JobStatus =
   | 'deadlocked_terminated';
 
 export interface QueueJobRecord {
+  readonly executingNodeId?: string | null;
+  readonly executingClassType?: string | null;
   readonly jobId: string;
   readonly promptId?: string;
   readonly workspaceId: string;

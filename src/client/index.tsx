@@ -36,6 +36,7 @@ export const COMFY_TOOLVIEW_KEYS: readonly ComfyAgentToolName[] = [
   'comfy_workflow_import',
   'comfy_gallery_manage',
   'comfy_batch_sweep',
+  'comfy_storyboard_manage',
 ];
 
 const CLIENT_DICT_ZH: Record<string, string> = {

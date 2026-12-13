@@ -2737,6 +2737,8 @@ export class QueueScheduler {
           const urls = collectedImages.map((img) => this.mediaUrlBuilder(img));
           const succeededPatch: Partial<QueueJobRecord> = {
             status: 'succeeded',
+            executingNodeId: null,
+            executingClassType: null,
             progressStep: entry.record.totalSteps,
             outputImageUrls: urls.length > 0 ? urls : entry.record.outputImageUrls,
             finishedAt,
@@ -3136,6 +3138,10 @@ export class QueueScheduler {
             }
             if (ev.nodeId !== null) {
               this.watchdog.recordHeartbeat({ source: 'ws_executing', nodeId: ev.nodeId });
+              this.updateJobRecord(entry, {
+                executingNodeId: ev.nodeId,
+                executingClassType: entry.comfyPrompt[ev.nodeId]?.class_type ?? null,
+              });
             } else if (ev.promptId === promptId) {
               void this.finalizeSuccessWithHistoryFallback(
                 entry,
@@ -3163,6 +3169,10 @@ export class QueueScheduler {
               secPerIter,
             });
             this.updateJobRecord(entry, {
+              ...(ev.nodeId && {
+                executingNodeId: ev.nodeId,
+                executingClassType: entry.comfyPrompt[ev.nodeId]?.class_type ?? null,
+              }),
               progressStep: ev.value,
               totalSteps: ev.max,
               secPerIter,
@@ -3430,6 +3440,8 @@ export class QueueScheduler {
     entry.record = {
       ...entry.record,
       ...patch,
+      ...(patch.status && ['succeeded', 'failed', 'deadlocked_terminated', 'cancelled'].includes(patch.status)
+        ? { executingNodeId: null, executingClassType: null } : {}),
     };
     if (emitEvent) {
       this.notifyJobUpdated(entry.record);

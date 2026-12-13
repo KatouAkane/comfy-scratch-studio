@@ -420,6 +420,7 @@ export function TrainingStudioDrawer({
           </button>
         </nav>
 
+        <BundleExport key={session?.sessionId} store={store} confirmed={!!session?.gridConfirmed}/>
         {/* Error banner */}
         {training.lastErrorZh && (
           <div className="cs-train-error-bar" role="alert">
@@ -1274,4 +1275,25 @@ export function TrainingStudioDrawer({
       </aside>
     </div>
   );
+}
+
+export function BundleExport({store,confirmed}:{store:TrainingStudioDrawerProps['store'];confirmed:boolean}) {
+  const [bundle,setBundle]=useState<import('../../shared/types.js').ColabBundle>();
+  const [busy,setBusy]=useState(false);
+  const [message,setMessage]=useState('');
+  return <div className="cs-w4 cs-bundle">
+    <button disabled={!confirmed || busy} onClick={async ()=>{
+      setBusy(true);setMessage('');setBundle(undefined);
+      try { setBundle(await store.exportColabBundle()); }
+      catch(error) { setMessage(String(error)); }
+      finally { setBusy(false); }
+    }}>导出 Colab / AutoDL 免公网离线炼丹包 (.zip)</button>
+    {!confirmed && '请先完成上方人工网格筛图确认'}
+    {message}
+    {confirmed && bundle && <div className="cs-mono">{bundle.localPath}
+      <button onClick={()=>void navigator.clipboard.writeText(bundle.localPath).then(()=>setMessage('路径已复制'),e=>setMessage(String(e)))}>复制路径</button>
+      {(bundle.sizeBytes/1048576).toFixed(2)} MB · SHA-256 {bundle.sha256.slice(0,16)}
+      <details><summary>包内清单 · Colab 自动释放实例锁</summary>{bundle.files.join(' · ')}</details>
+    </div>}
+  </div>;
 }

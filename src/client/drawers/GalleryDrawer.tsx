@@ -185,7 +185,7 @@ export function GalleryDrawer({
 
           <div className="cs-gallery-filter-row">
             <div className="cs-gallery-arch-pills" role="group" aria-label="架构筛选">
-              {(['all', 'krea2', 'illustrious'] as const).map((arch) => (
+              {(['all', 'krea2', 'illustrious', 'flux'] as const).map((arch) => (
                 <button
                   key={arch}
                   type="button"
@@ -196,7 +196,7 @@ export function GalleryDrawer({
                   }`}
                   onClick={() => store.setGalleryFilter({ archFilter: arch })}
                 >
-                  {arch === 'all' ? '全部' : arch === 'krea2' ? 'Krea 2' : 'Illustrious'}
+                  {arch === 'all' ? '全部' : arch === 'krea2' ? 'Krea 2' : arch === 'flux' ? 'Flux' : 'Illustrious'}
                 </button>
               ))}
             </div>

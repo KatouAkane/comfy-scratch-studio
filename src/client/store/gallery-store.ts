@@ -5,7 +5,8 @@ import {
   synthesizeNonDestructiveRgba,
   uint8ArrayToBase64,
 } from '../inpaint/rgba-mask-synth.js';
-import { setWorkspaceGateMode } from './workspace-ops.js';
+import { buildFeatheredOverlayAlpha, featheredAreaRatio } from '../inpaint/mask-geometry.js';
+import { updateBlockParam, setWorkspaceGateMode } from './workspace-ops.js';
 import type {
   StageCompareAnchor,
   InpaintRefineIntent,
@@ -44,7 +45,7 @@ export class GalleryStore extends EnvironmentStore {
 
   setGalleryFilter(patch: {
     readonly query?: string;
-    readonly archFilter?: 'all' | 'krea2' | 'illustrious';
+    readonly archFilter?: 'all' | 'krea2' | 'illustrious' | 'flux';
     readonly starredOnly?: boolean;
   }): void {
     this.gallery = {
@@ -1161,6 +1162,7 @@ export class GalleryStore extends EnvironmentStore {
     readonly width: number;
     readonly height: number;
     readonly clientMaskAreaRatio: number;
+    readonly featherPx?: number;
     readonly refineIntent?: InpaintRefineIntent;
     readonly sessionId?: number;
     readonly encodePng?: (
@@ -1187,6 +1189,8 @@ export class GalleryStore extends EnvironmentStore {
     };
 
     const mergedRgba = synthesizeNonDestructiveRgba(params.sourceRgba, params.maskBitmap);
+    const alpha = params.featherPx ? buildFeatheredOverlayAlpha(params.maskBitmap,params.width,params.height,params.featherPx) : null;
+    if (alpha) for (let i=0;i<alpha.length;i++) mergedRgba[4*i+3]=255-alpha[i]!;
     const encodeFn = params.encodePng ?? encodeNonInterlacedRgbaPng;
     const pngBytes = await encodeFn(mergedRgba, params.width, params.height);
 
@@ -1199,7 +1203,8 @@ export class GalleryStore extends EnvironmentStore {
     return await this.commitInpaintMaskPng({
       filename: params.filename,
       dataBase64,
-      clientMaskAreaRatio: params.clientMaskAreaRatio,
+      clientMaskAreaRatio: alpha ? featheredAreaRatio(alpha) : params.clientMaskAreaRatio,
+      featherPx: params.featherPx,
       ...(params.refineIntent ? { refineIntent: params.refineIntent } : {}),
       sessionId: ctx.sessionId,
     });
@@ -1220,6 +1225,7 @@ export class GalleryStore extends EnvironmentStore {
     readonly filename: string;
     readonly dataBase64: string;
     readonly clientMaskAreaRatio: number;
+    readonly featherPx?: number;
     readonly refineIntent?: InpaintRefineIntent;
     readonly sessionId?: number;
   }): Promise<boolean> {
@@ -1292,7 +1298,8 @@ export class GalleryStore extends EnvironmentStore {
       });
 
       const intent: InpaintRefineIntent = params.refineIntent ?? 'free';
-      const hinted = applyInpaintRefineIntentHints(mounted.workspace, intent);
+      const hinted = applyInpaintRefineIntentHints(params.featherPx===undefined ? mounted.workspace
+        : updateBlockParam(mounted.workspace,mounted.mountedBlockId,'featherPx',params.featherPx), intent);
       // Refine flows must never auto-run: keep the 「先审积木再跑」 gate on the mounted AST
       const gated =
         capturedRefineContext && hinted.gateMode === 'auto_run'

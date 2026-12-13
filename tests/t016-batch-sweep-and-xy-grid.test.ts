@@ -902,7 +902,7 @@ describe('T016: Host HTTP Routes, CSRF Fence, 11th Agent Tool comfy_batch_sweep 
 
     expect(COMFY_AGENT_TOOL_NAMES).toHaveLength(12);
     expect(COMFY_AGENT_TOOL_NAMES).toContain('comfy_batch_sweep');
-    expect(COMFY_TOOLVIEW_KEYS).toHaveLength(11);
+    expect(COMFY_TOOLVIEW_KEYS).toHaveLength(12);
     expect(COMFY_TOOLVIEW_KEYS).toContain('comfy_batch_sweep');
 
     // CSRF rejection on POST /api/sweep/start

@@ -1,5 +1,7 @@
 import { HARDWARE_TIER_PRESETS, RX9070XT_LOCKED_VAE_OVERLAP, RX9070XT_LOCKED_VAE_TILE_SIZE } from '../shared/index.js';
 
+import { computeRecipeDiffItems } from '../client/stage/recipe-diff.js';
+
 export const STAGE_BROADCAST_CHANNEL = 'dsh-comfy-scratch-stage';
 
 /**
@@ -399,6 +401,7 @@ export function renderStandaloneStageHtml(options?: {
         <span class="pop-badge" id="sseBadge"><span class="pop-dot" id="sseDot"></span><span id="sseLabel">连接中…</span></span>
       </div>
       <div class="pop-actions">
+        <button class="pop-btn" id="loop" style="display:none">LOOP WEBP · 暂停定格</button>
         <button type="button" class="pop-btn" id="btnCompare" style="display:none;">对比原图</button>
         <button type="button" class="pop-btn" id="btnZoom">缩放：适应</button>
         <button type="button" class="pop-btn" id="btnPurge">
@@ -407,7 +410,7 @@ export function renderStandaloneStageHtml(options?: {
         </button>
         <button type="button" class="pop-btn" id="btnDownload" disabled>
           <svg class="pop-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v7.6M5.2 8L8 10.8 10.8 8"/><path d="M2.8 11.2v1.6A1.2 1.2 0 0 0 4 14h8a1.2 1.2 0 0 0 1.2-1.2v-1.6"/></svg>
-          <span>保存 PNG</span>
+          <span id="downloadLabel">保存 PNG</span>
         </button>
         <button type="button" class="pop-btn" id="btnTheme">
           <svg class="pop-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.8 10.2A5.2 5.2 0 0 1 5.8 3.2a5.3 5.3 0 1 0 7 7Z"/></svg>
@@ -439,6 +442,7 @@ export function renderStandaloneStageHtml(options?: {
         <div class="pop-split-divider" id="splitDivider" style="left:50%;"></div>
         <div class="pop-split-handle" id="splitHandle" role="slider" tabindex="0" aria-label="调整 A/B 对比卷帘位置" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" style="left:50%;"><svg class="pop-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2v12"/><path d="M5 5.5L2.5 8 5 10.5"/><path d="M11 5.5L13.5 8 11 10.5"/></svg></div>
       </div>
+      <div id="diff" data-recipe-diff-bar="true" style="position:absolute;top:6px;max-width:95%;max-height:28%;overflow:auto;z-index:6;font-variant-numeric:tabular-nums"></div>
       <div class="pop-empty" id="emptyHint">
         <strong id="emptyHintTitle">独立预览舞台已连接</strong>
         <p style="margin:6px 0 0;">等待主工作台提交任务，运行期间将实时接收去噪预览帧与成图。</p>
@@ -577,6 +581,49 @@ export function renderStandaloneStageHtml(options?: {
         );
       }
 
+      const loop = document.getElementById('loop');
+      const diff = document.getElementById('diff');
+      const compareRecipes = ${computeRecipeDiffItems.toString()};
+      const recipes = new Map();
+      let generation = 0, media = '', frozen = '';
+      function fullRecipe(entry) {
+        if (!entry || entry.workspaceSnapshot || !entry.entryId) return entry;
+        const id = entry.entryId;
+        if (!recipes.has(id)) {
+          if (recipes.size >= 48) recipes.delete(recipes.keys().next().value);
+          recipes.set(id, fetch('./api/gallery/recipe?entryId=' + encodeURIComponent(id),
+            sessionToken ? { headers: { 'x-comfy-scratch-token': sessionToken } } : undefined)
+            .then(r=>r.ok?r.json():{}).then(data=>data.entry || entry).catch(()=>{ recipes.delete(id);return entry; }));
+        }
+        return recipes.get(id);
+      }
+      function showDiff(a,b) {
+        diff.textContent = '';
+        if (!a || !b) return;
+        const changes = compareRecipes(a,b);
+        if (!changes.length) diff.textContent = a===b || (a.workspaceSnapshot && b.workspaceSnapshot)
+          ? '配方参数一致（仅原图/成图像素对比）' : '配方摘要一致';
+        for (const item of changes) {
+          const chip = document.createElement('button');
+          chip.className = 'pop-btn';
+          chip.title = item.before+' → '+item.after;
+          chip.textContent = item.label+' '+chip.title.slice(0,38);
+          chip.onclick = ()=>{chip.textContent = item.label+' '+chip.title;chip.style.whiteSpace='normal';};
+          diff.appendChild(chip);
+        }
+      }
+      loop.onclick = ()=>{
+        if (frozen) frozen = '';
+        else {
+          const img = $splitStage.classList.contains('active') ? $splitImgB : $stageImage;
+          if (!img.naturalWidth) return;
+          const frame = document.createElement('canvas');
+          frame.width=img.naturalWidth;frame.height=img.naturalHeight;
+          frame.getContext('2d').drawImage(img,0,0);
+          frozen=frame.toDataURL();
+        }
+        render();
+      };
       function render() {
         if ($emptyHintTitle) {
           $emptyHintTitle.textContent = state.gpuLabel
@@ -649,10 +696,22 @@ export function renderStandaloneStageHtml(options?: {
           $btnCompare.style.display = 'none';
         }
 
+        if (media!==src) { media=src;frozen=''; }
+        loop.style.display = /[.]webp(?:[?&#]|$)/i.test(src) ? 'inline-flex' : 'none';
+        document.getElementById('downloadLabel').textContent = loop.style.display==='none' ? '保存 PNG' : '保存 WebP';
+        loop.textContent = frozen ? 'LOOP WEBP · 继续循环' : 'LOOP WEBP · 暂停定格';
+        const ticket=++generation;
+        diff.textContent='';
         if (src && compareAUrl && !state.actualZoom) {
+          const b = linkedGallery || job;
+          const a = state.galleryEntries.find(g=>g.imageUrls.some(url=>toStageRelativeUrl(url)===compareAUrl))
+            || state.jobs.find(j=>j.outputImageUrls.some(url=>toStageRelativeUrl(url)===compareAUrl))
+            || (compareAUrl===beforeUrl ? b : null);
+          showDiff(a,b);
+          Promise.all([fullRecipe(a),fullRecipe(b)]).then(([x,y])=>{if(ticket===generation)showDiff(x,y)});
           $stageImage.style.display = 'none';
           $splitImgA.src = compareAUrl;
-          $splitImgB.src = src;
+          $splitImgB.src = frozen || src;
           $splitLabelA.textContent = compareALabel;
           $splitLabelB.textContent = compareBLabel;
           applySplitPct(state.splitPct);
@@ -661,7 +720,7 @@ export function renderStandaloneStageHtml(options?: {
           $btnDownload.disabled = false;
         } else if (src) {
           $splitStage.classList.remove('active');
-          $stageImage.src = src;
+          $stageImage.src = frozen || src;
           $stageImage.style.display = 'block';
           $emptyHint.style.display = 'none';
           $btnDownload.disabled = false;
@@ -920,11 +979,11 @@ export function renderStandaloneStageHtml(options?: {
         render();
       });
       $btnDownload.addEventListener('click', () => {
-        const dlSrc = $splitStage.classList.contains('active') ? $splitImgB.src : $stageImage.src;
+        const dlSrc = media;
         if (!dlSrc) return;
         const a = document.createElement('a');
         a.href = dlSrc;
-        a.download = 'comfy-scratch-stage.png';
+        a.download = /[.]webp(?:[?&#]|$)/i.test(dlSrc) ? 'comfy-scratch-stage.webp' : 'comfy-scratch-stage.png';
         a.click();
       });
 

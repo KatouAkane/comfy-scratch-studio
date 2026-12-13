@@ -1,4 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import { RecipeDiffBar } from './RecipeDiffBar.js';
+import { isLoopWebp } from './recipe-diff.js';
+import React, { useMemo, useState, useRef } from 'react';
 import {
   HARDWARE_TIER_PRESETS,
   RX9070XT_LOCKED_VAE_OVERLAP,
@@ -12,6 +14,8 @@ import { DeadlockRecoveryBanner } from './DeadlockRecoveryBanner.js';
 import { SplitCurtainCompare } from './SplitCurtainCompare.js';
 
 export interface PreviewStagePanelProps {
+  readonly peek?:boolean;
+  readonly onDoctor?:()=>void;
   readonly variant: 'dock' | 'wide' | 'pip';
   readonly store: StudioStore;
   readonly snapshot: StudioStoreSnapshot;
@@ -69,6 +73,7 @@ export function PreviewStagePanel({
   variant,
   store,
   snapshot,
+  peek,onDoctor,
   collapsed = false,
   onToggleCollapsed,
   onFloatWindow,
@@ -261,11 +266,33 @@ export function PreviewStagePanel({
     onSelectJobBroadcast?.(jobId);
   };
 
+  const flash = peek && (beforeReferenceImageUrl || snapshot.stageCompare.pinnedAnchorA?.imageUrl);
+  const loop = !!displayedImageUrl && isLoopWebp(displayedImageUrl);
+  const [still,setStill]=useState<{url:string;data:string}>();
+  React.useEffect(()=>{setStill(undefined)},[displayedImageUrl]);
+  const paused=loop && still?.url===displayedImageUrl ? still?.data : undefined;
+  const stageRef=useRef<HTMLDivElement>(null);
+  function freeze() {
+    if (paused) return setStill(undefined);
+    const img=stageRef.current?.querySelector<HTMLImageElement>('.cs-split-layer-img--b,.cs-stage-img');
+    if (!img?.naturalWidth || !displayedImageUrl) return;
+    const canvas=document.createElement('canvas');
+    canvas.width=img.naturalWidth;canvas.height=img.naturalHeight;
+    const ctx=canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(img,0,0);
+    setStill({url:displayedImageUrl,data:canvas.toDataURL()});
+  }
+  const sideB=activeGalleryEntry ?? activeJob ?? undefined;
+  const sideA=snapshot.gallery.entries.find(g=>g.imageUrls.includes(activeComparePair?.imageAUrl ?? ''))
+    ?? snapshot.jobs.find(j=>j.outputImageUrls.includes(activeComparePair?.imageAUrl ?? ''))
+    ?? (activeComparePair?.imageAUrl===beforeReferenceImageUrl ? sideB : undefined);
+
   const handleDownload = (): void => {
     if (!displayedImageUrl || typeof document === 'undefined') return;
     const anchor = document.createElement('a');
     anchor.href = store.resolveAssetUrl(displayedImageUrl);
-    anchor.download = `comfy-scratch-${activeArch}-seed-${activeSeed}.png`;
+    anchor.download = `comfy-scratch-${activeArch}-seed-${activeSeed}.${loop?'webp':'png'}`;
     anchor.click();
   };
 
@@ -316,6 +343,7 @@ export function PreviewStagePanel({
     <section
       className={`cs-stage-panel cs-stage-panel--${variant} ${collapsed ? 'cs-stage-panel--collapsed' : ''}`}
       aria-label="实时去噪预览舞台"
+      ref={stageRef}
       data-stage-variant={variant}
     >
       {/* Stage Header */}
@@ -409,6 +437,8 @@ export function PreviewStagePanel({
       {displayedImageUrl && !collapsed && (
         <div className="cs-stage-image-bar" data-stage-image-bar="true">
           <div className="cs-stage-image-bar-group">
+            {onDoctor && <button className="cs-stage-mini-btn cs-stage-mini-btn--text" data-action="open-symptom-doctor" onClick={onDoctor}>急救箱</button>}
+            {loop && <button className="cs-stage-mini-btn cs-stage-mini-btn--text" disabled={!!flash} onClick={freeze}>LOOP WEBP · {paused?'继续循环':'暂停定格'}</button>}
             {snapshot.stageCompare.pinnedAnchorA && (
               <button
                 type="button"
@@ -474,7 +504,7 @@ export function PreviewStagePanel({
             <button
               type="button"
               className="cs-stage-mini-btn"
-              title="下载 PNG"
+              title={loop?'下载 WebP':'下载 PNG'}
               aria-label="下载当前成图"
               onClick={handleDownload}
             >
@@ -632,10 +662,11 @@ export function PreviewStagePanel({
             </div>
           )}
 
-          {activeComparePair ? (
+          {flash ? <><img className="cs-stage-img" src={store.resolveAssetUrl(flash)} alt="原图"/>
+            <span className="cs-w4 cs-peek">按住空格 · 预览原图</span></> : activeComparePair ? (
             <SplitCurtainCompare
               imageAUrl={store.resolveAssetUrl(activeComparePair.imageAUrl)}
-              imageBUrl={store.resolveAssetUrl(activeComparePair.imageBUrl)}
+              imageBUrl={paused ?? store.resolveAssetUrl(activeComparePair.imageBUrl)}
               labelA={activeComparePair.labelA}
               labelB={activeComparePair.labelB}
               splitPct={snapshot.stageCompare.splitPct}
@@ -644,7 +675,7 @@ export function PreviewStagePanel({
           ) : displayedImageUrl ? (
             <img
               className={`cs-stage-img ${isLiveRunning ? 'cs-stage-img--denoising' : ''}`}
-              src={store.resolveAssetUrl(displayedImageUrl)}
+              src={paused ?? store.resolveAssetUrl(displayedImageUrl)}
               alt={
                 activeJob || activeGalleryEntry
                   ? `${activeArch} Seed ${activeSeed} 去噪预览`
@@ -758,6 +789,7 @@ export function PreviewStagePanel({
         </div>
       )}
 
+      {activeComparePair && !collapsed && !flash && <RecipeDiffBar store={store} a={sideA} b={sideB}/>}
       {/* History Filmstrip Rail (Session Jobs + Persisted Gallery Artworks + Pin-A Compare) */}
       {!collapsed && (
         <div className="cs-stage-filmstrip" aria-label="历史出图胶片条" data-stage-filmstrip="true">

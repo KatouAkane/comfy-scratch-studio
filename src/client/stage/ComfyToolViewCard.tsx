@@ -85,6 +85,9 @@ const TOOL_TITLES: Record<string, { titleZh: string; icon: UiIconName; accentCla
     icon: 'gallery',
     accentClass: 'cs-tv--image',
   },
+  comfy_storyboard_manage: {
+    titleZh:'多画布分镜与跨插件直通', icon:'gallery', accentClass:'cs-tv--image',
+  },
   comfy_batch_sweep: {
     titleZh: '连抽与 X/Y 参数对比',
     icon: 'table',
@@ -164,7 +167,8 @@ function deriveToolCardState(props: ToolCallViewProps): ParsedToolCardState {
   }
 
   const { block } = props;
-  const meta = asRecord(block.meta);
+  const meta = props.toolName === 'comfy_storyboard_manage'
+    ? {...tryParseJson(extractResultText(props) ?? ''), ...asRecord(block.meta)} : asRecord(block.meta);
   const outputText = extractResultText(props);
   const statusStr = typeof meta.status === 'string' ? meta.status : '';
   const outputImageUrls = Array.isArray(meta.outputImageUrls)
@@ -442,6 +446,13 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
       )}
 
       {/* T016: Serial Safe Seed N-Draw & X/Y Parameter Grid CTA (NEVER silent generate) */}
+      {props.toolName === 'comfy_storyboard_manage' && props.phase === 'result' && (
+        <div className="cs-mono">
+          分镜 {Array.isArray(card.meta.tabs) ? card.meta.tabs.length : String(card.meta.tabCount ?? '—')} ·
+          {String((Array.isArray(card.meta.tabs) && card.meta.tabs.find(t=>t.tabId===card.meta.activeTabId)?.shotCode)
+            || card.meta.shotCode || card.meta.action || '当前分镜')} · {String(card.meta.status ?? card.statusLabelZh)}
+        </div>
+      )}
       {props.toolName === 'comfy_batch_sweep' && props.phase === 'result' && (
         <div className="cs-tv-train-grid">
           {(props.onOpenSweepDrawer || props.onOpenWorkbench) && (

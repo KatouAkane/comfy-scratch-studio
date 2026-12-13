@@ -1,4 +1,5 @@
 import { MODULE_THEME_PALETTE } from '../shared/index.js';
+import { W4_CSS } from './styles-w4.js';
 import { COMFY_SCRATCH_WAVE2B_CSS } from './styles-wave2b.js';
 
 /**
@@ -19,14 +20,14 @@ export const COMFY_SCRATCH_BASE_CSS = `
 .cs-studio-root {
   --cs-bg-canvas: var(--dsw-alias-bg-base, #ffffff);
   --cs-bg-dotgrid: var(--dsw-alias-border-l2, rgba(15, 23, 42, 0.11));
-  --cs-surface-card: var(--dsw-alias-card-fill, #f8f9fb);
+  --cs-surface-card: var(--dsw-alias-card-fill, #FAFAFA);
   --cs-surface-elevated: var(--dsw-alias-bg-layer-2, #ffffff);
   --cs-surface-muted: var(--dsw-alias-bg-layer-1, #f1f4f9);
   --cs-surface-hover: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06));
-  --cs-border-subtle: var(--dsw-alias-border-l2, rgba(15, 23, 42, 0.1));
+  --cs-border-subtle: var(--dsw-alias-border-l2, rgba(0,0,0,0.10));
   --cs-border-strong: var(--dsw-alias-border-l1, rgba(15, 23, 42, 0.18));
   --cs-text-primary: var(--dsw-alias-label-primary, #0f1115);
-  --cs-text-secondary: var(--dsw-alias-label-secondary, #596068);
+  --cs-text-secondary: var(--dsw-alias-label-secondary, #61666B);
   --cs-text-tertiary: var(--dsw-alias-label-tertiary, #7d838c);
   --cs-focus-ring: var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, #4176e6));
   --cs-accent-primary: var(--dsw-alias-state-business-primary, #3b5bdb);
@@ -70,14 +71,14 @@ export const COMFY_SCRATCH_BASE_CSS = `
 body[data-ds-dark-theme] .cs-studio-root {
   --cs-bg-canvas: var(--dsw-alias-bg-base, rgb(21, 21, 23));
   --cs-bg-dotgrid: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
-  --cs-surface-card: var(--dsw-alias-card-fill, rgb(31, 32, 36));
-  --cs-surface-elevated: var(--dsw-alias-bg-layer-2, rgb(41, 42, 47));
+  --cs-surface-card: var(--dsw-alias-card-fill, rgb(33, 33, 35));
+  --cs-surface-elevated: var(--dsw-alias-bg-layer-2, rgb(44, 44, 46));
   --cs-surface-muted: var(--dsw-alias-bg-layer-1, rgb(36, 38, 46));
   --cs-surface-hover: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08));
   --cs-border-subtle: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
   --cs-border-strong: var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.2));
   --cs-text-primary: var(--dsw-alias-label-primary, rgb(249, 250, 251));
-  --cs-text-secondary: var(--dsw-alias-label-secondary, rgb(203, 208, 214));
+  --cs-text-secondary: var(--dsw-alias-label-secondary, rgb(207, 211, 214));
   --cs-text-tertiary: var(--dsw-alias-label-tertiary, rgb(163, 169, 178));
   --cs-focus-ring: var(--dsw-focus-ring-color, #7aaaff);
   --cs-accent-primary: #638eff;
@@ -689,20 +690,10 @@ body[data-ds-dark-theme] .cs-preset-save-error {
 @container (min-width: 780px) {
   .cs-workbench-body {
     display: grid;
-    grid-template-columns: 256px minmax(0, 1fr) minmax(320px, 41%);
-    grid-template-areas: "palette canvas stage";
+    grid-template-columns: minmax(0, 1fr) minmax(300px, 41%);
+    grid-template-areas: "canvas stage";
+    grid-template-rows: minmax(0, 1fr);
     min-height: 0;
-  }
-
-  .cs-palette-host,
-  .cs-palette-host--collapsed-narrow,
-  .cs-palette-host--sheet-open {
-    grid-area: palette;
-    display: flex;
-    max-height: none;
-    height: 100%;
-    border-bottom: 0;
-    border-right: 1px solid var(--cs-border-subtle);
   }
 
   .cs-canvas-host {
@@ -7190,8 +7181,17 @@ body[data-ds-dark-theme] .cs-shield-strip-toggle {
 }
 
 /* Wide grid: rows must be bounded, otherwise tall palettes/stages push the inspector off-screen */
-@container (min-width: 780px) {
+@container (min-width: 1020px) {
+  .cs-palette-host, .cs-palette-host--collapsed-narrow, .cs-palette-host--sheet-open {
+    grid-area: palette;
+    display: flex;
+    max-height: none;
+    height: 100%;
+    border-bottom: 0;
+    border-right: 1px solid var(--cs-border-subtle);
+  }
   .cs-workbench-body {
+    grid-template-areas: "palette canvas stage";
     grid-template-columns: 264px minmax(0, 1fr) minmax(320px, 41%);
     grid-template-rows: minmax(0, 1fr);
   }
@@ -7547,7 +7547,7 @@ body[data-ds-dark-theme] .cs-compute-popover {
   display: none;
 }
 
-@container (max-width: 779px) {
+@container (max-width: 1019px) {
   .cs-workbench-body {
     position: relative;
   }
@@ -10361,4 +10361,5 @@ body[data-ds-dark-theme] .cs-sweep-cell-btn--apply {
   }
 }
 ${COMFY_SCRATCH_WAVE2B_CSS}
+${W4_CSS}
 `;

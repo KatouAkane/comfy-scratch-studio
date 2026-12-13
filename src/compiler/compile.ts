@@ -212,25 +212,32 @@ export function compileWorkspaceAst(
 
   const promptGraph: ComfyPromptGraph = {};
   let nextNodeIndex = 1;
-  const emitNode = (classType: string, inputs: Record<string, unknown>): string => {
+  const nodeToBlockId: Record<string, string> = {};
+  const blockToNodeTypes: Record<string, string[]> = Object.create(null);
+  const emitNode = (classType: string, inputs: Record<string, unknown>, owner: ScratchBlockNode): string => {
     const nodeId = String(nextNodeIndex);
     nextNodeIndex += 1;
     const spec: ComfyNodeSpec = {
       class_type: classType,
       inputs,
     };
+    nodeToBlockId[nodeId] = owner.id;
+    (blockToNodeTypes[owner.id] ??= []).push(classType);
     promptGraph[nodeId] = spec;
     return nodeId;
   };
 
+  const emitFor = (block: ScratchBlockNode | undefined) =>
+    (type: string, inputs: Record<string, unknown>) => emitNode(type, inputs, block ?? topology.rootHat!);
+
   const motion = topology.activeBlocks.find(b => b.kind === 'video_motion_i2v' && b.params.engineMode === 'wan_i2v');
   if (motion) {
-    emitWan(topology, motion, seed, sanitizeFilenamePrefix(topology.outputBlocks[0]?.params.filenamePrefix), emitNode, options);
+    emitWan(topology, motion, seed, sanitizeFilenamePrefix(topology.outputBlocks[0]?.params.filenamePrefix), emitFor(motion), options);
     const diagnostics = deduplicateDiagnostics([...preCheck.diagnostics, ...validateComfyPromptGuardrails(
       promptGraph, { ...options, tier: topology.tier, arch: concreteArch })]);
     const ok = !diagnostics.some(d => d.severity === 'BLOCK');
     return { ok, arch: concreteArch, tier: topology.tier, seed, diagnostics,
-      ...(ok && { comfyPrompt: promptGraph }),
+      ...(ok && { comfyPrompt: promptGraph, nodeToBlockId, blockToNodeTypes }),
       summaryZh: buildCompileSummaryZh(ok, concreteArch, topology.tier, seed, diagnostics, nextNodeIndex - 1) };
   }
 
@@ -243,14 +250,14 @@ export function compileWorkspaceAst(
   if (concreteArch === 'flux') {
     const p = { ...BLOCK_CATALOG.model_flux_loader.defaultParams, ...modelBlock.params };
     const gguf = /\.gguf$/i.test(String(p.unetName));
-    modelRef = [emitNode(gguf ? 'UnetLoaderGGUF' : 'UNETLoader', {
+    modelRef = [emitFor(modelBlock)(gguf ? 'UnetLoaderGGUF' : 'UNETLoader', {
       unet_name: p.unetName, ...(!gguf && { weight_dtype: p.weightDtype }),
     }), 0];
     const dualGguf = [p.clipName1, p.clipName2].some(v => /\.gguf$/i.test(String(v)));
-    clipRef = [emitNode(dualGguf ? 'DualCLIPLoaderGGUF' : 'DualCLIPLoader', {
+    clipRef = [emitFor(modelBlock)(dualGguf ? 'DualCLIPLoaderGGUF' : 'DualCLIPLoader', {
       clip_name1: p.clipName1, clip_name2: p.clipName2, type: 'flux',
     }), 0];
-    vaeRef = [emitNode('VAELoader', { vae_name: p.vaeName }), 0];
+    vaeRef = [emitFor(modelBlock)('VAELoader', { vae_name: p.vaeName }), 0];
   } else if (concreteArch === 'krea2') {
     const unetName =
       typeof modelBlock.params.unetName === 'string' && modelBlock.params.unetName.trim().length > 0
@@ -279,23 +286,23 @@ export function compileWorkspaceAst(
         : String(BLOCK_CATALOG.model_krea2_loader.defaultParams.vaeName);
 
     const unetNodeId = lowerUnet.endsWith('.gguf')
-      ? emitNode('UnetLoaderGGUF', {
+      ? emitFor(modelBlock)('UnetLoaderGGUF', {
           unet_name: unetName,
         })
-      : emitNode('UNETLoader', {
+      : emitFor(modelBlock)('UNETLoader', {
           unet_name: unetName,
           weight_dtype: weightDtype,
         });
     const clipNodeId = clipName.toLowerCase().endsWith('.gguf')
-      ? emitNode('CLIPLoaderGGUF', {
+      ? emitFor(modelBlock)('CLIPLoaderGGUF', {
           clip_name: clipName,
           type: clipType,
         })
-      : emitNode('CLIPLoader', {
+      : emitFor(modelBlock)('CLIPLoader', {
           clip_name: clipName,
           type: clipType,
         });
-    const vaeNodeId = emitNode('VAELoader', {
+    const vaeNodeId = emitFor(modelBlock)('VAELoader', {
       vae_name: vaeName,
     });
 
@@ -312,7 +319,7 @@ export function compileWorkspaceAst(
         ? modelBlock.params.externalVaeName.trim()
         : '';
 
-    const ckptNodeId = emitNode('CheckpointLoaderSimple', {
+    const ckptNodeId = emitFor(modelBlock)('CheckpointLoaderSimple', {
       ckpt_name: ckptName,
     });
 
@@ -320,7 +327,7 @@ export function compileWorkspaceAst(
     clipRef = [ckptNodeId, 1];
 
     if (externalVaeName.length > 0) {
-      const extVaeNodeId = emitNode('VAELoader', {
+      const extVaeNodeId = emitFor(modelBlock)('VAELoader', {
         vae_name: externalVaeName,
       });
       vaeRef = [extVaeNodeId, 0];
@@ -348,7 +355,7 @@ export function compileWorkspaceAst(
         ? loraBlock.params.strengthClip
         : 0.75;
 
-    const loraNodeId = emitNode('LoraLoader', {
+    const loraNodeId = emitFor(loraBlock)('LoraLoader', {
       model: [...modelRef],
       clip: [...clipRef],
       lora_name: loraName,
@@ -407,7 +414,7 @@ export function compileWorkspaceAst(
   const positiveText = formatPositivePrompt(concreteArch, edit
     ? { ...boundPositiveBlock, params: { text: String(edit.params.instructionText ?? '') } }
     : boundPositiveBlock, activeTriggerWords);
-  const posNodeId = emitNode('CLIPTextEncode', {
+  const posNodeId = emitFor(edit ?? boundPositiveBlock)('CLIPTextEncode', {
     text: positiveText,
     clip: [...clipRef],
   });
@@ -439,13 +446,13 @@ export function compileWorkspaceAst(
 
   let negativeCondRef: NodeLinkRef;
   if ((concreteArch === 'krea2' && !anyKrea2UnlockedCfgAboveOne) || (concreteArch === 'flux' && primaryCfg === 1)) {
-    const zeroOutNodeId = emitNode('ConditioningZeroOut', {
+    const zeroOutNodeId = emitFor(boundNegativeBlock ?? primarySampler)('ConditioningZeroOut', {
       conditioning: [...positiveCondRef],
     });
     negativeCondRef = [zeroOutNodeId, 0];
   } else {
     const negativeText = formatNegativePrompt(concreteArch, boundNegativeBlock);
-    const negNodeId = emitNode('CLIPTextEncode', {
+    const negNodeId = emitFor(boundNegativeBlock ?? primarySampler)('CLIPTextEncode', {
       text: negativeText,
       clip: [...clipRef],
     });
@@ -469,7 +476,7 @@ export function compileWorkspaceAst(
     const compiledCnImagePath =
       measuredCnImg?.frozenRelPath || hydratedCnFrozen || (strictFrozenInputs ? '' : rawCnImg);
 
-    const cnLoadId = emitNode('LoadImage', {
+    const cnLoadId = emitFor(cnBlock)('LoadImage', {
       image: compiledCnImagePath,
     });
     let cnImageRef: NodeLinkRef = [cnLoadId, 0];
@@ -488,14 +495,14 @@ export function compileWorkspaceAst(
         lowThresh + 0.01,
         Math.min(0.99, Number(cnBlock.params.cannyHighThreshold ?? 0.75)),
       );
-      const cannyId = emitNode('Canny', {
+      const cannyId = emitFor(cnBlock)('Canny', {
         image: [...cnImageRef],
         low_threshold: lowThresh,
         high_threshold: highThresh,
       });
       cnImageRef = [cannyId, 0];
     } else if (preprocessor === 'openpose_dw') {
-      const dwId = emitNode('DWPreprocessor', {
+      const dwId = emitFor(cnBlock)('DWPreprocessor', {
         image: [...cnImageRef],
         detect_hand: 'enable',
         detect_body: 'enable',
@@ -504,14 +511,14 @@ export function compileWorkspaceAst(
       });
       cnImageRef = [dwId, 0];
     } else if (preprocessor === 'depth_anything_v2') {
-      const depthId = emitNode('DepthAnythingV2Preprocessor', {
+      const depthId = emitFor(cnBlock)('DepthAnythingV2Preprocessor', {
         image: [...cnImageRef],
         ckpt_name: 'depth_anything_v2_vitl.safetensors',
         resolution: auxRes,
       });
       cnImageRef = [depthId, 0];
     } else if (preprocessor === 'lineart_anime') {
-      const lineId = emitNode('AnimeLineArtPreprocessor', {
+      const lineId = emitFor(cnBlock)('AnimeLineArtPreprocessor', {
         image: [...cnImageRef],
         resolution: auxRes,
       });
@@ -525,14 +532,14 @@ export function compileWorkspaceAst(
         : concreteArch === 'krea2'
           ? 'flux-krea-union-controlnet-fp8.safetensors'
           : 'controlnet-union-sdxl-promax.safetensors';
-    const cnLoaderId = emitNode('ControlNetLoader', {
+    const cnLoaderId = emitFor(cnBlock)('ControlNetLoader', {
       control_net_name: cnModelName,
     });
     const cnStrength = Math.max(0, Math.min(2.0, Number(cnBlock.params.strength ?? 0.85)));
     const cnStart = Math.max(0, Math.min(1.0, Number(cnBlock.params.startPercent ?? 0.0)));
     const cnEnd = Math.max(cnStart, Math.min(1.0, Number(cnBlock.params.endPercent ?? 0.85)));
 
-    const cnApplyId = emitNode('ControlNetApplyAdvanced', {
+    const cnApplyId = emitFor(cnBlock)('ControlNetApplyAdvanced', {
       positive: [...positiveCondRef],
       negative: [...negativeCondRef],
       control_net: [cnLoaderId, 0],
@@ -594,20 +601,20 @@ export function compileWorkspaceAst(
         ? effectiveFrozenMaskPath || (strictFrozen ? '' : rawMaskPath)
         : '';
 
-    const loadImgId = emitNode('LoadImage', {
+    const loadImgId = emitFor(activeInpaintBlock)('LoadImage', {
       image: compiledImagePath,
     });
 
     let maskRef: NodeLinkRef = [loadImgId, 1];
     if (compiledMaskPath.length > 0) {
-      const loadMaskId = emitNode('LoadImageMask', {
+      const loadMaskId = emitFor(activeInpaintBlock)('LoadImageMask', {
         image: compiledMaskPath,
         channel: 'alpha',
       });
       maskRef = [loadMaskId, 0];
     }
 
-    const inpaintEncodeId = emitNode('VAEEncodeForInpaint', {
+    const inpaintEncodeId = emitFor(activeInpaintBlock)('VAEEncodeForInpaint', {
       pixels: [loadImgId, 0],
       vae: [...vaeRef],
       mask: [...maskRef],
@@ -630,7 +637,7 @@ export function compileWorkspaceAst(
     const compiledRefPath =
       measuredRef?.frozenRelPath || hydratedRefFrozen || (strictFrozenInputs ? '' : rawRefPath);
 
-    const loadRefId = emitNode('LoadImage', {
+    const loadRefId = emitFor(activeImg2ImgBlock)('LoadImage', {
       image: compiledRefPath,
     });
     let refPixels: NodeLinkRef = [loadRefId, 0];
@@ -641,7 +648,7 @@ export function compileWorkspaceAst(
         activeImg2ImgBlock.params.upscaleMethod.trim().length > 0
           ? activeImg2ImgBlock.params.upscaleMethod.trim()
           : 'lanczos';
-      const scaledId = emitNode('ImageScale', {
+      const scaledId = emitFor(activeImg2ImgBlock)('ImageScale', {
         image: [...refPixels],
         upscale_method: upscaleMethod,
         width: canvasWidth,
@@ -651,7 +658,7 @@ export function compileWorkspaceAst(
       refPixels = [scaledId, 0];
     }
 
-    const encodeId = emitNode('VAEEncode', {
+    const encodeId = emitFor(activeImg2ImgBlock)('VAEEncode', {
       pixels: [...refPixels],
       vae: [...vaeRef],
     });
@@ -667,7 +674,7 @@ export function compileWorkspaceAst(
       Math.min(4, Math.trunc(Number(latentBlock.params.batchSize ?? 1) || 1)),
     );
 
-    const latentNodeId = emitNode(concreteArch === 'flux' ? 'EmptySD3LatentImage' : 'EmptyLatentImage', {
+    const latentNodeId = emitFor(canvasLatentBlock)(concreteArch === 'flux' ? 'EmptySD3LatentImage' : 'EmptyLatentImage', {
       width: canvasWidth,
       height: canvasHeight,
       batch_size: batchSize,
@@ -702,7 +709,7 @@ export function compileWorkspaceAst(
       ? Math.max(0.05, Math.min(1, activeImg2ImgBlock.params.denoise))
       : rawSamplerDenoise;
 
-  const sampler1NodeId = emitNode('KSampler', {
+  const sampler1NodeId = emitFor(primarySampler)('KSampler', {
     model: [...modelRef],
     seed,
     steps: primarySteps,
@@ -754,7 +761,7 @@ export function compileWorkspaceAst(
         ? normalizeDeterministicSeed(secondExpertSampler.params.seed, seed)
         : seed;
 
-    const sampler2NodeId = emitNode('KSampler', {
+    const sampler2NodeId = emitFor(secondExpertSampler)('KSampler', {
       model: [...modelRef],
       seed: secondSeed,
       steps: secondSteps,
@@ -770,7 +777,7 @@ export function compileWorkspaceAst(
   }
 
   // 6. Emerald Unified VAEDecodeTiled (Hard-Locked tile_size=512, overlap=64)
-  const vaeDecodeNodeId = emitNode('VAEDecodeTiled', {
+  const vaeDecodeNodeId = emitFor(topology.vaeBlocks[0])('VAEDecodeTiled', {
     samples: [...sampledLatentRef],
     vae: [...vaeRef],
     tile_size: RX9070XT_LOCKED_VAE_TILE_SIZE,
@@ -800,13 +807,13 @@ export function compileWorkspaceAst(
         0.1,
         Math.min(0.85, Number(detBlock.params.denoise ?? 0.35)),
       );
-      const providerId = emitNode('UltralyticsDetectorProvider', {
+      const providerId = emitFor(detBlock)('UltralyticsDetectorProvider', {
         model_name: detectorName,
       });
       // R2-25: Verified pinned Impact-Pack (commit 7185cc86, modules/impact/hook_nodes.py + core.py:248-284)
       // explicitly locks internal VAEEncodeTiled & VAEDecodeTiled to 512/64 via DetailerAdvancedOptionsHook
       // + tiled_encode/tiled_decode = true, eliminating untiled vae.decode and 64x64 fallback deadlocks.
-      const detailerHookId = emitNode('DetailerAdvancedOptionsHook', {
+      const detailerHookId = emitFor(detBlock)('DetailerAdvancedOptionsHook', {
         return_by_cycle_step: false,
         vae_encode_mode: 'tiled',
         vae_decode_mode: 'tiled',
@@ -814,7 +821,7 @@ export function compileWorkspaceAst(
         vae_tile_overlap: RX9070XT_LOCKED_VAE_OVERLAP,
         return_upscaled_crops: false,
       });
-      const faceDetId = emitNode('FaceDetailer', {
+      const faceDetId = emitFor(detBlock)('FaceDetailer', {
         image: [...currentImageRef],
         model: [...modelRef],
         clip: [...clipRef],
@@ -886,7 +893,7 @@ export function compileWorkspaceAst(
       cropY = Math.max(0, Math.min(canvasHeight - cropSize, Math.floor((canvasHeight * 0.08) / 8) * 8));
     }
 
-    const cropId = emitNode('ImageCrop', {
+    const cropId = emitFor(detBlock)('ImageCrop', {
       image: [...currentImageRef],
       width: cropSize,
       height: cropSize,
@@ -901,11 +908,11 @@ export function compileWorkspaceAst(
         0.1,
         Math.min(0.75, Number(detBlock.params.denoise ?? 0.35)),
       );
-      const cropEncodeId = emitNode('VAEEncode', {
+      const cropEncodeId = emitFor(detBlock)('VAEEncode', {
         pixels: [cropId, 0],
         vae: [...vaeRef],
       });
-      const detSamplerId = emitNode('KSampler', {
+      const detSamplerId = emitFor(detBlock)('KSampler', {
         model: [...modelRef],
         seed: normalizeDeterministicSeed(seed + 17, seed),
         steps: detSteps,
@@ -918,7 +925,7 @@ export function compileWorkspaceAst(
         denoise: detDenoise,
       });
       // Redline 1 strictly upheld even on local face crop decode: VAEDecodeTiled 512/64!
-      const detDecodeId = emitNode('VAEDecodeTiled', {
+      const detDecodeId = emitFor(detBlock)('VAEDecodeTiled', {
         samples: [detSamplerId, 0],
         vae: [...vaeRef],
         tile_size: RX9070XT_LOCKED_VAE_TILE_SIZE,
@@ -936,14 +943,14 @@ export function compileWorkspaceAst(
           : concreteArch === 'illustrious'
             ? '4x-AnimeSharp.safetensors'
             : '4x-UltraSharp.safetensors';
-      const upLoaderId = emitNode('UpscaleModelLoader', {
+      const upLoaderId = emitFor(detBlock)('UpscaleModelLoader', {
         model_name: upModelName,
       });
-      const upApplyId = emitNode('ImageUpscaleWithModel', {
+      const upApplyId = emitFor(detBlock)('ImageUpscaleWithModel', {
         upscale_model: [upLoaderId, 0],
         image: [cropId, 0],
       });
-      const downscaleId = emitNode('ImageScale', {
+      const downscaleId = emitFor(detBlock)('ImageScale', {
         image: [upApplyId, 0],
         upscale_method: 'lanczos',
         width: cropSize,
@@ -953,20 +960,20 @@ export function compileWorkspaceAst(
       refinedPatchRef = [downscaleId, 0];
     }
 
-    const solidMaskId = emitNode('SolidMask', {
+    const solidMaskId = emitFor(detBlock)('SolidMask', {
       value: 1.0,
       width: cropSize,
       height: cropSize,
     });
     const safeFeather = Math.min(featherPx, Math.floor(cropSize / 4));
-    const featherMaskId = emitNode('FeatherMask', {
+    const featherMaskId = emitFor(detBlock)('FeatherMask', {
       mask: [solidMaskId, 0],
       left: safeFeather,
       top: safeFeather,
       right: safeFeather,
       bottom: safeFeather,
     });
-    const compositeId = emitNode('ImageCompositeMasked', {
+    const compositeId = emitFor(detBlock)('ImageCompositeMasked', {
       destination: [...currentImageRef],
       source: [...refinedPatchRef],
       x: cropX,
@@ -991,10 +998,10 @@ export function compileWorkspaceAst(
             ? '4x-AnimeSharp.safetensors'
             : '4x-UltraSharp.safetensors';
 
-      const upLoaderId = emitNode('UpscaleModelLoader', {
+      const upLoaderId = emitFor(upBlock)('UpscaleModelLoader', {
         model_name: modelName,
       });
-      const upApplyId = emitNode('ImageUpscaleWithModel', {
+      const upApplyId = emitFor(upBlock)('ImageUpscaleWithModel', {
         upscale_model: [upLoaderId, 0],
         image: [...currentImageRef],
       });
@@ -1012,7 +1019,7 @@ export function compileWorkspaceAst(
           ? upBlock.params.scaleBy
           : 1.5;
 
-      const scaleNodeId = emitNode('ImageScaleBy', {
+      const scaleNodeId = emitFor(upBlock)('ImageScaleBy', {
         image: [...currentImageRef],
         upscale_method: upscaleMethod,
         scale_by: scaleBy,
@@ -1022,7 +1029,7 @@ export function compileWorkspaceAst(
   }
 
   // 8. SaveImage Stage Output
-  emitNode('SaveImage', {
+  emitFor(outputBlock)('SaveImage', {
     images: [...currentImageRef],
     filename_prefix: sanitizeFilenamePrefix(outputBlock.params.filenamePrefix),
   });
@@ -1093,7 +1100,7 @@ export function compileWorkspaceAst(
     tier: topology.tier,
     seed,
     diagnostics: mergedDiagnostics,
-    comfyPrompt: promptGraph,
+    comfyPrompt: promptGraph, nodeToBlockId, blockToNodeTypes,
     summaryZh: buildCompileSummaryZh(
       true,
       concreteArch,

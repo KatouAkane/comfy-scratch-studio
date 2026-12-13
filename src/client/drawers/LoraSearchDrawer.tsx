@@ -115,12 +115,27 @@ export function LoraSearchDrawer({
   snapshot,
 }: LoraSearchDrawerProps): React.ReactElement | null {
   const { lora, workspace } = snapshot;
+  const [local,setLocal] = useState(false);
+  const [query,setQuery] = useState('');
+  const [items,setItems] = useState<import('../../shared/types.js').LocalInspectItem[]>([]);
+  const [notice,setNotice] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [confirmMountChecked, setConfirmMountChecked] = useState(true);
   const [confirmStrength, setConfirmStrength] = useState(0.75);
   const [isConfirmSubmitting, setIsConfirmSubmitting] = useState(false);
 
   const chainArch = useMemo(() => inferWorkspaceChainArch(workspace), [workspace]);
+
+  useEffect(()=>{
+    if (!local || !lora.open) return;
+    let live = true;
+    setItems([]);
+    setNotice('正在读取本机模型…');
+    void store.inspectLocal(chainArch).then(data=>{
+      if (live) { setItems(data); setNotice(data.length ? '' : '暂无本机模型'); }
+    },error=>{ if(live) setNotice(String(error)); });
+    return ()=>{live=false};
+  },[store,chainArch,local,lora.open]);
 
   const confirmingCandidate = useMemo(
     () =>
@@ -267,6 +282,16 @@ export function LoraSearchDrawer({
           </button>
         </header>
 
+        <div className="cs-w4" role="tablist">
+          <button role="tab" aria-selected={!local} onClick={()=>setLocal(false)}>多源搜索</button>
+          <button role="tab" aria-selected={local} onClick={()=>setLocal(true)}>本机已装自省</button>
+        </div>
+        {local ? <div className="cs-w4 cs-local-models">
+          <input placeholder="按文件名或触发词过滤" value={query} onChange={e=>setQuery(e.target.value)}/>
+          {notice}
+          {items.filter(item=>[item.filename,...item.triggerWords].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
+            .map(item=><LocalLoraItem key={item.filename} item={item} store={store} arch={chainArch}/>)}
+        </div> : <>
         {/* 2. Search Bar & Filters */}
         <form className="cs-lora-search-section" onSubmit={handleSubmitSearch}>
           <div className="cs-lora-search-row">
@@ -845,6 +870,7 @@ export function LoraSearchDrawer({
           </section>
         </div>
 
+        </>}
         {/* 6. Manual Confirmation Ticket Sheet (ALWAYS required, exempt from auto_run) */}
         {confirmingCandidate && (
           <div
@@ -1013,4 +1039,19 @@ export function LoraSearchDrawer({
       </aside>
     </div>
   );
+}
+
+export function LocalLoraItem({item,store,arch}:{
+  item:import('../../shared/types.js').LocalInspectItem;store:LoraSearchDrawerProps['store'];arch:import('../../shared/types.js').ModelArch
+}) {
+  const compatible = item.compatibleWithActiveArch && (item.detectedArch===arch || item.detectedArch==='universal')
+    && /\.safetensors$/i.test(item.filename);
+  return <article className="cs-quest">
+    {item.previewUrl && <img src={store.resolveAssetUrl(item.previewUrl)} width="72" alt="本机预览"/>}
+    <div>{item.filename} · {item.detectedArch} · {compatible?'兼容':'底座不兼容，无法挂载'} {item.messageZh}
+      <div>{item.triggerWords.map(word=><button key={word} title="复制触发词"
+        onClick={()=>void navigator.clipboard.writeText(word).catch(err=>store.notifyStatus(String(err)))}>{word}</button>)}</div>
+      <button disabled={!compatible} onClick={()=>void store.mountInspected(item,arch)}>一键挂载并带入触发词</button>
+    </div>
+  </article>;
 }
