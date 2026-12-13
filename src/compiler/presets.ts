@@ -153,7 +153,7 @@ export function formatPositivePrompt(
   const rawTags = readStringArrayParam(promptBlock.params.tags);
   const autoQualityPrefix = promptBlock.params.autoQualityPrefix !== false;
 
-  if (arch === 'krea2') {
+  if (arch !== 'illustrious') {
     const baseNarrative =
       rawText.length > 0
         ? rawText.replace(/\s+/g, ' ').trim()
@@ -204,7 +204,7 @@ export function formatNegativePrompt(
   arch: Exclude<ModelArch, 'universal'>,
   negBlock?: ScratchBlockNode,
 ): string {
-  if (arch === 'krea2') {
+  if (arch !== 'illustrious') {
     if (!negBlock) return '';
     const rawText = typeof negBlock.params.text === 'string' ? negBlock.params.text.trim() : '';
     if (rawText.length > 0) return rawText;
@@ -439,6 +439,7 @@ export function applyHardwareTierToWorkspace(
     if (!b) break;
     chainIds.push(b.id);
     if (!b.disabled) {
+      if (b.kind === 'model_flux_loader') arch = 'flux';
       if (b.kind === 'model_krea2_loader') arch = 'krea2';
       if (b.kind === 'model_illustrious_loader') arch = 'illustrious';
     }

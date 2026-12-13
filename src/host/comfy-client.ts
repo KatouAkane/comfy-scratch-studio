@@ -113,6 +113,8 @@ export interface SharedModelsCatalog {
   readonly checkpoints: readonly string[];
   readonly loras: readonly string[];
   readonly upscaleModels: readonly string[];
+  readonly clipVisionModels?: readonly string[];
+  readonly ipadapterModels?: readonly string[];
   readonly controlnetModels: readonly string[];
 }
 
@@ -408,7 +410,7 @@ export async function scanSharedModelsDir(sharedDir: string): Promise<SharedMode
   }
 
   const modelsRoot = path.join(resolvedRoot, 'models');
-  const [unetA, unetB, clipA, clipB, vaeModels, checkpoints, loras, upscaleModels, controlnetModels] =
+  const [unetA, unetB, clipA, clipB, vaeModels, checkpoints, loras, upscaleModels, clipVisionModels, ipadapterModels, controlnetModels] =
     await Promise.all([
       collectModelFilesInDir(path.join(modelsRoot, 'unet'), '', true),
       collectModelFilesInDir(path.join(modelsRoot, 'diffusion_models'), '', true),
@@ -418,6 +420,8 @@ export async function scanSharedModelsDir(sharedDir: string): Promise<SharedMode
       collectSafetensorsInDir(path.join(modelsRoot, 'checkpoints')),
       collectSafetensorsInDir(path.join(modelsRoot, 'loras')),
       collectSafetensorsInDir(path.join(modelsRoot, 'upscale_models')),
+      collectSafetensorsInDir(path.join(modelsRoot, 'clip_vision')),
+      collectSafetensorsInDir(path.join(modelsRoot, 'ipadapter')),
       collectSafetensorsInDir(path.join(modelsRoot, 'controlnet')),
     ]);
 
@@ -430,6 +434,8 @@ export async function scanSharedModelsDir(sharedDir: string): Promise<SharedMode
     checkpoints,
     loras,
     upscaleModels,
+    clipVisionModels,
+    ipadapterModels,
     controlnetModels,
   };
 }
@@ -514,6 +520,8 @@ export async function scanMergedModelsCatalog(
       codeCatalog?.upscaleModels ?? [],
       extraUpscales,
     ]),
+    clipVisionModels: dedupeSorted([baseCatalog.clipVisionModels ?? [], codeCatalog?.clipVisionModels ?? []]),
+    ipadapterModels: dedupeSorted([baseCatalog.ipadapterModels ?? [], codeCatalog?.ipadapterModels ?? []]),
     controlnetModels: dedupeSorted([
       baseCatalog.controlnetModels,
       codeCatalog?.controlnetModels ?? [],
@@ -565,6 +573,8 @@ export function extractModelsFromObjectInfo(
       (x) => !/(^|[\\/])_pinned([\\/]|$)/i.test(x),
     ),
     upscaleModels: readComboChoices(objectInfo, 'UpscaleModelLoader', 'model_name'),
+    clipVisionModels: readComboChoices(objectInfo, 'CLIPVisionLoader', 'clip_name'),
+    ipadapterModels: readComboChoices(objectInfo, 'IPAdapterModelLoader', 'ipadapter_file'),
     controlnetModels: readComboChoices(objectInfo, 'ControlNetLoader', 'control_net_name'),
   };
 }
@@ -1672,6 +1682,8 @@ export class ComfyClient {
         checkpoints: dedupeSorted([diskCatalog.checkpoints, remoteCatalog.checkpoints]),
         loras: dedupeSorted([diskCatalog.loras, remoteCatalog.loras]),
         upscaleModels: dedupeSorted([diskCatalog.upscaleModels, remoteCatalog.upscaleModels]),
+        clipVisionModels: dedupeSorted([diskCatalog.clipVisionModels ?? [], remoteCatalog.clipVisionModels ?? []]),
+        ipadapterModels: dedupeSorted([diskCatalog.ipadapterModels ?? [], remoteCatalog.ipadapterModels ?? []]),
         controlnetModels: dedupeSorted([
           diskCatalog.controlnetModels,
           remoteCatalog.controlnetModels,

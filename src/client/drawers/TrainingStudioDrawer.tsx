@@ -25,6 +25,7 @@ const PROVIDER_OPTIONS: readonly {
 ];
 
 const STEP_PRESETS_BY_ARCH: Readonly<Record<Exclude<ModelArch, 'universal'>, readonly number[]>> = {
+  flux: [800, 1200, 1600, 2400],
   krea2: [800, 1200, 1600, 2400],
   illustrious: [1000, 1600, 2400, 3200],
 };
@@ -188,7 +189,7 @@ function DatasetImageCard({
           value={draftCaption}
           aria-label={`${image.filename} Caption 打标`}
           placeholder={
-            baseArch === 'krea2'
+            baseArch !== 'illustrious'
               ? '自然语言光影与主体描述（含触发词）…'
               : 'Danbooru 英文逗号标签（含触发词）…'
           }
@@ -468,6 +469,11 @@ export function TrainingStudioDrawer({
                       >
                         Illustrious · 标签
                       </button>
+                      <button type="button" disabled={isRunning} data-train-arch="flux"
+                        className={`cs-train-arch-btn ${session.baseArch === 'flux' ? 'cs-train-arch-btn--krea2' : ''}`}
+                        onClick={() => void store.updateTrainingSession({ baseArch: 'flux' })}>
+                        FLUX.1
+                      </button>
                     </div>
                   </div>
 
@@ -674,7 +680,7 @@ export function TrainingStudioDrawer({
                   <p>
                     点击上方 <strong>「AI 联网参考图」</strong>、
                     <strong>「合成多角度补全」</strong> 或拖入本地图片，快速凑齐 20~40 张图并校对
-                    {session.baseArch === 'krea2' ? '自然语言' : ' Danbooru 标签'} Caption。
+                    {session.baseArch !== 'illustrious' ? '自然语言' : ' Danbooru 标签'} Caption。
                   </p>
                 </div>
               ) : (
@@ -745,7 +751,7 @@ export function TrainingStudioDrawer({
                 <div className="cs-train-metric-cell">
                   <span className="cs-train-metric-label">目标底座</span>
                   <strong className="cs-train-metric-val">
-                    {session.baseArch === 'krea2' ? 'Krea 2 Turbo' : 'Illustrious (SDXL)'}
+                    {session.baseArch === 'flux' ? 'FLUX.1' : session.baseArch === 'krea2' ? 'Krea 2 Turbo' : 'Illustrious (SDXL)'}
                   </strong>
                   <span className="cs-train-metric-sub cs-mono">{session.triggerWord}</span>
                 </div>
@@ -1126,7 +1132,7 @@ export function TrainingStudioDrawer({
                       </span>
                     )}
                     <span className="cs-train-arch-mini">
-                      {session.artifact.baseArch === 'krea2' ? 'KREA 2' : 'ILLUSTRIOUS'}
+                      {session.artifact.baseArch === 'flux' ? 'FLUX.1' : session.artifact.baseArch === 'krea2' ? 'KREA 2' : 'ILLUSTRIOUS'}
                     </span>
                   </div>
 

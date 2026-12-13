@@ -52,6 +52,31 @@ export const BLOCK_LEARNING_COPY: Readonly<Record<BlockKind, BlockLearningCopy>>
       presetId: { labelZh: '配方', explainZh: '切换成另一套配方会替换主链积木，可以随时撤销（Ctrl+Z）。' },
     },
   },
+  model_flux_loader: {
+    nicknameZh: 'FLUX.1 双编码器底座', roleZh: 'Dev、Schnell 与 Kontext，支持 FP8 和 GGUF',
+    analogyZh: '两个编码器一起理解描述。',
+    tipsZh: ['Schnell 默认引导为 1。'], params: {},
+  },
+  reference_character_lock: {
+    nicknameZh: '角色特征锁', roleZh: '参考面部与画风，建议权重 0.65 至 0.80',
+    analogyZh: '参考图决定人物特征。',
+    tipsZh: ['锁脸建议从 0.72 开始。'], params: {},
+  },
+  regional_multi_subject: {
+    nicknameZh: '多主体分区提示词', roleZh: '按画幅划分角色和背景，控制交叠范围',
+    analogyZh: '让每个角色在自己的区域出现。',
+    tipsZh: ['交叠宽度以像素为单位。'], params: {},
+  },
+  image_instruction_edit: {
+    nicknameZh: '自然语言指令改图', roleZh: '单图修改或双图融合，推荐 Qwen Image Edit 或 FLUX Kontext',
+    analogyZh: '用文字说明要保留和改变的部分。',
+    tipsZh: ['第二张图可用于服装参考。'], params: {},
+  },
+  video_motion_i2v: {
+    nicknameZh: '循环微动效', roleZh: '零显存视差运镜或 Wan 图生视频，导出循环 WebP',
+    analogyZh: '从一张静帧生成循环镜头。',
+    tipsZh: ['Wan 使用单遍采样，需指定起始图。'], params: {},
+  },
   model_krea2_loader: {
     nicknameZh: '画风大脑 · 写实派',
     roleZh: '决定这张图“像照片还是像电影”的大脑。Krea 2 听得懂一整段自然语言描述，擅长电影光影。',
@@ -267,13 +292,13 @@ export interface ChainGhostSuggestion {
  */
 export function computeChainGhostSuggestions(
   chainKinds: readonly BlockKind[],
-  chainArch: 'krea2' | 'illustrious' | 'universal',
+  chainArch: 'flux' | 'krea2' | 'illustrious' | 'universal',
 ): readonly ChainGhostSuggestion[] {
   const has = (kind: BlockKind) => chainKinds.includes(kind);
   const out: ChainGhostSuggestion[] = [];
-  if (!has('model_krea2_loader') && !has('model_illustrious_loader')) {
+  if (!has('model_flux_loader') && !has('model_krea2_loader') && !has('model_illustrious_loader')) {
     out.push({
-      kind: chainArch === 'illustrious' ? 'model_illustrious_loader' : 'model_krea2_loader',
+      kind: chainArch === 'flux' ? 'model_flux_loader' : chainArch === 'illustrious' ? 'model_illustrious_loader' : 'model_krea2_loader',
       required: true,
       hintZh: '还差一个「画风大脑」，没有它 AI 不知道该用什么画风来画',
     });

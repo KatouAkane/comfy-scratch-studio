@@ -294,7 +294,7 @@ function extractArtworkMetadataFromWorkspace(
 
   const inferred = inferWorkspaceChainArch(ast);
   const arch: Exclude<ModelArch, 'universal'> =
-    job.arch === 'illustrious' || inferred === 'illustrious' ? 'illustrious' : 'krea2';
+    job.arch === 'flux' || inferred === 'flux' ? 'flux' : job.arch === 'illustrious' || inferred === 'illustrious' ? 'illustrious' : 'krea2';
   const tier = resolveHardwareTierId(
     job.tier ?? ast.blocks[ast.rootHatId]?.params.tier,
     'balanced_864p',
@@ -313,7 +313,7 @@ function extractArtworkMetadataFromWorkspace(
   const positivePromptPreview =
     compactPrompt.length > 160 ? `${compactPrompt.slice(0, 159)}…` : compactPrompt;
 
-  const kreaLoader = activeBlocks.find((b) => b.kind === 'model_krea2_loader');
+  const kreaLoader = activeBlocks.find((b) => b.kind === 'model_krea2_loader' || b.kind === 'model_flux_loader');
   const illuLoader = activeBlocks.find((b) => b.kind === 'model_illustrious_loader');
   const baseModelName =
     arch === 'illustrious'
@@ -366,7 +366,7 @@ function isValidGalleryRecord(raw: unknown): raw is GalleryArtworkRecord {
     typeof r.createdAt === 'string' &&
     typeof r.starred === 'boolean' &&
     typeof r.titleZh === 'string' &&
-    (r.arch === 'krea2' || r.arch === 'illustrious') &&
+    (r.arch === 'flux' || r.arch === 'krea2' || r.arch === 'illustrious') &&
     typeof r.tier === 'string' &&
     typeof r.seed === 'number' &&
     Array.isArray(r.imageUrls) &&

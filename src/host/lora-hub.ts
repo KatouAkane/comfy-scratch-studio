@@ -710,11 +710,14 @@ export function classifyLoraBaseModel(
   if (/(?:^|[^a-z0-9])krea[\s_-]*2(?:[^a-z0-9]|$)|\bkrea2\b|\bqwen[\s_-]*image\b/.test(combined)) {
     detectedArch = 'krea2';
     label = label || 'Krea 2 Turbo';
+  } else if (/(?:^|[^a-z])flux(?:[._ -]?1)?(?:[^a-z0-9]|$)/.test(combined)) {
+    detectedArch = 'flux';
+    label = label || 'FLUX.1';
   } else if (/\billustrious\b|\bnoobai\b|\bpony\b|\bsdxl\b/.test(combined)) {
     detectedArch = 'illustrious';
     label = label || 'Illustrious (SDXL)';
   } else if (
-    /\bsd\s*1\.?5\b|\bsd15\b|\bsd\s*2\.?1\b|\bflux\b|\bsd\s*3\b|\bkolors\b|\bhunyuan\b|\bwan\s*2\b/.test(
+    /\bsd\s*1\.?5\b|\bsd15\b|\bsd\s*2\.?1\b|\bsd\s*3\b|\bkolors\b|\bhunyuan\b|\bwan\s*2\b/.test(
       combined,
     )
   ) {
@@ -722,7 +725,7 @@ export function classifyLoraBaseModel(
     label = label || '非 Krea2/Illustrious 底座';
   } else if (requestedArch !== 'universal') {
     detectedArch = requestedArch;
-    label = label || (requestedArch === 'krea2' ? 'Krea 2 Turbo' : 'Illustrious (SDXL)');
+    label = label || (requestedArch === 'flux' ? 'FLUX.1' : requestedArch === 'krea2' ? 'Krea 2 Turbo' : 'Illustrious (SDXL)');
   } else {
     label = label || '通用 / 未标明底座';
   }
@@ -1166,7 +1169,7 @@ export function mountLoraIntoWorkspace(
           ? 'illustrious'
           : chainArch;
 
-  if (!areArchitecturesCompatible(inferredArch, ['krea2', 'illustrious', 'universal'], chainArch)) {
+  if (!areArchitecturesCompatible(inferredArch, ['krea2', 'illustrious', 'flux', 'universal'], chainArch)) {
     const loraArchLabel = inferredArch === 'krea2' ? 'Krea 2 Turbo' : 'Illustrious (SDXL)';
     const chainArchLabel = chainArch === 'krea2' ? 'Krea 2 Turbo' : 'Illustrious (SDXL)';
     return {
@@ -1226,7 +1229,7 @@ export function mountLoraIntoWorkspace(
   } else {
     const lastLora = [...chain].reverse().find((b) => b.kind === 'lora_stack_item');
     const modelBlock = chain.find(
-      (b) => b.kind === 'model_krea2_loader' || b.kind === 'model_illustrious_loader',
+      (b) => b.kind === 'model_flux_loader' || b.kind === 'model_krea2_loader' || b.kind === 'model_illustrious_loader',
     );
     const anchor = lastLora ?? modelBlock ?? blocks[workspace.rootHatId];
     if (!anchor) {
@@ -1652,7 +1655,7 @@ export class LoraHub {
       if (
         arch !== 'universal' &&
         !lower.includes(arch) &&
-        (lower.includes('krea2') || lower.includes('illustrious'))
+        (lower.includes('flux') || lower.includes('krea2') || lower.includes('illustrious'))
       ) {
         return false;
       }
@@ -1812,7 +1815,7 @@ export class LoraHub {
     trending = false,
   ): Promise<LoraCandidateCard[]> {
     const effectiveQuery =
-      trending ? query : query.trim() || (arch === 'krea2' ? 'krea2' : arch === 'illustrious' ? 'illustrious' : 'lora');
+      trending ? query : query.trim() || (arch === 'flux' ? 'flux' : arch === 'krea2' ? 'krea2' : arch === 'illustrious' ? 'illustrious' : 'lora');
 
     let url: string;
     let useModelScopePut = false;
@@ -2449,7 +2452,7 @@ export class LoraHub {
     }
 
     const archDir: ModelArch =
-      candidate.arch === 'krea2' || candidate.arch === 'illustrious' ? candidate.arch : 'universal';
+      candidate.arch === 'flux' || candidate.arch === 'krea2' || candidate.arch === 'illustrious' ? candidate.arch : 'universal';
     const relativeLoraPath = `${archDir}/${safeFilename}`;
     const downloadId = `lora_dl_${randomBytes(6).toString('hex')}`;
 

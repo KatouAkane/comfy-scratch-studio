@@ -75,6 +75,11 @@ export interface ScratchCanvasProps {
 const CANONICAL_CHAIN_RANK: Readonly<Record<BlockKind, number>> = {
   hat_workflow_entry: 0,
   macro_quick_preset: 1,
+  model_flux_loader: 2,
+  reference_character_lock: 3,
+  regional_multi_subject: 6,
+  image_instruction_edit: 7,
+  video_motion_i2v: 11,
   model_krea2_loader: 2,
   model_illustrious_loader: 2,
   lora_stack_item: 3,
@@ -509,7 +514,7 @@ export function ScratchCanvas({
                     installedCustomNodes={snapshot.env.customNodes}
                     onOpenLoraDrawer={(arch) =>
                       store.openLoraDrawer({
-                        archFilter: arch === 'krea2' || arch === 'illustrious' ? arch : 'auto',
+                        archFilter: arch === 'flux' || arch === 'krea2' || arch === 'illustrious' ? arch : 'auto',
                       })
                     }
                     onOpenEnvModelsDrawer={(category) =>
@@ -616,7 +621,7 @@ export function ScratchCanvas({
                       installedCustomNodes={snapshot.env.customNodes}
                       onOpenLoraDrawer={(arch) =>
                         store.openLoraDrawer({
-                          archFilter: arch === 'krea2' || arch === 'illustrious' ? arch : 'auto',
+                          archFilter: arch === 'flux' || arch === 'krea2' || arch === 'illustrious' ? arch : 'auto',
                         })
                       }
                       onOpenEnvModelsDrawer={(category) =>

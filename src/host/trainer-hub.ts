@@ -1,3 +1,4 @@
+import { BLOCK_CATALOG } from '../shared/index.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
@@ -295,7 +296,7 @@ const CLOUD_PROVIDER_CATALOG: Readonly<Record<TrainingCloudProviderId, CloudProv
     providerName: 'RunPod · ai-toolkit Cloud GPU (RTX 4090)',
     gpuSpec: 'NVIDIA RTX 4090 24GB',
     currency: 'USD',
-    hourlyRateByArch: { krea2: 0.79, illustrious: 0.49 },
+    hourlyRateByArch: { krea2: 0.79, flux: 0.79, illustrious: 0.49 },
     storageFee: 0.04,
     speedMultiplier: 1.0,
     billingNoteZh: '按秒计费，含容器卷临时缓存与 .safetensors 权重回传估算（实际以 RunPod 账单为准）',
@@ -304,7 +305,7 @@ const CLOUD_PROVIDER_CATALOG: Readonly<Record<TrainingCloudProviderId, CloudProv
     providerName: 'AutoDL 国内算力 · ai-toolkit (RTX 4090D)',
     gpuSpec: 'NVIDIA RTX 4090D 24GB',
     currency: 'CNY',
-    hourlyRateByArch: { krea2: 2.58, illustrious: 1.98 },
+    hourlyRateByArch: { krea2: 2.58, flux: 2.58, illustrious: 1.98 },
     storageFee: 0.2,
     speedMultiplier: 1.05,
     billingNoteZh: '国内直连低延迟，按分钟计费，含系统盘数据挂载与模型回传预估',
@@ -313,7 +314,7 @@ const CLOUD_PROVIDER_CATALOG: Readonly<Record<TrainingCloudProviderId, CloudProv
     providerName: 'Modal Serverless · ai-toolkit (A100 40GB)',
     gpuSpec: 'NVIDIA A100 40GB',
     currency: 'USD',
-    hourlyRateByArch: { krea2: 1.1, illustrious: 0.78 },
+    hourlyRateByArch: { krea2: 1.1, flux: 1.1, illustrious: 0.78 },
     storageFee: 0.05,
     speedMultiplier: 0.76,
     billingNoteZh: '大显存免梯度检查点抖动，训练速度提升约 24%，按 GPU 实际占用秒数计费',
@@ -322,7 +323,7 @@ const CLOUD_PROVIDER_CATALOG: Readonly<Record<TrainingCloudProviderId, CloudProv
     providerName: '自定义远端 ai-toolkit Worker',
     gpuSpec: '自托管远端 GPU',
     currency: 'USD',
-    hourlyRateByArch: { krea2: 0, illustrious: 0 },
+    hourlyRateByArch: { krea2: 0, flux: 0, illustrious: 0 },
     storageFee: 0,
     speedMultiplier: 1.0,
     billingNoteZh: '连接您自建的远端 ostris/ai-toolkit HTTP Worker（无第三方云端算力扣费）',
@@ -358,7 +359,7 @@ export function sanitizeLoraSlug(
 export function getCaptionStyleForArch(
   baseArch: Exclude<ModelArch, 'universal'>,
 ): TrainingCaptionStyle {
-  return baseArch === 'krea2' ? 'natural_language' : 'danbooru_tags';
+  return baseArch !== 'illustrious' ? 'natural_language' : 'danbooru_tags';
 }
 
 export function normalizeCaptionForArch(
@@ -433,7 +434,7 @@ export function buildCropPreviewHint(
   baseArch: Exclude<ModelArch, 'universal'>,
 ): string {
   const ratio = height > 0 ? width / height : 1;
-  if (baseArch === 'krea2') {
+  if (baseArch !== 'illustrious') {
     if (ratio > 1.2) return '自动分桶 1536×1024 (横向居中裁切)';
     if (ratio < 0.82) return '自动分桶 1024×1536 (纵向居中裁切)';
     return '自动分桶 1024×1024 (等比居中裁切)';
@@ -531,16 +532,16 @@ export function buildAiToolkitYamlConfig(params: {
   readonly learningRate: number;
   readonly providerId?: TrainingCloudProviderId;
 }): string {
-  const isKrea = params.baseArch === 'krea2';
+  const usesFlow = params.baseArch !== 'illustrious';
   const slug = sanitizeLoraSlug(params.loraSlug ?? params.triggerWord, params.baseArch);
-  const modelRef = isKrea
+  const modelRef = params.baseArch === 'flux' ? 'flux1-dev-fp8.safetensors' : usesFlow
     ? 'krea2_turbo_fp8_scaled.safetensors'
     : 'illustrious_xl_v1.safetensors';
-  const resolution = isKrea ? '[768, 1024, 1536]' : '[1024]';
-  const samplePrompt = isKrea
+  const resolution = usesFlow ? '[768, 1024, 1536]' : '[1024]';
+  const samplePrompt = usesFlow
     ? `${params.triggerWord}, 35mm Kodak Vision3 cinematic portrait, volumetric rim light, natural skin texture`
     : `${params.triggerWord}, masterpiece, best quality, ultra-detailed illustration, delicate painterly brushstrokes`;
-  const sampleNeg = isKrea
+  const sampleNeg = usesFlow
     ? ''
     : 'lowres, bad anatomy, bad hands, worst quality, blurry, watermark';
 
@@ -567,36 +568,36 @@ export function buildAiToolkitYamlConfig(params: {
     `        - folder_path: ${yamlQuote(params.datasetDir)}`,
     '          caption_ext: "txt"',
     '          caption_dropout_rate: 0.05',
-    `          shuffle_tokens: ${isKrea ? 'false' : 'true'}`,
-    ...(isKrea ? [] : ['          keep_tokens: 1']),
+    `          shuffle_tokens: ${usesFlow ? 'false' : 'true'}`,
+    ...(usesFlow ? [] : ['          keep_tokens: 1']),
     '          cache_latents_to_disk: true',
     `          resolution: ${resolution}`,
     '      train:',
-    `        batch_size: ${isKrea ? 1 : 2}`,
+    `        batch_size: ${usesFlow ? 1 : 2}`,
     `        steps: ${params.steps}`,
     '        gradient_accumulation_steps: 1',
     '        train_unet: true',
     '        train_text_encoder: false',
     '        gradient_checkpointing: true',
-    `        noise_scheduler: ${isKrea ? 'flowmatch' : 'ddpm'}`,
+    `        noise_scheduler: ${usesFlow ? 'flowmatch' : 'ddpm'}`,
     '        optimizer: adamw8bit',
     `        lr: ${params.learningRate}`,
     '        dtype: bf16',
     '      model:',
     `        name_or_path: ${yamlQuote(modelRef)}`,
-    `        arch: ${yamlQuote(isKrea ? 'krea2' : 'sdxl')}`,
-    ...(isKrea ? ['        quantize: true'] : ['        is_xl: true', '        quantize: false']),
+    `        arch: ${yamlQuote(usesFlow ? params.baseArch : 'sdxl')}`,
+    ...(usesFlow ? ['        quantize: true'] : ['        is_xl: true', '        quantize: false']),
     '      sample:',
     '        sampler: flowmatch',
     `        sample_every: ${Math.max(200, Math.round(params.steps / 3))}`,
-    `        width: ${isKrea ? 1536 : 1024}`,
-    `        height: ${isKrea ? 864 : 1024}`,
+    `        width: ${usesFlow ? 1536 : 1024}`,
+    `        height: ${usesFlow ? 864 : 1024}`,
     '        prompts:',
     `          - ${yamlQuote(samplePrompt)}`,
     `        neg: ${yamlQuote(sampleNeg)}`,
     '        seed: 42',
-    `        guidance_scale: ${isKrea ? 1.0 : 5.5}`,
-    `        sample_steps: ${isKrea ? 12 : 24}`,
+    `        guidance_scale: ${usesFlow ? 1.0 : 5.5}`,
+    `        sample_steps: ${usesFlow ? 12 : 24}`,
   ];
   return lines.join('\n');
 }
@@ -612,7 +613,7 @@ export function estimateCloudTrainingCost(params: {
   readonly loraRank: number;
 }): { readonly estimatedMinutes: number; readonly cloudCostEstimate: TrainingCloudCostEstimate } {
   const provider = CLOUD_PROVIDER_CATALOG[params.providerId] ?? CLOUD_PROVIDER_CATALOG.runpod;
-  const baseMinutesAt1200 = params.baseArch === 'krea2' ? 28 : 18;
+  const baseMinutesAt1200 = params.baseArch !== 'illustrious' ? 28 : 18;
   const rankFactor = params.loraRank >= 64 ? 1.24 : params.loraRank >= 32 ? 1.12 : 1.0;
   const datasetPrepOverheadMin = Math.min(6, Math.max(1, Math.round(params.approvedImageCount / 16)));
   const estimatedMinutes = Math.max(
@@ -658,20 +659,20 @@ export function evaluateLocalHardwareRiskPrecheck(params: {
   const gpuName = params.gpuName?.trim() || 'AMD Radeon RX 9070 XT (gfx1201)';
   const vramTotalBytes = params.vramTotalBytes ?? RX9070XT_VRAM_BYTES;
   const pagefileTotalBytes = params.pagefileTotalBytes ?? WINDOWS_PAGEFILE_BYTES;
-  const isKrea = params.baseArch === 'krea2';
-  const baseModelFootprintBytes = isKrea
+  const usesFlow = params.baseArch !== 'illustrious';
+  const baseModelFootprintBytes = usesFlow
     ? KREA2_BASE_FOOTPRINT_BYTES
     : ILLUSTRIOUS_BASE_FOOTPRINT_BYTES;
   const rankOverheadBytes = params.loraRank * 24 * 1024 * 1024;
-  const estimatedPeakVramBytes = isKrea
+  const estimatedPeakVramBytes = usesFlow
     ? baseModelFootprintBytes + 8_200_000_000 + rankOverheadBytes
     : baseModelFootprintBytes + 7_400_000_000 + rankOverheadBytes;
   const overflowBytes = Math.max(0, estimatedPeakVramBytes - vramTotalBytes);
-  const estimatedPagefilePressureBytes = isKrea
+  const estimatedPagefilePressureBytes = usesFlow
     ? overflowBytes + 3_200_000_000
     : Math.max(2_400_000_000, overflowBytes + 1_800_000_000);
 
-  const highOomRisk = isKrea
+  const highOomRisk = usesFlow
     ? vramTotalBytes < 22 * GB ||
       overflowBytes >= 4 * GB ||
       estimatedPagefilePressureBytes >= pagefileTotalBytes * 0.85 ||
@@ -685,7 +686,7 @@ export function evaluateLocalHardwareRiskPrecheck(params: {
   const peakGb = (estimatedPeakVramBytes / GB).toFixed(1);
   const spillGb = (estimatedPagefilePressureBytes / GB).toFixed(1);
 
-  if (isKrea) {
+  if (usesFlow) {
     return {
       gpuName,
       vramTotalBytes,
@@ -699,8 +700,8 @@ export function evaluateLocalHardwareRiskPrecheck(params: {
         ? '强烈建议保持「☁ 云端 ai-toolkit 训练（默认推荐）」，避免本机显存与页文件双重打爆。'
         : '当前显卡显存与页文件余量较充裕，仍优先推荐云端 ai-toolkit 以保持本机零阻塞流畅体验。',
       warningZh: highOomRisk
-        ? `高危预警：Krea 2 三件套基座 17.43GB，当前 ${gpuName} 显存 ${vramGb}GB，训练梯度峰值约 ${peakGb}GB，预计向 Windows 页文件溢出 ${spillGb}GB（当前页文件上限仅 ${pagefileGb}GB），本地训练极易触发页文件耗尽 OOM / 驱动重置，强烈建议保持云端 ai-toolkit 训练。`
-        : `风险可控：当前 ${gpuName}（${vramGb}GB 显存 / ${pagefileGb}GB 页文件）运行 Krea 2（基座 17.43GB，训练峰值约 ${peakGb}GB）页文件压力约 ${spillGb}GB，在安全阈值内；如需解放电脑仍推荐使用云端 ai-toolkit。`,
+        ? `高危预警：${params.baseArch === 'flux' ? 'FLUX.1 按多模态档估算' : 'Krea 2 三件套基座'} 17.43GB，当前 ${gpuName} 显存 ${vramGb}GB，训练梯度峰值约 ${peakGb}GB，预计向 Windows 页文件溢出 ${spillGb}GB（当前页文件上限仅 ${pagefileGb}GB），本地训练极易触发页文件耗尽 OOM / 驱动重置，强烈建议保持云端 ai-toolkit 训练。`
+        : `风险可控：当前 ${gpuName}（${vramGb}GB 显存 / ${pagefileGb}GB 页文件）运行 ${params.baseArch === 'flux' ? 'FLUX.1' : 'Krea 2'}（基座 17.43GB，训练峰值约 ${peakGb}GB）页文件压力约 ${spillGb}GB，在安全阈值内；如需解放电脑仍推荐使用云端 ai-toolkit。`,
     };
   }
 
@@ -742,15 +743,24 @@ export function buildVerificationCanvasWorkspace(params: {
   readonly promptBlockId: string;
   readonly summaryZh: string;
 } {
-  const isKrea = params.baseArch === 'krea2';
-  const presetId = isKrea
+  const usesFlow = params.baseArch !== 'illustrious';
+  const presetId = usesFlow
     ? 'break_dimension_cinema_lighting'
     : 'delicate_brush_anime_wallpaper';
-  const baseWs = buildPresetWorkspaceAst(presetId, {
+  let baseWs = buildPresetWorkspaceAst(presetId, {
     gateMode: params.gateMode,
     tier: 'balanced_864p',
   });
 
+  if (params.baseArch === 'flux') {
+    const fluxBlocks: Record<string, ScratchBlockNode> = {};
+    for (const block of Object.values(baseWs.blocks)) {
+      fluxBlocks[block.id] = block.kind === 'model_krea2_loader'
+        ? { ...block, arch: 'flux', kind: 'model_flux_loader', params: BLOCK_CATALOG.model_flux_loader.defaultParams }
+        : { ...block, arch: block.arch === 'universal' ? 'universal' : 'flux' };
+    }
+    baseWs = { ...baseWs, blocks: fluxBlocks };
+  }
   const cleanTrigger = params.triggerWord.trim() || 'custom_lora';
   const mounted = mountLoraIntoWorkspace(baseWs, {
     loraName: params.relativeLoraPath,
@@ -774,7 +784,7 @@ export function buildVerificationCanvasWorkspace(params: {
   for (const node of Object.values(blocks)) {
     if (node.kind === 'prompt_positive') {
       promptBlockId = node.id;
-      if (isKrea) {
+      if (usesFlow) {
         const verificationPrompt = `${cleanTrigger}, cinematic 35mm Kodak Vision3 500T film photograph, authentic skin and material texture, dramatic volumetric rimlight, shallow depth of field, LoRA acceptance test shot`;
         blocks[node.id] = {
           ...node,
@@ -805,7 +815,7 @@ export function buildVerificationCanvasWorkspace(params: {
 
   const workspace: ScratchWorkspaceAst = {
     ...mounted.workspace,
-    title: `验收画布 · ${cleanTrigger} (${isKrea ? 'Krea 2 中档' : 'Illustrious 中档'})`,
+    title: `验收画布 · ${cleanTrigger} (${params.baseArch === 'flux' ? 'FLUX.1 中档' : usesFlow ? 'Krea 2 中档' : 'Illustrious 中档'})`,
     blocks,
     updatedAt: new Date().toISOString(),
   };
@@ -824,7 +834,7 @@ export function buildVerificationCanvasWorkspace(params: {
     compiled,
     mountedBlockId: mounted.blockId,
     promptBlockId,
-    summaryZh: `已一键生成「${cleanTrigger}」验收画布（${isKrea ? 'Krea 2 中档 1536×864 · cfg=1.0' : 'Illustrious 中档 1344×768 · 纯像素放大'} · ⬡ VAE 512/64 锁定），请审阅后点击「▶ 生成」验收首图。`,
+    summaryZh: `已一键生成「${cleanTrigger}」验收画布（${params.baseArch === 'flux' ? 'FLUX.1 中档' : usesFlow ? 'Krea 2 中档 1536×864 · cfg=1.0' : 'Illustrious 中档 1344×768 · 纯像素放大'} · ⬡ VAE 512/64 锁定），请审阅后点击「▶ 生成」验收首图。`,
   };
 }
 
@@ -1241,7 +1251,7 @@ export class TrainerHub {
       steps: session.steps,
       loraRank: session.loraRank,
       learningRate: session.learningRate,
-      resolutionBuckets: session.baseArch === 'krea2' ? [768, 1024, 1536] : [1024],
+      resolutionBuckets: session.baseArch !== 'illustrious' ? [768, 1024, 1536] : [1024],
       estimatedMinutes,
       cloudCostEstimate,
       localRiskPrecheck,
@@ -1380,18 +1390,18 @@ export class TrainerHub {
   ): InternalTrainingSession {
     this.sessionSeq += 1;
     const baseArch: Exclude<ModelArch, 'universal'> =
-      input.baseArch === 'illustrious' ? 'illustrious' : 'krea2';
+      input.baseArch === 'flux' ? 'flux' : input.baseArch === 'illustrious' ? 'illustrious' : 'krea2';
     const triggerWord =
       typeof input.triggerWord === 'string' && input.triggerWord.trim()
         ? input.triggerWord.trim()
-        : baseArch === 'krea2'
+        : baseArch !== 'illustrious'
           ? 'cinema_style_v1'
           : 'anime_brush_v1';
     const loraSlug = sanitizeLoraSlug(input.loraSlug ?? triggerWord, baseArch);
     const steps =
       typeof input.steps === 'number' && Number.isFinite(input.steps)
         ? Math.max(100, Math.min(10_000, Math.trunc(input.steps)))
-        : baseArch === 'krea2'
+        : baseArch !== 'illustrious'
           ? 1200
           : 1600;
     const loraRank =
@@ -1403,7 +1413,7 @@ export class TrainerHub {
       Number.isFinite(input.learningRate) &&
       input.learningRate > 0
         ? Math.max(1e-6, Math.min(1e-2, input.learningRate))
-        : baseArch === 'krea2'
+        : baseArch !== 'illustrious'
           ? 0.0001
           : 0.00015;
     const sessionId = `tr_${this.now().toString(36)}_${this.sessionSeq}`;
@@ -1413,7 +1423,7 @@ export class TrainerHub {
       title:
         typeof input.title === 'string' && input.title.trim()
           ? input.title.trim()
-          : `${baseArch === 'krea2' ? 'Krea 2' : 'Illustrious'} LoRA · ${triggerWord}`,
+          : `${baseArch === 'flux' ? 'FLUX.1' : baseArch !== 'illustrious' ? 'Krea 2' : 'Illustrious'} LoRA · ${triggerWord}`,
       baseArch,
       triggerWord,
       loraSlug,
@@ -1493,8 +1503,8 @@ export class TrainerHub {
       let mutatedCritical = false;
       if (input.baseArch && input.baseArch !== session.baseArch) {
         session.baseArch = input.baseArch;
-        session.steps = input.steps ?? (input.baseArch === 'krea2' ? 1200 : 1600);
-        session.learningRate = input.learningRate ?? (input.baseArch === 'krea2' ? 0.0001 : 0.00015);
+        session.steps = input.steps ?? (input.baseArch !== 'illustrious' ? 1200 : 1600);
+        session.learningRate = input.learningRate ?? (input.baseArch !== 'illustrious' ? 0.0001 : 0.00015);
         session.loraSlug = sanitizeLoraSlug(input.loraSlug ?? session.triggerWord, session.baseArch);
         // Re-align crop hints when base architecture changes
         session.images = session.images.map((img) => ({
@@ -1632,13 +1642,13 @@ export class TrainerHub {
     const redactedSnapshot = this.buildSnapshot(session, { redactToken: true });
     const cost = redactedSnapshot.ticket.cloudCostEstimate;
     const costDisplay =
-      cost.currency === 'CNY' ? `¥${cost.estimatedAmount}` : `$${cost.estimatedAmount}`;
+      cost.currency === 'CNY' ? `¥${cost.estimatedAmount}` : `${cost.estimatedAmount}`;
 
     return {
       session: redactedSnapshot,
       redactedTicket: redactedSnapshot.ticket,
       aiToolkitYaml: redactedSnapshot.aiToolkitYaml,
-      messageZh: `已生成 ${session.baseArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 云端 ai-toolkit 训练审批单（预计 ${redactedSnapshot.ticket.estimatedMinutes} 分钟 / ${costDisplay}），未自动启动，需用户在图集网格确认并点击人工审批（不受自动直出豁免）。`,
+      messageZh: `已生成 ${session.baseArch === 'flux' ? 'FLUX.1' : session.baseArch !== 'illustrious' ? 'Krea 2' : 'Illustrious'} 云端 ai-toolkit 训练审批单（预计 ${redactedSnapshot.ticket.estimatedMinutes} 分钟 / ${costDisplay}），未自动启动，需用户在图集网格确认并点击人工审批（不受自动直出豁免）。`,
     };
   }
 
@@ -1831,7 +1841,7 @@ export class TrainerHub {
           const starterCaption =
             typeof file.caption === 'string' && file.caption.trim()
               ? file.caption
-              : session.baseArch === 'krea2'
+              : session.baseArch !== 'illustrious'
                 ? `${session.triggerWord}, high-detail natural reference photograph, clean lighting`
                 : `${session.triggerWord}, masterpiece, best quality, detailed subject`;
           const staged = await this.persistStagedImage({
@@ -1893,7 +1903,7 @@ export class TrainerHub {
           const sidecarCaption = sidecarRead ? sidecarRead.bytes.toString('utf8') : '';
           const starterCaption = sidecarCaption.trim()
             ? sidecarCaption
-            : session.baseArch === 'krea2'
+            : session.baseArch !== 'illustrious'
               ? `${session.triggerWord}, local curated dataset frame ${stem}, crisp natural detail`
               : `${session.triggerWord}, masterpiece, best quality, ${stem.replace(/_/g, ' ')}`;
           const staged = await this.persistStagedImage({

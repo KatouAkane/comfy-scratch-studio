@@ -588,6 +588,118 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
       },
     ],
   },
+  {
+    packId: 'qwen_image_edit_fp8',
+    category: 'multimodal_llm',
+    arch: 'krea2',
+    minVramGbRecommended: 12,
+    sourceVerificationStatus: 'verified',
+    titleZh: 'Qwen Image Edit 2509 FP8',
+    subtitleZh: '与 Krea 2 共用文本编码器和 VAE，适合指令改图',
+    styleTagsZh: ['指令改图'],
+    files: [
+      {
+        artifactKey: 'unet/qwen_image_edit_2509_fp8_e4m3fn.safetensors',
+        subfolder: 'unet', filename: 'qwen_image_edit_2509_fp8_e4m3fn.safetensors',
+        sizeBytes: 20_430_698_424,
+        sha256: '318568f61951ab9da21100c7b896e3c1da67f0d2efad6421545e022cfaa2b2b4',
+        domesticUrl: 'https://hf-mirror.com/Comfy-Org/Qwen-Image-Edit_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_edit_2509_fp8_e4m3fn.safetensors',
+        fallbackUrl: 'https://huggingface.co/Comfy-Org/Qwen-Image-Edit_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_edit_2509_fp8_e4m3fn.safetensors',
+      },
+      SHARED_QWEN3VL_CLIP_ARTIFACT,
+      SHARED_QWEN_IMAGE_VAE_ARTIFACT,
+    ],
+    canvasBinding: {
+      arch: 'krea2', unetName: 'qwen_image_edit_2509_fp8_e4m3fn.safetensors', weightDtype: 'default',
+      clipName: SHARED_QWEN3VL_CLIP_ARTIFACT.filename, vaeName: SHARED_QWEN_IMAGE_VAE_ARTIFACT.filename,
+      recommendedSteps: 20, recommendedCfg: 1, samplePromptZhOrTags: '保持主体，改为暖色黄昏光线',
+    },
+  },
+  {
+    packId: 'qwen_image_edit_gguf_q4km',
+    category: 'multimodal_llm',
+    arch: 'krea2',
+    minVramGbRecommended: 6,
+    requiresCustomNodeId: 'comfyui_gguf',
+    sourceVerificationStatus: 'verified',
+    titleZh: 'Qwen Image Edit GGUF Q4_K_M',
+    subtitleZh: '低显存量化指令改图，复用 Krea 2 编码器与 VAE',
+    styleTagsZh: ['低显存改图'],
+    files: [
+      {
+        artifactKey: 'unet/Qwen_Image_Edit-Q4_K_M.gguf',
+        subfolder: 'unet', filename: 'Qwen_Image_Edit-Q4_K_M.gguf',
+        sizeBytes: 13_065_746_976,
+        sha256: '52fde8590c26b361158bf40c573cc18805c65279cdd86fb38710863771c8eaf0',
+        domesticUrl: 'https://hf-mirror.com/QuantStack/Qwen-Image-Edit-GGUF/resolve/main/Qwen_Image_Edit-Q4_K_M.gguf',
+        fallbackUrl: 'https://huggingface.co/QuantStack/Qwen-Image-Edit-GGUF/resolve/main/Qwen_Image_Edit-Q4_K_M.gguf',
+      },
+      SHARED_QWEN3VL_CLIP_ARTIFACT,
+      SHARED_QWEN_IMAGE_VAE_ARTIFACT,
+    ],
+    canvasBinding: {
+      arch: 'krea2', unetName: 'Qwen_Image_Edit-Q4_K_M.gguf', weightDtype: 'default',
+      clipName: SHARED_QWEN3VL_CLIP_ARTIFACT.filename, vaeName: SHARED_QWEN_IMAGE_VAE_ARTIFACT.filename,
+      recommendedSteps: 20, recommendedCfg: 1, samplePromptZhOrTags: '保持主体，改为暖色黄昏光线',
+    },
+  },
+  {
+    packId: 'ipadapter_plus_sdxl_kit',
+    category: 'controlnet_models',
+    arch: 'illustrious',
+    minVramGbRecommended: 6,
+    requiresCustomNodeId: 'comfyui_ipadapter_plus',
+    sourceVerificationStatus: 'verified',
+    titleZh: 'IPAdapter Plus SDXL 角色套件',
+    subtitleZh: '含视觉编码器、面部与风格两套权重',
+    styleTagsZh: ['角色一致性'],
+    files: [
+      {
+        artifactKey: 'clip_vision/CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors',
+        subfolder: 'clip_vision', filename: 'CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors',
+        sizeBytes: 1_264_219_396, sharedAcrossPacks: true,
+        sha256: '64a7ef761bfccbadbaa3da77366aac4185a6c58fa5de5f589b42a65bcc21f161',
+        domesticUrl: 'https://hf-mirror.com/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/clip_vision/clip_vision_h.safetensors',
+        fallbackUrl: 'https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/clip_vision/clip_vision_h.safetensors',
+      },
+      {
+        artifactKey: 'ipadapter/ip-adapter-plus-face_sdxl_vit-h.safetensors',
+        subfolder: 'ipadapter', filename: 'ip-adapter-plus-face_sdxl_vit-h.safetensors',
+        sizeBytes: 847_517_512,
+        sha256: '677ad8860204f7d0bfba12d29e6c31ded9beefdf3e4bbd102518357d31a292c1',
+        domesticUrl: 'https://hf-mirror.com/h94/IP-Adapter/resolve/main/sdxl_models/ip-adapter-plus-face_sdxl_vit-h.safetensors',
+        fallbackUrl: 'https://huggingface.co/h94/IP-Adapter/resolve/main/sdxl_models/ip-adapter-plus-face_sdxl_vit-h.safetensors',
+      },
+      {
+        artifactKey: 'ipadapter/ip-adapter-plus_sdxl_vit-h.safetensors',
+        subfolder: 'ipadapter', filename: 'ip-adapter-plus_sdxl_vit-h.safetensors',
+        sizeBytes: 847_517_512,
+        sha256: '3f5062b8400c94b7159665b21ba5c62acdcd7682262743d7f2aefedef00e6581',
+        domesticUrl: 'https://hf-mirror.com/h94/IP-Adapter/resolve/main/sdxl_models/ip-adapter-plus_sdxl_vit-h.safetensors',
+        fallbackUrl: 'https://huggingface.co/h94/IP-Adapter/resolve/main/sdxl_models/ip-adapter-plus_sdxl_vit-h.safetensors',
+      },
+    ],
+  },
+  {
+    packId: 'controlnet_union_flux1_pro2',
+    category: 'controlnet_models',
+    arch: 'flux',
+    minVramGbRecommended: 12,
+    sourceVerificationStatus: 'verified',
+    titleZh: 'FLUX.1 ControlNet Union Pro 2.0',
+    subtitleZh: '仅用于 FLUX.1 的结构引导',
+    styleTagsZh: ['结构引导'],
+    files: [
+      {
+        artifactKey: 'controlnet/flux1-controlnet-union-pro-2.0.safetensors',
+        subfolder: 'controlnet', filename: 'flux1-controlnet-union-pro-2.0.safetensors',
+        sizeBytes: 4_281_779_224,
+        sha256: '9d03f63f36206bab2f36aed5cfedc8693c2881397534e9d5f9ae9a0a41362517',
+        domesticUrl: 'https://hf-mirror.com/Shakker-Labs/FLUX.1-dev-ControlNet-Union-Pro-2.0/resolve/main/diffusion_pytorch_model.safetensors',
+        fallbackUrl: 'https://huggingface.co/Shakker-Labs/FLUX.1-dev-ControlNet-Union-Pro-2.0/resolve/main/diffusion_pytorch_model.safetensors',
+      },
+    ],
+  },
 ];
 
 export const CURATED_BASE_MODEL_PACKS: readonly CuratedModelPackSpec[] = RAW_PACKS.map((spec) => ({
@@ -827,6 +939,15 @@ export function evaluatePackGpuFit(
     };
   }
 
+  if (/^(qwen_image_edit_|ipadapter_plus_|controlnet_union_flux1)/.test(pack.packId)) {
+    const tight = vramGb < pack.minVramGbRecommended;
+    return {
+      fitBadgeKind: tight ? 'swap_warning' : 'smooth_fit',
+      fitBadgeZh: `建议 ${pack.minVramGbRecommended}G 以上显存${tight ? '，有换出风险' : ''}`,
+      defaultRecommended: false,
+    };
+  }
+
   // 6GB SDXL family checkpoints (Anime / Photoreal / Fast Concept)
   if (
     pack.packId === 'illustrious_xl_v20' ||
@@ -854,6 +975,8 @@ function normalizeModelBasenameSet(installedFiles: {
   readonly vaeModels: readonly string[];
   readonly upscaleModels: readonly string[];
   readonly controlnetModels?: readonly string[];
+  readonly clipVisionModels?: readonly string[];
+  readonly ipadapterModels?: readonly string[];
 }): ReadonlySet<string> {
   const keys = new Set<string>();
   const addItems = (prefix: string, items: readonly string[]) => {
@@ -869,6 +992,8 @@ function normalizeModelBasenameSet(installedFiles: {
   addItems('clip', installedFiles.clipModels);
   addItems('vae', installedFiles.vaeModels);
   addItems('upscale_models', installedFiles.upscaleModels);
+  addItems('clip_vision', installedFiles.clipVisionModels ?? []);
+  addItems('ipadapter', installedFiles.ipadapterModels ?? []);
   if (installedFiles.controlnetModels) {
     addItems('controlnet', installedFiles.controlnetModels);
   }
@@ -891,6 +1016,8 @@ export function hydrateCuratedModelPacks(params: {
     readonly vaeModels: readonly string[];
     readonly upscaleModels: readonly string[];
     readonly controlnetModels?: readonly string[];
+    readonly clipVisionModels?: readonly string[];
+    readonly ipadapterModels?: readonly string[];
   };
   readonly selectedPackIds?: readonly BootstrapModelPackId[];
 }): readonly HydratedModelPackCard[] {
@@ -955,6 +1082,8 @@ export function computeDeduplicatedSelectionPlan(params: {
     readonly vaeModels: readonly string[];
     readonly upscaleModels: readonly string[];
     readonly controlnetModels?: readonly string[];
+    readonly clipVisionModels?: readonly string[];
+    readonly ipadapterModels?: readonly string[];
   };
 }): {
   readonly orderedUniqueFiles: readonly CuratedModelArtifactFile[];
@@ -1096,6 +1225,22 @@ export const CURATED_CUSTOM_NODE_PACKS: readonly CuratedCustomNodePackSpec[] = [
       'DetailerAdvancedOptionsHook',
     ],
     unlocksSummaryZh: '解锁面部精修积木的 Impact-Pack 多人脸检测模式',
+  },
+  {
+    nodeId: 'comfyui_ipadapter_plus',
+    dirName: 'ComfyUI_IPAdapter_plus',
+    licenseSpdx: 'MIT',
+    pinnedTag: 'commit-a0f451a5',
+    pinnedCommit: 'a0f451a5113cf9becb0847b92884cb10cbdec0ef',
+    trustedArchiveSha256: 'c6c49c82aa65cb96b93bdf9f9b547f9c95310a2668a7a9aaa0285cccf4590347',
+    estimatedSizeBytes: 306_422,
+    repoUrl: 'https://github.com/cubiq/ComfyUI_IPAdapter_plus',
+    domesticZipUrl: 'https://ghfast.top/https://github.com/cubiq/ComfyUI_IPAdapter_plus/archive/a0f451a5113cf9becb0847b92884cb10cbdec0ef.zip',
+    fallbackZipUrl: 'https://github.com/cubiq/ComfyUI_IPAdapter_plus/archive/a0f451a5113cf9becb0847b92884cb10cbdec0ef.zip',
+    verifyNodeClasses: ['IPAdapterUnifiedLoader', 'IPAdapterModelLoader', 'IPAdapterAdvanced'],
+    titleZh: 'IPAdapter Plus 角色参考',
+    subtitleZh: '为 SDXL 注入面部和构图特征，无额外 Python 依赖',
+    unlocksSummaryZh: '启用角色锁的面部、风格与构图模式',
   },
 ] as const;
 

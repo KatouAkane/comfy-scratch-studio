@@ -307,7 +307,7 @@ export function mountInputImageIntoWorkspace(
   const chainArch = inferWorkspaceChainArch(workingAst);
 
   const loaderBlock = chainNodes.find(
-    (b) => !b.disabled && (b.kind === 'model_krea2_loader' || b.kind === 'model_illustrious_loader'),
+    (b) => !b.disabled && (b.kind === 'model_flux_loader' || b.kind === 'model_krea2_loader' || b.kind === 'model_illustrious_loader'),
   );
   const promptPosBlock = chainNodes.find((b) => !b.disabled && b.kind === 'prompt_positive');
   const latentBlock = chainNodes.find((b) => !b.disabled && b.kind === 'latent_canvas_size');

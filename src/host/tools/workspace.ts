@@ -39,7 +39,7 @@ export function createWorkspaceTools(controller: HostToolsController) {
   const workspaceGetTool: ToolDefinition = {
     name: 'comfy_workspace_get',
     description:
-      'Read the current Scratch block workspace AST, active architecture (Krea 2 Turbo / Illustrious), RX 9070 XT 16G compile diagnostics, queue status, and optionally installed local models/LoRAs.',
+      'Read the current Scratch block workspace AST, active architecture (Krea 2 Turbo / Illustrious / FLUX.1), RX 9070 XT 16G compile diagnostics, queue status, and optionally installed local models/LoRAs.',
     parameters: {
       type: 'object',
       properties: {
@@ -266,7 +266,7 @@ export function createWorkspaceTools(controller: HostToolsController) {
           type: 'object',
           properties: {
             loraName: { type: 'string', description: 'Local .safetensors LoRA filename.' },
-            arch: { type: 'string', enum: ['krea2', 'illustrious'] },
+            arch: { type: 'string', enum: ['krea2', 'illustrious', 'flux'] },
             strengthModel: { type: 'number' },
             strengthClip: { type: 'number' },
             triggerWords: { type: 'array', items: { type: 'string' } },
@@ -637,13 +637,13 @@ export function createWorkspaceTools(controller: HostToolsController) {
         if (loraName) {
           const chainArch = inferWorkspaceChainArch(working);
           const loraArch: ModelArch =
-            loraSpec.arch === 'krea2' || loraSpec.arch === 'illustrious'
+            loraSpec.arch === 'flux' || loraSpec.arch === 'krea2' || loraSpec.arch === 'illustrious'
               ? loraSpec.arch
               : chainArch === 'universal'
                 ? 'krea2'
                 : chainArch;
           const acceptedArch: readonly ModelArch[] =
-            chainArch === 'universal' ? ['krea2', 'illustrious'] : [chainArch];
+            chainArch === 'universal' ? ['krea2', 'illustrious', 'flux'] : [chainArch];
           if (!areArchitecturesCompatible(loraArch, acceptedArch, chainArch)) {
             const existingCompiled = compileWorkspaceAst(working);
             return {
@@ -652,7 +652,7 @@ export function createWorkspaceTools(controller: HostToolsController) {
               presetStatus,
               actionSummaryZh: '架构隔离拦截：拒绝跨架构挂载 LoRA',
               changedBlockIds: [],
-              rejectedReasonZh: `架构隔离：${loraArch === 'illustrious' ? 'Illustrious (SDXL)' : 'Krea 2 Turbo'} LoRA 不可混入 ${chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 积木链`,
+              rejectedReasonZh: `架构隔离：${loraArch === 'flux' ? 'FLUX.1' : loraArch === 'illustrious' ? 'Illustrious (SDXL)' : 'Krea 2 Turbo'} LoRA 不可混入 ${chainArch === 'flux' ? 'FLUX.1' : chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 积木链`,
               summary: summarizeWorkspaceForModel(working, existingCompiled),
               submittedToQueue: false,
             };
@@ -686,7 +686,7 @@ export function createWorkspaceTools(controller: HostToolsController) {
             const anchor =
               [...chain].reverse().find((b) => b.kind === 'lora_stack_item') ??
               chain.find(
-                (b) => b.kind === 'model_krea2_loader' || b.kind === 'model_illustrious_loader',
+                (b) => b.kind === 'model_flux_loader' || b.kind === 'model_krea2_loader' || b.kind === 'model_illustrious_loader',
               ) ??
               blocks[working.rootHatId]!;
             const newId = generateUniqueBlockId(working, 'lora');
@@ -807,7 +807,7 @@ export function createWorkspaceTools(controller: HostToolsController) {
               activeChain.find((b) => b.kind === 'prompt_positive') ??
               blocksCopy[working.rootHatId]!;
             const modelLoader = activeChain.find(
-              (b) => b.kind === 'model_krea2_loader' || b.kind === 'model_illustrious_loader',
+              (b) => b.kind === 'model_flux_loader' || b.kind === 'model_krea2_loader' || b.kind === 'model_illustrious_loader',
             );
             const imgId = generateUniqueBlockId({ ...working, blocks: blocksCopy }, 'img2img');
             blocksCopy[imgId] = {

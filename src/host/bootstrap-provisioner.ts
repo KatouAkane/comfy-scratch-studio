@@ -1295,6 +1295,8 @@ export interface BootstrapProvisionerOptions {
     readonly clipModels: readonly string[];
     readonly vaeModels: readonly string[];
     readonly upscaleModels: readonly string[];
+    readonly clipVisionModels?: readonly string[];
+    readonly ipadapterModels?: readonly string[];
     readonly controlnetModels?: readonly string[];
   }>;
   readonly detectGpu: () => Promise<DetectedGpuHardwareInfo>;
@@ -2212,6 +2214,8 @@ export class BootstrapProvisioner {
       clipModels,
       vaeModels,
       upscaleModels,
+      clipVisionModels: await filterList(['clip_vision'], installed.clipVisionModels ?? []),
+      ipadapterModels: await filterList(['ipadapter'], installed.ipadapterModels ?? []),
       ...(controlnetModels ? { controlnetModels } : {}),
     };
   }

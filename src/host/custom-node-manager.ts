@@ -1113,6 +1113,21 @@ export class CustomNodeManager {
     return await runPromise;
   }
 
+  /** Simulated uninstall keeps a recoverable, disabled copy outside the catalog names. */
+  async uninstallSimulatedNode(nodeId: CuratedCustomNodeId): Promise<readonly InstalledCustomNodeStatus[]> {
+    const env = this.opts.getTargetEnvironment();
+    if (env.simulatorMode !== 'rx9070xt_twin' || !isCuratedCustomNodeId(nodeId))
+      throw new CustomNodeError('E_NODE_NOT_WHITELISTED', 400, '仅允许卸载仿真沙盒内的白名单节点。');
+    if (this.pendingRollback || this.currentJob?.status === 'running')
+      throw new CustomNodeError('E_NODE_BUSY', 409, '请先完成扩展安装或回滚恢复。');
+    const dir = path.resolve(env.customNodesDir, CURATED_CUSTOM_NODE_PACK_MAP[nodeId].dirName);
+    for (const target of [dir, dir + '.disabled']) {
+      if (existsSync(target)) await rename(target, dir + '.removed-' + randomBytes(6).toString('hex') + '.disabled');
+    }
+    await this.opts.onInstalledNodesChanged?.(await this.getEnabledNodeIds());
+    return this.listNodes();
+  }
+
   async toggleNode(params: {
     readonly nodeId: unknown;
     readonly enabled: boolean;

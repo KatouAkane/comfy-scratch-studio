@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { renderParallaxWebP } from './webp-motion-synthesizer.js';
+import { collectActiveWorkflowTopology } from '../compiler/guardrails.js';
 import { accessSync, existsSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import os from 'node:os';
@@ -265,6 +268,19 @@ export function createHostRuntime(
       }
     }
     if (outBuffers.length === 0) return;
+    const motion = collectActiveWorkflowTopology(info.workspaceSnapshot).activeBlocks
+      .find(b => b.kind === 'video_motion_i2v' && b.params.engineMode !== 'wan_i2v');
+    if (motion) {
+      let source = outBuffers[0]!.bytes;
+      if (motion.params.sourceImagePath) {
+        const root = processManager.activeFrozenInputDir;
+        const name = String(motion.params.imageFrozenPath ?? '');
+        const frozen = name && await readFileWithinRealRoot(root, path.resolve(root, name));
+        if (!frozen || 'sha256:' + createHash('sha256').update(frozen.bytes).digest('hex') !== motion.params.imageFingerprint) throw new Error('动效底图冻结快照缺失。');
+        source = frozen.bytes;
+      }
+      outBuffers.unshift({ bytes: renderParallaxWebP(source, motion.params) });
+    }
 
     // Persist before-reference input image alongside output when Img2Img / Inpaint / ControlNet / FaceDetailer used
     let beforeReferenceImage: { readonly bytes: Buffer } | null = null;
@@ -305,6 +321,8 @@ export function createHostRuntime(
     comfyClient,
     processManager,
     watchdog,
+    getVramGb: () => (hardwareBaselineResolver?.()?.vramTotalBytes ?? 0) / 2 ** 30,
+    getEnabledNodes: () => customNodeManager.getEnabledNodeIds(),
     resolveSharedDir: resolveEffectiveSharedDir,
     resolveExtraLoraDirs: () => resolveCurrentDistroLayout().extraModelPaths?.lorasDirs ?? [],
     resolveCustomNodesDir: () => {
@@ -335,7 +353,7 @@ export function createHostRuntime(
     },
     onJobSucceeded: (info) => {
       const task = archiveSucceededJobToGallery(info)
-        .catch(() => {})
+        .catch(error => console.warn('画廊归档失败', error))
         .finally(() => {
           pendingGalleryArchiveTasks.delete(task);
         });
@@ -769,6 +787,8 @@ export function createHostRuntime(
           clipModels: cat.clipModels,
           vaeModels: cat.vaeModels,
           upscaleModels: cat.upscaleModels,
+          clipVisionModels: cat.clipVisionModels,
+          ipadapterModels: cat.ipadapterModels,
           controlnetModels: cat.controlnetModels,
         };
       },
@@ -942,6 +962,8 @@ export function createHostRuntime(
         loras: catalog.loras,
         upscaleModels: catalog.upscaleModels,
         controlnetModels: catalog.controlnetModels,
+        clipVisionModels: catalog.clipVisionModels,
+        ipadapterModels: catalog.ipadapterModels,
       },
       krea2Ready,
       illustriousReady,

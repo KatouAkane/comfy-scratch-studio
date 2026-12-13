@@ -55,7 +55,7 @@ export function createEnvironmentTools(controller: HostToolsController) {
           type: 'array',
           items: { type: 'string' },
           description:
-            '可选：prepare_custom_nodes 时勾选的白名单扩展节点包 ID 列表（comfyui_controlnet_aux, comfyui_gguf, comfyui_kjnodes, comfyui_impact_pack）。',
+            '可选：prepare_custom_nodes 时勾选的白名单扩展节点包 ID 列表（comfyui_controlnet_aux, comfyui_gguf, comfyui_kjnodes, comfyui_impact_pack, comfyui_ipadapter_plus）。',
         },
       },
       required: ['action'],

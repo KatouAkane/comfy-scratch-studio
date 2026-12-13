@@ -275,7 +275,7 @@ export class TrainerCloudSimulator {
     const rawQuery = params.query.trim();
     const extraQuery =
       rawQuery && rawQuery.toLowerCase() !== cleanTrigger.toLowerCase() ? rawQuery : '';
-    const isKrea = params.baseArch === 'krea2';
+    const isKrea = params.baseArch !== 'illustrious';
 
     for (let i = 0; i < params.count; i += 1) {
       const seed = 4100 + params.seedOffset * 37 + i * 19;
@@ -399,7 +399,7 @@ export class TrainerCloudSimulator {
       const source =
         body.source === 'local_synth_multiview' ? 'local_synth_multiview' : 'ai_web_ref';
       const baseArch: Exclude<ModelArch, 'universal'> =
-        body.baseArch === 'illustrious' ? 'illustrious' : 'krea2';
+        body.baseArch === 'flux' ? 'flux' : body.baseArch === 'illustrious' ? 'illustrious' : 'krea2';
       const triggerWord = typeof body.triggerWord === 'string' ? body.triggerWord : 'custom_style';
       const query = typeof body.query === 'string' ? body.query : triggerWord;
       const count =
@@ -706,7 +706,7 @@ export class TrainerCloudSimulator {
       this.jobCounter += 1;
       const remoteJobId = `aitk-${Date.now().toString(36)}-${this.jobCounter}`;
       const baseArch: Exclude<ModelArch, 'universal'> =
-        body.baseArch === 'illustrious' ? 'illustrious' : 'krea2';
+        body.baseArch === 'flux' ? 'flux' : body.baseArch === 'illustrious' ? 'illustrious' : 'krea2';
       const providerId: TrainingCloudProviderId =
         body.providerId === 'autodl' ||
         body.providerId === 'modal' ||
@@ -776,7 +776,7 @@ export class TrainerCloudSimulator {
         job.currentLoss = Math.round((0.42 - 0.31 * Math.pow(ratio, 0.72)) * 10000) / 10000;
         job.etaSeconds = Math.max(0, Math.round((1 - ratio) * (job.totalSteps / 1200) * 1400));
         job.logTail.push(
-          `[ai-toolkit] step ${job.progressStep}/${job.totalSteps} | loss=${job.currentLoss.toFixed(4)} | lr=${baseArch === 'krea2' ? '1.0e-4' : '1.5e-4'}`,
+          `[ai-toolkit] step ${job.progressStep}/${job.totalSteps} | loss=${job.currentLoss.toFixed(4)} | lr=${baseArch !== 'illustrious' ? '1.0e-4' : '1.5e-4'}`,
         );
         if (job.logTail.length > 24) {
           job.logTail.splice(0, job.logTail.length - 24);

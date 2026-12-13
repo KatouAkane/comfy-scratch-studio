@@ -397,7 +397,7 @@ export class PresetLibrary {
                   typeof item.presetId === 'string' &&
                   item.presetId.startsWith('custom_') &&
                   typeof item.labelZh === 'string' &&
-                  (item.arch === 'krea2' || item.arch === 'illustrious') &&
+                  (item.arch === 'flux' || item.arch === 'krea2' || item.arch === 'illustrious') &&
                   item.workspace &&
                   typeof item.workspace === 'object',
               ),
@@ -499,7 +499,7 @@ export class PresetLibrary {
     }
     const rawArch = inferWorkspaceChainArch(params.workspace);
     const arch: Exclude<ModelArch, 'universal'> =
-      rawArch === 'illustrious' || compiled.arch === 'illustrious' ? 'illustrious' : 'krea2';
+      compiled.arch === 'flux' ? 'flux' : rawArch === 'illustrious' || compiled.arch === 'illustrious' ? 'illustrious' : 'krea2';
     const defaultTier = resolveHardwareTierId(
       params.workspace.blocks[params.workspace.rootHatId]?.params.tier,
       'balanced_864p',

@@ -35,6 +35,11 @@ const NODE_ZIP_SPEC: Readonly<
     initPy: 'NODE_CLASS_MAPPINGS = {"ImageResizeKJv2": object, "ColorMatch": object}\n',
     requirementsTxt: 'torch>=2.1.0\nscipy>=1.11.0\npillow\n',
   },
+  comfyui_ipadapter_plus: {
+    repoFolder: 'ComfyUI_IPAdapter_plus-a0f451a5',
+    initPy: 'NODE_CLASS_MAPPINGS = {"IPAdapterUnifiedLoader": object, "IPAdapterModelLoader": object, "IPAdapterAdvanced": object}\n',
+    requirementsTxt: '',
+  },
   comfyui_impact_pack: {
     repoFolder: 'ComfyUI-Impact-Pack-8.11.2',
     initPy:
@@ -44,7 +49,7 @@ const NODE_ZIP_SPEC: Readonly<
 };
 
 /**
- * Isolated loopback simulator serving pinned Release ZIPs for the 4 whitelisted community
+ * Isolated loopback simulator serving pinned Release ZIPs for the 5 whitelisted community
  * custom node packs (plus optional Zip-Slip traversal fault injection).
  */
 export class CustomNodeSimulator {
@@ -84,10 +89,10 @@ export class CustomNodeSimulator {
         name: `${spec.repoFolder}/__init__.py`,
         content: spec.initPy,
       },
-      {
+      ...(spec.requirementsTxt ? [{
         name: `${spec.repoFolder}/requirements.txt`,
         content: spec.requirementsTxt,
-      },
+      }] : []),
       {
         name: `${spec.repoFolder}/README.md`,
         content: `# ${spec.repoFolder}\nSimulated pinned release archive.\n`,
@@ -122,6 +127,7 @@ export class CustomNodeSimulator {
       comfyui_controlnet_aux: `${this.baseUrl}/releases/comfyui_controlnet_aux.zip`,
       comfyui_gguf: `${this.baseUrl}/releases/comfyui_gguf.zip`,
       comfyui_kjnodes: `${this.baseUrl}/releases/comfyui_kjnodes.zip`,
+      comfyui_ipadapter_plus: `${this.baseUrl}/releases/comfyui_ipadapter_plus.zip`,
       comfyui_impact_pack: `${this.baseUrl}/releases/comfyui_impact_pack.zip`,
     };
   }
@@ -168,7 +174,7 @@ export class CustomNodeSimulator {
       res.end(bytes);
       return;
     }
-    const match = /^\/releases\/(comfyui_controlnet_aux|comfyui_gguf|comfyui_kjnodes|comfyui_impact_pack)\.zip$/.exec(
+    const match = /^\/releases\/(comfyui_controlnet_aux|comfyui_gguf|comfyui_kjnodes|comfyui_impact_pack|comfyui_ipadapter_plus)\.zip$/.exec(
       pathname,
     );
     if (!match) {

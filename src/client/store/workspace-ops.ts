@@ -78,6 +78,11 @@ export function generateBlockId(ast: ScratchWorkspaceAst, kind: BlockKind): stri
   const prefixMap: Readonly<Record<BlockKind, string>> = {
     hat_workflow_entry: 'hat',
     macro_quick_preset: 'macro',
+    model_flux_loader: 'model_flux_loader',
+    reference_character_lock: 'reference_character_lock',
+    regional_multi_subject: 'regional_multi_subject',
+    image_instruction_edit: 'image_instruction_edit',
+    video_motion_i2v: 'video_motion_i2v',
     model_krea2_loader: 'model',
     model_illustrious_loader: 'model',
     lora_stack_item: 'lora',
@@ -279,7 +284,7 @@ function autoWireInsertedBlockInputs(
       if (
         port.portId === 'positive_in' &&
         candidate.kind !== 'prompt_positive' &&
-        candidate.kind !== 'controlnet_guidance'
+        candidate.kind !== 'controlnet_guidance' && candidate.kind !== 'regional_multi_subject'
       ) {
         continue;
       }
@@ -295,11 +300,11 @@ function autoWireInsertedBlockInputs(
   const chainArch = inferWorkspaceChainArch({ ...ast, blocks });
   const nextParams =
     inserted.kind === 'controlnet_guidance' &&
-    chainArch === 'krea2' &&
+    (chainArch === 'krea2' || chainArch === 'flux') &&
     inserted.params.controlNetName === BLOCK_CATALOG.controlnet_guidance.defaultParams.controlNetName
       ? {
           ...inserted.params,
-          controlNetName: 'flux-krea-union-controlnet-fp8.safetensors',
+          controlNetName: chainArch === 'flux' ? 'flux1-controlnet-union-pro-2.0.safetensors' : 'flux-krea-union-controlnet-fp8.safetensors',
         }
       : inserted.params;
 
@@ -311,7 +316,7 @@ function autoWireInsertedBlockInputs(
 
   // Rewire immediate downstream consumer when inserting pixel upscale, face detailer, img2img, controlnet, or 2nd-pass sampler
   if (
-    (inserted.kind === 'image_pixel_upscale' || inserted.kind === 'detailer_face_refine') &&
+    (inserted.kind === 'video_motion_i2v' || inserted.kind === 'image_pixel_upscale' || inserted.kind === 'detailer_face_refine') &&
     inserted.nextId
   ) {
     const nextNode = blocks[inserted.nextId];
@@ -329,7 +334,7 @@ function autoWireInsertedBlockInputs(
         },
       };
     }
-  } else if (inserted.kind === 'controlnet_guidance') {
+  } else if (inserted.kind === 'regional_multi_subject' || inserted.kind === 'controlnet_guidance') {
     for (const id of chainIds.slice(chainIds.indexOf(inserted.id) + 1)) {
       const node = blocks[id];
       if (node && (node.kind === 'sampler_single_pass' || node.kind === 'sampler_second_pass_expert')) {
@@ -342,7 +347,7 @@ function autoWireInsertedBlockInputs(
         };
       }
     }
-  } else if (inserted.kind === 'image_load_img2img') {
+  } else if (inserted.kind === 'image_instruction_edit' || inserted.kind === 'image_load_img2img') {
     const samplerAfter = chainIds
       .slice(chainIds.indexOf(inserted.id) + 1)
       .map((id) => blocks[id])
@@ -372,6 +377,7 @@ function autoWireInsertedBlockInputs(
     }
   } else if (inserted.kind === 'lora_stack_item') {
     const upstreamModel = findLastBlockOfKindBefore(ast, chainIds, afterBlockId, [
+      'model_flux_loader',
       'model_krea2_loader',
       'model_illustrious_loader',
     ]);
@@ -397,6 +403,23 @@ export function insertBlockAfter(
   options: CreateBlockOptions = {},
 ): AstMutationResult {
   const newBlock = createBlockFromCatalog(ast, kind, options);
+  if (kind === 'model_flux_loader') {
+    const ids = getActiveChainIds(ast);
+    const loader = ids.map(id => ast.blocks[id]).find(b => b?.category === 'model');
+    if (loader && loader.kind !== kind) {
+      const blocks = { ...ast.blocks };
+      for (const id of ids) {
+        const b = blocks[id]!;
+        if (id === loader.id) blocks[id] = { ...newBlock, id, nextId: b.nextId };
+        else if (b.kind === 'controlnet_guidance' || (b.kind === 'lora_stack_item' && b.params.loraName))
+          return { ok: false, check: { compatible: false, ruleCode: 'E_ARCH_SLOT_MISMATCH',
+            reasonZh: '切换 FLUX 前，请先移除其他架构的 LoRA 和 ControlNet。' } };
+        else if (b.arch !== 'universal') blocks[id] = { ...b, arch: 'flux',
+          params: b.kind === 'sampler_single_pass' ? { ...b.params, cfg: 1 } : b.params };
+      }
+      return { ok: true, blockId: loader.id, ast: { ...ast, blocks, updatedAt: new Date().toISOString() } };
+    }
+  }
   const check = validateStackInsert(ast, newBlock, afterBlockId);
   if (!check.compatible) {
     return { ok: false, check };
@@ -752,6 +775,10 @@ export function updateBlockParam(
     [key]: value,
   };
 
+  if (target.kind === 'model_flux_loader' && key === 'fluxVariant') {
+    nextParams.guidance = value === 'schnell' ? 1 : 3.5;
+  }
+
   // Keep Danbooru tags array and comma text synchronized on prompt blocks
   if (target.kind === 'prompt_positive' || target.kind === 'prompt_negative') {
     if (key === 'tags' && Array.isArray(value)) {
@@ -1068,6 +1095,7 @@ export function autoFixGuardrailDiagnostics(
  * Formats a concise human-readable architecture pill label.
  */
 export function getArchBadgeText(arch: ModelArch): string {
+  if (arch === 'flux') return 'FLUX.1 · 双编码器';
   if (arch === 'krea2') return 'KREA 2 · 自然语言';
   if (arch === 'illustrious') return 'ILLUSTRIOUS · TAGS';
   return 'UNIVERSAL · 通用';
@@ -1118,6 +1146,7 @@ export function formatFriendlyModelLabel(rawFilename: string): string {
 
 const SMART_COMPACT_PLUMBING_KINDS: ReadonlySet<BlockKind> = new Set<BlockKind>([
   'hat_workflow_entry',
+  'model_flux_loader',
   'model_krea2_loader',
   'model_illustrious_loader',
   'prompt_negative',
@@ -1207,6 +1236,11 @@ export function formatCollapsedBlockSummary(
     }
     case 'macro_quick_preset':
       return String(block.params.presetId ?? '快捷预设');
+    case 'model_flux_loader': return String(block.params.unetName ?? '');
+    case 'reference_character_lock': return String(block.params.weightMode ?? '');
+    case 'regional_multi_subject': return String(block.params.layoutMode ?? '');
+    case 'image_instruction_edit': return String(block.params.instructionText ?? '');
+    case 'video_motion_i2v': return String(block.params.engineMode ?? '');
     case 'model_krea2_loader':
       return formatFriendlyModelLabel(String(block.params.unetName ?? ''));
     case 'model_illustrious_loader':

@@ -1,3 +1,5 @@
+import { creativeChecks, assetMismatch, safeWeight } from './creative-guards.js';
+import { videoDiagnostics } from './motion.js';
 import {
   ARCH_LABEL_ZH_MAP,
   BLOCK_CATALOG,
@@ -68,6 +70,7 @@ export interface ValidateAstGuardrailsOptions {
   readonly requireHostMaskMeasurement?: boolean;
   /** Optional list of enabled custom node IDs known on the active backend. */
   readonly installedCustomNodeIds?: readonly string[];
+  readonly vramGb?: number;
 }
 
 export interface ComfyPromptGuardrailContext {
@@ -79,6 +82,7 @@ export interface ComfyPromptGuardrailContext {
   readonly maskAreaKnown?: boolean;
   readonly maskAreaRatio?: number;
   readonly installedCustomNodeIds?: readonly string[];
+  readonly vramGb?: number;
 }
 
 function isSamplerNodeClass(classType: string): boolean {
@@ -207,7 +211,7 @@ export function collectActiveWorkflowTopology(ast: ScratchWorkspaceAst): ActiveW
   }
 
   const modelLoaders = activeBlocks.filter(
-    (b) => b.kind === 'model_krea2_loader' || b.kind === 'model_illustrious_loader',
+    (b) => b.kind === 'model_flux_loader' || b.kind === 'model_krea2_loader' || b.kind === 'model_illustrious_loader',
   );
   const loraBlocks = activeBlocks.filter((b) => b.kind === 'lora_stack_item');
   const positivePrompts = activeBlocks.filter((b) => b.kind === 'prompt_positive');
@@ -225,7 +229,8 @@ export function collectActiveWorkflowTopology(ast: ScratchWorkspaceAst): ActiveW
 
   let arch: ModelArch = 'universal';
   const firstLoader = modelLoaders[0];
-  if (firstLoader?.kind === 'model_krea2_loader') {
+  if (firstLoader?.kind === 'model_flux_loader') arch = 'flux';
+  else if (firstLoader?.kind === 'model_krea2_loader') {
     arch = 'krea2';
   } else if (firstLoader?.kind === 'model_illustrious_loader') {
     arch = 'illustrious';
@@ -506,6 +511,7 @@ export function validateAstGuardrails(
     }
   }
 
+  diagnostics.push(...creativeChecks(topology, options));
   // Cross-architecture asset filename checks (VAE, LoRA, .safetensors + GGUF UNet/CLIP whitelist)
   for (const loader of topology.modelLoaders) {
     if (loader.kind === 'model_krea2_loader') {
@@ -670,7 +676,7 @@ export function validateAstGuardrails(
   if (
     topology.latentBlocks.length === 0 &&
     topology.inpaintBlocks.length === 0 &&
-    topology.img2imgBlocks.length === 0
+    topology.img2imgBlocks.length === 0 && !topology.activeBlocks.some(b => b.kind === 'image_instruction_edit')
   ) {
     diagnostics.push({
       code: 'E_SLOT_TYPE_MISMATCH',
@@ -1249,6 +1255,8 @@ function inferComfyPromptArch(
     }
   }
 
+  if (Object.values(prompt).some(n => n.class_type.startsWith('DualCLIPLoader') && n.inputs.type === 'flux'))
+    return { arch: 'flux', hasKrea2Loader, hasIllustriousLoader };
   if (explicitArch && explicitArch !== 'universal') {
     return { arch: explicitArch, hasKrea2Loader, hasIllustriousLoader };
   }
@@ -1348,6 +1356,7 @@ export function validateComfyPromptGuardrails(
   const { arch, hasKrea2Loader, hasIllustriousLoader } = inferComfyPromptArch(prompt, context.arch);
   const tier: HardwareTierId = context.tier ?? 'balanced_864p';
 
+  diagnostics.push(...videoDiagnostics(prompt, tier, context.vramGb));
   if (hasKrea2Loader && hasIllustriousLoader) {
     diagnostics.push({
       code: 'E_ARCH_SLOT_MISMATCH',
@@ -1365,6 +1374,19 @@ export function validateComfyPromptGuardrails(
   let hasGraphInpaintNode = false;
 
   for (const [nodeId, node] of entries) {
+    const dual = node.class_type.startsWith('DualCLIPLoader');
+    const ip = node.class_type.startsWith('IPAdapter');
+    const fields = dual ? ['clip_name1','clip_name2'] : node.class_type === 'CLIPVisionLoader' ? ['clip_name']
+      : node.class_type === 'IPAdapterModelLoader' ? ['ipadapter_file'] : [];
+    if (fields.some(k => !safeWeight(node.inputs[k], node.class_type === 'DualCLIPLoaderGGUF')) ||
+        (dual && node.class_type.endsWith('GGUF') && context.installedCustomNodeIds?.includes('comfyui_gguf') === false) ||
+        (ip && context.installedCustomNodeIds?.includes('comfyui_ipadapter_plus') === false)) {
+      diagnostics.push({ code: 'E_SLOT_TYPE_MISMATCH', severity: 'BLOCK', blockId: nodeId,
+        messageZh: '编码器或适配器权重不安全，或缺少扩展。', remediationZh: '检查文件名及扩展安装状态。' });
+    }
+    if (assetMismatch(node.inputs.lora_name ?? node.inputs.control_net_name, arch))
+      diagnostics.push({ code: 'E_ARCH_SLOT_MISMATCH', severity: 'BLOCK', blockId: nodeId,
+        messageZh: '资产架构不匹配。', remediationZh: '请选择与主模型架构匹配的资产。' });
     if (isSamplerNodeClass(node.class_type)) {
       samplerEntries.push([nodeId, node]);
       if (node.class_type === 'FaceDetailer') {

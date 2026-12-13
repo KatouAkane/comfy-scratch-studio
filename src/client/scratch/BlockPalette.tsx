@@ -33,6 +33,11 @@ export const MODULE_CATEGORY_ORDER: readonly BlockModuleCategory[] = [
 ];
 
 export const PALETTE_TILES: readonly PaletteTileSpec[] = [
+  ...(['model_flux_loader', 'reference_character_lock', 'regional_multi_subject', 'image_instruction_edit', 'video_motion_i2v'] as const)
+    .map((kind) => {
+      const { category, defaultArch: arch, titleZh, subtitleZh } = BLOCK_CATALOG[kind];
+      return { tileId: kind, kind, category, arch, titleZh, subtitleZh };
+    }),
   {
     tileId: 'model_krea2',
     kind: 'model_krea2_loader',
@@ -281,6 +286,7 @@ export function BlockPalette({
       <div className="cs-palette-list">
         {visibleTiles.map((tile) => {
           const archConflict =
+            tile.kind !== 'model_flux_loader' &&
             activeChainArch !== 'universal' &&
             tile.arch !== 'universal' &&
             tile.arch !== activeChainArch;
@@ -311,7 +317,7 @@ export function BlockPalette({
                 <div className="cs-palette-tile-sub">{tile.subtitleZh}</div>
                 <div className="cs-palette-tile-meta">
                   <span className={`cs-arch-mini cs-arch-mini--${tile.arch}`}>
-                    {tile.arch === 'krea2'
+                    {tile.arch === 'flux' ? 'FLUX.1' : tile.arch === 'krea2'
                       ? 'Krea 2'
                       : tile.arch === 'illustrious'
                         ? 'Illustrious'

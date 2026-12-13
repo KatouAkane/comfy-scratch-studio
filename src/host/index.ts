@@ -1,3 +1,5 @@
+import { renderMotionRequest } from './motion-route.js';
+import { referenceInputs } from '../compiler/creative-guards.js';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, statSync, readFileSync } from 'node:fs';
@@ -865,7 +867,7 @@ export function mountComfyScratchHost(
     const activeTopology = collectActiveWorkflowTopology(workspace);
     const hasInpaint = activeTopology.inpaintBlocks.length > 0;
     const hasRefInputs =
-      activeTopology.img2imgBlocks.length > 0 || activeTopology.controlNetBlocks.length > 0;
+      referenceInputs(activeTopology.activeBlocks).length > 0;
     const installedCustomNodeIds = await runtime.customNodeManager
       .getEnabledNodeIds()
       .catch(() => undefined);
@@ -1873,7 +1875,7 @@ export function mountComfyScratchHost(
             const q = urlObj.searchParams.get('q') ?? undefined;
             const archRaw = (urlObj.searchParams.get('arch') ?? 'all').trim();
             const arch =
-              archRaw === 'krea2' || archRaw === 'illustrious' ? archRaw : 'all';
+              archRaw === 'flux' || archRaw === 'krea2' || archRaw === 'illustrious' ? archRaw : 'all';
             const starredParam = (urlObj.searchParams.get('starredOnly') ?? '').trim().toLowerCase();
             const starredOnly = starredParam === 'true' || starredParam === '1';
             const entries = await runtime.galleryLibrary.listEntries({
@@ -1887,6 +1889,24 @@ export function mountComfyScratchHost(
               entries,
               total: entries.length,
             });
+            return;
+          }
+
+          if (method === 'POST' && pathname === API_PREFIX + '/api/motion/render-parallax') {
+            const result = await renderMotionRequest(await readJsonBody(req),
+              runtime.processManager.activeInputDir, runtime.galleryLibrary, activeWorkspace);
+            if (result.archived) {
+              broadcastSse('gallery_updated', {
+                entries: result.archived.allEntries,
+                latestEntry: result.archived.allEntries[0] ?? null,
+              });
+              res.setHeader('X-Gallery-Entry-Id', result.archived.entry.entryId);
+            }
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'image/webp');
+            res.setHeader('Cache-Control', 'no-store');
+            res.setHeader('Content-Length', result.bytes.length);
+            res.end(result.bytes);
             return;
           }
 

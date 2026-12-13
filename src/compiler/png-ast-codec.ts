@@ -33,7 +33,7 @@ function portableWorkspace(workspace: ScratchWorkspaceAst): ScratchWorkspaceAst 
   return JSON.parse(JSON.stringify(portable, (key, value) => {
     if (typeof value !== 'string') return value;
     const clean = value.replace(/([a-z][\w+.-]*:\/\/)[^\s/?#]*@/gi, '$1');
-    const fileParam = /(?:path|file|image|mask|filename|ckptName|vaeName|clipName|unetName|loraName|modelName|controlNetName|filenamePrefix)$/i;
+    const fileParam = /(?:path|file|image|mask|filename|ckptName|vaeName|clipName[12]?|clipVisionName|videoTextEncoderName|unetName|loraName|modelName|controlNetName|filenamePrefix)$/i;
     if (fileParam.test(key) && /[\\/]/.test(clean)) {
       return clean.split(/[\\/]/).pop();
     }

@@ -1,0 +1,61 @@
+/** Shared native signatures for LiteGraph export, import and the offline twin. */
+export const creativeNodes: Record<string, {
+  output: string[]; title: string; note: string; inputs: string;
+}> = {
+  DualCLIPLoader: {
+    output: ['CLIP'], title: '双编码器', note: '共同编码画面描述。',
+    inputs: 'clip_name1:COMBO clip_name2:COMBO type:COMBO',
+  },
+  DualCLIPLoaderGGUF: {
+    output: ['CLIP'], title: '量化双编码器', note: '核验量化文件后再加载。',
+    inputs: 'clip_name1:COMBO clip_name2:COMBO type:COMBO',
+  },
+  FluxGuidance: {
+    output: ['CONDITIONING'], title: '引导强度', note: '控制 FLUX 对提示词的遵循程度。',
+    inputs: 'conditioning:CONDITIONING guidance:FLOAT',
+  },
+  ConditioningSetArea: {
+    output: ['CONDITIONING'], title: '分区条件', note: '为单一角色设定区域和强度。',
+    inputs: 'conditioning:CONDITIONING width:INT height:INT x:INT y:INT strength:FLOAT',
+  },
+  ConditioningCombine: {
+    output: ['CONDITIONING'], title: '条件合并', note: '把分区描述与全局背景合并。',
+    inputs: 'conditioning_1:CONDITIONING conditioning_2:CONDITIONING',
+  },
+  CLIPVisionLoader: {
+    output: ['CLIP_VISION'], title: '视觉编码器', note: '提取角色的图像特征。',
+    inputs: 'clip_name:COMBO',
+  },
+  IPAdapterModelLoader: {
+    output: ['IPADAPTER'], title: '适配器', note: '选择与底座匹配的参考权重。',
+    inputs: 'ipadapter_file:COMBO',
+  },
+  IPAdapterAdvanced: {
+    output: ['MODEL'], title: '角色锁', note: '调节参考强度和生效区间。',
+    inputs: 'model:MODEL ipadapter:IPADAPTER image:IMAGE weight:FLOAT weight_type:COMBO combine_embeds:COMBO start_at:FLOAT end_at:FLOAT embeds_scaling:COMBO clip_vision:CLIP_VISION',
+  },
+  ReferenceLatent: {
+    output: ['CONDITIONING'], title: '潜空间参考', note: '把参考图特征注入正向条件。',
+    inputs: 'conditioning:CONDITIONING latent:LATENT',
+  },
+  TextEncodeQwenImageEdit: {
+    output: ['CONDITIONING'], title: '单图改图', note: '按文字指令修改参考图。',
+    inputs: 'clip:CLIP prompt:STRING vae:VAE image:IMAGE',
+  },
+  TextEncodeQwenImageEditPlus: {
+    output: ['CONDITIONING'], title: '多图改图', note: '将第二参考图的细节融入主图。',
+    inputs: 'clip:CLIP prompt:STRING vae:VAE image1:IMAGE image2:IMAGE',
+  },
+  ImageStitch: {
+    output: ['IMAGE'], title: '拼合参考图', note: '让两幅图共享上下文。',
+    inputs: 'image1:IMAGE image2:IMAGE direction:COMBO match_image_size:BOOLEAN spacing_width:INT spacing_color:COMBO',
+  },
+  WanImageToVideo: {
+    output: ['CONDITIONING', 'CONDITIONING', 'LATENT'], title: '图生视频', note: '起始帧与动作提示词共同控制单次时序采样。',
+    inputs: 'positive:CONDITIONING negative:CONDITIONING vae:VAE width:INT height:INT length:INT batch_size:INT start_image:IMAGE',
+  },
+  SaveAnimatedWEBP: {
+    output: [], title: '循环输出', note: '帧率决定循环播放速度。',
+    inputs: 'images:IMAGE filename_prefix:STRING fps:FLOAT lossless:BOOLEAN quality:INT method:COMBO',
+  },
+};

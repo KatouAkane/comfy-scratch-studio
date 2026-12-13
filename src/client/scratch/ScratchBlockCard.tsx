@@ -99,6 +99,7 @@ export interface ScratchBlockCardProps {
 }
 
 const SAMPLE_LORA_SUGGESTIONS: Readonly<Record<ModelArch, readonly string[]>> = {
+  flux: [],
   krea2: [
     'krea2_cinema_anamorphic_v1.safetensors',
     'krea2_kodak_skin_detail_v2.safetensors',
@@ -740,6 +741,52 @@ function renderBlockControls({
       );
     }
 
+    case 'model_flux_loader':
+    case 'reference_character_lock':
+    case 'regional_multi_subject':
+    case 'image_instruction_edit':
+    case 'video_motion_i2v': {
+      const labels: Record<string, string> = {
+        unetName: '主模型', weightDtype: '权重精度', clipName1: '编码器一', clipName2: '编码器二',
+        vaeName: 'VAE 文件', fluxVariant: '模型版本', guidance: '引导强度',
+        imagePath: '参考图文件', weight: '特征权重', weightMode: '参考类型', engineMode: '引擎',
+        startAt: '开始比例', endAt: '结束比例', identityTags: '角色特征词',
+        clipVisionName: '视觉编码器', ipadapterFile: '适配器文件（可选）',
+        layoutMode: '分区布局', overlapFeatherPx: '交叠像素', customBoxesJson: '自定义区域',
+        secondaryImagePath: '第二参考图（可选）', instructionText: '修改指令', preserveStrength: '保留强度',
+        motionPreset: '运镜方式', frameCount: '总帧数', fps: '帧率', loopSeamless: '无缝循环',
+        motionAmplitude: '运动幅度', sourceImagePath: '起始图文件', videoModelName: '视频模型',
+        videoTextEncoderName: '视频编码器', videoVaeName: '视频 VAE', motionPrompt: '动作描述',
+      };
+      const choices: Record<string, string[]> = {
+        weightDtype: ['default', 'fp8_e4m3fn', 'fp8_e4m3fn_fast'],
+        fluxVariant: ['dev', 'schnell', 'kontext'],
+        weightMode: ['face_and_style', 'style_transfer', 'composition'],
+        engineMode: block.kind === 'video_motion_i2v' ? ['parallax_25d', 'wan_i2v']
+          : ['auto', 'ipadapter_plus', 'native_latent_guide'],
+        layoutMode: ['left_right', 'top_bottom', 'left_center_right', 'custom_boxes'],
+        motionPreset: ['gentle_breath', 'slow_push_in', 'pan_horizontal', 'cinematic_drift'],
+      };
+      return <div className="cs-ctrl-stack">
+        {Object.entries(BLOCK_CATALOG[block.kind].defaultParams).map(([key, fallback]) => {
+          const value = block.params[key] ?? fallback;
+          const options = choices[key];
+          const region = /^region(\d)(Prompt|Strength)$/.exec(key);
+          return <label key={key} className="cs-ctrl-label cs-ctrl-label--grow">
+            <span>{region ? '区域' + region[1] + (region[2] === 'Prompt' ? '描述' : '强度') : labels[key]}</span>
+            {options ? <select className="cs-well-select" value={String(value)}
+              onChange={ev => onUpdateParam(block.id, key, ev.target.value)}>
+              {options.map(option => <option key={option}>{option}</option>)}
+            </select> : typeof fallback === 'boolean'
+              ? <input type="checkbox" checked={Boolean(value)} onChange={ev => onUpdateParam(block.id, key, ev.target.checked)} />
+              : <input className="cs-well-input" type={typeof fallback === 'number' ? 'number' : 'text'}
+                  step="any" value={String(value)} onChange={ev => onUpdateParam(block.id, key,
+                    typeof fallback === 'number' ? Number(ev.target.value) : ev.target.value)} />}
+          </label>;
+        })}
+      </div>;
+    }
+
     case 'model_krea2_loader': {
       const unetVal = String(block.params.unetName ?? '');
       const clipVal = String(block.params.clipName ?? '');
@@ -761,6 +808,8 @@ function renderBlockControls({
           'krea2_turbo_nvfp4.safetensors',
           'krea2_turbo_q4_k_m.gguf',
           'qwen_image_fp8_e4m3fn.safetensors',
+          'qwen_image_edit_2509_fp8_e4m3fn.safetensors',
+          'Qwen_Image_Edit-Q4_K_M.gguf',
         ]),
       ];
       return (
@@ -1481,7 +1530,7 @@ function renderBlockControls({
       const preprocessor = String(block.params.preprocessor ?? 'canny_native');
       const controlNetName = String(
         block.params.controlNetName ??
-          (chainArch === 'krea2'
+          (chainArch === 'flux' ? 'flux1-controlnet-union-pro-2.0.safetensors' : chainArch === 'krea2'
             ? 'flux-krea-union-controlnet-fp8.safetensors'
             : 'controlnet-union-sdxl-promax.safetensors'),
       );
@@ -1492,6 +1541,7 @@ function renderBlockControls({
           ...(localModels?.controlnetModels ?? []),
           'controlnet-union-sdxl-promax.safetensors',
           'flux-krea-union-controlnet-fp8.safetensors',
+          'flux1-controlnet-union-pro-2.0.safetensors',
         ]),
       ];
       const auxEnabled = installedCustomNodes?.some(

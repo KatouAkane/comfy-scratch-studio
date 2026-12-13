@@ -70,7 +70,7 @@ export async function handleAssetRoute(
     const arch = q.get('arch');
     const category = q.get('category');
     const feed = await runtime.loraHub.getTrendingFeed({
-      arch: arch === 'krea2' || arch === 'illustrious' ? arch : 'universal',
+      arch: arch === 'flux' || arch === 'krea2' || arch === 'illustrious' ? arch : 'universal',
       category: category === 'character' || category === 'style' ? category : 'all',
       domesticOnly: q.get('domesticOnly') === 'true', forceRefresh: q.get('refresh') === 'true',
     });
@@ -82,7 +82,7 @@ export async function handleAssetRoute(
     const body = await readJsonBody(req);
     const query = typeof body.query === 'string' ? body.query.trim() : '';
     const arch: ModelArch =
-      body.arch === 'krea2' || body.arch === 'illustrious' ? body.arch : 'universal';
+      body.arch === 'flux' || body.arch === 'krea2' || body.arch === 'illustrious' ? body.arch : 'universal';
     const domesticOnly = body.domesticOnly === true;
     const limitPerSource =
       typeof body.limitPerSource === 'number' && Number.isFinite(body.limitPerSource)
@@ -182,7 +182,7 @@ export async function handleAssetRoute(
     const body = await readJsonBody(req);
     const loraName = typeof body.loraName === 'string' ? body.loraName.trim() : '';
     const arch: ModelArch =
-      body.arch === 'krea2' || body.arch === 'illustrious' ? body.arch : 'universal';
+      body.arch === 'flux' || body.arch === 'krea2' || body.arch === 'illustrious' ? body.arch : 'universal';
     const triggerWords = Array.isArray(body.triggerWords)
       ? body.triggerWords.filter((item): item is string => typeof item === 'string')
       : [];
@@ -270,7 +270,7 @@ export async function handleAssetRoute(
         ? { sessionId: body.sessionId.trim() }
         : {}),
       ...(typeof body.title === 'string' ? { title: body.title } : {}),
-      ...(body.baseArch === 'krea2' || body.baseArch === 'illustrious'
+      ...(body.baseArch === 'flux' || body.baseArch === 'krea2' || body.baseArch === 'illustrious'
         ? { baseArch: body.baseArch }
         : {}),
       ...(typeof body.triggerWord === 'string' ? { triggerWord: body.triggerWord } : {}),

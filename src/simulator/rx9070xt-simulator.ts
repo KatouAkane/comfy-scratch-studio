@@ -1,3 +1,7 @@
+import { renderParallaxWebP } from '../host/webp-motion-synthesizer.js';
+import { isVideo, safeVideoTile } from '../compiler/motion.js';
+import { creativeFootprint } from '../shared/twin-profiles.js';
+import { creativeNodes } from '../shared/creative-nodes.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -145,6 +149,7 @@ function topologicalSortPrompt(prompt: ComfyPromptGraph): string[] {
 }
 
 function detectPromptArch(prompt: ComfyPromptGraph): Exclude<ModelArch, 'universal'> {
+  if (Object.values(prompt).some(n => n.class_type.startsWith('DualCLIPLoader') && n.inputs.type === 'flux')) return 'flux';
   for (const node of Object.values(prompt)) {
     if (
       node.class_type === 'UNETLoader' ||
@@ -215,8 +220,16 @@ export function estimatePromptMemoryFootprint(prompt: ComfyPromptGraph): PromptM
     modelBytes = arch === 'krea2' ? Math.round(17.43 * SIM_GB) : Math.round(6.8 * SIM_GB);
   }
 
+  const unet = String(nodes.find(n => n.inputs.unet_name)?.inputs.unet_name ?? '');
+  const profile = creativeFootprint(unet, arch === 'flux', isVideo(prompt));
+  if (profile) modelBytes = Math.round(profile.gib * SIM_GB);
+  if (nodes.some(n => n.class_type === 'IPAdapterAdvanced')) addonBytes += Math.round(2.1 * SIM_GB);
+  let temporalPixels = 0;
   // 2. Addon modules & resolution activation overhead
   for (const node of nodes) {
+    if (node.class_type === 'WanImageToVideo') {
+      temporalPixels += Number(node.inputs.length) * Number(node.inputs.width) * Number(node.inputs.height);
+    }
     if (node.class_type === 'ControlNetLoader') {
       addonBytes += Math.round(2.4 * SIM_GB);
     } else if (
@@ -248,7 +261,7 @@ export function estimatePromptMemoryFootprint(prompt: ComfyPromptGraph): PromptM
   }
 
   const megapixels = Math.max(0.25, maxPixels / (1024 * 1024));
-  const activationBytes = Math.round(megapixels * 0.45 * SIM_GB);
+  const activationBytes = Math.round(megapixels * 0.45 * SIM_GB + temporalPixels * 128);
 
   return {
     arch,
@@ -691,7 +704,7 @@ export class Rx9070XtSimulator {
         input: {
           required: {
             clip_name: [snap.clipModels],
-            type: [['krea2', 'qwen_image', 'sdxl', 'stable_diffusion', 'flux']],
+            type: [['krea2', 'qwen_image', 'sdxl', 'stable_diffusion', 'flux', 'wan']],
           },
         },
         output: ['CLIP'],
@@ -966,6 +979,26 @@ export class Rx9070XtSimulator {
       },
     };
 
+    const choices: Record<string,string[]> = {
+      clip_name1: [...snap.clipModels, 'clip_l.safetensors'], clip_name2: [...snap.clipModels, 't5xxl_fp8_e4m3fn.safetensors'],
+      type: ['flux'], clip_name: ['CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors'],
+      ipadapter_file: ['ip-adapter-plus-face_sdxl_vit-h.safetensors','ip-adapter-plus_sdxl_vit-h.safetensors'],
+      weight_type: ['linear','style transfer','composition'], combine_embeds: ['concat'], embeds_scaling: ['V only'],
+      direction: ['right'], spacing_color: ['black'], method: ['default'],
+    };
+    for (const [name, spec] of Object.entries(creativeNodes)) {
+      if (name.startsWith('IPAdapter') && !customNodeSet.has('comfyui_ipadapter_plus')) continue;
+      if (name.endsWith('GGUF') && !customNodeSet.has('comfyui_gguf')) continue;
+      const required = Object.fromEntries(spec.inputs.split(' ').map(field => {
+        const [key, type] = field.split(':');
+        return [key, [type === 'COMBO' ? choices[key!] : type]];
+      }));
+      baseNodes[name] = { name, input: { required }, output: spec.output };
+    }
+    baseNodes.EmptySD3LatentImage = { ...(baseNodes.EmptyLatentImage as object), name: 'EmptySD3LatentImage' };
+    if (customNodeSet.has('comfyui_ipadapter_plus')) baseNodes.IPAdapterUnifiedLoader = {
+      name: 'IPAdapterUnifiedLoader', input: { required: { model: ['MODEL'] } }, output: ['MODEL','IPADAPTER'],
+    };
     if (customNodeSet.has('comfyui_controlnet_aux')) {
       baseNodes.DWPreprocessor = {
         name: 'DWPreprocessor',
@@ -1007,7 +1040,7 @@ export class Rx9070XtSimulator {
         input: {
           required: {
             clip_name: [ggufClips],
-            type: [['krea2', 'qwen_image', 'sdxl', 'stable_diffusion', 'flux']],
+            type: [['krea2', 'qwen_image', 'sdxl', 'stable_diffusion', 'flux', 'wan']],
           },
         },
         output: ['CLIP'],
@@ -1124,7 +1157,7 @@ export class Rx9070XtSimulator {
         try {
           const data = await readFile(resolved);
           res.statusCode = 200;
-          res.setHeader('content-type', 'image/png');
+          res.setHeader('content-type', resolved.endsWith('.webp') ? 'image/webp' : 'image/png');
           res.setHeader('content-length', data.length);
           res.setHeader('cache-control', 'no-store');
           res.end(data);
@@ -1311,9 +1344,21 @@ export class Rx9070XtSimulator {
     const residentLimit = Math.round(this.envSnapshot.vramTotalBytes * 0.92);
     this.activePromptSpilled = footprint.totalBytes > residentLimit;
     const throughputIdx = this.resolveThroughputIndex();
+    const nodes = Object.values(entry.prompt);
+    const wan = nodes.find(n => n.class_type === 'WanImageToVideo');
+    if (this.hipTileCrashEnabled && isVideo(entry.prompt)) {
+      const unsafe = Object.entries(entry.prompt).find(([,n]) =>
+        n.class_type === 'VAEDecode' || (n.class_type === 'VAEDecodeTiled' && !safeVideoTile(n.inputs)));
+      if (unsafe) {
+        this.enterSilentDeadlock(unsafe[0], 'ROCm HIP silent deadlock: unsafe video temporal tile, require 512/64/64/8');
+        return;
+      }
+    }
+    const unet = String(nodes.find(n => n.inputs.unet_name)?.inputs.unet_name ?? '');
+    const factor = creativeFootprint(unet, arch === 'flux', !!wan)?.stepFactor ?? 1;
     const effectiveStepMs = computeEffectiveStepIntervalMs({
       explicitStepIntervalMs: this.explicitStepIntervalMs,
-      computeThroughputIndex: throughputIdx,
+      computeThroughputIndex: throughputIdx / factor,
       swappedToPagefile: this.activePromptSpilled,
     });
     this.lastEffectiveStepIntervalMs = effectiveStepMs;
@@ -1483,9 +1528,10 @@ export class Rx9070XtSimulator {
             return;
           }
         }
-      } else if (node.class_type === 'SaveImage' || node.class_type === 'PreviewImage') {
+      } else if (node.class_type === 'SaveAnimatedWEBP' || node.class_type === 'SaveImage' || node.class_type === 'PreviewImage') {
+        const animated = node.class_type === 'SaveAnimatedWEBP';
         const prefix = String(node.inputs.filename_prefix ?? 'ComfyScratch').replace(/[^a-zA-Z0-9_-]/g, '_');
-        const filename = `${prefix}_${String(entry.number).padStart(5, '0')}_${activeSeed}.png`;
+        const filename = `${prefix}_${String(entry.number).padStart(5, '0')}_${activeSeed}.${animated ? 'webp' : 'png'}`;
         const finalPng = encodeDeterministicPng({
           width: 128,
           height: 72,
@@ -1497,7 +1543,11 @@ export class Rx9070XtSimulator {
             prompt: JSON.stringify(entry.prompt),
           },
         });
-        await writeFile(path.join(this.outputDir, filename), finalPng);
+        const output = animated ? renderParallaxWebP(finalPng, {
+          frameCount: Math.min(65, Math.max(9, 1 + 4 * Math.floor((Number(wan?.inputs.length) || 33) / 4))),
+          fps: Math.max(1,Math.min(60,Number(node.inputs.fps) || 16)), motionPreset: 'cinematic_drift',
+        }) : finalPng;
+        await writeFile(path.join(this.outputDir, filename), output);
         const images: HistoryImageEntry[] = [{ filename, subfolder: '', type: 'output' }];
         outputs[nodeId] = { images };
         this.broadcastJson({

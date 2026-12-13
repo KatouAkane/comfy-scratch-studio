@@ -91,7 +91,7 @@ export interface SettingsUpdatedEventPayload {
 }
 
 /** 模型架构域：严格隔离 Krea 2 自然语言流与 Illustrious (SDXL) Danbooru 标签流 */
-export type ModelArch = 'krea2' | 'illustrious' | 'universal';
+export type ModelArch = 'krea2' | 'illustrious' | 'flux' | 'universal';
 
 /**
  * 按 ComfyUI 模块统一的七大积木分类与槽口值类型：
@@ -139,6 +139,11 @@ export interface BlockPortSpec {
 export type BlockParamValue = string | number | boolean | readonly string[];
 
 export type BlockKind =
+  | 'model_flux_loader'
+  | 'reference_character_lock'
+  | 'regional_multi_subject'
+  | 'image_instruction_edit'
+  | 'video_motion_i2v'
   | 'hat_workflow_entry'          // 橙色帽积木：选择运行模式 + 硬件安全档位（高/中/保底）
   | 'macro_quick_preset'          // 橙色快捷预设宏（一键展开或内联承载两大预设）
   | 'model_krea2_loader'          // 皇家蓝：Krea 2 Turbo 三件套（UNet FP8 + Qwen3VL 4B FP8 + Qwen VAE）
@@ -207,6 +212,12 @@ export interface ScratchWorkspaceAst {
 export type DiagnosticSeverity = 'BLOCK' | 'WARN' | 'INFO';
 
 export type GuardrailRuleCode =
+  | 'E_RX9070_VIDEO_TEMPORAL_TILE_UNSAFE'
+  | 'E_VIDEO_TIER_FRAME_RES_EXCEEDED'
+  | 'E_VIDEO_SECOND_SAMPLER_FORBIDDEN'
+  | 'W_VIDEO_HIGH_VRAM_PAGEFILE'
+  | 'W_QWEN_EDIT_MODEL'
+  | 'E_ARCH_INSTRUCTION_EDIT_UNSUPPORTED'
   | 'E_RX9070_VAE_TILE_UNSAFE'          // [BLOCK] 红线 1：VAEDecodeTiled tile_size != 512 或 overlap != 64
   | 'E_RX9070_IMPLICIT_SECOND_SAMPLER'  // [BLOCK] 红线 2a：保底档/中档出现第二个 KSampler
   | 'W_RX9070_SECOND_KSAMPLER_SLOW'     // [WARN]  红线 2b：高档手动挂载第二 KSampler（25~32 s/it + 偶发死锁风险）
@@ -902,6 +913,8 @@ export interface EnvironmentDiagnosticReport {
     readonly loras: readonly string[];
     readonly upscaleModels: readonly string[];
     readonly controlnetModels?: readonly string[];
+    readonly clipVisionModels?: readonly string[];
+    readonly ipadapterModels?: readonly string[];
   };
   readonly krea2Ready: boolean;
   readonly illustriousReady: boolean;
@@ -935,9 +948,16 @@ export type BootstrapModelPackId =
   | 'qwen_image_fp8'
   | 'controlnet_union_sdxl_promax'
   | 'controlnet_union_krea_flux_fp8'
+  | 'qwen_image_edit_fp8'
+  | 'qwen_image_edit_gguf_q4km'
+  | 'ipadapter_plus_sdxl_kit'
+  | 'controlnet_union_flux1_pro2'
   | 'essential_upscale_vae_kit';
 
+export type CuratedModelArtifactSubfolder = ModelSubfolderKind;
 export type ModelSubfolderKind =
+  | 'ipadapter'
+  | 'clip_vision'
   | 'checkpoints'
   | 'unet'
   | 'clip'
@@ -1160,6 +1180,7 @@ export interface WindowsGpuSkuPreset {
 }
 
 export type CuratedCustomNodeId =
+  | 'comfyui_ipadapter_plus'
   | 'comfyui_controlnet_aux'
   | 'comfyui_gguf'
   | 'comfyui_kjnodes'
@@ -1277,6 +1298,7 @@ export type WildWorkflowSourceFormat =
   | 'scratch_workspace_json';
 
 export type WorkflowFindingCategory =
+  | 'redline_4_video'
   | 'redline_1_vae'
   | 'redline_2_sampler'
   | 'redline_3_cfg'

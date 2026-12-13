@@ -1,3 +1,6 @@
+import { isVideo, videoDiagnostics } from '../compiler/motion.js';
+import { safeWeight } from '../compiler/creative-guards.js';
+import { referenceInputs } from '../compiler/creative-guards.js';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, readFileSync } from 'node:fs';
@@ -61,6 +64,7 @@ import {
   PathBoundaryViolationError,
   type PinImmutableFileFsOps,
   readFileWithinRealRoot,
+  resolveRealPathWithinRoot,
   runWithWeightCommitLock,
 } from './network-security.js';
 import type { ProcessManager } from './process-manager.js';
@@ -202,6 +206,8 @@ export interface PinnedLoraArtifact {
 }
 
 export interface QueueSchedulerOptions {
+  readonly getVramGb?: () => number;
+  readonly getEnabledNodes?: () => Promise<readonly string[]>;
   readonly settings: QueueSchedulerSettingsView;
   readonly comfyClient: ComfyClient;
   readonly processManager: ProcessManager;
@@ -339,7 +345,7 @@ export async function verifyPromptGgufAssetsOnDisk(
 ): Promise<void> {
   const loaders: Array<{
     readonly nodeId: string;
-    readonly classType: 'UnetLoaderGGUF' | 'CLIPLoaderGGUF';
+    readonly classType: 'UnetLoaderGGUF' | 'CLIPLoaderGGUF' | 'DualCLIPLoaderGGUF';
     readonly modelName: string;
     readonly subdirs: readonly string[];
   }> = [];
@@ -353,6 +359,11 @@ export async function verifyPromptGgufAssetsOnDisk(
         modelName: unetName,
         subdirs: ['unet', 'diffusion_models'],
       });
+    } else if (spec.class_type === 'DualCLIPLoaderGGUF') {
+      for (const name of [spec.inputs.clip_name1, spec.inputs.clip_name2]) {
+        if (typeof name === 'string' && /\.gguf$/i.test(name.trim()))
+          loaders.push({ nodeId, classType: spec.class_type, modelName: name, subdirs: ['clip', 'text_encoders'] });
+      }
     } else if (spec.class_type === 'CLIPLoaderGGUF') {
       const clipName = typeof spec.inputs.clip_name === 'string' ? spec.inputs.clip_name : '';
       loaders.push({
@@ -423,13 +434,39 @@ export async function verifyPromptGgufAssetsOnDisk(
   }
 }
 
+/** Check large model files without buffering multi-GiB weights in the host. */
+export async function verifyCreativeWeights(prompt: ComfyPromptGraph, root: string) {
+  const folders: Record<string,string[]> = {
+    unet_name: ['unet','diffusion_models'], clip_name: ['clip','text_encoders'],
+    clip_name1: ['clip','text_encoders'], clip_name2: ['clip','text_encoders'],
+    ipadapter_file: ['ipadapter'], vae_name: ['vae'], control_net_name: ['controlnet'],
+  };
+  for (const node of Object.values(prompt)) {
+    for (const [key,dirs] of Object.entries(folders)) {
+      const name = node.inputs[key];
+      if (name === undefined) continue;
+      if (!safeWeight(name, true)) throw new Error('非法权重文件名：' + key);
+      const candidates = node.class_type === 'CLIPVisionLoader' ? ['clip_vision'] : dirs;
+      let found = false;
+      for (const dir of candidates) {
+        if (await resolveRealPathWithinRoot(root, path.join(root,'models',dir,String(name)))) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) throw new Error('共享目录缺少可核验权重：' + String(name));
+    }
+  }
+}
+
 export function adaptComfyPromptForRealBackend(
   prompt: ComfyPromptGraph,
   sharedDir: string,
   options?: { readonly normalizeWindowsBackslash?: boolean },
 ): ComfyPromptGraph {
   const hasKrea2Unet = Object.values(prompt).some(
-    (n) => n.class_type === 'UNETLoader' || n.class_type === 'UnetLoaderGGUF',
+    (n) => (n.class_type === 'UNETLoader' || n.class_type === 'UnetLoaderGGUF') &&
+      /krea/i.test(String(n.inputs.unet_name)),
   );
   const useWinSep = options?.normalizeWindowsBackslash === true;
   const normWinRel = (val: unknown): unknown =>
@@ -467,6 +504,9 @@ export function adaptComfyPromptForRealBackend(
       ) {
         inputs.weight_dtype = 'default';
       }
+    } else if (spec.class_type.startsWith('DualCLIPLoader')) {
+      inputs.clip_name1 = normWinRel(inputs.clip_name1);
+      inputs.clip_name2 = normWinRel(inputs.clip_name2);
     } else if (spec.class_type === 'CLIPLoader' || spec.class_type === 'CLIPLoaderGGUF') {
       inputs.clip_name = normWinRel(inputs.clip_name);
       const clipName = typeof inputs.clip_name === 'string' ? inputs.clip_name.toLowerCase() : '';
@@ -657,7 +697,11 @@ export class QueueScheduler {
   private readonly unsubscribeUnexpectedExit: () => void;
   private readonly unsubscribeBackendState: () => void;
 
+  private readonly getVramGb?: () => number;
+  private readonly getEnabledNodes?: () => Promise<readonly string[]>;
   constructor(options: QueueSchedulerOptions) {
+    this.getVramGb = options.getVramGb;
+    this.getEnabledNodes = options.getEnabledNodes;
     this.settings = options.settings;
     this.comfyClient = options.comfyClient;
     this.processManager = options.processManager;
@@ -1515,8 +1559,7 @@ export class QueueScheduler {
     const hasFaceDetailer = Object.values(prompt).some((n) => n.class_type === 'FaceDetailer');
     if (!hasFaceDetailer) return;
 
-    const concreteArch: 'krea2' | 'illustrious' =
-      arch === 'illustrious' ? 'illustrious' : 'krea2';
+    const concreteArch = arch === 'universal' ? 'krea2' : arch;
     const postDiags = validateComfyPromptGuardrails(prompt, {
       arch: concreteArch,
       tier,
@@ -1562,7 +1605,7 @@ export class QueueScheduler {
   }> {
     const topology = collectActiveWorkflowTopology(workspace);
     const hasInpaint = topology.inpaintBlocks.length > 0;
-    const hasRefInputs = topology.img2imgBlocks.length > 0 || topology.controlNetBlocks.length > 0;
+    const hasRefInputs = referenceInputs(topology.activeBlocks).length > 0;
     if (!hasInpaint && !hasRefInputs) {
       return { workspace, requireHostMaskMeasurement: false };
     }
@@ -1605,7 +1648,7 @@ export class QueueScheduler {
   } {
     const topology = collectActiveWorkflowTopology(workspace);
     const hasInpaint = topology.inpaintBlocks.length > 0;
-    const hasRefInputs = topology.img2imgBlocks.length > 0 || topology.controlNetBlocks.length > 0;
+    const hasRefInputs = referenceInputs(topology.activeBlocks).length > 0;
     if (!hasInpaint && !hasRefInputs) {
       return { workspace, requireHostMaskMeasurement: false };
     }
@@ -1660,6 +1703,7 @@ export class QueueScheduler {
       params.measuredInputImages,
     );
     const compiled = compileWorkspaceAst(maskCheck.workspace, {
+      vramGb: this.getVramGb?.(),
       ...(params.seedOverride !== undefined ? { seedOverride: params.seedOverride } : {}),
       ...(maskCheck.measuredMasks ? { measuredMasks: maskCheck.measuredMasks } : {}),
       ...(maskCheck.measuredInputImages
@@ -2800,9 +2844,11 @@ export class QueueScheduler {
       // R2-15: Verify enqueue-time immutable frozen snapshots directly (NEVER re-read mutable inputDir!)
       // Only active blocks reachable from `rootHatId` execute in ComfyUI; detached draft blocks (e.g. bunko `inpaint_dock_1`) are ignored.
       const activeTopology = collectActiveWorkflowTopology(entry.workspaceSnapshot);
+      const installedCustomNodeIds = activeTopology.activeBlocks.some(b => b.kind === 'reference_character_lock')
+        ? await this.getEnabledNodes?.() : undefined;
       const hasInpaintBlocks = activeTopology.inpaintBlocks.length > 0;
       const hasRefInputBlocks =
-        activeTopology.img2imgBlocks.length > 0 || activeTopology.controlNetBlocks.length > 0;
+        referenceInputs(activeTopology.activeBlocks).length > 0;
       const needsFrozenVerification =
         hasInpaintBlocks ||
         hasRefInputBlocks ||
@@ -2910,6 +2956,7 @@ export class QueueScheduler {
         };
 
         const initialCompiled = compileWorkspaceAst(preSubmitMask.workspace, {
+            installedCustomNodeIds, vramGb: this.getVramGb?.(),
           seedOverride: entry.record.seed,
           ...(boundMeasuredMasks ? { measuredMasks: boundMeasuredMasks } : {}),
           ...(boundMeasuredInputImages ? { measuredInputImages: boundMeasuredInputImages } : {}),
@@ -3018,6 +3065,7 @@ export class QueueScheduler {
           }
 
           const boundCompiled = compileWorkspaceAst(preSubmitMask.workspace, {
+            installedCustomNodeIds, vramGb: this.getVramGb?.(),
             seedOverride: entry.record.seed,
             ...(boundMeasuredMasks ? { measuredMasks: boundMeasuredMasks } : {}),
             ...(boundMeasuredInputImages
@@ -3198,10 +3246,19 @@ export class QueueScheduler {
       });
 
       const activeSharedRoot = await this.resolveEffectiveSharedDirAsync();
+      if (isVideo(entry.comfyPrompt)) {
+        const stats = await this.comfyClient.getSystemStats();
+        const total = stats.devices?.[0]?.vram_total;
+        const vramGb = total ? total / 2 ** 30 : this.getVramGb?.() || 8;
+        const blocked = videoDiagnostics(entry.comfyPrompt, entry.record.tier, vramGb).find(d => d.severity === 'BLOCK');
+        if (blocked) throw new ComfyPromptRejectedError(blocked.messageZh,422);
+      }
       await verifyPromptGgufAssetsOnDisk(entry.comfyPrompt, activeSharedRoot);
       await this.verifyPromptImpactPackCapabilityAsync(entry.comfyPrompt, entry.record.arch, entry.record.tier);
       let effectivePrompt = entry.comfyPrompt;
       if (this.settings.simulatorMode === 'disabled') {
+        if (Object.values(entry.comfyPrompt).some(n => /^(DualCLIPLoader|WanImageToVideo|IPAdapter|TextEncodeQwenImageEdit)/.test(n.class_type)))
+          await verifyCreativeWeights(entry.comfyPrompt,activeSharedRoot);
         let normalizeWindowsBackslash = false;
         if (process.platform === 'win32' && typeof this.comfyClient.getObjectInfo === 'function') {
           try {
@@ -3292,6 +3349,19 @@ export class QueueScheduler {
       // R1-10: Cancel fence — NEVER release the serial slot to Job B while A's `/interrupt` or cancel confirmation is still in flight!
       if (runControl.cancelOperationPromise) {
         await runControl.cancelOperationPromise.catch(() => {});
+      }
+      if (isVideo(entry.comfyPrompt)) {
+        try {
+          await this.comfyClient.freeMemory({ unloadModels: true, freeMemory: true });
+          this.modelsPotentiallyLoaded = false;
+          this.purgeCount++;
+          this.autoPurgeCount++;
+          this.lastPurgeAt = new Date(this.now()).toISOString();
+          this.lastPurgeError = null;
+        } catch (error) {
+          this.lastPurgeError = String(error);
+          console.warn('视频作业显存回收失败', error);
+        }
       }
     }
   }

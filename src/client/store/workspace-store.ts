@@ -1715,7 +1715,7 @@ export abstract class WorkspaceStore {
     // Offline / in-memory fallback (unit tests without HTTP host)
     const rawArch = inferWorkspaceChainArch(this.workspace);
     const arch: Exclude<ModelArch, 'universal'> =
-      rawArch === 'illustrious' || this.compiled.arch === 'illustrious' ? 'illustrious' : 'krea2';
+      this.compiled.arch === 'flux' ? 'flux' : rawArch === 'illustrious' || this.compiled.arch === 'illustrious' ? 'illustrious' : 'krea2';
     const defaultTier = resolveHardwareTierId(
       this.workspace.blocks[this.workspace.rootHatId]?.params.tier,
       'balanced_864p',

@@ -40,6 +40,7 @@ export const SLOT_CATEGORY_MAP: Readonly<Record<UnifiedSlotType, BlockModuleCate
 };
 
 export const ARCH_LABEL_ZH_MAP: Readonly<Record<ModelArch, string>> = {
+  flux: 'FLUX.1 (Dev / Schnell / Kontext)',
   krea2: 'Krea 2 Turbo (自然语言)',
   illustrious: 'Illustrious (SDXL / Danbooru)',
   universal: '通用 (Universal)',
@@ -179,6 +180,7 @@ export function inferWorkspaceChainArch(ast: ScratchWorkspaceAst): ModelArch {
     visited.add(currentId);
     const node: ScratchBlockNode | undefined = ast.blocks[currentId];
     if (!node) break;
+    if (node.kind === 'model_flux_loader') return 'flux';
     if (node.kind === 'model_krea2_loader') return 'krea2';
     if (node.kind === 'model_illustrious_loader') return 'illustrious';
     currentId = node.nextId;

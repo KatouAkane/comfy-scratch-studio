@@ -1,7 +1,10 @@
+import { creativeNodes } from '../shared/creative-nodes.js';
 import type { ScratchWorkspaceAst } from '../shared/index.js';
 import { compileWorkspaceAst } from './compile.js';
 
 const OUTPUT_TYPES: Record<string, string[]> = {
+  ...Object.fromEntries(Object.entries(creativeNodes).map(([name, n]) => [name, n.output])),
+  EmptySD3LatentImage: ['LATENT'],
   CheckpointLoaderSimple: ['MODEL', 'CLIP', 'VAE'],
   UNETLoader: ['MODEL'], UnetLoaderGGUF: ['MODEL'],
   CLIPLoader: ['CLIP'], CLIPLoaderGGUF: ['CLIP'], VAELoader: ['VAE'],
@@ -18,6 +21,8 @@ const OUTPUT_TYPES: Record<string, string[]> = {
 };
 
 function lesson(type: string, krea: boolean): [string, string?] {
+  const creative = creativeNodes[type];
+  if (creative) return [creative.title,creative.note];
   switch (type) {
     case 'CheckpointLoaderSimple':
     case 'UNETLoader':

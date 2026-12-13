@@ -1328,3 +1328,11 @@ export function buildTwinEnvSnapshotManifest(params: {
     ...(enabledCustomNodeIds ? { customNodes: [...enabledCustomNodeIds] } : {}),
   };
 }
+/** Approximate resident weight set in GiB, including offloaded text encoders. */
+export function creativeFootprint(unet: string, flux: boolean, video: boolean) {
+  const q4 = /\.gguf$/i.test(unet);
+  if (video) return { gib: q4 ? 12 : 19, stepFactor: 2.6 };
+  if (/qwen[_-]image[_-]edit/i.test(unet)) return { gib: q4 ? 17.3 : 24.2, stepFactor: 1.65 };
+  if (flux) return { gib: q4 ? 11.6 : 16.8, stepFactor: 1.15 };
+  return undefined;
+}

@@ -1,3 +1,4 @@
+import { referenceInputs } from '../compiler/creative-guards.js';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
@@ -314,10 +315,11 @@ async function persistImmutableInputSnapshot(
   bytes: Buffer,
   sha256Hex: string,
   ext = '.png',
+  subdir = FROZEN_MASKS_SUBDIR,
 ): Promise<PersistedSnapshotLocation> {
   await mkdir(frozenStagingRoot, { recursive: true, mode: 0o700 });
   const realRoot = await realpath(path.resolve(frozenStagingRoot));
-  const frozenDir = path.join(realRoot, FROZEN_MASKS_SUBDIR);
+  const frozenDir = path.join(realRoot, subdir);
   await mkdir(frozenDir, { recursive: true, mode: 0o700 });
   await resolveRealPathWithinRoot(realRoot, frozenDir, {
     requireFile: false,
@@ -326,7 +328,7 @@ async function persistImmutableInputSnapshot(
 
   const fileName = `${sha256Hex}${ext}`;
   const targetPath = path.join(frozenDir, fileName);
-  const relPath = `${FROZEN_MASKS_SUBDIR}/${fileName}`;
+  const relPath = `${subdir}/${fileName}`;
 
   try {
     const st = await lstat(targetPath);
@@ -379,10 +381,11 @@ function persistImmutableInputSnapshotSync(
   bytes: Buffer,
   sha256Hex: string,
   ext = '.png',
+  subdir = FROZEN_MASKS_SUBDIR,
 ): PersistedSnapshotLocation {
   mkdirSync(frozenStagingRoot, { recursive: true, mode: 0o700 });
   const realRoot = realpathSync(path.resolve(frozenStagingRoot));
-  const frozenDir = path.join(realRoot, FROZEN_MASKS_SUBDIR);
+  const frozenDir = path.join(realRoot, subdir);
   mkdirSync(frozenDir, { recursive: true, mode: 0o700 });
   const realFrozenDir = realpathSync(frozenDir);
   if (!isPathInsideRoot(realRoot, realFrozenDir, { allowEqual: false })) {
@@ -391,7 +394,7 @@ function persistImmutableInputSnapshotSync(
 
   const fileName = `${sha256Hex}${ext}`;
   const targetPath = path.join(realFrozenDir, fileName);
-  const relPath = `${FROZEN_MASKS_SUBDIR}/${fileName}`;
+  const relPath = `${subdir}/${fileName}`;
 
   try {
     const st = lstatSync(targetPath);
@@ -867,6 +870,7 @@ export async function measureInputImageFileInInputDir(
   inputDir: string,
   relPath: string,
   frozenStagingDir?: string,
+  creative = false,
 ): Promise<MeasuredInputImageInfo> {
   const cleaned = relPath.trim();
   if (!cleaned) {
@@ -905,6 +909,7 @@ export async function measureInputImageFileInInputDir(
       read.bytes,
       sha256Hex,
       canonicalExtForMime(sniffed.mime, cleaned),
+      creative ? '_frozen_inputs' : FROZEN_MASKS_SUBDIR,
     );
     return {
       sourcePath: cleaned,
@@ -938,6 +943,7 @@ export function measureInputImageFileInInputDirSync(
   inputDir: string,
   relPath: string,
   frozenStagingDir?: string,
+  creative = false,
 ): MeasuredInputImageInfo {
   const cleaned = relPath.trim();
   if (!cleaned) {
@@ -994,6 +1000,7 @@ export function measureInputImageFileInInputDirSync(
       bytes,
       sha256Hex,
       canonicalExtForMime(sniffed.mime, cleaned),
+      creative ? '_frozen_inputs' : FROZEN_MASKS_SUBDIR,
     );
     return {
       sourcePath: cleaned,
@@ -1063,17 +1070,14 @@ export async function measureWorkspaceInputImages(
   readonly measuredInputImages: Readonly<Record<string, MeasuredInputImageInfo>>;
   readonly hydratedWorkspace: ScratchWorkspaceAst;
 }> {
-  const measuredInputImages: Record<string, MeasuredInputImageInfo> = {};
+  const measuredInputImages: Record<string, MeasuredInputImageInfo> = Object.create(null);
   const topology = collectActiveWorkflowTopology(workspace);
-  for (const block of [...topology.img2imgBlocks, ...topology.controlNetBlocks]) {
-    if (block.disabled) continue;
-    const imagePath =
-      typeof block.params.imagePath === 'string' ? block.params.imagePath.trim() : '';
-    if (!imagePath) continue;
-    measuredInputImages[block.id] = await measureInputImageFileInInputDir(
+  for (const { id, path: imagePath, block } of referenceInputs(topology.activeBlocks)) {
+    measuredInputImages[id] = await measureInputImageFileInInputDir(
       inputDir,
       imagePath,
       frozenStagingDir,
+      block.kind !== 'image_load_img2img' && block.kind !== 'controlnet_guidance',
     );
   }
   return {
@@ -1090,17 +1094,14 @@ export function measureWorkspaceInputImagesSync(
   readonly measuredInputImages: Readonly<Record<string, MeasuredInputImageInfo>>;
   readonly hydratedWorkspace: ScratchWorkspaceAst;
 } {
-  const measuredInputImages: Record<string, MeasuredInputImageInfo> = {};
+  const measuredInputImages: Record<string, MeasuredInputImageInfo> = Object.create(null);
   const topology = collectActiveWorkflowTopology(workspace);
-  for (const block of [...topology.img2imgBlocks, ...topology.controlNetBlocks]) {
-    if (block.disabled) continue;
-    const imagePath =
-      typeof block.params.imagePath === 'string' ? block.params.imagePath.trim() : '';
-    if (!imagePath) continue;
-    measuredInputImages[block.id] = measureInputImageFileInInputDirSync(
+  for (const { id, path: imagePath, block } of referenceInputs(topology.activeBlocks)) {
+    measuredInputImages[id] = measureInputImageFileInInputDirSync(
       inputDir,
       imagePath,
       frozenStagingDir,
+      block.kind !== 'image_load_img2img' && block.kind !== 'controlnet_guidance',
     );
   }
   return {

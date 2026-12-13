@@ -36,7 +36,7 @@ export function createLoraTrainingTools(controller: HostToolsController) {
         },
         arch: {
           type: 'string',
-          enum: ['krea2', 'illustrious', 'universal'],
+          enum: ['krea2', 'illustrious', 'flux', 'universal'],
           description: 'Target base architecture filter.',
         },
         domesticOnly: {
@@ -162,7 +162,7 @@ export function createLoraTrainingTools(controller: HostToolsController) {
       const args = asRecord(rawArgs);
       const query = typeof args.query === 'string' ? args.query.trim() : '';
       const arch: ModelArch =
-        args.arch === 'krea2' || args.arch === 'illustrious' ? args.arch : 'universal';
+        args.arch === 'flux' || args.arch === 'krea2' || args.arch === 'illustrious' ? args.arch : 'universal';
       const domesticOnly = args.domesticOnly === true;
 
       if (controller.loraHub) {
@@ -269,7 +269,7 @@ export function createLoraTrainingTools(controller: HostToolsController) {
       const needle = query.toLowerCase();
       const localMatches = safetensorsOnly.filter((name) => {
         const lower = name.toLowerCase();
-        if (arch !== 'universal' && !lower.includes(arch) && (lower.includes('krea2') || lower.includes('illustrious'))) {
+        if (arch !== 'universal' && !lower.includes(arch) && (lower.includes('flux') || lower.includes('krea2') || lower.includes('illustrious'))) {
           return false;
         }
         return !needle || lower.includes(needle);
@@ -347,7 +347,7 @@ export function createLoraTrainingTools(controller: HostToolsController) {
       properties: {
         baseArch: {
           type: 'string',
-          enum: ['krea2', 'illustrious'],
+          enum: ['krea2', 'illustrious', 'flux'],
           description: 'Target training architecture.',
         },
         triggerWord: {
@@ -443,7 +443,7 @@ export function createLoraTrainingTools(controller: HostToolsController) {
       throwIfAborted(exec.signal);
       const args = asRecord(rawArgs);
       const baseArch: Exclude<ModelArch, 'universal'> =
-        args.baseArch === 'illustrious' ? 'illustrious' : 'krea2';
+        args.baseArch === 'flux' ? 'flux' : args.baseArch === 'illustrious' ? 'illustrious' : 'krea2';
       const triggerWord =
         typeof args.triggerWord === 'string' && args.triggerWord.trim()
           ? args.triggerWord.trim()
@@ -463,7 +463,7 @@ export function createLoraTrainingTools(controller: HostToolsController) {
       const steps =
         typeof args.steps === 'number' && Number.isFinite(args.steps)
           ? Math.max(100, Math.min(10_000, Math.trunc(args.steps)))
-          : baseArch === 'krea2'
+          : baseArch !== 'illustrious'
             ? 1200
             : 1600;
       const loraRank =
@@ -530,7 +530,7 @@ export function createLoraTrainingTools(controller: HostToolsController) {
         datasetDir: datasetDir ?? `${controller.settings.comfySharedDir}\\datasets\\${triggerWord}`,
         steps,
         loraRank,
-        learningRate: baseArch === 'krea2' ? 0.0001 : 0.00015,
+        learningRate: baseArch !== 'illustrious' ? 0.0001 : 0.00015,
         providerId: cloudProviderId,
       });
 
@@ -548,7 +548,7 @@ export function createLoraTrainingTools(controller: HostToolsController) {
         sessionId: '',
         ticket,
         aiToolkitYaml,
-        messageZh: `已生成 ${baseArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 云端 ai-toolkit 训练审批单（预计 ${estimatedMinutes} 分钟 / ${cloudCostEstimate.currency === 'CNY' ? `¥${cloudCostEstimate.estimatedAmount}` : `$${cloudCostEstimate.estimatedAmount}`}），未自动启动，需用户在图集网格确认并点击审批。`,
+        messageZh: `已生成 ${baseArch === 'flux' ? 'FLUX.1' : baseArch !== 'illustrious' ? 'Krea 2' : 'Illustrious'} 云端 ai-toolkit 训练审批单（预计 ${estimatedMinutes} 分钟 / ${cloudCostEstimate.currency === 'CNY' ? `¥${cloudCostEstimate.estimatedAmount}` : `${cloudCostEstimate.estimatedAmount}`}），未自动启动，需用户在图集网格确认并点击审批。`,
       };
     },
   };

@@ -88,7 +88,7 @@ function LoraCoverThumb({
         <div className="cs-lora-cover-fallback" aria-hidden="true">
           <span className="cs-lora-cover-glyph">◈</span>
           <span className="cs-lora-cover-arch cs-mono">
-            {candidate.arch === 'krea2'
+            {candidate.arch === 'flux' ? 'FLUX.1' : candidate.arch === 'krea2'
               ? 'KREA 2'
               : candidate.arch === 'illustrious'
                 ? 'ILLUSTRIOUS'
@@ -135,7 +135,7 @@ export function LoraSearchDrawer({
     if (confirmingCandidate.incompatibleBase) return false;
     return areArchitecturesCompatible(
       confirmingCandidate.arch,
-      ['krea2', 'illustrious', 'universal'],
+      ['krea2', 'illustrious', 'flux', 'universal'],
       chainArch,
     );
   }, [chainArch, confirmingCandidate]);
@@ -300,8 +300,9 @@ export function LoraSearchDrawer({
             <div className="cs-lora-filter-group" role="group" aria-label="目标底座筛选">
               {(
                 [
-                  { id: 'auto', label: `跟随画布 (${chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'})` },
+                  { id: 'auto', label: `跟随画布 (${chainArch === 'flux' ? 'FLUX.1' : chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'})` },
                   { id: 'krea2', label: 'Krea 2' },
+                  { id: 'flux', label: 'FLUX.1' },
                   { id: 'illustrious', label: 'Illustrious' },
                   { id: 'universal', label: '全部底座' },
                 ] as const
@@ -443,14 +444,14 @@ export function LoraSearchDrawer({
               <div className="cs-lora-local-list">
                 {localDisplayList.slice(0, 8).map((relPath) => {
                   const lower = relPath.toLowerCase();
-                  const inferredArch: ModelArch = lower.includes('krea2')
+                  const inferredArch: ModelArch = lower.includes('flux') ? 'flux' : lower.includes('krea2')
                     ? 'krea2'
                     : lower.includes('illustrious')
                       ? 'illustrious'
                       : activeFilterArch;
                   const compat = areArchitecturesCompatible(
                     inferredArch,
-                    ['krea2', 'illustrious', 'universal'],
+                    ['krea2', 'illustrious', 'flux', 'universal'],
                     chainArch,
                   );
                   return (
@@ -459,7 +460,7 @@ export function LoraSearchDrawer({
                         <span
                           className={`cs-lora-arch-mini cs-lora-arch-mini--${inferredArch}`}
                         >
-                          {inferredArch === 'krea2'
+                          {inferredArch === 'flux' ? 'FLUX.1' : inferredArch === 'krea2'
                             ? 'KREA 2'
                             : inferredArch === 'illustrious'
                               ? 'ILLU'
@@ -476,7 +477,7 @@ export function LoraSearchDrawer({
                         title={
                           compat
                             ? '立即挂载到当前 Scratch 画布'
-                            : `底座不匹配：与当前 ${chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 画布不兼容`
+                            : `底座不匹配：与当前 ${chainArch === 'flux' ? 'FLUX.1' : chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 画布不兼容`
                         }
                         onClick={() =>
                           void store.mountLocalLora(relPath, {
@@ -564,7 +565,7 @@ export function LoraSearchDrawer({
                   const busy = state === 'downloading' || state === 'verifying';
                   const compatible = areArchitecturesCompatible(
                     card.arch,
-                    ['krea2', 'illustrious', 'universal'],
+                    ['krea2', 'illustrious', 'flux', 'universal'],
                     chainArch,
                   );
                   return (
@@ -584,7 +585,7 @@ export function LoraSearchDrawer({
                         </h4>
                         <div className="cs-lora-trend-badges">
                           <span className={`cs-lora-arch-badge cs-lora-arch-badge--${card.arch}`}>
-                            {card.arch === 'krea2' ? 'KREA 2' : card.arch === 'illustrious' ? 'ILLUSTRIOUS' : '通用'}
+                            {card.arch === 'flux' ? 'FLUX.1' : card.arch === 'krea2' ? 'KREA 2' : card.arch === 'illustrious' ? 'ILLUSTRIOUS' : '通用'}
                           </span>
                           <span className="cs-lora-size-chip cs-mono">{formatFileSize(card.sizeBytes)}</span>
                         </div>
@@ -664,7 +665,7 @@ export function LoraSearchDrawer({
                   !card.incompatibleBase &&
                   areArchitecturesCompatible(
                     card.arch,
-                    ['krea2', 'illustrious', 'universal'],
+                    ['krea2', 'illustrious', 'flux', 'universal'],
                     chainArch,
                   );
                 const pct =
@@ -704,7 +705,7 @@ export function LoraSearchDrawer({
                           </span>
                         ) : (
                           <span className={`cs-lora-arch-badge cs-lora-arch-badge--${card.arch}`}>
-                            {card.arch === 'krea2'
+                            {card.arch === 'flux' ? 'FLUX.1' : card.arch === 'krea2'
                               ? 'KREA 2 · 自然语言'
                               : card.arch === 'illustrious'
                                 ? 'ILLUSTRIOUS · TAGS'
@@ -974,7 +975,7 @@ export function LoraSearchDrawer({
                 <div className="cs-lora-ticket-incompat-warn" role="alert">
                   <UiIcon name="alert" size={12} />{' '}
                   {confirmingCandidate.incompatibleReasonZh ??
-                    `底座不匹配：该 LoRA 与当前 ${chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 画布底座不同。确认后只会保存到 ComfyUI-Shared/models/loras/${confirmingCandidate.arch}/，不会改动当前积木链。`}
+                    `底座不匹配：该 LoRA 与当前 ${chainArch === 'flux' ? 'FLUX.1' : chainArch === 'krea2' ? 'Krea 2' : 'Illustrious'} 画布底座不同。确认后只会保存到 ComfyUI-Shared/models/loras/${confirmingCandidate.arch}/，不会改动当前积木链。`}
                 </div>
               )}
 

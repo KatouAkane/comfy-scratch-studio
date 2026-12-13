@@ -1,3 +1,6 @@
+import { controlWeight } from './creative-guards.js';
+import { applyCreativeBlocks } from './creative.js';
+import { emitWan } from './motion.js';
 import {
   ARCH_LABEL_ZH_MAP,
   BLOCK_CATALOG,
@@ -35,6 +38,7 @@ import {
 } from './presets.js';
 
 export interface CompileWorkspaceOptions {
+  readonly vramGb?: number;
   /** Explicit seed override (e.g. Watchdog new-seed retry or explicit run seed); keeps compilation pure. */
   readonly seedOverride?: number;
   /** Host-measured PNG mask ratios & SHA-256 fingerprints keyed by inpaint block.id (R1-07). */
@@ -219,13 +223,35 @@ export function compileWorkspaceAst(
     return nodeId;
   };
 
+  const motion = topology.activeBlocks.find(b => b.kind === 'video_motion_i2v' && b.params.engineMode === 'wan_i2v');
+  if (motion) {
+    emitWan(topology, motion, seed, sanitizeFilenamePrefix(topology.outputBlocks[0]?.params.filenamePrefix), emitNode, options);
+    const diagnostics = deduplicateDiagnostics([...preCheck.diagnostics, ...validateComfyPromptGuardrails(
+      promptGraph, { ...options, tier: topology.tier, arch: concreteArch })]);
+    const ok = !diagnostics.some(d => d.severity === 'BLOCK');
+    return { ok, arch: concreteArch, tier: topology.tier, seed, diagnostics,
+      ...(ok && { comfyPrompt: promptGraph }),
+      summaryZh: buildCompileSummaryZh(ok, concreteArch, topology.tier, seed, diagnostics, nextNodeIndex - 1) };
+  }
+
   // 1. Base Model + CLIP + Emerald Unified VAE Loader
   const modelBlock = topology.modelLoaders[0]!;
   let modelRef: NodeLinkRef;
   let clipRef: NodeLinkRef;
   let vaeRef: NodeLinkRef;
 
-  if (concreteArch === 'krea2') {
+  if (concreteArch === 'flux') {
+    const p = { ...BLOCK_CATALOG.model_flux_loader.defaultParams, ...modelBlock.params };
+    const gguf = /\.gguf$/i.test(String(p.unetName));
+    modelRef = [emitNode(gguf ? 'UnetLoaderGGUF' : 'UNETLoader', {
+      unet_name: p.unetName, ...(!gguf && { weight_dtype: p.weightDtype }),
+    }), 0];
+    const dualGguf = [p.clipName1, p.clipName2].some(v => /\.gguf$/i.test(String(v)));
+    clipRef = [emitNode(dualGguf ? 'DualCLIPLoaderGGUF' : 'DualCLIPLoader', {
+      clip_name1: p.clipName1, clip_name2: p.clipName2, type: 'flux',
+    }), 0];
+    vaeRef = [emitNode('VAELoader', { vae_name: p.vaeName }), 0];
+  } else if (concreteArch === 'krea2') {
     const unetName =
       typeof modelBlock.params.unetName === 'string' && modelBlock.params.unetName.trim().length > 0
         ? modelBlock.params.unetName.trim()
@@ -358,14 +384,41 @@ export function compileWorkspaceAst(
     (primarySampler.inputs.negative_in ? expandedAst.blocks[primarySampler.inputs.negative_in] : undefined) ??
     topology.negativePrompts[0];
 
-  const positiveText = formatPositivePrompt(concreteArch, boundPositiveBlock, activeTriggerWords);
+  // Resolve target canvas resolution (shared across EmptyLatentImage, Img2Img scaling & Face Detailer focus box)
+  const canvasLatentBlock = topology.latentBlocks[0];
+  const followTierCanvas = canvasLatentBlock ? canvasLatentBlock.params.followHardwareTier !== false : true;
+  const canvasWidth = followTierCanvas
+    ? tierDefaults.width
+    : alignDimensionTo8(
+        Number(canvasLatentBlock?.params.width ?? tierDefaults.width),
+        tierDefaults.width,
+      );
+  const canvasHeight = followTierCanvas
+    ? tierDefaults.height
+    : alignDimensionTo8(
+        Number(canvasLatentBlock?.params.height ?? tierDefaults.height),
+        tierDefaults.height,
+      );
+
+  for (const b of topology.activeBlocks) {
+    if (b.kind === 'reference_character_lock') activeTriggerWords.push(...String(b.params.identityTags ?? '').split(/[,，\n]/));
+  }
+  const edit = topology.activeBlocks.find(b => b.kind === 'image_instruction_edit');
+  const positiveText = formatPositivePrompt(concreteArch, edit
+    ? { ...boundPositiveBlock, params: { text: String(edit.params.instructionText ?? '') } }
+    : boundPositiveBlock, activeTriggerWords);
   const posNodeId = emitNode('CLIPTextEncode', {
     text: positiveText,
     clip: [...clipRef],
   });
   let positiveCondRef: NodeLinkRef = [posNodeId, 0];
 
-  const primaryCfg =
+  const creative = applyCreativeBlocks(topology.activeBlocks, concreteArch, modelBlock, canvasWidth,
+    canvasHeight, clipRef, vaeRef, modelRef, positiveCondRef, positiveText, options, emitNode);
+  modelRef = creative.model;
+  positiveCondRef = creative.conditioning;
+
+  const primaryCfg = edit && concreteArch === 'krea2' ? 1 :
     concreteArch === 'krea2'
       ? primarySampler.params.cfgExpertUnlocked === true &&
         typeof primarySampler.params.cfg === 'number' &&
@@ -385,7 +438,7 @@ export function compileWorkspaceAst(
         secondExpertSampler.params.cfg > KREA2_LOCKED_CFG + 1e-6));
 
   let negativeCondRef: NodeLinkRef;
-  if (concreteArch === 'krea2' && !anyKrea2UnlockedCfgAboveOne) {
+  if ((concreteArch === 'krea2' && !anyKrea2UnlockedCfgAboveOne) || (concreteArch === 'flux' && primaryCfg === 1)) {
     const zeroOutNodeId = emitNode('ConditioningZeroOut', {
       conditioning: [...positiveCondRef],
     });
@@ -468,7 +521,7 @@ export function compileWorkspaceAst(
     const cnModelName =
       typeof cnBlock.params.controlNetName === 'string' &&
       cnBlock.params.controlNetName.trim().length > 0
-        ? cnBlock.params.controlNetName.trim()
+        ? String(controlWeight(cnBlock, concreteArch)).trim()
         : concreteArch === 'krea2'
           ? 'flux-krea-union-controlnet-fp8.safetensors'
           : 'controlnet-union-sdxl-promax.safetensors';
@@ -493,27 +546,13 @@ export function compileWorkspaceAst(
     negativeCondRef = [cnApplyId, 1];
   }
 
-  // Resolve target canvas resolution (shared across EmptyLatentImage, Img2Img scaling & Face Detailer focus box)
-  const canvasLatentBlock = topology.latentBlocks[0];
-  const followTierCanvas = canvasLatentBlock ? canvasLatentBlock.params.followHardwareTier !== false : true;
-  const canvasWidth = followTierCanvas
-    ? tierDefaults.width
-    : alignDimensionTo8(
-        Number(canvasLatentBlock?.params.width ?? tierDefaults.width),
-        tierDefaults.width,
-      );
-  const canvasHeight = followTierCanvas
-    ? tierDefaults.height
-    : alignDimensionTo8(
-        Number(canvasLatentBlock?.params.height ?? tierDefaults.height),
-        tierDefaults.height,
-      );
-
   // 4. Latent Source (Inpaint LoadImage + VAEEncodeForInpaint | Img2Img LoadImage + ImageScale + VAEEncode | EmptyLatentImage)
   let initialLatentRef: NodeLinkRef;
   const activeInpaintBlock = topology.inpaintBlocks[0];
   const activeImg2ImgBlock = topology.img2imgBlocks[0];
-  if (activeInpaintBlock) {
+  if (creative.initial) {
+    initialLatentRef = creative.initial;
+  } else if (activeInpaintBlock) {
     const measuredInfo = options?.measuredMasks?.[activeInpaintBlock.id];
     const rawImagePath =
       typeof activeInpaintBlock.params.imagePath === 'string' &&
@@ -628,7 +667,7 @@ export function compileWorkspaceAst(
       Math.min(4, Math.trunc(Number(latentBlock.params.batchSize ?? 1) || 1)),
     );
 
-    const latentNodeId = emitNode('EmptyLatentImage', {
+    const latentNodeId = emitNode(concreteArch === 'flux' ? 'EmptySD3LatentImage' : 'EmptyLatentImage', {
       width: canvasWidth,
       height: canvasHeight,
       batch_size: batchSize,
@@ -673,7 +712,7 @@ export function compileWorkspaceAst(
     positive: [...positiveCondRef],
     negative: [...negativeCondRef],
     latent_image: [...initialLatentRef],
-    denoise: primaryDenoise,
+    denoise: creative.denoise ?? primaryDenoise,
   });
 
   let sampledLatentRef: NodeLinkRef = [sampler1NodeId, 0];

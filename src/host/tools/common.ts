@@ -555,6 +555,7 @@ export function autoFixDiagnosticsOnAst(ast: ScratchWorkspaceAst, compiled: Comp
           ...(!cnName.toLowerCase().endsWith('.safetensors')
             ? {
                 controlNetName:
+                  arch === 'flux' ? 'flux1-controlnet-union-pro-2.0.safetensors' :
                   arch === 'krea2'
                     ? 'flux-krea-union-controlnet-fp8.safetensors'
                     : 'controlnet-union-sdxl-promax.safetensors',
@@ -589,7 +590,7 @@ export function autoFixDiagnosticsOnAst(ast: ScratchWorkspaceAst, compiled: Comp
       // Rewire any latent_in pointing at detached second sampler back to primary sampler
       const primarySampler = chain.find((b) => b.kind === 'sampler_single_pass');
       const primaryModel = chain.find(
-        (b) => b.kind === 'model_krea2_loader' || b.kind === 'model_illustrious_loader',
+        (b) => b.kind === 'model_flux_loader' || b.kind === 'model_krea2_loader' || b.kind === 'model_illustrious_loader',
       );
       for (const [id, node] of Object.entries(blocks)) {
         let updatedInputs: Record<string, string | undefined> | null = null;

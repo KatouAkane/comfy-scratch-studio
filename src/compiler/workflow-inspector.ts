@@ -1,3 +1,6 @@
+import { creativeNodes } from '../shared/creative-nodes.js';
+import { isVideo, videoDiagnostics, videoLimits } from './motion.js';
+import { safeWeight } from './creative-guards.js';
 import {
   BLOCK_CATALOG,
   buildPresetWorkspaceAst,
@@ -454,6 +457,10 @@ function mapWidgetsForLiteGraphNode(classType: string, rawWidgets: unknown): Rec
     return { ...(rawWidgets as Record<string, unknown>) };
   }
   const w = Array.isArray(rawWidgets) ? rawWidgets : [];
+  if (Object.hasOwn(creativeNodes, classType)) {
+    const widgets = creativeNodes[classType]!.inputs.split(' ').filter(x => /:(INT|FLOAT|BOOLEAN|STRING|COMBO)$/.test(x));
+    return Object.fromEntries(widgets.map((field,i) => [field.split(':')[0],w[i]]));
+  }
   switch (classType) {
     case 'CheckpointLoaderSimple':
       return { ckpt_name: w[0] ?? '' };
@@ -646,6 +653,7 @@ function tryExtractApiPromptGraph(obj: Record<string, unknown>): ComfyPromptGrap
 }
 
 const KNOWN_CORE_NODE_CLASSES = new Set<string>([
+  ...Object.keys(creativeNodes), 'Note', 'IPAdapterUnifiedLoader', 'EmptyHunyuanLatentVideo',
   'CheckpointLoaderSimple',
   'UNETLoader',
   'UnetLoaderGGUF',
@@ -718,6 +726,7 @@ function followPromptTextUpstream(
   visited.add(nodeId);
   const node = graph[nodeId];
   if (!node) return null;
+  if (node.class_type.startsWith('TextEncodeQwenImageEdit')) return String(node.inputs.prompt ?? '');
   if (node.class_type === 'CLIPTextEncode') {
     return typeof node.inputs.text === 'string' ? node.inputs.text.trim() : '';
   }
@@ -945,6 +954,7 @@ export function inspectAndSanitizeWildWorkflow(
     }
 
     const diagToCategory = (code: CompileDiagnostic['code']): WorkflowHealthFinding['category'] =>
+      code.includes('VIDEO_') ? 'redline_4_video' :
       code === 'E_RX9070_VAE_TILE_UNSAFE'
         ? 'redline_1_vae'
         : code === 'E_RX9070_IMPLICIT_SECOND_SAMPLER'
@@ -1010,6 +1020,7 @@ export function inspectAndSanitizeWildWorkflow(
     // Inspect disconnected and disabled drafts too. They may be reattached after import.
     const strippedUnsafeWeights: string[] = [];
     const weightKeys = new Set([
+      'clipName1','clipName2','clipVisionName','ipadapterFile','videoModelName','videoTextEncoderName','videoVaeName',
       'ckptName', 'unetName', 'clipName', 'vaeName', 'externalVaeName',
       'loraName', 'controlNetName', 'upscaleModelName', 'detectorModelName',
     ]);
@@ -1017,9 +1028,9 @@ export function inspectAndSanitizeWildWorkflow(
       const params = { ...block.params };
       for (const [key, raw] of Object.entries(params)) {
         if (!weightKeys.has(key) || typeof raw !== 'string' || !raw.trim()) continue;
-        const allowed = key === 'unetName' || key === 'clipName'
+        const allowed = ['unetName','clipName','clipName1','clipName2','videoModelName','videoTextEncoderName'].includes(key)
           ? /\.(safetensors|gguf)$/i : /\.safetensors$/i;
-        if (allowed.test(raw.trim()) && !raw.includes('..')) continue;
+        if (safeWeight(raw, allowed.test('model.gguf')) && !raw.includes('..')) continue;
         strippedUnsafeWeights.push(raw);
         const fallback = BLOCK_CATALOG[block.kind]?.defaultParams[key];
         params[key] = typeof fallback === 'string' && allowed.test(fallback) ? fallback : '';
@@ -1043,6 +1054,33 @@ export function inspectAndSanitizeWildWorkflow(
         : { ...block, params };
     }
 
+    const videoBlock = Object.values(fixedBlocks).find(b =>
+      b.kind === 'video_motion_i2v' && b.params.engineMode === 'wan_i2v' && !b.disabled);
+    if (videoBlock) {
+      const [frames, edge, short] = videoLimits[resolveHardwareTierId(rootHat?.params.tier)];
+      const p = { ...videoBlock.params };
+      for (const key of ['tileSize','tile_size','overlap','temporal_size','temporal_overlap','temporalSize','temporalOverlap',
+        'batchSize','batch_size']) delete p[key];
+      const length = Math.min(frames,Math.max(9,Number(p.frameCount) || 33));
+      p.frameCount = Math.floor((length-1)/4)*4+1;
+      const canvas = Object.values(fixedBlocks).find(b => b.kind === 'latent_canvas_size');
+      if (canvas) fixedBlocks[canvas.id] = { ...canvas, params: { ...canvas.params, batchSize: 1 } };
+      if (initialCompile.diagnostics.some(d => d.code === 'E_VIDEO_TIER_FRAME_RES_EXCEEDED')) {
+        p.width = edge;
+        p.height = short;
+      }
+      fixedBlocks[videoBlock.id] = { ...videoBlock, params: p };
+      for (const b of Object.values(fixedBlocks)) {
+        if (!['sampler_second_pass_expert','detailer_face_refine'].includes(b.kind)) continue;
+        const port = b.kind === 'detailer_face_refine' ? 'image_in' : 'latent_in';
+        for (const target of Object.values(fixedBlocks)) {
+          if (target.inputs[port] === b.id) fixedBlocks[target.id] = { ...target, inputs: {
+            ...target.inputs, [port]: b.inputs[port],
+          } };
+        }
+        fixedBlocks[b.id] = { ...b, disabled: true };
+      }
+    }
     const sanitizedWs: ScratchWorkspaceAst = {
       ...importedScratchWs,
       gateMode: 'review_first',
@@ -1111,7 +1149,7 @@ export function inspectAndSanitizeWildWorkflow(
 
     const tier = resolveHardwareTierId(sanitizedWs.blocks[sanitizedWs.rootHatId]?.params.tier);
     const arch: Exclude<ModelArch, 'universal'> =
-      verified.arch === 'krea2' ? 'krea2' : 'illustrious';
+      verified.arch === 'universal' ? 'illustrious' : verified.arch;
     const defaults = resolveArchSamplingDefaults(arch, tier);
     const sanitizedPrimarySampler = Object.values(sanitizedWs.blocks).find(
       (b) => b.kind === 'sampler_single_pass' && !b.disabled,
@@ -1123,6 +1161,14 @@ export function inspectAndSanitizeWildWorkflow(
         : defaults.cfg;
     const redlineCount = findings.filter((f) => f.severity === 'CRITICAL_REDLINE').length;
     const secCount = findings.filter((f) => f.severity === 'SECURITY_BLOCK').length;
+    const required: CuratedCustomNodeId[] = [];
+    if (arch === 'illustrious' && Object.values(fixedBlocks).some(b => !b.disabled &&
+      b.kind === 'reference_character_lock' && (b.params.engineMode === 'ipadapter_plus' ||
+      (b.params.engineMode === 'auto' && options.installedCustomNodeIds?.includes('comfyui_ipadapter_plus') !== false))))
+      required.push('comfyui_ipadapter_plus');
+    const gguf = Object.values(fixedBlocks).some(b => !b.disabled &&
+      Object.entries(b.params).some(([k,v]) => weightKeys.has(k) && /\.gguf$/i.test(String(v))));
+    if (gguf) required.push('comfyui_gguf');
     const hasRemainingBlocks = !verified.ok || remainingBlockDiags.length > 0;
 
     return {
@@ -1158,12 +1204,12 @@ export function inspectAndSanitizeWildWorkflow(
         positivePrompt: '',
         negativePrompt: '',
         detectedBaseModel: null,
-        usesGgufQuantization: false,
+        usesGgufQuantization: gguf,
         keptSafeLoras: [],
         strippedUnsafeWeights,
         unsupportedCustomNodesSkipped: [],
-        requiredCustomNodeIds: [],
-        missingCustomNodeIds: [],
+        requiredCustomNodeIds: required,
+        missingCustomNodeIds: required.filter(id => options.installedCustomNodeIds?.includes(id) === false),
       },
       sanitizedWorkspace: sanitizedWs,
       compileVerifiedOk: verified.ok && remainingBlockDiags.length === 0,
@@ -1187,6 +1233,23 @@ export function inspectAndSanitizeWildWorkflow(
   const unsupportedCustomNodes = new Set<string>();
   const requiredCustomNodes = new Set<CuratedCustomNodeId>();
 
+  const first = (type: string) => entries.find(([,n]) => n.class_type === type)?.[1].inputs;
+  const dual = first('DualCLIPLoader') ?? first('DualCLIPLoaderGGUF');
+  const video = isVideo(rawGraph);
+  const wan = first('WanImageToVideo') ?? first('EmptyHunyuanLatentVideo');
+  const weight = (name: unknown, fallback: string, gguf = false) => {
+    if (!name) return fallback;
+    if (safeWeight(name,gguf)) return String(name);
+    strippedUnsafeWeights.push(String(name));
+    findings.push({ id: 'weight_' + findings.length, category: 'security_weight', severity: 'SECURITY_BLOCK',
+      titleZh: '已隔离不安全权重', beforeSummaryZh: String(name), afterActionZh: '恢复为受信任的默认文件。' });
+    return fallback;
+  };
+  const linked = (ref: unknown) => Array.isArray(ref) ? rawGraph?.[String(ref[0])]?.inputs : undefined;
+  const imageName = (ref: unknown) => {
+    const name = linked(ref)?.image;
+    return typeof name === 'string' && !/[\\/:]/.test(name) && !name.includes('..') ? name : '';
+  };
   let hasExplicitKrea = false;
   let hasExplicitIllustrious = false;
   let detectedBaseModel: string | null = null;
@@ -1211,6 +1274,7 @@ export function inspectAndSanitizeWildWorkflow(
 
   for (const [nodeId, node] of entries) {
     const ct = node.class_type;
+    if (ct.startsWith('IPAdapter')) requiredCustomNodes.add('comfyui_ipadapter_plus');
     if (!KNOWN_CORE_NODE_CLASSES.has(ct)) {
       unsupportedCustomNodes.add(ct);
     }
@@ -1431,11 +1495,11 @@ export function inspectAndSanitizeWildWorkflow(
         image: cnImage,
         preprocessor: prep,
       };
-      break;
     }
   }
 
   const inferredArch: Exclude<ModelArch, 'universal'> =
+    dual?.type === 'flux' || first('FluxGuidance') ? 'flux' :
     hasExplicitKrea && !hasExplicitIllustrious
       ? 'krea2'
       : hasExplicitIllustrious && !hasExplicitKrea
@@ -1460,7 +1524,18 @@ export function inspectAndSanitizeWildWorkflow(
       }
     }
   }
-  const mappedTier = mapDimensionsToTier(originalWidth, originalHeight);
+  if (wan) {
+    originalWidth = Number(wan.width) || 832;
+    originalHeight = Number(wan.height) || 480;
+  }
+  const edge = Math.max(originalWidth,originalHeight);
+  const mappedTier = video ? (edge <= 832 ? 'safe_720p' : edge <= 960 ? 'balanced_864p' : 'high_1080p')
+    : mapDimensionsToTier(originalWidth, originalHeight);
+  for (const diag of videoDiagnostics(rawGraph,mappedTier)) {
+    if (diag.severity !== 'BLOCK') continue;
+    findings.push({ id: diag.code, category: 'redline_4_video', severity: 'CRITICAL_REDLINE',
+      titleZh: '视频时序安全修复', beforeSummaryZh: diag.messageZh, afterActionZh: diag.remediationZh });
+  }
   const tierDefaults = resolveArchSamplingDefaults(inferredArch, mappedTier);
 
   // Extract primary sampler settings & prompts
@@ -1622,7 +1697,7 @@ export function inspectAndSanitizeWildWorkflow(
   // Synthesize Clean, Editable ScratchWorkspaceAst
   // -------------------------------------------------------------------------
   const presetSeedId =
-    inferredArch === 'krea2'
+    inferredArch !== 'illustrious'
       ? 'break_dimension_cinema_lighting'
       : 'delicate_brush_anime_wallpaper';
   let sanitizedWs = buildPresetWorkspaceAst(presetSeedId, {
@@ -1682,10 +1757,10 @@ export function inspectAndSanitizeWildWorkflow(
       }
       patchedBlocks[bid] = { ...block, params: nextParams };
     } else if (block.kind === 'prompt_positive' && positivePrompt) {
-      if (inferredArch === 'krea2') {
+      if (inferredArch !== 'illustrious') {
         patchedBlocks[bid] = {
           ...block,
-          params: { ...block.params, narrativeText: positivePrompt },
+          params: { ...block.params, text: positivePrompt, narrativeText: positivePrompt },
         };
       } else {
         const parsedTags = positivePrompt
@@ -1742,6 +1817,21 @@ export function inspectAndSanitizeWildWorkflow(
           temporalOverlap: RX9070XT_LOCKED_VAE_TEMPORAL_OVERLAP,
         },
       };
+    }
+  }
+  if (inferredArch === 'flux') {
+    for (const [id,b] of Object.entries(patchedBlocks)) {
+      if (b.arch !== 'universal') patchedBlocks[id] = { ...b, arch: 'flux' };
+      if (b.kind !== 'model_krea2_loader') continue;
+      const defaults = BLOCK_CATALOG.model_flux_loader.defaultParams;
+      patchedBlocks[id] = { ...b, kind: 'model_flux_loader', arch: 'flux', params: {
+        ...defaults, unetName: weight(detectedBaseModel,String(defaults.unetName),true),
+        clipName1: weight(dual?.clip_name1,String(defaults.clipName1),true),
+        clipName2: weight(dual?.clip_name2,String(defaults.clipName2),true),
+        vaeName: weight(detectedVaeModel,String(defaults.vaeName)),
+        guidance: Number(first('FluxGuidance')?.guidance ?? 1),
+        fluxVariant: /kontext/i.test(detectedBaseModel ?? '') ? 'kontext' : first('FluxGuidance') ? 'dev' : 'schnell',
+      } };
     }
   }
   sanitizedWs = { ...sanitizedWs, blocks: patchedBlocks };
@@ -1853,6 +1943,65 @@ export function inspectAndSanitizeWildWorkflow(
       };
       sanitizedWs = appendBlockToWorkspaceChain(sanitizedWs, upNode, true);
     }
+  }
+
+  function appendCreative(kind: ScratchBlockNode['kind'], params: Record<string,BlockParamValue>) {
+    const spec = BLOCK_CATALOG[kind];
+    sanitizedWs = appendBlockToWorkspaceChain(sanitizedWs, {
+      kind, category: spec.category, arch: 'universal', id: 'import_' + kind, inputs: {},
+      params: { ...spec.defaultParams, ...params },
+    });
+  }
+  const areas = entries.filter(([,n]) => n.class_type === 'ConditioningSetArea').slice(0,3);
+  if (areas.length) {
+    const params: Record<string,BlockParamValue> = { layoutMode: 'custom_boxes', overlapFeatherPx: 0 };
+    const boxes = areas.map(([,n],i) => {
+      const p = n.inputs;
+      params['region'+(i+1)+'Prompt'] = followPromptTextUpstream(rawGraph!,p.conditioning) ?? '';
+      params['region'+(i+1)+'Strength'] = Number(p.strength ?? 1);
+      return [Number(p.x)/safeWidth,Number(p.y)/safeHeight,Number(p.width)/safeWidth,Number(p.height)/safeHeight];
+    });
+    appendCreative('regional_multi_subject',{ ...params,customBoxesJson: JSON.stringify(boxes) });
+  }
+  const ip = first('IPAdapterAdvanced');
+  const edit = first('TextEncodeQwenImageEdit') ?? first('TextEncodeQwenImageEditPlus');
+  const reference = linked(first('ReferenceLatent')?.latent);
+  const scaled = linked(reference?.pixels);
+  const stitch = first('ImageStitch');
+  if (ip) {
+    appendCreative('reference_character_lock', {
+      engineMode: 'ipadapter_plus', weight: Number(ip.weight ?? .72),
+      startAt: Number(ip.start_at ?? 0), endAt: Number(ip.end_at ?? .9),
+      weightMode: ip.weight_type === 'composition' ? 'composition' : ip.weight_type === 'style transfer' ? 'style_transfer' : 'face_and_style',
+      imagePath: imageName(ip.image),
+      clipVisionName: weight(first('CLIPVisionLoader')?.clip_name, String(BLOCK_CATALOG.reference_character_lock.defaultParams.clipVisionName)),
+      ipadapterFile: weight(first('IPAdapterModelLoader')?.ipadapter_file,''),
+    });
+  }
+  if (edit || stitch || (reference && /kontext/i.test(detectedBaseModel ?? ''))) {
+    appendCreative('image_instruction_edit', {
+      imagePath: imageName(edit?.image ?? edit?.image1 ?? stitch?.image1 ?? scaled?.image),
+      secondaryImagePath: imageName(edit?.image2 ?? stitch?.image2),
+      instructionText: String(edit?.prompt ?? positivePrompt ?? ''),
+    });
+  } else if (reference && !ip) {
+    appendCreative('reference_character_lock',{ imagePath: imageName(scaled?.image) });
+  }
+  if (video) {
+    const [cap,maxW,maxH] = videoLimits[mappedTier];
+    const defaults = BLOCK_CATALOG.video_motion_i2v.defaultParams;
+    const length = Math.min(cap,Math.max(9,Number(wan?.length) || 33));
+    appendCreative('video_motion_i2v', {
+      engineMode: 'wan_i2v', frameCount: 4*Math.floor((length-1)/4)+1,
+      width: Math.min(maxW,Math.max(64, Math.floor(originalWidth/8)*8 || maxW)),
+      height: Math.min(maxW,Math.max(64, Math.floor(originalHeight/8)*8 || maxH)),
+      sourceImagePath: imageName(wan?.start_image),
+      videoModelName: weight(detectedBaseModel,String(defaults.videoModelName),true),
+      videoTextEncoderName: weight(detectedClipModel,String(defaults.videoTextEncoderName),true),
+      videoVaeName: weight(detectedVaeModel,String(defaults.videoVaeName)),
+      fps: Math.min(60, Math.max(1,Number(first('SaveAnimatedWEBP')?.fps) || 16)),
+      motionPrompt: positivePrompt ?? '',
+    });
   }
 
   // Final compile verification (without blocking on uninstalled optional GGUF node so the AST itself is structurally verified;

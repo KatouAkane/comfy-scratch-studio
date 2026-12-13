@@ -41,7 +41,7 @@ export function createGalleryTools(controller: HostToolsController) {
         },
         arch: {
           type: 'string',
-          enum: ['all', 'krea2', 'illustrious'],
+          enum: ['all', 'krea2', 'illustrious', 'flux'],
           description: '仅 list：按底座架构筛选（默认 all）。',
         },
         starredOnly: {
@@ -121,7 +121,7 @@ export function createGalleryTools(controller: HostToolsController) {
         if (action === 'list') {
           const q = typeof args.q === 'string' ? args.q : undefined;
           const arch =
-            args.arch === 'krea2' || args.arch === 'illustrious' ? args.arch : 'all';
+            args.arch === 'flux' || args.arch === 'krea2' || args.arch === 'illustrious' ? args.arch : 'all';
           const starredOnly = args.starredOnly === true;
           const limit = Math.max(
             1,
