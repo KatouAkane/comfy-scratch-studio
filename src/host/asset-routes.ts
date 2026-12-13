@@ -58,6 +58,26 @@ export async function handleAssetRoute(
 ): Promise<void> {
   const { runtime, runtimeDeps, settings, schedulePersistWorkspace, broadcastSse } = ctx;
   const pathname = urlObj.pathname;
+  const params=urlObj.searchParams;
+  if(method==='GET' && pathname===API_PREFIX+'/api/lora/local-inspect'){
+    const a=params.get('arch');
+    const arch=a==='krea2'||a==='flux'||a==='illustrious'||a==='universal'?a:inferWorkspaceChainArch(ctx.activeWorkspace);
+    sendJson(res,200,{ok:true,localInspectItems:await runtime.loraHub.inspectLocal(arch,params.get('q')??'',params.get('filename')??'')});
+    return;
+  }
+  if(method==='GET' && pathname===API_PREFIX+'/api/media/view' && params.get('type')==='lora_preview'){
+    const image=await runtime.loraHub.localPreview(params.get('filename')??'');
+    if(!image) return sendJson(res,404,{ok:false});
+    res.setHeader('Content-Type',image.mime);
+    res.setHeader('X-Content-Type-Options','nosniff');
+    res.end(image.bytes);
+    return;
+  }
+  if(method==='POST' && pathname===API_PREFIX+'/api/train/export-colab-bundle'){
+    const body=await readJsonBody(req);
+    sendJson(res,200,{ok:true,...await runtime.trainerHub.exportColabBundle(String(body.sessionId??''))});
+    return;
+  }
   if (method === 'GET' && pathname === `${API_PREFIX}/api/lora/probe`) {
     const domesticOnly = urlObj.searchParams.get('domesticOnly') === 'true';
     const proxyProbe = await runtime.loraHub.probeConnectivity({ domesticOnly });
@@ -1031,3 +1051,5 @@ export async function handleAssetRoute(
 
   sendJson(res, 404, { ok: false, error: `Route not found: ${method} ${pathname}` });
 }
+
+import { inferWorkspaceChainArch } from '../shared/index.js';

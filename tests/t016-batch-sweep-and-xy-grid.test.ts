@@ -900,7 +900,7 @@ describe('T016: Host HTTP Routes, CSRF Fence, 11th Agent Tool comfy_batch_sweep 
     const harness = createHostHarness(sharedDir, { stepIntervalMs: 8, autoPurgeIdleMs: 0 });
     activeDisposers.push(() => harness.dispose());
 
-    expect(COMFY_AGENT_TOOL_NAMES).toHaveLength(11);
+    expect(COMFY_AGENT_TOOL_NAMES).toHaveLength(12);
     expect(COMFY_AGENT_TOOL_NAMES).toContain('comfy_batch_sweep');
     expect(COMFY_TOOLVIEW_KEYS).toHaveLength(11);
     expect(COMFY_TOOLVIEW_KEYS).toContain('comfy_batch_sweep');

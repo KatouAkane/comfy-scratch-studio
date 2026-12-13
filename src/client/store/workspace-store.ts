@@ -134,6 +134,7 @@ export abstract class WorkspaceStore {
   protected training: TrainingDrawerState = DEFAULT_TRAINING_STATE;
   protected env: EnvDrawerState = DEFAULT_ENV_STATE;
   protected workflowDoctor: WorkflowDoctorDrawerState = DEFAULT_WORKFLOW_DOCTOR_STATE;
+  protected storyboard?:import('../../shared/types.js').StoryboardState;
   protected gallery: GalleryDrawerState = DEFAULT_GALLERY_STATE;
   protected stageCompare: StageCompareState = DEFAULT_STAGE_COMPARE_STATE;
   protected inpaintModal: InpaintMaskModalState = DEFAULT_INPAINT_MODAL_STATE;
@@ -439,6 +440,7 @@ export abstract class WorkspaceStore {
       training: this.training,
       env: this.env,
       workflowDoctor: this.workflowDoctor,
+      storyboard:this.storyboard,
       gallery: this.gallery,
       stageCompare: this.stageCompare,
       inpaintModal: this.inpaintModal,

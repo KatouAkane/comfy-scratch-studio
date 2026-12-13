@@ -355,6 +355,7 @@ export interface StudioStoreSnapshot {
   readonly training: TrainingDrawerState;
   readonly env: EnvDrawerState;
   readonly workflowDoctor: WorkflowDoctorDrawerState;
+  readonly storyboard?:import('../../shared/types.js').StoryboardState;
   readonly gallery: GalleryDrawerState;
   readonly stageCompare: StageCompareState;
   readonly inpaintModal: InpaintMaskModalState;
@@ -365,6 +366,7 @@ export interface StudioStoreSnapshot {
 }
 
 export interface StudioTransport {
+  readonly storyboard?: (route:'list'|'create'|'switch'|'update-meta'|'duplicate'|'close'|'run-batch'|'import-visual-dna'|'export-ecosystem',body?:Record<string,unknown>)=>Promise<Partial<import('../../shared/types.js').StoryboardState>&{ok:boolean;status?:string}>;
   readonly fetchWorkspace?: () => Promise<{
     readonly workspace?: ScratchWorkspaceAst;
     readonly workspaceRevision?: number;

@@ -557,6 +557,11 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
         readonly error?: string;
       };
     },
+    async storyboard(route,body={}){
+      const url='api/storyboard/'+route;
+      const resp=route==='list'?await fetchGet(url):await fetchWrite(url,'POST',JSON.stringify(body));
+      return resp.json();
+    },
     async fetchGallery(filter) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持查询作品画廊' };
       const qs = new URLSearchParams();
@@ -762,6 +767,7 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
         'custom_nodes_progress',
         'env_updated',
         'workflow_inspected',
+        'storyboard_updated',
         'gallery_updated',
         'sweep_updated',
         'settings_updated',

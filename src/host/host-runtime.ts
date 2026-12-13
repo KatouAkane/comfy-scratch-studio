@@ -405,6 +405,7 @@ export function createHostRuntime(
   const loraHub =
     deps.loraHub ??
     new LoraHub({
+      extraRoots: () => resolveCurrentDistroLayout().extraModelPaths?.lorasDirs ?? [],
       ...(deps.trendingCacheFilePath ? { trendingCacheFilePath: deps.trendingCacheFilePath } : {}),
       settings,
       resolveSharedDir: resolveEffectiveSharedDir,

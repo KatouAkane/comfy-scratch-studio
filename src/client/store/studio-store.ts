@@ -562,6 +562,7 @@ export class StudioStore extends GalleryStore {
       if (Array.isArray(payload.customPresets)) {
         this.customPresets = payload.customPresets as CustomStylePresetRecord[];
       }
+      if(payload.storyboard)this.storyboard=payload.storyboard as import('../../shared/types.js').StoryboardState;
       if (Array.isArray(payload.galleryEntries)) {
         this.gallery = {
           ...this.gallery,
@@ -1023,6 +1024,10 @@ export class StudioStore extends GalleryStore {
       return;
     }
 
+    if(envelope.type==='storyboard_updated'){
+      this.storyboard=payload as unknown as import('../../shared/types.js').StoryboardState;
+      this.emit();return;
+    }
     if (envelope.type === 'gallery_updated') {
       const rawObj = payload as {
         readonly entries?: readonly GalleryArtworkRecord[];

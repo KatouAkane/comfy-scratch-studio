@@ -151,6 +151,7 @@ export interface LoraHubOptions {
   readonly trendingCacheTtlMs?: number;
   readonly trendingForceRefreshMinIntervalMs?: number;
   readonly settings: LoraHubSettingsView;
+  readonly extraRoots?: () => readonly string[];
   readonly resolveSharedDir?: () => Promise<string> | string;
   readonly comfyClient?: Pick<ComfyClient, 'discoverModels'>;
   readonly isBackendWarm?: () => boolean;
@@ -1298,6 +1299,28 @@ export class LoraHub {
   private readonly lastTrendingForceRefreshAt = new Map<string, number>();
   private cacheWrites = Promise.resolve();
   private readonly settings: LoraHubSettingsView;
+  private readonly extraRoots?:()=>readonly string[];
+  private async roots(){
+    const dirs=[path.resolve(await this.getActiveSharedDir(),'models','loras'),...this.extraRoots?.()??[]];
+    const verified:string[]=[];
+    for(const dir of new Set(dirs)){
+      if(await resolveRealPathWithinRoot(path.parse(dir).root,dir,{requireFile:false}).catch(()=>null)){
+        const real=await import('node:fs/promises').then(fs=>fs.realpath(dir));
+        if(path.relative(dir,real)==='') verified.push(dir);
+      }
+    }
+    return verified;
+  }
+  async inspectLocal(arch:ModelArch,q?:string,filename?:string,signal?:AbortSignal){
+    return inspectLocal(await this.roots(),arch,q,filename,signal);
+  }
+  async localPreview(filename:string){
+    for(const root of await this.roots()){
+      const image=await preview(root,filename);
+      if(image)return image;
+    }
+    return null;
+  }
   private readonly resolveSharedDirFn?: () => Promise<string> | string;
   private readonly comfyClient?: Pick<ComfyClient, 'discoverModels'>;
   private readonly isBackendWarm: () => boolean;
@@ -1332,6 +1355,7 @@ export class LoraHub {
       options.trendingForceRefreshMinIntervalMs ?? 30_000,
     );
     this.settings = options.settings;
+    this.extraRoots=options.extraRoots;
     if (options.resolveSharedDir) this.resolveSharedDirFn = options.resolveSharedDir;
     if (options.comfyClient) this.comfyClient = options.comfyClient;
     this.isBackendWarm = options.isBackendWarm ?? (() => false);
@@ -2702,3 +2726,5 @@ export class LoraHub {
     }
   }
 }
+
+import { inspectLocal, preview } from './lora-inspector.js';

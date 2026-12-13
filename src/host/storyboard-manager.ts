@@ -1,0 +1,220 @@
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { buildPresetWorkspaceAst, inspectAndSanitizeWildWorkflow } from '../compiler/index.js';
+import { QUICK_STYLE_PRESETS, type StoryboardState, type StoryboardTab, type ScratchWorkspaceAst, type ExecutionGateMode } from '../shared/index.js';
+import { estimatePromptMemoryFootprint } from '../simulator/rx9070xt-simulator.js';
+import type { BatchSweepManagerOptions } from './batch-sweep-manager.js';
+import { verifyPromptGgufAssetsOnDisk } from './queue-scheduler.js';
+import { readFileWithinRealRoot, withCrossProcessFileLock, writeFileAtomicallyWithinRealRoot } from './network-security.js';
+import { exportEcosystemAsset, importBunkoVisualDna } from './ecosystem-bridge.js';
+
+export const MAX_STORYBOARD_TABS = 24;
+type Args = Record<string, unknown>;
+type Origin = 'http_ui' | 'agent_tool';
+type Options = Required<Pick<BatchSweepManagerOptions, 'compileWorkspaceOnHost' | 'queueScheduler' | 'galleryLibrary'>> & {
+  root: string; current: () => ScratchWorkspaceAst; gate: () => ExecutionGateMode; revision: () => number;
+  activate: (ws: ScratchWorkspaceAst, review: boolean) => void; publish: (s: StoryboardState) => void;
+};
+const now = () => new Date().toISOString();
+function tab(ws: ScratchWorkspaceAst, n: number): StoryboardTab {
+  const code = 'Shot ' + String(n).padStart(2, '0');
+  return {
+    tabId: randomUUID(), shotCode: code, titleZh: ws.title || code, notesZh: '', workspace: ws, status: 'draft',
+    lastJobId: null, lastGalleryEntryId: null, latestOutputUrl: null, updatedAt: now()
+  };
+}
+function meta(t: StoryboardTab, a: Args) {
+  for (const k of ['shotCode', 'titleZh', 'notesZh'] as const)
+    if (typeof a[k] === 'string') t[k] = a[k].slice(0, 4096);
+  t.updatedAt = now();
+}
+
+export class StoryboardManager {
+  private state: StoryboardState;
+  private readonly file: string;
+  private readonly tracked = new Set<string>();
+  private pending = Promise.resolve();
+  private serial = Promise.resolve();
+  private readonly unsubscribe: () => void;
+  constructor(private readonly o: Options) {
+    this.file = path.join(o.root, 'storyboard-tabs.json');
+    const first = tab(o.current(), 1);
+    this.state = { activeTabId: first.tabId, tabs: [first] };
+    this.unsubscribe = o.queueScheduler.addJobLifecycleListener({
+      onJobUpdated: j => {
+        if (this.tracked.has(j.jobId) && (j.status !== 'running' || !j.progressStep)) this.refresh();
+      }
+    });
+  }
+  snapshot() { return this.state; }
+  listTabs() { return this.execute({ action: 'list_tabs' }, 'http_ui'); }
+  createTab(a: Args = {}) { return this.execute({ ...a, action: 'create_tab' }, 'http_ui'); }
+  switchTab(tabId: string) { return this.execute({ action: 'switch_tab', tabId }, 'http_ui'); }
+  duplicateTab(tabId: string) { return this.execute({ action: 'duplicate_tab', tabId }, 'http_ui'); }
+  closeTab(tabId: string) { return this.execute({ action: 'close_tab', tabId }, 'http_ui'); }
+  updateTabMeta(tabId: string, a: Args) { return this.execute({ ...a, action: 'update_tab_meta', tabId }, 'http_ui'); }
+  runBatch(a: { origin: Origin; tabIds?: string[]; targetQueue: 'normal' | 'idle'; userApproved?: boolean; }) {
+    return this.execute({ ...a, action: 'run_batch' }, a.origin);
+  }
+  async dispose() { this.unsubscribe(); await this.pending; await this.serial; }
+  refresh() {
+    if (!this.tracked.size) return;
+    this.pending = this.pending.then(async () => { await this.execute({ action: 'list_tabs' }, 'http_ui'); })
+      .catch(e => console.error('分镜回填失败', e));
+  }
+  private reconcile(s: StoryboardState) {
+    const jobs = this.o.queueScheduler.getJobsSnapshot();
+    const gallery = this.o.galleryLibrary.getCachedList();
+    for (const t of s.tabs) {
+      if (!t.lastJobId) continue;
+      const job = jobs.find(j => j.jobId === t.lastJobId);
+      const entry = gallery.find(e => e.jobId === t.lastJobId);
+      if (!job && !entry) continue;
+      const status = entry || job?.status === 'succeeded' ? 'succeeded' :
+        job?.status === 'queued' || job?.status === 'idle_queued' ? 'queued' :
+          job?.status === 'submitting' || job?.status === 'running' ? 'running' : 'failed';
+      if (t.status !== status || entry && entry.entryId !== t.lastGalleryEntryId) t.updatedAt = now();
+      t.status = status;
+      t.lastGalleryEntryId = entry?.entryId ?? t.lastGalleryEntryId;
+      t.latestOutputUrl = entry?.imageUrls[0] ?? job?.outputImageUrls[0] ?? t.latestOutputUrl;
+      if (entry || status === 'failed') this.tracked.delete(t.lastJobId);
+    }
+  }
+
+  private async prepareBatch(s: StoryboardState, a: Args, origin: Origin, revision: number, signal?: AbortSignal) {
+    if (a.targetQueue !== undefined && !['normal', 'idle'].includes(String(a.targetQueue))) throw Error('无效队列');
+    const ids = a.tabIds ?? s.tabs.map(t => t.tabId);
+    if (!Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length) throw Error('分镜列表无效');
+    const tabs = ids.map(id => s.tabs.find(t => t.tabId === id));
+    const scheduler = this.o.queueScheduler;
+    const shared = scheduler.resolveEffectiveSharedDirSync();
+    const preflightTabs = [];
+    const commits: Array<() => void> = [];
+    for (const t of tabs) {
+      if (!t) throw Error('分镜不存在');
+      signal?.throwIfAborted();
+      try {
+        const p = await this.o.compileWorkspaceOnHost(t.workspace);
+        const c = p.compiled;
+        const summary = {
+          tabId: t.tabId, arch: c.arch, tier: c.tier, seed: c.seed, summaryZh: c.summaryZh,
+          vramEstimate: c.comfyPrompt ? estimatePromptMemoryFootprint(c.comfyPrompt) : null
+        };
+        if (!c.ok || !c.comfyPrompt) {
+          preflightTabs.push({ ...summary, ok: false, diagnostics: c.diagnostics });
+          continue;
+        }
+        await scheduler.verifyStoryboardInputs(p);
+        await verifyPromptGgufAssetsOnDisk(c.comfyPrompt, shared);
+        const commit = scheduler.prepareSubmission({
+          ...p, seedOverride: c.seed, targetQueue: a.targetQueue === 'idle' ? 'idle' : 'normal',
+          userApproved: true, requireHostMaskMeasurement: true
+        });
+        if (typeof commit !== 'function') {
+          preflightTabs.push({ ...summary, ok: false, diagnostics: commit.compiled.diagnostics });
+          continue;
+        }
+        preflightTabs.push({ ...summary, ok: true, diagnostics: c.diagnostics });
+        commits.push(() => {
+          const { job } = commit();
+          this.tracked.add(job.jobId);
+          Object.assign(t, { lastJobId: job.jobId, status: 'queued', updatedAt: now(), lastGalleryEntryId: null, latestOutputUrl: null });
+        });
+      } catch (e) { preflightTabs.push({ tabId: t.tabId, ok: false, errorZh: String(e) }); }
+    }
+    signal?.throwIfAborted();
+    const gateMode = this.o.gate();
+    const result = { ok: true, gateMode, accepted: false, preflightTabs };
+    if (gateMode === 'review_first' && (origin === 'agent_tool' || a.userApproved !== true))
+      return { ...result, status: 'awaiting_user_approval' };
+    if (commits.length !== tabs.length) return { ...result, ok: false, status: 'blocked_by_guardrails' };
+    if (this.o.revision() !== revision || shared !== scheduler.resolveEffectiveSharedDirSync()) throw Error('画布或环境已变化，请重新确认');
+    for (const commit of commits) commit();
+    return { ...result, status: 'enqueued', accepted: true };
+  }
+
+  execute(a: Args, origin: Origin, signal?: AbortSignal) {
+    // A local reader must not compete for the file lock with its own job callback.
+    const operation = this.serial.then(() => this.transaction(a, origin, signal));
+    this.serial = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+
+  private async transaction(a: Args, origin: Origin, signal?: AbortSignal) {
+    const o = this.o;
+    if (a.action === 'export_ecosystem_asset') return exportEcosystemAsset(a, o.galleryLibrary, signal);
+    return withCrossProcessFileLock(o.root, this.file + '.lock', async () => {
+      signal?.throwIfAborted();
+      const read = await readFileWithinRealRoot(o.root, this.file, { maxBytes: 64 * 1024 * 1024 });
+      const s: StoryboardState = read ? JSON.parse(read.bytes.toString()) : structuredClone(this.state);
+      const current = s.tabs.find(t => t.tabId === s.activeTabId);
+      if (!current || s.tabs.length > MAX_STORYBOARD_TABS) throw Error('分镜状态无效');
+      const rev = o.revision();
+      if (current.workspace.updatedAt !== o.current().updatedAt) current.updatedAt = now();
+      current.workspace = o.current();
+      this.reconcile(s);
+      const target = s.tabs.find(t => t.tabId === (a.tabId ?? s.activeTabId));
+      if (!target) throw Error('分镜不存在');
+      let activate: StoryboardTab | undefined;
+      let review = false;
+      let result: Args = { ok: true };
+      const add = (workspace: ScratchWorkspaceAst) => {
+        if (s.tabs.length >= MAX_STORYBOARD_TABS) throw Error('最多 24 个分镜');
+        const item = tab({ ...workspace, workspaceId: randomUUID() }, s.tabs.length + 1);
+        meta(item, a);
+        s.tabs.push(item);
+        return item;
+      };
+      switch (a.action) {
+        case 'list_tabs': break;
+        case 'update_tab_meta': meta(target, a); break;
+        case 'close_tab':
+          if (s.tabs.length === 1) throw Error('至少保留一个分镜');
+          s.tabs.splice(s.tabs.indexOf(target), 1);
+          if (target === current) activate = s.tabs[0];
+          break;
+        case 'switch_tab': activate = target; break;
+        case 'duplicate_tab': activate = add(target.workspace); break;
+        case 'create_tab': {
+          let ws = current.workspace;
+          if (a.presetId) {
+            if (!Object.hasOwn(QUICK_STYLE_PRESETS, String(a.presetId))) throw Error('未知预设');
+            ws = buildPresetWorkspaceAst(a.presetId as keyof typeof QUICK_STYLE_PRESETS);
+          } else if (a.workflowJson) {
+            const data = typeof a.workflowJson === 'string' ? JSON.parse(a.workflowJson) : a.workflowJson;
+            const report = inspectAndSanitizeWildWorkflow({ kind: 'json_object', data, filename: 'workflow.json' });
+            if (!report.sanitizedWorkspace) throw Error('工作流无效');
+            ws = report.sanitizedWorkspace;
+            review = true;
+          } else if (a.blank === true) {
+            const hat = ws.blocks[ws.rootHatId]!;
+            ws = { ...ws, blocks: { [hat.id]: { ...hat, inputs: {}, nextId: undefined } }, detachedRootIds: [] };
+          }
+          activate = add(ws);
+          break;
+        }
+        case 'import_visual_dna': {
+          const workspaces = await importBunkoVisualDna(a, o.queueScheduler.resolveEffectiveSharedDirSync(), signal);
+          activate = workspaces.map(add)[0];
+          review = true;
+          break;
+        }
+        case 'run_batch': result = await this.prepareBatch(s, a, origin, rev, signal); break;
+        default: throw Error('未知分镜操作');
+      }
+      if (activate) {
+        signal?.throwIfAborted();
+        if (rev !== o.revision()) throw Error('画布已更新，请重试');
+        s.activeTabId = activate.tabId;
+        o.activate(activate.workspace, review);
+        activate.workspace = o.current();
+      }
+      this.reconcile(s);
+      const data = JSON.stringify(s);
+      if (data !== read?.bytes.toString()) await writeFileAtomicallyWithinRealRoot({ rootDir: o.root, targetPath: this.file, data });
+      this.state = s;
+      if (a.action !== 'list_tabs' || data !== read?.bytes.toString()) o.publish(s);
+      return { ...result, ...s };
+    });
+  }
+}

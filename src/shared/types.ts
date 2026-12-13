@@ -753,6 +753,7 @@ export type SseEventType =
   | 'custom_nodes_progress'
   | 'env_updated'
   | 'workflow_inspected'
+  | 'storyboard_updated'
   | 'gallery_updated'
   | 'sweep_updated'
   | 'settings_updated';
@@ -797,7 +798,8 @@ export type ComfyAgentToolName =
   | 'comfy_env_setup'
   | 'comfy_workflow_import'
   | 'comfy_gallery_manage'
-  | 'comfy_batch_sweep';
+  | 'comfy_batch_sweep'
+  | 'comfy_storyboard_manage';
 
 export type StagePopoutChannelMode = 'same_origin' | 'browser_auth' | 'native_float_only';
 
@@ -1606,3 +1608,15 @@ export interface LoraTrendingFeedResult {
   readonly sourceErrors: Partial<Record<LoraSourceId, string>>;
   readonly proxyRequiredNotice: boolean;
 }
+
+export interface LocalInspectItem {
+  filename:string; triggerWords:string[]; detectedArch:ModelArch; compatibleWithActiveArch:boolean;
+  totalFrequency:number; uniqueTags:number; training:Record<string,string>; previewUrl:string|null; messageZh:string;
+}
+export interface StoryboardTab {
+  tabId:string; shotCode:string; titleZh:string; notesZh:string; workspace:ScratchWorkspaceAst;
+  status:'draft'|'queued'|'running'|'succeeded'|'failed'; lastJobId:string|null;
+  lastGalleryEntryId:string|null; latestOutputUrl:string|null; updatedAt:string;
+}
+export interface StoryboardState {activeTabId:string; tabs:StoryboardTab[]}
+export interface ColabBundle {localPath:string; sizeBytes:number; sha256:string; files:string[]; aiToolkitYaml:string}

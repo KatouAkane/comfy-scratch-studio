@@ -25,10 +25,11 @@ export const COMFY_AGENT_TOOL_NAMES: readonly ComfyAgentToolName[] = [
   'comfy_workflow_import',
   'comfy_gallery_manage',
   'comfy_batch_sweep',
+  'comfy_storyboard_manage',
 ];
 
 /**
- * Creates all 11 canonical DeepSeek Agent Tool definitions conforming strictly to
+ * Creates all 12 canonical DeepSeek Agent Tool definitions conforming strictly to
  * `@deepseek-ai/dsh-tools` JSON Schema subset, lossless JSON outputs, pure-text
  * `output.render`, structured `output.presentationMeta`, and cooperative `exec.signal`.
  */
@@ -53,11 +54,12 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
     workflowImportTool,
     galleryManageTool,
     batchSweepTool,
+    storyboardTool(controller),
   ];
 }
 
 /**
- * Registers all 11 Comfy Scratch Agent Tools on `ctx.tools` with automatic
+ * Registers all 12 Comfy Scratch Agent Tools on `ctx.tools` with automatic
  * lifecycle disposal via `ctx.effect`.
  */
 export function registerComfyAgentTools(
@@ -75,3 +77,5 @@ export function registerComfyAgentTools(
   }, 'comfy-scratch: agent tools');
   return definitions;
 }
+
+import { storyboardTool } from './tools/storyboard.js';

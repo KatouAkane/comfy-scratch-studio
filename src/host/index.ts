@@ -407,7 +407,9 @@ export function mountComfyScratchHost(
     return { seq: eventSeq, frame };
   };
 
+  let storyboard:StoryboardManager|undefined;
   const broadcastSse = <T,>(type: SseEventType, payload: T): void => {
+    if(type==='gallery_updated')storyboard?.refresh();
     if (sseClients.size === 0 && !REPLAYABLE_ALERT_EVENTS.has(type)) return;
     const { frame } = formatSseFrame(type, payload);
     for (const clientRes of sseClients) {
@@ -1062,6 +1064,7 @@ export function mountComfyScratchHost(
     workspace: activeWorkspace,
     workspaceRevision,
     customPresets: runtime.presetLibrary.getCachedList(),
+    storyboard:storyboard?.snapshot(),
     galleryEntries: runtime.galleryLibrary.getCachedList(),
     activeSweep: batchSweepManager.getActiveSweep(),
     jobs: runtime.queueScheduler.getJobsSnapshot(),
@@ -1080,7 +1083,20 @@ export function mountComfyScratchHost(
   });
   buildSnapshotPayloadRef = buildSnapshotPayload;
 
+  storyboard=new StoryboardManager({
+    root:persistState?stateStorageDir:path.join(runtime.queueScheduler.resolveEffectiveSharedDirSync(),'plugin-state'),queueScheduler:runtime.queueScheduler,galleryLibrary:runtime.galleryLibrary,compileWorkspaceOnHost,
+    current:()=>activeWorkspace,gate:()=>authoritativeGateMode,revision:()=>workspaceRevision,
+    publish:s=>broadcastSse('storyboard_updated',s),
+    activate(ws,review){
+      if(review){authoritativeGateMode='review_first';gateModeEpoch++}
+      const revision=schedulePersistWorkspace(setGateModeOnAst(ws,authoritativeGateMode));
+      broadcastSse('workspace_updated',{workspace:activeWorkspace,workspaceRevision:revision,
+        gateMode:authoritativeGateMode,compiled:compileWorkspaceAst(activeWorkspace)});
+    },
+  });
+  const storyboardReady=persistState && existsSync(path.join(stateStorageDir,'storyboard-tabs.json')) && storyboard.execute({action:'list_tabs'},'http_ui').catch(e=>console.error('分镜初始化失败',e));
   const toolDefinitions: readonly ComfyAgentToolDefinition[] = createComfyAgentTools({
+    storyboard,
     settings,
     comfyClient: runtime.comfyClient,
     processManager: runtime.processManager,
@@ -1213,7 +1229,17 @@ export function mountComfyScratchHost(
     const pathname = urlObj.pathname;
 
     try {
-      if (['/lora/', '/training/', '/media/', '/workflow/', '/models/'].some(prefix =>
+      const prefix=API_PREFIX+'/api/storyboard/';
+      if(pathname.startsWith(prefix)){
+        const route=pathname.slice(prefix.length);
+        if(!Object.hasOwn(actions,route)||method!==(route==='list'?'GET':'POST')){
+          sendJson(res,404,{ok:false});return;
+        }
+        const body=method==='POST'?await readJsonBody(req):{};
+        const result=await storyboard!.execute({...body,action:actions[route as keyof typeof actions]},'http_ui');
+        sendJson(res,200,result);return;
+      }
+      if (['/train/','/lora/', '/training/', '/media/', '/workflow/', '/models/'].some(prefix =>
         pathname.startsWith(API_PREFIX + '/api' + prefix))) {
         return await handleAssetRoute(req, res, method, urlObj, {
           runtime, runtimeDeps, settings, schedulePersistWorkspace, broadcastSse,
@@ -3081,6 +3107,7 @@ export function mountComfyScratchHost(
     disposed = true;
     unregisterRoute();
     unregisterTools();
+    const drain=storyboard?.dispose();
     unsubscribeExternalSettings?.();
     for (const clientRes of sseClients) {
       if (!clientRes.writableEnded) {
@@ -3088,7 +3115,7 @@ export function mountComfyScratchHost(
       }
     }
     sseClients.clear();
-    return batchSweepManager.dispose().finally(() => runtime.dispose());
+    return batchSweepManager.dispose().finally(() => runtime.dispose()).finally(async()=>{await storyboardReady;await drain});
   };
 
   adapter.onDispose(dispose);
@@ -3142,3 +3169,9 @@ export function apply(
       : {}),
   });
 }
+
+import { StoryboardManager } from './storyboard-manager.js';
+import { actions } from './tools/storyboard.js';
+export * from './storyboard-manager.js';
+export * from './ecosystem-bridge.js';
+export * from './lora-inspector.js';

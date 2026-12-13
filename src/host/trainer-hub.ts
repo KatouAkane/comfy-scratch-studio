@@ -1478,6 +1478,31 @@ export class TrainerHub {
     return session;
   }
 
+  async exportColabBundle(sessionId:string,signal?:AbortSignal) {
+    const s=this.sessions.get(sessionId);
+    const selected=s?.images.filter(i=>i.included===true && !i.pendingDelete);
+    if(s?.gridConfirmed!==true || !selected?.length)
+      throw new TrainerHubError('GRID_NOT_CONFIRMED','请先人工确认训练图集',409);
+    const snapshot=JSON.stringify(s.images);
+    const entries=new Map<string,Buffer|string>();
+    const root=await this.resolveSharedDir();
+    let size=0;
+    for(const [i,img] of selected.entries()){
+      signal?.throwIfAborted();
+      const read=await readFileWithinRealRoot(root,img.diskPath,{maxBytes:32*1024*1024});
+      const type=read && sniffSafeRasterImage(read.bytes);
+      if(!read||!type|| (size+=read.bytes.length)>512*1024*1024) throw Error('数据集图片无效或超限');
+      const stem='dataset/'+String(i+1).padStart(3,'0')+'_'+path.parse(img.filename).name.replace(/[^\p{L}\p{N}_-]/gu,'_').slice(0,80);
+      entries.set(stem+'.'+type.mime.slice(6).replace('jpeg','jpg'),read.bytes);
+      entries.set(stem+'.txt',img.caption.split(',').map(t=>t.trim()).includes(s.triggerWord)?img.caption:s.triggerWord+', '+img.caption);
+    }
+    if(!s.gridConfirmed||snapshot!==JSON.stringify(s.images))throw new TrainerHubError('GRID_NOT_CONFIRMED','筛选已变化',409);
+    if(/[\\/:]/.test(s.triggerWord)) throw Error('触发词不能包含路径');
+    const yaml=buildAiToolkitYamlConfig({...s,datasetDir:'./dataset'}).replace(/training_folder: .*/,'training_folder: "./output"');
+    signal?.throwIfAborted();
+    return exportBundle(root,s.loraSlug+'-'+sessionId,entries,yaml);
+  }
+
   getActiveSession(): TrainingSessionSnapshot | null {
     if (!this.activeSessionId) return null;
     const session = this.sessions.get(this.activeSessionId);
@@ -4159,3 +4184,5 @@ export class TrainerHub {
     this.settlementWaiters.clear();
   }
 }
+
+import { exportBundle } from './colab-bundle-exporter.js';

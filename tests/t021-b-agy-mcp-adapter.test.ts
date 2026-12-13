@@ -159,7 +159,7 @@ describe('T021-B: Antigravity MCP App Adapter, LocalStudioServer & Pure-Text Cha
     expect(addr.address).toBe('127.0.0.1');
     expect(addr.port).toBe(localServer.port);
     expect(localServer.authToken).toMatch(/^[a-f0-9]{64}$/);
-    expect(localServer.tools.length).toBe(11);
+    expect(localServer.tools.length).toBe(12);
 
     // 1. DNS-rebinding Host header blocked with 403 and ZERO CORS headers
     const badHost = await sendRawHttp({
@@ -328,7 +328,7 @@ describe('T021-B: Antigravity MCP App Adapter, LocalStudioServer & Pure-Text Cha
     expect(traversalRes.statusCode).toBe(400);
   });
 
-  it('registers ui:// resource with loopback CSP, open_comfy_scratch (aux_pane + global) and all 11 tools over MCP protocol, and safely sanitizes bunko-illustrator recipes', async () => {
+  it('registers ui:// resource with loopback CSP, open_comfy_scratch (aux_pane + global) and all 12 tools over MCP protocol, and safely sanitizes bunko-illustrator recipes', async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'comfy-t021b-mcp-'));
     tempDirs.push(tmpRoot);
 
@@ -380,10 +380,10 @@ describe('T021-B: Antigravity MCP App Adapter, LocalStudioServer & Pure-Text Cha
       expect(firstContent._meta?.ui?.csp?.connectDomains).toEqual([agyServer.localServer.origin]);
       expect(firstContent._meta?.ui?.csp?.resourceDomains).toEqual([agyServer.localServer.origin]);
 
-      // 2. Verify 1 + 11 = 12 tools registered and open_comfy_scratch has aux_pane + global entrypoints
+      // 2. Verify 1 + 12 = 13 tools registered and open_comfy_scratch has aux_pane + global entrypoints
       const toolsList = await client.listTools();
       const toolNames = toolsList.tools.map((t) => t.name);
-      expect(toolNames.length).toBe(12);
+      expect(toolNames.length).toBe(13);
       expect(toolNames).toContain(AGY_OPEN_TOOL_NAME);
       expect(toolNames).toContain('comfy_workspace_get');
       expect(toolNames).toContain('comfy_workspace_patch');
@@ -396,7 +396,7 @@ describe('T021-B: Antigravity MCP App Adapter, LocalStudioServer & Pure-Text Cha
 
       // Compare DSH's original JSON Schema with the registered Zod parser and MCP tools/list.
       const ajv = new AjvJsonSchemaValidator();
-      expect(agyServer.localServer.tools).toHaveLength(11);
+      expect(agyServer.localServer.tools).toHaveLength(12);
       for (const def of agyServer.localServer.tools) {
         const listed = toolsList.tools.find((tool) => tool.name === def.name)!;
         const source = ajv.getValidator(def.parameters);
@@ -495,7 +495,7 @@ describe('T021-B: Antigravity MCP App Adapter, LocalStudioServer & Pure-Text Cha
     }
   });
 
-  it('converts all 11 ComfyAgentToolDefinition JSON Schemas cleanly into Zod schemas', async () => {
+  it('converts all 12 ComfyAgentToolDefinition JSON Schemas cleanly into Zod schemas', async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'comfy-t021b-zod-'));
     tempDirs.push(tmpRoot);
 
@@ -507,7 +507,7 @@ describe('T021-B: Antigravity MCP App Adapter, LocalStudioServer & Pure-Text Cha
     });
     serversToClose.push(localServer);
 
-    expect(localServer.tools.length).toBe(11);
+    expect(localServer.tools.length).toBe(12);
     for (const def of localServer.tools) {
       const shape = jsonSchemaObjectToZodShape(def.parameters);
       const schema = z.object(shape);

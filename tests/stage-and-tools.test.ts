@@ -259,7 +259,7 @@ describe('T005: Preview Stage, Option B Pop-out, Deadlock Recovery & DeepSeek Ag
     const harness = createHostTestHarness();
     activeDisposers.push(() => harness.dispose());
 
-    expect(COMFY_AGENT_TOOL_NAMES).toHaveLength(11);
+    expect(COMFY_AGENT_TOOL_NAMES).toHaveLength(12);
     expect([...harness.toolsByName.keys()].sort()).toEqual([...COMFY_AGENT_TOOL_NAMES].sort());
 
     for (const def of harness.toolsByName.values()) {

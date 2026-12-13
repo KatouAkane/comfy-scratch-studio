@@ -2599,6 +2599,7 @@ export async function readFileWithinRealRoot(
     readonly onAfterOpen?: () => Promise<void>;
     /** Optional deterministic test hook invoked between Pass A and Pass B of non-following chain verification. */
     readonly onBetweenVerifyPasses?: () => Promise<void>;
+    readVerified?: (handle: import("node:fs/promises").FileHandle, size: bigint) => Promise<Buffer>;
     /** R2-17: Optional hard byte ceiling enforced on open handle stat AND bounded chunked read before full buffering. */
     readonly maxBytes?: number;
     /** R2-17: Optional allowlist of lowercase file extensions (e.g. `['.png', '.json']`) checked BEFORE opening handle. */
@@ -2767,7 +2768,8 @@ export async function readFileWithinRealRoot(
     }
 
     let bytes: Buffer;
-    if (options?.maxBytes !== undefined) {
+    if (options?.readVerified) bytes = await options.readVerified(handle, handleStat.size);
+    else if (options?.maxBytes !== undefined) {
       const cap = Math.max(0, Math.trunc(options.maxBytes));
       const chunks: Buffer[] = [];
       let totalRead = 0;

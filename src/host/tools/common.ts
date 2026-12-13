@@ -37,6 +37,7 @@ export interface HostToolsSettingsView {
 }
 
 export interface HostToolsController {
+  readonly storyboard?:import('../storyboard-manager.js').StoryboardManager;
   readonly settings: HostToolsSettingsView;
   readonly comfyClient: ComfyClient;
   readonly processManager: ProcessManager;

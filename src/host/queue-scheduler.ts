@@ -1688,7 +1688,27 @@ export class QueueScheduler {
     };
   }
 
+  async verifyStoryboardInputs(p:SubmitWorkspaceParams){
+    if(!p.measuredInputImages&&!p.measuredMasks)return;
+    const root=resolveIsolatedFrozenStagingRoot(this.getActiveInputDirFn?.()??this.processManager.activeInputDir,this.resolveFrozenStagingDir());
+    const verify=async(file?:string,digest?:string)=>{
+      const read=file&&await readFileWithinRealRoot(root,file,{maxBytes:64*1024*1024});
+      if(!read||'sha256:'+createHash('sha256').update(read.bytes).digest('hex')!==digest)
+        throw Error('分镜冻结输入缺失或摘要不符');
+    };
+    for(const ref of Object.values(p.measuredInputImages??{}))await verify(ref.frozenAbsPath,ref.fingerprint);
+    for(const mask of Object.values(p.measuredMasks??{})){
+      await verify(mask.frozenMaskAbsPath,mask.fingerprint);
+      if(mask.frozenImageRelPath)await verify(mask.frozenImageAbsPath,mask.imageFingerprint);
+    }
+  }
+
   submitWorkspace(params: SubmitWorkspaceParams): SubmitWorkspaceResult {
+    const result=this.prepareSubmission(params);
+    return typeof result==='function'?result():result;
+  }
+
+  prepareSubmission(params: SubmitWorkspaceParams): Exclude<SubmitWorkspaceResult,{accepted:true}> | (()=>Extract<SubmitWorkspaceResult,{accepted:true}>) {
     if (this.isEnvSwitchInProgressFn?.()) {
       throw new EnvSecurityError(
         'E_ENV_BUSY_QUEUE',
@@ -1757,9 +1777,11 @@ export class QueueScheduler {
       throw new SameSeedForbiddenError(compiled.seed);
     }
 
+    const prompt=compiled.comfyPrompt;
+    return () => {
     const nowIso = new Date(this.now()).toISOString();
     const totalSteps = computeTotalStepsFromPrompt(
-      compiled.comfyPrompt,
+      prompt,
       compiled.arch,
       compiled.tier,
     );
@@ -1786,7 +1808,7 @@ export class QueueScheduler {
       record: jobRecord,
       lane: targetQueue,
       workspaceSnapshot: applySeedToWorkspace(maskCheck.workspace, compiled.seed),
-      comfyPrompt: compiled.comfyPrompt,
+      comfyPrompt: prompt,
       ...(maskCheck.measuredMasks ? { boundMeasuredMasks: maskCheck.measuredMasks } : {}),
       ...(maskCheck.measuredInputImages
         ? { boundMeasuredInputImages: maskCheck.measuredInputImages }
@@ -1812,6 +1834,7 @@ export class QueueScheduler {
       status: 'enqueued',
       job: entry.record,
       compiled,
+    };
     };
   }
 

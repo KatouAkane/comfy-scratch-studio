@@ -33,7 +33,8 @@
 - [x] **T021（T021-A..D）** 多宿主架构、Antigravity MCP App 单文件发布与安全/跨进程锁加固（抽离 `ComfyHostAdapter`/`HostStorageAdapter`/`ClientRuntimeBridge`；落地 `src/adapters/agy/` `127.0.0.1:0` 256-bit 鉴权环回桥、`open_comfy_scratch` `aux_pane`/`global` + 11 工具、`ui://comfy-scratch/app.html`、`/stage` 令牌擦除与专属 `HttpOnly` Cookie、11 工具 `Ajv` 三方等价校验及 DSH×AGY 跨进程共享资产锁；43 套件 315 通过 + 浏览器双轨 0 报错）
 - [x] **T022-W1** `v0.3.0` Wave 1 地基解耦、画廊 `v2` 30x 头体分离、PNG 积木无损往返、带中文 `Note` 便签原生 LiteGraph 导出与双语 X/Y 海报（`studio-store.ts` `9005→1212` 行、`host/index.ts` `6092→3124` 行、`host/tools.ts` `4832→77` 行；`gallery-index.json` `v2` 200 条 `20.6KB` + `gallery/recipes/<id>.json` 跨进程锁原子迁移与孤儿回收；PNG `comfy_scratch_ast` 脱敏注入与三条红线体检还原；`exportAnnotatedLiteGraphJson` 34 类节点反向体检互通；138 汉字单线矢量双语海报与数据层去 Emoji；冷态 45 套件 325 通过 + 浏览器双轨 0 报错）
 - [x] **T022-W2** `v0.3.0` Wave 2 五类新创作积木、第三架构域 `'flux'`、零显存 2.5D / `Wan` 微动效 `.webp` 与 Redline #4（扩至 22 类 `BlockKind` 与三架构磁吸隔离；新增 MIT 第 5 扩展 `comfyui_ipadapter_plus` 与 `Qwen-Image-Edit` FP8/GGUF Q4 零字节共享 CLIP/VAE 等 18 款实测 SHA-256 精选包；落地免插件多区域分区、角色锁双轨、单/双图 `R1-07` 冻结指令改图、纯 Node RFC 9649 无损循环 `.webp` 2.5D 视差合成与 `WanImageToVideo` 编译 + `512/64/64/8` 时序分块/三档帧数上限/终态强制 `/free`；冷态 47 套件 343 通过 + 浏览器双轨 0 报错）
+- [x] **T022-W3** `v0.3.0` Wave 3 本地 `.safetensors` 有界二进制头零联网自省、Colab/AutoDL 离线云炼丹 PKZIP 包、多 Tab `StoryboardManager` 串行批跑与跨插件直通车（`readVerified` 只读 `<=16MiB` 头提取 `ss_tag_frequency` Top 12 触发词与三架构防错挂；纯 Node PKZIP 含相对路径 `ai-toolkit` YAML 与 `finally: runtime.unassign()` 防漏点 `.ipynb`；24-Tab 分镜跨进程锁持久化 + `review_first` 批跑门禁 + `bunko` `visual_dna.json` / `flow` 实根安全桥 + 第 12 核心工具 `comfy_storyboard_manage` 12 工具 `Ajv` 等价；冷态 48 套件 346 通过）
 
 ## 当前指针
-- **最新完成**：`T022-W2`（`v0.3.0` Wave 2 创作积木核心、`'flux'` 架构域、动态 `.webp` 微动效与第 4 条硬件红线双轨验收 `PASS` 并同步宿主）。
-- **下一阶段**：派发 `T022-W3`（本地 `.safetensors` 头部零联网自省、离线云炼丹 PKZIP 包、多 Tab 分镜串行批跑引擎、生态直通车与第 12 工具 `comfy_storyboard_manage`，`GPT-6.2 Sol + 高`）。
+- **最新完成**：`T022-W3`（`v0.3.0` Wave 3 本地 LoRA 自省、离线云炼丹包、多 Tab 分镜引擎、跨插件直通车与第 12 核心工具盲审 `PASS` 并同步宿主）。
+- **下一阶段**：派发 `T022-W4`（学习模式 2.0 七大 0-Token 交互教学模块、多 Tab 分镜顶栏、A/B 配方 Diff 条、套索/羽化涂抹板与 `Ctrl+K` 键盘流，`GPT-6.2 Astra + 高`）。

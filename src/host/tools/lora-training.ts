@@ -24,11 +24,12 @@ export function createLoraTrainingTools(controller: HostToolsController) {
   const loraSearchTool: ToolDefinition = {
     name: 'comfy_lora_search',
     description:
-      'Search local ComfyUI-Shared LoRAs and probe domestic/overseas LoRA sources with proxy preflight notice. Pushes candidates for manual UI confirmation; NEVER performs silent downloads. For new or niche characters beyond the base model training cutoff (~2024), use comfy_lora_search with character aliases or trending to find a .safetensors LoRA for user confirmation.',
+      'Use mode inspect_local and optional loraFilename for offline trigger words and compatibility. Search local ComfyUI-Shared LoRAs and probe domestic/overseas LoRA sources with proxy preflight notice. Pushes candidates for manual UI confirmation; NEVER performs silent downloads. For new or niche characters beyond the base model training cutoff (~2024), use comfy_lora_search with character aliases or trending to find a .safetensors LoRA for user confirmation.',
     parameters: {
       type: 'object',
       properties: {
-        mode: { type: 'string', enum: ['search', 'trending'] },
+        mode: { type: 'string', enum: ['search', 'trending','inspect_local'] },
+        loraFilename:{type:'string'},
         category: { type: 'string', enum: ['character', 'style', 'all'] },
         query: {
           type: 'string',
@@ -59,6 +60,7 @@ export function createLoraTrainingTools(controller: HostToolsController) {
           searchedSources: { type: 'array', items: { type: 'string' } },
           sourceErrors: { type: 'array', items: { type: 'object' } },
           localScan: { type: 'object' },
+          localInspectItems:{type:'array',items:{type:'object'}},
           localMatches: { type: 'array', items: { type: 'string' } },
           candidateCount: { type: 'integer' },
           candidates: { type: 'array', items: { type: 'object' } },
@@ -165,6 +167,14 @@ export function createLoraTrainingTools(controller: HostToolsController) {
         args.arch === 'flux' || args.arch === 'krea2' || args.arch === 'illustrious' ? args.arch : 'universal';
       const domesticOnly = args.domesticOnly === true;
 
+      if(args.mode==='inspect_local'){
+        if(!controller.loraHub) throw Error('LoRA Hub unavailable');
+        const active=args.arch?arch:inferWorkspaceChainArch(controller.getWorkspace());
+        const items=await controller.loraHub.inspectLocal(active,query,String(args.loraFilename??''),exec.signal);
+        return {ok:true,query,arch:active,domesticOnly,searchedSources:[],localMatches:items.map(i=>i.filename),
+          candidateCount:0,candidates:[],proxyProbe:{},confirmationRequired:true,downloadAuthorized:false,
+          allowedExtension:'.safetensors',localInspectItems:items,messageZh:'仅本地自省，未联网'};
+      }
       if (controller.loraHub) {
         if (args.mode === 'trending' || !query) {
           const category = args.category === 'character' || args.category === 'style' ? args.category : 'all';
@@ -341,10 +351,11 @@ export function createLoraTrainingTools(controller: HostToolsController) {
   const trainPrepareTool: ToolDefinition = {
     name: 'comfy_train_prepare',
     description:
-      'Prepare a cloud-first ai-toolkit LoRA training draft, itemized cloud cost estimate, RX 9070 XT 15.92GB VRAM + 8.7GB pagefile risk precheck, and push to the manual curation/approval drawer. NEVER starts training silently (even in auto_run mode).',
+      'Use export_colab_bundle with sessionId after human grid confirmation for offline ZIP. Prepare a cloud-first ai-toolkit LoRA training draft, itemized cloud cost estimate, RX 9070 XT 15.92GB VRAM + 8.7GB pagefile risk precheck, and push to the manual curation/approval drawer. NEVER starts training silently (even in auto_run mode).',
     parameters: {
       type: 'object',
       properties: {
+        action:{type:'string',enum:['prepare_draft','export_colab_bundle']}, sessionId:{type:'string'},
         baseArch: {
           type: 'string',
           enum: ['krea2', 'illustrious', 'flux'],
@@ -381,7 +392,7 @@ export function createLoraTrainingTools(controller: HostToolsController) {
           description: 'Optional dataset directory hint.',
         },
       },
-      required: ['baseArch', 'triggerWord'],
+      required: [],
       additionalProperties: false,
     },
     output: {
@@ -389,6 +400,7 @@ export function createLoraTrainingTools(controller: HostToolsController) {
         type: 'object',
         properties: {
           ok: { type: 'boolean' },
+          bundle:{type:'object'},
           started: { type: 'boolean' },
           requiresManualApproval: { type: 'boolean' },
           autoRunExemptBlocked: { type: 'boolean' },
@@ -442,6 +454,13 @@ export function createLoraTrainingTools(controller: HostToolsController) {
     async execute(rawArgs, exec: ToolRunContext) {
       throwIfAborted(exec.signal);
       const args = asRecord(rawArgs);
+      if(args.action==='export_colab_bundle'){
+        if(!controller.trainerHub)throw Error('Trainer unavailable');
+        const sessionId=String(args.sessionId??'');
+        const bundle=await controller.trainerHub.exportColabBundle(sessionId,exec.signal);
+        return {ok:true,sessionId,bundle,started:false,requiresManualApproval:true,ticket:{sessionId},aiToolkitYaml:bundle.aiToolkitYaml,messageZh:'已导出 '+bundle.localPath};
+      }
+      if(!args.baseArch||!String(args.triggerWord??'').trim())throw Error('需要底座和触发词');
       const baseArch: Exclude<ModelArch, 'universal'> =
         args.baseArch === 'flux' ? 'flux' : args.baseArch === 'illustrious' ? 'illustrious' : 'krea2';
       const triggerWord =
@@ -555,3 +574,5 @@ export function createLoraTrainingTools(controller: HostToolsController) {
 
   return { loraSearchTool, trainPrepareTool };
 }
+
+import { inferWorkspaceChainArch } from '../../shared/index.js';

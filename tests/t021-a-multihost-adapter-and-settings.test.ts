@@ -170,7 +170,7 @@ describe('T021-A: Multi-host ComfyHostAdapter, Redacted Settings API & ClientRun
     }
   });
 
-  it('mounts full Comfy Scratch core on a zero-DSH ComfyHostAdapter with 11 tools, token auth, popout delegation & clean dispose', async () => {
+  it('mounts full Comfy Scratch core on a zero-DSH ComfyHostAdapter with 12 tools, token auth, popout delegation & clean dispose', async () => {
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), 'comfy-t021a-adapter-'));
     tempDirs.push(tmpRoot);
 
@@ -186,7 +186,7 @@ describe('T021-A: Multi-host ComfyHostAdapter, Redacted Settings API & ClientRun
     });
 
     expect(harness.getPrefix()).toBe('/comfy-scratch');
-    expect(harness.getTools().length).toBe(11);
+    expect(harness.getTools().length).toBe(12);
     expect(mounted.tools.map((t) => t.name)).toContain('comfy_workspace_get');
     expect(mounted.tools.map((t) => t.name)).toContain('comfy_batch_sweep');
 

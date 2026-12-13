@@ -105,7 +105,7 @@ describe('T021-B Post-Build AGY MCP App Bundle & Stdio E2E Verification', () => 
     await client.connect(transport);
     try {
       const tools = await client.listTools();
-      expect(tools.tools.length).toBe(12);
+      expect(tools.tools.length).toBe(13);
       expect(tools.tools.map((t) => t.name)).toContain('open_comfy_scratch');
 
       const opened = await client.callTool({ name: 'open_comfy_scratch', arguments: {} });
