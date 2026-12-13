@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -15,7 +16,9 @@ import {
   AGY_UI_MIME_TYPE,
   AGY_UI_RESOURCE_URI,
   createAgyMcpAppServer,
+  jsonSchemaObjectToZod,
   jsonSchemaObjectToZodShape,
+  jsonSchemaToZodType,
   resolveInitialAgySharedDir,
   startLocalStudioServer,
   type AgyMcpAppServerInstance,
@@ -39,6 +42,53 @@ import {
   type HostCapabilities,
 } from '../src/shared/index.js';
 import { encodeDeterministicPng } from '../src/simulator/png-generator.js';
+
+interface ToolField {
+  type?: string;
+  properties?: Record<string, ToolField>;
+  enum?: (string | number)[];
+  items?: ToolField;
+  oneOf?: ToolField[];
+}
+
+// Populate every field, including optional nested objects, then mutate one key at a time.
+function sampleValue(field: ToolField): unknown {
+  if (field.enum) return field.enum[0];
+  if (field.oneOf) return sampleValue(field.oneOf[0]!);
+  switch (field.type) {
+    case 'string': return 'sample';
+    case 'integer': return 42;
+    case 'number': return 0.5;
+    case 'boolean': return false;
+    case 'array': return (field.items!.oneOf ?? [field.items!]).map(sampleValue);
+    case 'object':
+      return Object.fromEntries(
+        Object.entries(field.properties!).map(([key, value]) => [key, sampleValue(value)]),
+      );
+    default: throw new Error(`Missing test sample for ${JSON.stringify(field)}`);
+  }
+}
+
+function* toolArgumentCases(schema: ToolField): Generator<Record<string, unknown>> {
+  const all = sampleValue(schema) as Record<string, unknown>;
+  yield all;
+  yield { ...all, unexpectedKey: 1 };
+  for (const [key, field] of Object.entries(schema.properties!)) {
+    const omitted = { ...all };
+    delete omitted[key];
+    yield omitted;
+    yield { ...all, [key]: null };
+    if (field.enum) {
+      for (const value of field.enum) yield { ...all, [key]: value };
+      yield { ...all, [key]: field.type === 'number' ? -1 : '__invalid__' };
+    }
+    if (field.type === 'integer') yield { ...all, [key]: 1.5 };
+    if (field.type === 'array') yield { ...all, [key]: [false] };
+    if (field.type === 'object') {
+      for (const nested of toolArgumentCases(field)) yield { ...all, [key]: nested };
+    }
+  }
+}
 
 interface RawHttpResult {
   readonly statusCode: number;
@@ -344,6 +394,29 @@ describe('T021-B: Antigravity MCP App Adapter, LocalStudioServer & Pure-Text Cha
       expect(toolNames).toContain('comfy_gallery_manage');
       expect(toolNames).toContain('comfy_batch_sweep');
 
+      // Compare DSH's original JSON Schema with the registered Zod parser and MCP tools/list.
+      const ajv = new AjvJsonSchemaValidator();
+      expect(agyServer.localServer.tools).toHaveLength(11);
+      for (const def of agyServer.localServer.tools) {
+        const listed = toolsList.tools.find((tool) => tool.name === def.name)!;
+        const source = ajv.getValidator(def.parameters);
+        const published = ajv.getValidator(listed.inputSchema);
+        const converted = jsonSchemaObjectToZod(def.parameters);
+        expect(source(sampleValue(def.parameters)).valid, def.name).toBe(true);
+        for (const args of toolArgumentCases(def.parameters)) {
+          const expected = source(args).valid;
+          const label = `${def.name} ${JSON.stringify(args)}`;
+          expect(converted.safeParse(args).success, label).toBe(expected);
+          expect(published(args).valid, label).toBe(expected);
+        }
+      }
+      const unknownArg = await client.callTool({
+        name: 'comfy_workspace_get',
+        arguments: { unexpectedKey: true },
+      });
+      expect(unknownArg.isError).toBe(true);
+      expect(JSON.stringify(unknownArg.content)).toContain('unexpectedKey');
+
       const openTool = toolsList.tools.find((t) => t.name === AGY_OPEN_TOOL_NAME);
       const openMeta = openTool?._meta as Record<string, unknown> | undefined;
       expect((openMeta?.ui as Record<string, unknown> | undefined)?.resourceUri).toBe(
@@ -462,6 +535,45 @@ describe('T021-B: Antigravity MCP App Adapter, LocalStudioServer & Pure-Text Cha
         xValues: [12, 16, '20'],
       }).success,
     ).toBe(true);
+  });
+
+  it('keeps nullable type constraints, ignores malformed patterns and preserves default annotations', () => {
+    const schema = jsonSchemaObjectToZod({
+      type: 'object',
+      properties: {
+        code: { type: ['string', 'null'], pattern: '^[A-Z]+$', default: 'ABC' },
+        ratio: { type: ['number', 'null'], exclusiveMinimum: 0, exclusiveMaximum: 1, default: null },
+        enabled: { type: 'boolean', default: false },
+      },
+      required: ['code'],
+    });
+    expect(schema.safeParse({}).success).toBe(false);
+    expect(schema.parse({ code: null })).toEqual({ code: null });
+    expect(schema.parse({ code: 'OK', ratio: null })).toEqual({ code: 'OK', ratio: null });
+    expect(schema.safeParse({ code: 'abc' }).success).toBe(false);
+    expect(schema.safeParse({ code: 3 }).success).toBe(false);
+    for (const ratio of [0, 1, '0.5']) {
+      expect(schema.safeParse({ code: 'OK', ratio }).success).toBe(false);
+    }
+    expect(schema.safeParse({ code: 'OK', ratio: 0.5 }).success).toBe(true);
+    expect(schema.shape.code?.description).toContain('default: "ABC"');
+    expect(schema.shape.ratio?.description).toContain('default: null');
+    expect(schema.shape.enabled?.description).toContain('default: false');
+    const invalidPattern = jsonSchemaToZodType({ type: 'string', pattern: '[', minLength: 2 });
+    expect(invalidPattern.parse('ok')).toBe('ok');
+    expect(invalidPattern.safeParse('x').success).toBe(false);
+  });
+
+  it('enforces closed, open, and implicit object policies without losing dictionary data', () => {
+    const object = { type: 'object', properties: { id: { type: 'integer' } } };
+    const value = { id: 3, extra: 'keep' };
+    expect(jsonSchemaToZodType({ ...object, additionalProperties: false }).safeParse(value).success).toBe(false);
+    expect(jsonSchemaToZodType({ ...object, additionalProperties: true }).parse(value)).toEqual(value);
+    expect(jsonSchemaToZodType(object).parse(value)).toEqual({ id: 3 });
+    expect(jsonSchemaToZodType({ type: 'object' }).parse(value)).toEqual(value);
+    const empty = jsonSchemaToZodType({ type: 'object', additionalProperties: false });
+    expect(empty.safeParse({}).success).toBe(true);
+    expect(empty.safeParse(value).success).toBe(false);
   });
 
   it('gates 「发给当前对话」 strictly on aux_pane supportsChatBridge, resists SSE overwrite in global view, and delivers plain-text-only paths without image bytes', async () => {

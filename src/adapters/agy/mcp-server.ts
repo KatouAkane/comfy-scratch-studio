@@ -1,7 +1,6 @@
 import { existsSync } from 'node:fs';
 import { open, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
-import { inflateSync } from 'node:zlib';
 import {
   registerAppResource,
   registerAppTool,
@@ -10,14 +9,13 @@ import {
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { inspectAndSanitizeWildWorkflow } from '../../compiler/index.js';
 import {
   ALLOWED_WORKFLOW_FILE_EXTENSIONS,
   MAX_WORKFLOW_IMPORT_BYTES,
   PLUGIN_VERSION,
 } from '../../host/index.js';
-import type { HostCapabilities } from '../../shared/index.js';
-import { jsonSchemaObjectToZodShape } from './json-schema-to-zod.js';
+import type { HostCapabilities, WorkflowInspectionReport } from '../../shared/index.js';
+import { jsonSchemaObjectToZod } from './json-schema-to-zod.js';
 import {
   startLocalStudioServer,
   type LocalStudioServerInstance,
@@ -49,6 +47,8 @@ export interface AgyLoadedRecipeNotice {
   readonly recipePath: string;
   readonly appliedToCanvas: boolean;
   readonly summaryZh: string;
+  readonly redlineInterceptCount?: number;
+  readonly securityInterceptCount?: number;
 }
 
 export interface AgyOpenToolStructuredPayload {
@@ -67,6 +67,7 @@ export interface AgyOpenToolStructuredPayload {
     readonly gpuLabel: string;
   };
   readonly loadedRecipe?: AgyLoadedRecipeNotice;
+  readonly loadedPreset?: { readonly ok: boolean; readonly summaryZh: string };
 }
 
 export interface AgyMcpAppServerOptions extends LocalStudioServerOptions {
@@ -85,25 +86,28 @@ export interface AgyMcpAppServerInstance {
 }
 
 const CONTROL_CHAR_RE = /[\r\n\0]/;
+const UNC_OR_DEVICE_RE = /^(?:[\\/]{2}|[\\/]\?\?[\\/])|(?:^|^[a-z]:|[\\/])(?:con|prn|aux|nul|com[1-9]|lpt[1-9]) *(?:$|[.\\/:])/i;
 
 async function readRecipeFileSafely(
   rawRecipePath: string,
   maxBytes = MAX_WORKFLOW_IMPORT_BYTES,
 ): Promise<
-  | { readonly ok: true; readonly kind: 'json'; readonly jsonText: string; readonly filename: string; readonly realPath: string }
-  | { readonly ok: true; readonly kind: 'png'; readonly bytes: Buffer; readonly filename: string; readonly realPath: string }
+  | { readonly ok: true; readonly bytes: Buffer; readonly filename: string; readonly realPath: string }
   | { readonly ok: false; readonly errorZh: string }
 > {
   const trimmed = rawRecipePath.trim();
   if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) {
     return { ok: false, errorZh: '配方文件路径包含非法字符或为空。' };
   }
+  if (UNC_OR_DEVICE_RE.test(trimmed)) {
+    return { ok: false, errorZh: '配方只允许本地文件，已拒绝 UNC 路径或 Windows 设备名。' };
+  }
 
   const ext = path.extname(trimmed).toLowerCase();
   if (!(ALLOWED_WORKFLOW_FILE_EXTENSIONS as readonly string[]).includes(ext)) {
     return {
       ok: false,
-      errorZh: `仅允许载入 .json 积木配方或 .png ComfyUI 原图，已拒绝：${path.basename(trimmed) || trimmed}`,
+      errorZh: '仅允许载入 .json 积木配方或 .png ComfyUI 原图。',
     };
   }
 
@@ -111,9 +115,12 @@ async function readRecipeFileSafely(
   try {
     canonicalPath = await realpath(path.resolve(trimmed));
   } catch {
-    return { ok: false, errorZh: `未找到配方文件：${trimmed}` };
+    return { ok: false, errorZh: '未找到配方文件。' };
   }
 
+  if (UNC_OR_DEVICE_RE.test(canonicalPath)) {
+    return { ok: false, errorZh: '配方目标指向 UNC 路径或 Windows 设备，已拒绝载入。' };
+  }
   const canonicalExt = path.extname(canonicalPath).toLowerCase();
   if (!(ALLOWED_WORKFLOW_FILE_EXTENSIONS as readonly string[]).includes(canonicalExt)) {
     return {
@@ -139,21 +146,62 @@ async function readRecipeFileSafely(
     }
     const buf = Buffer.alloc(st.size);
     const { bytesRead } = await handle.read(buf, 0, st.size, 0);
-    const slice = buf.subarray(0, bytesRead);
-    const filename = path.basename(canonicalPath);
-    if (canonicalExt === '.png') {
-      return { ok: true, kind: 'png', bytes: slice, filename, realPath: canonicalPath };
-    }
     return {
       ok: true,
-      kind: 'json',
-      jsonText: slice.toString('utf8'),
-      filename,
+      bytes: buf.subarray(0, bytesRead),
+      filename: path.basename(canonicalPath),
       realPath: canonicalPath,
     };
   } finally {
     await handle.close();
   }
+}
+
+async function loadRecipe(
+  server: LocalStudioServerInstance,
+  requestedPath: string,
+  signal: AbortSignal,
+): Promise<AgyLoadedRecipeNotice> {
+  const file = await readRecipeFileSafely(requestedPath);
+  const importTool = server.tools.find((t) => t.name === 'comfy_workflow_import');
+  if (!file.ok || !importTool) {
+    return {
+      ok: false,
+      filename: file.ok ? file.filename : '',
+      recipePath: '',
+      appliedToCanvas: false,
+      summaryZh: file.ok ? '工作流导入工具未就绪。' : file.errorZh,
+    };
+  }
+
+  // Pass the original bytes through the same inspector, compile gate and SSE path as DSH.
+  const result = (await importTool.execute(
+    { action: 'apply_sanitized', workflowBytes: file.bytes, filename: file.filename },
+    { signal },
+  )) as {
+    ok: boolean;
+    appliedToCanvas: boolean;
+    summaryZh: string;
+    report: WorkflowInspectionReport | null;
+  };
+  const { report } = result;
+  const summary = [result.summaryZh];
+  if (report) {
+    summary.push(`红线拦截 ${report.redlineInterceptCount} 项，安全拦截 ${report.securityInterceptCount} 项。`);
+    const actions = new Set(report.findings
+      .filter((finding) => finding.severity === 'CRITICAL_REDLINE' || finding.severity === 'SECURITY_BLOCK')
+      .map((finding) => finding.afterActionZh));
+    summary.push(...[...actions].slice(0, 5));
+  }
+  return {
+    ok: result.ok,
+    filename: file.filename,
+    recipePath: file.realPath,
+    appliedToCanvas: result.appliedToCanvas,
+    summaryZh: summary.join(' ').slice(0, 640),
+    redlineInterceptCount: report?.redlineInterceptCount,
+    securityInterceptCount: report?.securityInterceptCount,
+  };
 }
 
 function asPlainObject(value: unknown): Record<string, unknown> | null {
@@ -182,18 +230,19 @@ function pickBoundedStructuredContent(value: unknown): Record<string, unknown> |
 function normalizeRenderedTextContent(
   blocks: readonly { readonly type: string; readonly text?: string }[],
   fallbackValue: unknown,
+  redact: (value: string) => string,
 ): CallToolResult['content'] {
   const textBlocks: Array<{ type: 'text'; text: string }> = [];
   for (const block of blocks) {
     if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
-      textBlocks.push({ type: 'text', text: block.text });
+      textBlocks.push({ type: 'text', text: redact(block.text) });
     }
   }
   if (textBlocks.length > 0) {
     return textBlocks;
   }
   try {
-    return [{ type: 'text', text: JSON.stringify(fallbackValue ?? { ok: true }) }];
+    return [{ type: 'text', text: redact(JSON.stringify(fallbackValue ?? { ok: true })) }];
   } catch {
     return [{ type: 'text', text: 'ok' }];
   }
@@ -218,6 +267,15 @@ export async function createAgyMcpAppServer(
 ): Promise<AgyMcpAppServerInstance> {
   const localServer =
     options.existingLocalServer ?? (await startLocalStudioServer(options));
+
+  const redact = (value: string): string => {
+    const { civitaiApiKey, hfToken, cloudTrainerApiKey } = localServer.mounted.settings;
+    let text = value.replace(/(https?:\/\/)[^\s/?#]*@/gi, '$1***@');
+    for (const secret of [localServer.authToken, civitaiApiKey, hfToken, cloudTrainerApiKey]) {
+      if (secret) text = text.replaceAll(secret, '***');
+    }
+    return text;
+  };
 
   const mcpServer = new McpServer({
     name: 'comfy-scratch',
@@ -320,88 +378,25 @@ export async function createAgyMcpAppServer(
       const signal = extra.signal ?? new AbortController().signal;
       const initialView: AgyInitialView = args?.initialView ?? 'studio';
       let loadedRecipe: AgyLoadedRecipeNotice | undefined;
+      let loadedPreset: AgyOpenToolStructuredPayload['loadedPreset'];
 
-      if (typeof args?.recipePath === 'string' && args.recipePath.trim()) {
-        const requestedPath = args.recipePath.trim();
-        const fileRead = await readRecipeFileSafely(requestedPath);
-        if (!fileRead.ok) {
-          loadedRecipe = {
-            ok: false,
-            filename: path.basename(requestedPath) || requestedPath,
-            recipePath: requestedPath,
-            appliedToCanvas: false,
-            summaryZh: fileRead.errorZh,
-          };
-        } else {
-          const importTool = localServer.tools.find((t) => t.name === 'comfy_workflow_import');
-          if (!importTool) {
-            loadedRecipe = {
-              ok: false,
-              filename: fileRead.filename,
-              recipePath: fileRead.realPath,
-              appliedToCanvas: false,
-              summaryZh: '工作流导入工具未就绪。',
-            };
-          } else {
-            let workflowJsonText: string | null = null;
-            let preInspectError: string | null = null;
-            if (fileRead.kind === 'json') {
-              workflowJsonText = fileRead.jsonText;
-            } else {
-              try {
-                const inflateZlibBytes = (
-                  compressed: Uint8Array,
-                  maxOutputBytes: number,
-                ): Uint8Array => inflateSync(Buffer.from(compressed), { maxOutputLength: maxOutputBytes });
-                const pngReport = inspectAndSanitizeWildWorkflow(
-                  { kind: 'bytes', bytes: fileRead.bytes, filename: fileRead.filename },
-                  { inflateZlibBytes },
-                );
-                workflowJsonText = JSON.stringify(pngReport.sanitizedWorkspace);
-              } catch (err) {
-                preInspectError =
-                  err instanceof Error ? err.message : '解析 PNG 工作流元数据失败。';
-              }
-            }
-
-            if (preInspectError || !workflowJsonText) {
-              loadedRecipe = {
-                ok: false,
-                filename: fileRead.filename,
-                recipePath: fileRead.realPath,
-                appliedToCanvas: false,
-                summaryZh: preInspectError ?? '无法解析配方内容。',
-              };
-            } else {
-              const rawImportResult = (await importTool.execute(
-                {
-                  action: 'apply_sanitized',
-                  workflowJson: workflowJsonText,
-                  filename: fileRead.filename,
-                },
-                { signal },
-              )) as Record<string, unknown>;
-              loadedRecipe = {
-                ok: rawImportResult.ok === true,
-                filename: fileRead.filename,
-                recipePath: fileRead.realPath,
-                appliedToCanvas: rawImportResult.appliedToCanvas === true,
-                summaryZh:
-                  typeof rawImportResult.summaryZh === 'string'
-                    ? rawImportResult.summaryZh
-                    : '配方已处理。',
-              };
-            }
-          }
-        }
-      } else if (typeof args?.presetId === 'string' && args.presetId.trim()) {
+      if (args?.recipePath?.trim()) {
+        loadedRecipe = await loadRecipe(localServer, args.recipePath, signal);
+      } else if (args?.presetId?.trim()) {
         const presetTool = localServer.tools.find((t) => t.name === 'comfy_preset_manage');
-        if (presetTool) {
-          await presetTool.execute(
-            { action: 'apply', presetId: args.presetId.trim() },
-            { signal },
-          );
-        }
+        const result = asPlainObject(
+          await presetTool?.execute({ action: 'apply', presetId: args.presetId.trim() }, { signal }),
+        );
+        const ok = result?.ok === true;
+        const message = typeof result?.messageZh === 'string' ? result.messageZh : '';
+        loadedPreset = {
+          ok,
+          summaryZh: ok
+            ? '已应用模板。'
+            : message.startsWith('未找到模板')
+              ? '未找到模板，请核对模板 ID 或中文标题。'
+              : redact(message || '模板工具未就绪。').slice(0, 256),
+        };
       }
 
       const health = localServer.mounted.getHealthSnapshot();
@@ -419,7 +414,7 @@ export async function createAgyMcpAppServer(
           typeof summaryRec?.workspaceId === 'string'
             ? summaryRec.workspaceId
             : health.activeWorkspaceId,
-        title: typeof summaryRec?.title === 'string' ? summaryRec.title : 'Comfy 积木工坊',
+        title: typeof summaryRec?.title === 'string' ? redact(summaryRec.title) : 'Comfy 积木工坊',
         arch: typeof summaryRec?.arch === 'string' ? summaryRec.arch : 'krea2',
         tier: typeof summaryRec?.tier === 'string' ? summaryRec.tier : health.defaultTier,
         gateMode:
@@ -436,6 +431,7 @@ export async function createAgyMcpAppServer(
         initialView,
         workspaceSummary,
         ...(loadedRecipe ? { loadedRecipe } : {}),
+        ...(loadedPreset ? { loadedPreset } : {}),
       };
 
       // Note: model-facing `content` text intentionally omits `authToken` (mcp-app-development §3).
@@ -447,26 +443,36 @@ export async function createAgyMcpAppServer(
         textLines.push(
           loadedRecipe.appliedToCanvas
             ? `已载入配方：${loadedRecipe.filename}（${loadedRecipe.summaryZh}）`
-            : `配方载入未应用：${loadedRecipe.filename}（${loadedRecipe.summaryZh}）`,
+            : `配方未载入：${loadedRecipe.summaryZh}`,
         );
       }
+      if (loadedPreset) {
+        textLines.push(loadedPreset.ok ? loadedPreset.summaryZh : `模板载入失败：${loadedPreset.summaryZh}`);
+      }
 
+      // Preserve canonical recipe paths and workspace IDs unless the bootstrap exceeds its budget.
+      const payload = Buffer.byteLength(JSON.stringify(structuredContent)) < 8192
+        ? structuredContent
+        : {
+            ...structuredContent,
+            workspaceSummary: { ...workspaceSummary, workspaceId: '', title: workspaceSummary.title.slice(0, 128) },
+            ...(loadedRecipe ? { loadedRecipe: { ...loadedRecipe, recipePath: '' } } : {}),
+          };
       return {
-        content: [{ type: 'text', text: textLines.join('\n') }],
-        structuredContent: structuredContent as unknown as Record<string, unknown>,
+        content: [{ type: 'text', text: redact(textLines.join('\n')) }],
+        structuredContent: payload as unknown as Record<string, unknown>,
       };
     },
   );
 
   // 2. Register all 11 host-agnostic Comfy Scratch Agent Tools as standard MCP tools
   for (const toolDef of localServer.tools) {
-    const inputShape = jsonSchemaObjectToZodShape(toolDef.parameters);
     mcpServer.registerTool(
       toolDef.name,
       {
         title: toolDef.name,
         description: toolDef.description,
-        inputSchema: inputShape,
+        inputSchema: jsonSchemaObjectToZod(toolDef.parameters),
       },
       async (args, extra): Promise<CallToolResult> => {
         const signal = extra.signal ?? new AbortController().signal;
@@ -478,14 +484,14 @@ export async function createAgyMcpAppServer(
           const rendered = toolDef.output.render(args ?? {}, result);
           const structured = pickBoundedStructuredContent(result);
           return {
-            content: normalizeRenderedTextContent(rendered, result),
+            content: normalizeRenderedTextContent(rendered, result, redact),
             ...(structured ? { structuredContent: structured } : {}),
           };
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           return {
             isError: true,
-            content: [{ type: 'text', text: `Tool ${toolDef.name} failed: ${message}` }],
+            content: [{ type: 'text', text: `Tool ${toolDef.name} failed: ${redact(message)}` }],
           };
         }
       },

@@ -1,8 +1,11 @@
-import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isIP } from 'node:net';
 import path from 'node:path';
+import {
+  isPrivateOrRestrictedIp,
+  writeFileAtomicallyWithinRealRoot,
+} from '../host/network-security.js';
 import {
   COMFY_SCRATCH_SECRET_KEYS,
   type ComfyScratchPublicSettings,
@@ -142,6 +145,13 @@ const MAX_PERSISTED_SETTINGS_BYTES = 512 * 1024;
 const CONTROL_CHAR_RE = /[\r\n\0]/;
 const SECRET_KEY_SET = new Set<string>(COMFY_SCRATCH_SECRET_KEYS);
 
+// Live host configuration can predate or bypass the settings API.
+export function redactHostUrlForPublic(value: string): string {
+  if (!value || !URL.canParse(value)) return '';
+  const url = new URL(value);
+  return url.username || url.password ? '' : value;
+}
+
 export function redactHostSettingsForPublic(
   settings: Pick<
     ComfyScratchSettings,
@@ -165,7 +175,7 @@ export function redactHostSettingsForPublic(
   hostCapabilities: HostCapabilities,
 ): ComfyScratchPublicSettings {
   return {
-    comfyBaseUrl: settings.comfyBaseUrl,
+    comfyBaseUrl: redactHostUrlForPublic(settings.comfyBaseUrl),
     comfyInstallDir: settings.comfyInstallDir,
     comfySharedDir: settings.comfySharedDir,
     simulatorMode: settings.simulatorMode,
@@ -176,8 +186,8 @@ export function redactHostSettingsForPublic(
     watchdogSilentMs: settings.watchdogSilentMs,
     autoPurgeIdleMs: settings.autoPurgeIdleMs,
     belowNormalPriority: settings.belowNormalPriority,
-    proxyUrl: settings.proxyUrl,
-    cloudTrainerBaseUrl: settings.cloudTrainerBaseUrl,
+    proxyUrl: redactHostUrlForPublic(settings.proxyUrl),
+    cloudTrainerBaseUrl: redactHostUrlForPublic(settings.cloudTrainerBaseUrl),
     secretsConfigured: {
       civitaiApiKey: settings.civitaiApiKey.trim().length > 0,
       hfToken: settings.hfToken.trim().length > 0,
@@ -201,6 +211,17 @@ function validateHttpUrlSetting(raw: string, fieldLabelZh: string, code: string)
   }
   if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
     throw new SettingsValidationError(code, `${fieldLabelZh} 仅支持 http:// 或 https:// 协议。`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new SettingsValidationError(code, `${fieldLabelZh} 不允许内嵌用户名或密码。`);
+  }
+  if (code === 'E_SETTINGS_INVALID_TRAINER_URL') {
+    // URL canonicalizes alternate IPv4 forms. TrainerHub checks DNS again at connection time.
+    const host = parsed.hostname.replace(/^\[|\]$|\.+$/g, '');
+    if (host === 'localhost' || host.endsWith('.localhost') ||
+        host === 'metadata.google.internal' || (isIP(host) && isPrivateOrRestrictedIp(host))) {
+      throw new SettingsValidationError(code, '云端炼丹地址不允许使用回环、私网或保留地址。');
+    }
   }
   return trimmed.replace(/\/+$/, '');
 }
@@ -238,7 +259,7 @@ export function validateAndNormalizeSettingsPatch(
       throw new SettingsValidationError('E_SETTINGS_INVALID_COMFY_URL', 'ComfyUI 地址包含非法字符或过长。');
     }
     comfyBaseUrlChange = {
-      comfyBaseUrl: trimmed,
+      comfyBaseUrl: validateHttpUrlSetting(trimmed, 'ComfyUI 地址', 'E_ENV_INVALID_BASE_URL'),
       allowRemoteComfyBaseUrl: rawBody.allowRemoteComfyBaseUrl === true,
     };
   }
@@ -341,7 +362,7 @@ export function validateAndNormalizeSettingsPatch(
       if (typeof item !== 'string' || !SECRET_KEY_SET.has(item)) {
         throw new SettingsValidationError(
           'E_SETTINGS_INVALID_SECRET',
-          `不支持清空未知密钥字段：${String(item)}`,
+          '不支持清空未知密钥字段。',
         );
       }
       clearSet.add(item as ComfyScratchSecretKey);
@@ -358,7 +379,7 @@ export function validateAndNormalizeSettingsPatch(
     }
     for (const [key, val] of Object.entries(rawBody.secrets as Record<string, unknown>)) {
       if (!SECRET_KEY_SET.has(key)) {
-        throw new SettingsValidationError('E_SETTINGS_INVALID_SECRET', `不支持未知密钥字段：${key}`);
+        throw new SettingsValidationError('E_SETTINGS_INVALID_SECRET', '不支持未知密钥字段。');
       }
       if (val === undefined || val === null) continue;
       if (typeof val !== 'string') {
@@ -405,7 +426,7 @@ function sanitizePersistedSettingsObject(raw: unknown): Partial<ComfyScratchSett
   const obj = raw as Record<string, unknown>;
   const out: Record<string, unknown> = {};
 
-  if (typeof obj.comfyBaseUrl === 'string' && obj.comfyBaseUrl.trim()) {
+  if (typeof obj.comfyBaseUrl === 'string' && redactHostUrlForPublic(obj.comfyBaseUrl)) {
     out.comfyBaseUrl = obj.comfyBaseUrl.trim();
   }
   if (typeof obj.comfyInstallDir === 'string' && obj.comfyInstallDir.trim()) {
@@ -484,6 +505,32 @@ function sanitizePersistedSettingsObject(raw: unknown): Partial<ComfyScratchSett
   return out as Partial<ComfyScratchSettings>;
 }
 
+// The host reads settings synchronously at mount. Check the opened file identity before
+// reading credentials, including on Windows where O_NOFOLLOW is unavailable.
+function readInitialSettings(stateDir: string, filePath: string): Partial<ComfyScratchSettings> {
+  try {
+    const root = lstatSync(stateDir, { throwIfNoEntry: false });
+    if (!root?.isDirectory() || root.isSymbolicLink()) return {};
+    const realRoot = realpathSync(stateDir);
+    const leaf = lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+    if (!leaf?.isFile() || leaf.isSymbolicLink() || leaf.nlink !== 1n ||
+        path.relative(realRoot, realpathSync(filePath)) !== path.basename(filePath)) return {};
+
+    const fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const opened = fstatSync(fd, { bigint: true });
+      if (opened.dev !== leaf.dev || opened.ino !== leaf.ino || opened.size > MAX_PERSISTED_SETTINGS_BYTES ||
+          realpathSync(stateDir) !== realRoot || lstatSync(filePath).isSymbolicLink()) return {};
+      return sanitizePersistedSettingsObject(JSON.parse(readFileSync(fd, 'utf8')));
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // Missing, corrupt or inaccessible persisted overrides must not prevent host startup.
+    return {};
+  }
+}
+
 function isRetryableFsLockError(err: unknown): boolean {
   const code = (err as NodeJS.ErrnoException | undefined)?.code;
   return code === 'EBUSY' || code === 'EPERM' || code === 'EACCES';
@@ -508,19 +555,12 @@ export function createFileBackedHostStorageAdapter(
   options: FileBackedHostStorageOptions,
 ): HostStorageAdapter {
   const persistState = options.persistState !== false;
-  const settingsFilePath = path.join(options.stateDir, options.settingsFileName ?? 'host-settings.json');
-
-  let persistedOverrides: Partial<ComfyScratchSettings> = {};
-  if (persistState && existsSync(settingsFilePath)) {
-    try {
-      if (statSync(settingsFilePath).size <= MAX_PERSISTED_SETTINGS_BYTES) {
-        const parsed: unknown = JSON.parse(readFileSync(settingsFilePath, 'utf8'));
-        persistedOverrides = sanitizePersistedSettingsObject(parsed);
-      }
-    } catch {
-      persistedOverrides = {};
-    }
+  const fileName = options.settingsFileName ?? 'host-settings.json';
+  if (!fileName || fileName === '.' || fileName === '..' || /[\\/:\0]/.test(fileName)) {
+    throw new SettingsValidationError('E_SETTINGS_INVALID_PATH', '设置文件名必须是宿主状态目录内的单个文件名。');
   }
+  const settingsFilePath = path.join(options.stateDir, fileName);
+  let persistedOverrides = persistState ? readInitialSettings(options.stateDir, settingsFilePath) : {};
 
   let writeChain = Promise.resolve();
 
@@ -558,29 +598,19 @@ export function createFileBackedHostStorageAdapter(
 
   const writeAtomically = async (nextOverrides: Partial<ComfyScratchSettings>): Promise<void> => {
     const payload = JSON.stringify(nextOverrides, null, 2);
-    const maxAttempts = 3;
-    let lastErr: unknown = null;
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      const tempPath = `${settingsFilePath}.tmp-${process.pid}-${randomUUID()}`;
+    for (let attempt = 1; ; attempt += 1) {
       try {
-        await mkdir(options.stateDir, { recursive: true });
-        await writeFile(tempPath, payload, { encoding: 'utf8', mode: 0o600 });
-        if (process.platform !== 'win32') {
-          await chmod(tempPath, 0o600).catch(() => {});
-        }
-        await rename(tempPath, settingsFilePath);
+        await writeFileAtomicallyWithinRealRoot({
+          rootDir: options.stateDir,
+          targetPath: settingsFilePath,
+          data: payload,
+        });
         return;
       } catch (err) {
-        lastErr = err;
-        await rm(tempPath, { force: true }).catch(() => {});
-        if (attempt < maxAttempts && isRetryableFsLockError(err)) {
-          await new Promise((resolve) => setTimeout(resolve, attempt * 25));
-          continue;
-        }
-        throw err;
+        if (attempt >= 3 || !isRetryableFsLockError(err)) throw err;
+        await new Promise((resolve) => setTimeout(resolve, attempt * 25));
       }
     }
-    throw lastErr;
   };
 
   return {

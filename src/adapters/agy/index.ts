@@ -58,7 +58,7 @@ async function runCli(): Promise<void> {
   const dataDir =
     cli.dataDir ||
     process.env.COMFY_SCRATCH_DATA_DIR?.trim() ||
-    path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'comfy-scratch');
+    path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'comfy-scratch');
   const appHtmlPath =
     cli.appHtml ||
     process.env.COMFY_SCRATCH_APP_HTML?.trim() ||

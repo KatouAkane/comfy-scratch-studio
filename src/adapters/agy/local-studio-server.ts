@@ -35,7 +35,10 @@ export const AGY_HOST_CAPABILITIES: HostCapabilities = {
 
 const MAX_ORIGIN_LENGTH = 512;
 const CONTROL_CHAR_RE = /[\r\n\0]/;
-const ALLOWED_CORS_METHODS = 'GET, POST, PUT, OPTIONS';
+const ALLOWED_CORS_METHODS = ['GET', 'POST', 'PUT', 'OPTIONS'];
+const STAGE_PATH = `${API_PREFIX}/stage`;
+const STAGE_COOKIE = 'comfy_scratch_stage_auth';
+const STAGE_PATHS = new Set([STAGE_PATH, `${STAGE_PATH}/`]);
 const ALLOWED_CORS_HEADERS = `${COMFY_SCRATCH_AUTH_TOKEN_HEADER}, ${COMFY_SCRATCH_CLIENT_CSRF_HEADER}, Content-Type`;
 
 /**
@@ -46,8 +49,7 @@ const ALLOWED_CORS_HEADERS = `${COMFY_SCRATCH_AUTH_TOKEN_HEADER}, ${COMFY_SCRATC
 const QUERY_TOKEN_GET_PATHS = new Set<string>([
   `${API_PREFIX}/api/events`,
   `${API_PREFIX}/api/media/view`,
-  `${API_PREFIX}/stage`,
-  `${API_PREFIX}/stage/`,
+  ...STAGE_PATHS,
 ]);
 
 export function generateSessionAuthToken(): string {
@@ -108,7 +110,7 @@ function getSingleHeaderString(value: string | string[] | undefined): string | n
 export function extractValidatedTokenFromRequest(
   req: IncomingMessage,
   expectedToken: string,
-): { readonly ok: boolean; readonly source?: 'header' | 'query' } {
+): { readonly ok: boolean; readonly source?: 'header' | 'query' | 'cookie' } {
   const headerToken = getSingleHeaderString(req.headers[COMFY_SCRATCH_AUTH_TOKEN_HEADER]);
   if (headerToken !== null) {
     return isTimingSafeTokenEqual(headerToken, expectedToken)
@@ -137,6 +139,14 @@ export function extractValidatedTokenFromRequest(
   }
 
   const queryTokens = urlObj.searchParams.getAll('token');
+  if (queryTokens.length === 0 && STAGE_PATHS.has(urlObj.pathname)) {
+    const cookies = (req.headers.cookie ?? '').split(';')
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.startsWith(`${STAGE_COOKIE}=`));
+    return cookies.length === 1 && isTimingSafeTokenEqual(cookies[0]!.slice(STAGE_COOKIE.length + 1), expectedToken)
+      ? { ok: true, source: 'cookie' }
+      : { ok: false };
+  }
   if (queryTokens.length !== 1) {
     return { ok: false };
   }
@@ -150,6 +160,7 @@ export interface DiscoverSharedDirOptions {
   readonly autoDiscover?: boolean;
   readonly dshHome?: string;
   readonly scanDistros?: typeof scanLocalComfyDistributions;
+  readonly scanTimeoutMs?: number;
 }
 
 /**
@@ -167,9 +178,15 @@ export async function resolveInitialAgySharedDir(
     return defaultLocalShared;
   }
 
+  let timer: NodeJS.Timeout | undefined;
   try {
     const scanFn = options.scanDistros ?? scanLocalComfyDistributions;
-    const candidates = await scanFn();
+    const candidates = await Promise.race([
+      new Promise<never[]>((resolve) => {
+        timer = setTimeout(() => resolve([]), options.scanTimeoutMs ?? 1_500);
+      }),
+      scanFn(),
+    ]);
     for (const candidate of candidates) {
       if (candidate.primaryAssetRoot && existsSync(candidate.primaryAssetRoot)) {
         return candidate.primaryAssetRoot;
@@ -177,6 +194,8 @@ export async function resolveInitialAgySharedDir(
     }
   } catch {
     // Best-effort discovery; fall through to DSH shared or plugin-data shared dir
+  } finally {
+    clearTimeout(timer);
   }
 
   const dshHome = options.dshHome ?? process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
@@ -195,6 +214,7 @@ export interface LocalStudioServerOptions {
   readonly fallbackSharedDir?: string;
   /** Enable first-boot shared-dir discovery across local ComfyUI / DSH installations (default true). */
   readonly autoDiscoverSharedDir?: boolean;
+  readonly scanTimeoutMs?: number;
   /** Override 256-bit per-session auth token (defaults to cryptographic `randomBytes(32)`). */
   readonly authToken?: string;
   /** Optional capability override (defaults to `AGY_HOST_CAPABILITIES`). */
@@ -257,6 +277,7 @@ export async function startLocalStudioServer(
     options.fallbackSharedDir?.trim() ||
     (await resolveInitialAgySharedDir({
       dataDir,
+      scanTimeoutMs: options.scanTimeoutMs,
       ...(options.autoDiscoverSharedDir !== undefined
         ? { autoDiscover: options.autoDiscoverSharedDir }
         : {}),
@@ -339,6 +360,7 @@ export async function startLocalStudioServer(
 
   const server = createServer((req, res) => {
     void (async () => {
+      res.setHeader('cross-origin-resource-policy', 'same-origin');
       // 1. Strict loopback Host header check (DNS rebinding guard)
       if (!isAllowedLoopbackHostHeader(req.headers.host, boundPort)) {
         writeJsonResponse(res, 403, { ok: false, error: 'Forbidden Host header' });
@@ -350,6 +372,12 @@ export async function startLocalStudioServer(
 
       // 2. Strict CORS preflight (NEVER Access-Control-Allow-Origin: *)
       if (method === 'OPTIONS') {
+        const requestedMethod = req.headers['access-control-request-method'];
+        if (requestedMethod !== undefined &&
+            (typeof requestedMethod !== 'string' || !ALLOWED_CORS_METHODS.includes(requestedMethod))) {
+          writeJsonResponse(res, 403, { ok: false, error: 'Forbidden CORS preflight method' });
+          return;
+        }
         if (!isValidCorsOriginHeader(rawOrigin)) {
           writeJsonResponse(res, 403, { ok: false, error: 'Forbidden CORS preflight origin' });
           return;
@@ -357,7 +385,7 @@ export async function startLocalStudioServer(
         res.statusCode = 204;
         res.setHeader('access-control-allow-origin', rawOrigin.trim());
         res.setHeader('vary', 'Origin');
-        res.setHeader('access-control-allow-methods', ALLOWED_CORS_METHODS);
+        res.setHeader('access-control-allow-methods', ALLOWED_CORS_METHODS.join(', '));
         res.setHeader('access-control-allow-headers', ALLOWED_CORS_HEADERS);
         res.setHeader('access-control-max-age', '600');
         res.setHeader('cache-control', 'no-store');
@@ -391,6 +419,9 @@ export async function startLocalStudioServer(
           res.setHeader('access-control-allow-origin', rawOrigin.trim());
           res.setHeader('vary', 'Origin');
         }
+        if (tokenCheck.source === 'query' && STAGE_PATHS.has(pathname)) {
+          res.setHeader('set-cookie', `${STAGE_COOKIE}=${authToken}; HttpOnly; SameSite=Strict; Path=${STAGE_PATH}`);
+        }
         if (pathname === `${API_PREFIX}/api/media/view`) {
           // Allow isolated MCP App iframe to render token-authenticated <img> previews
           res.setHeader('cross-origin-resource-policy', 'cross-origin');
@@ -407,6 +438,9 @@ export async function startLocalStudioServer(
       }
     })();
   });
+
+  server.headersTimeout = 15_000;
+  server.requestTimeout = 60_000;
 
   server.on('connection', (socket: Socket) => {
     activeSockets.add(socket);

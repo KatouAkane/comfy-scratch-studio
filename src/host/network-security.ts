@@ -10,6 +10,7 @@ import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import tls from 'node:tls';
 import { inflateSync } from 'node:zlib';
 import {
@@ -946,7 +947,7 @@ async function nodeProxySingleRequest(params: {
   try {
     proxy = new URL(params.proxyUrl);
   } catch {
-    throw new Error(`Invalid proxyUrl: ${params.proxyUrl}`);
+    throw new Error('Invalid proxyUrl');
   }
   if (proxy.protocol !== 'http:' && proxy.protocol !== 'https:') {
     throw new Error(`Unsupported proxy protocol: ${proxy.protocol}`);
@@ -2944,6 +2945,134 @@ export async function writeFileAtomicallyWithinRealRoot(
 /* -------------------------------------------------------------------------- */
 /* R1-17 & R1-18: Per-Path Commit Lock + Transactional `.bak` Atomic Replace  */
 /* -------------------------------------------------------------------------- */
+
+/** Coordinate DSH and MCP processes. Never follow a junction or unlink a successor's lock. */
+export async function withCrossProcessFileLock<T>(
+  realRootDir: string,
+  lockFilePath: string,
+  fn: () => Promise<T>,
+  { timeoutMs = 3_000, staleMs = 30_000 }: { timeoutMs?: number; staleMs?: number } = {},
+): Promise<T> {
+  const root = path.resolve(realRootDir);
+  const target = path.resolve(lockFilePath);
+  if (!isPathInsideRoot(root, target)) {
+    throw new PathBoundaryViolationError('锁文件超出共享根目录边界。');
+  }
+
+  await mkdir(root, { recursive: true });
+  const canonicalRoot = await realpath(root);
+  const segments = path.relative(root, target).split(path.sep);
+  const leaf = segments.pop()!;
+  const parents = new Map<string, DirectoryIdentity>();
+  const verifyParent = async (create = false) => {
+    let dir = root;
+    let canonical = canonicalRoot;
+    for (const segment of ['', ...segments]) {
+      dir = path.join(dir, segment);
+      canonical = path.join(canonical, segment);
+      if (create && segment) {
+        await mkdir(dir).catch((err: NodeJS.ErrnoException) => {
+          if (err.code !== 'EEXIST') throw err;
+        });
+      }
+      const st = await lstat(dir, { bigint: true });
+      const pinned = parents.get(dir);
+      if (!st.isDirectory() || st.isSymbolicLink() || (pinned && !sameIdentity(pinned, st)) ||
+          path.relative(canonical, await realpath(dir)) !== '') {
+        throw new PathBoundaryViolationError('锁目录身份已变化或包含符号链接、目录联接。');
+      }
+      parents.set(dir, st);
+    }
+    return path.join(canonical, leaf);
+  };
+  const lock = await verifyParent(true);
+  const inspectLock = async () => {
+    await verifyParent();
+    const st = await lstat(lock, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (st && (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1n)) {
+      throw new PathBoundaryViolationError('锁文件是链接或非常规文件。');
+    }
+    return st;
+  };
+  const removeOwned = async (owner: DirectoryIdentity) => {
+    for (let attempt = 0; ; attempt++) {
+      const entry = await inspectLock();
+      if (!entry || !sameIdentity(owner, entry)) return;
+      try {
+        await unlink(lock);
+        return;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') return;
+        if (attempt >= 5 || (code !== 'EPERM' && code !== 'EBUSY')) throw err;
+        await delay(10 * (attempt + 1));
+      }
+    }
+  };
+
+  const deadline = Date.now() + timeoutMs;
+  const expired = (entry: BigIntStats) => Date.now() - Number(entry.mtimeMs) > staleMs;
+  const reapStale = async (observed: BigIntStats) => {
+    // Serialize competing reapers so a late unlink cannot remove a newly acquired lock.
+    return withCrossProcessFileLock(root, target + '.reap', async () => {
+      const entry = await inspectLock();
+      if (!entry || !sameIdentity(observed, entry) || !expired(entry)) return;
+      const data = await readFileWithinRealRoot(root, target, { maxBytes: 1024 });
+      if (!data) return;
+      let pid: number | undefined;
+      try {
+        pid = JSON.parse(data.bytes.toString('utf8'))?.pid;
+      } catch (err) {
+        if (!(err instanceof SyntaxError)) throw err; // Crash before metadata was fully written.
+      }
+      if (pid && Number.isSafeInteger(pid) && pid > 0 && pid <= 0x7fffffff) {
+        try {
+          process.kill(pid, 0); // Long imports can exceed the stale TTL.
+          return;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ESRCH') return;
+        }
+      }
+      await removeOwned(entry);
+    }, { timeoutMs: Math.max(0, deadline - Date.now()), staleMs });
+  };
+
+  let handle: FileHandle;
+  let wait = 10;
+  for (;;) {
+    try {
+      handle = await open(lock, 'wx', 0o600);
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST' && code !== 'EPERM' && code !== 'EBUSY') throw err;
+      const entry = await inspectLock();
+      if (entry && expired(entry)) await reapStale(entry);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('共享资产写锁等待超时，请稍后重试。');
+      await delay(Math.min(wait, remaining));
+      wait = Math.min(100, wait * 2);
+      await verifyParent();
+    }
+  }
+
+  let owner: BigIntStats | undefined;
+  try {
+    owner = await handle.stat({ bigint: true });
+    const entry = await inspectLock();
+    if (!entry || !sameIdentity(owner, entry)) {
+      throw new PathBoundaryViolationError('锁文件身份已变化，已拒绝写入。');
+    }
+    await handle.writeFile(JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+    return await fn();
+  } finally {
+    await handle.close();
+    if (owner) await removeOwned(owner);
+  }
+}
 
 const activeFileCommitLocks = new Map<string, Promise<void>>();
 const heldCommitLockKeys = new AsyncLocalStorage<ReadonlySet<string>>();

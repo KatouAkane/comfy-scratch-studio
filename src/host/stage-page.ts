@@ -9,7 +9,11 @@ export const STAGE_BROADCAST_CHANNEL = 'dsh-comfy-scratch-stage';
  * Zero external CDN dependencies, zero hardcoded ports — connects via relative `./api/events`
  * SSE + `BroadcastChannel('dsh-comfy-scratch-stage')` and mirrors DSH `body[data-ds-dark-theme]`.
  */
-export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'light' | 'dark' }): string {
+export function renderStandaloneStageHtml(options?: {
+  readonly initialTheme?: 'light' | 'dark';
+  readonly scriptNonce?: string;
+  readonly bridgeAuth?: boolean;
+}): string {
   const initialDarkAttr = options?.initialTheme === 'dark' ? ' data-ds-dark-theme="true"' : '';
   const tierLabelsJson = JSON.stringify({
     safe_720p: HARDWARE_TIER_PRESETS.safe_720p.labelZh,
@@ -23,6 +27,7 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="referrer" content="no-referrer" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f172a'/%3E%3Cpath fill='%23ea580c' d='M5 6h22v7H5z'/%3E%3Cpath fill='%233b5bdb' d='M5 17h10v9H5z'/%3E%3Ccircle cx='23' cy='21.5' r='4.5' fill='%23059669'/%3E%3C/svg%3E" />
   <title>Comfy 积木工坊 · 独立预览舞台</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; }
@@ -446,7 +451,7 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
     </footer>
   </div>
 
-  <script>
+  <script${options?.scriptNonce ? ` nonce="${options.scriptNonce}"` : ''}>
     (function () {
       const TIER_LABELS = ${tierLabelsJson};
       const CHANNEL_NAME = ${JSON.stringify(STAGE_BROADCAST_CHANNEL)};
@@ -465,7 +470,22 @@ export function renderStandaloneStageHtml(options?: { readonly initialTheme?: 'l
       };
 
       const params = new URLSearchParams(window.location.search);
-      const sessionToken = (params.get('token') || '').trim();
+      let sessionToken = (params.get('token') || '').trim();
+      if (${options?.bridgeAuth === true}) {
+        const storageKey = 'comfy_scratch_stage_token';
+        const cleanUrl = new URL(window.location.href);
+        cleanUrl.searchParams.delete('token');
+        // Keep ./api/... relative to /comfy-scratch even for the /stage/ alias.
+        if (cleanUrl.pathname.endsWith('/')) cleanUrl.pathname = cleanUrl.pathname.slice(0, -1);
+        if (cleanUrl.href !== window.location.href) window.history.replaceState(null, '', cleanUrl);
+        try {
+          if (sessionToken) window.sessionStorage.setItem(storageKey, sessionToken);
+          else sessionToken = window.sessionStorage.getItem(storageKey) || '';
+        } catch (err) {
+          // Storage can be disabled by browser policy. The initial link still works in memory.
+          if (err.name !== 'SecurityError' && err.name !== 'QuotaExceededError') throw err;
+        }
+      }
       if (params.get('theme') === 'dark') {
         document.body.setAttribute('data-ds-dark-theme', 'true');
       } else if (params.get('theme') === 'light') {

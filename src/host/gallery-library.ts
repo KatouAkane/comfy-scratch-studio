@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { lstat, readdir, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -33,6 +34,7 @@ import {
   PathBoundaryViolationError,
   readFileWithinRealRoot,
   sniffSafeRasterImage,
+  withCrossProcessFileLock,
   writeFileAtomicallyWithinRealRoot,
   type WriteFileWithinRealRootParams,
 } from './network-security.js';
@@ -90,6 +92,13 @@ export interface GalleryLibraryOptions {
   readonly persistFileAtomically?: (
     params: WriteFileWithinRealRootParams,
   ) => Promise<{ readonly canonicalPath: string; readonly realRoot: string }>;
+}
+
+interface GalleryStorageLocation {
+  readonly sharedDir: string;
+  readonly galleryDir: string;
+  readonly assetsDir: string;
+  readonly indexPath: string;
 }
 
 interface GalleryStorageIdentitySnapshot {
@@ -294,12 +303,7 @@ export class GalleryLibrary {
       options.persistFileAtomically ?? writeFileAtomicallyWithinRealRoot;
   }
 
-  private async getStorageLocation(): Promise<{
-    readonly sharedDir: string;
-    readonly galleryDir: string;
-    readonly assetsDir: string;
-    readonly indexPath: string;
-  }> {
+  private async getStorageLocation(): Promise<GalleryStorageLocation> {
     const sharedDirRaw = (await this.resolveSharedDirFn()).trim();
     if (!sharedDirRaw) {
       throw new GalleryLibraryError(
@@ -517,17 +521,20 @@ export class GalleryLibrary {
     };
   }
 
-  private async ensureLoadedUnlocked(): Promise<{
-    readonly sharedDir: string;
-    readonly galleryDir: string;
-    readonly assetsDir: string;
-    readonly indexPath: string;
-  }> {
-    const location = await this.getStorageLocation();
+  private runWrite<T>(fn: (location: GalleryStorageLocation) => Promise<T>): Promise<T> {
+    return this.runExclusive(async () => {
+      const location = await this.getStorageLocation();
+      return withCrossProcessFileLock(location.sharedDir, location.indexPath + '.lock', async () => {
+        await this.ensureLoadedUnlocked(location, true);
+        return fn(location);
+      });
+    });
+  }
+
+  private async ensureLoadedUnlocked(location: GalleryStorageLocation, writing = false): Promise<void> {
     const currentIdentity = await this.inspectAndVerifyStorageIdentity(location);
-    if (sameGalleryStorageIdentity(this.loadedIdentity, currentIdentity)) {
-      return location;
-    }
+    const unchanged = sameGalleryStorageIdentity(this.loadedIdentity, currentIdentity);
+    if (!writing && unchanged) return;
 
     let shouldRunInitialBackfill = false;
     try {
@@ -557,16 +564,24 @@ export class GalleryLibrary {
         this.loadedIdentity = null;
         throw new GalleryLibraryError('E_GALLERY_PATH_BOUNDARY', err.message, 403);
       }
+      if (writing) throw err;
       this.entries = [];
       this.seenLegacyOutputFiles = new Set();
     }
 
-    if (shouldRunInitialBackfill) {
-      await this.backfillUnseenLegacyOutputsUnlocked(location);
+    if (shouldRunInitialBackfill && !unchanged && existsSync(path.join(location.sharedDir, 'output'))) {
+      // A cold list may itself migrate historical outputs. Re-read inside the write lock.
+      if (!writing) {
+        return withCrossProcessFileLock(location.sharedDir, location.indexPath + '.lock', () =>
+          this.ensureLoadedUnlocked(location, true),
+        );
+      }
+      if (await this.backfillUnseenLegacyOutputsUnlocked(location)) {
+        this.loadedIdentity = await this.inspectAndVerifyStorageIdentity(location);
+        return;
+      }
     }
-
-    this.loadedIdentity = await this.inspectAndVerifyStorageIdentity(location);
-    return location;
+    this.loadedIdentity = currentIdentity;
   }
 
   private async backfillUnseenLegacyOutputsUnlocked(location: {
@@ -727,8 +742,7 @@ export class GalleryLibrary {
     readonly importedCount: number;
     readonly allEntries: readonly GalleryArtworkRecord[];
   }> {
-    return await this.runExclusive(async () => {
-      const location = await this.ensureLoadedUnlocked();
+    return await this.runWrite(async (location) => {
       const importedCount = await this.backfillUnseenLegacyOutputsUnlocked(location);
       if (importedCount > 0) {
         this.loadedIdentity = await this.inspectAndVerifyStorageIdentity(location);
@@ -813,7 +827,7 @@ export class GalleryLibrary {
 
   async listEntries(filter?: GalleryFilterQuery): Promise<readonly GalleryArtworkRecord[]> {
     return await this.runExclusive(async () => {
-      await this.ensureLoadedUnlocked();
+      await this.ensureLoadedUnlocked(await this.getStorageLocation());
       return this.applyFilter(this.entries, filter);
     });
   }
@@ -902,8 +916,7 @@ export class GalleryLibrary {
       }
     }
 
-    return await this.runExclusive(async () => {
-      const location = await this.ensureLoadedUnlocked();
+    return await this.runWrite(async (location) => {
       const nowMs = this.now();
       const nowIso = new Date(nowMs).toISOString();
       const entryId = `gal_${nowMs.toString(36)}_${randomUUID().replace(/-/g, '').slice(0, 8)}`;
@@ -1034,8 +1047,7 @@ export class GalleryLibrary {
     if (!targetId) {
       throw new GalleryLibraryError('E_GALLERY_INVALID_INPUT', '作品 entryId 不能为空。');
     }
-    return await this.runExclusive(async () => {
-      const location = await this.ensureLoadedUnlocked();
+    return await this.runWrite(async (location) => {
       const idx = this.entries.findIndex((e) => e.entryId === targetId || e.jobId === targetId);
       if (idx < 0) {
         throw new GalleryLibraryError('E_GALLERY_NOT_FOUND', `未找到画廊作品「${targetId}」。`, 404);
@@ -1067,8 +1079,7 @@ export class GalleryLibrary {
     if (!targetId) {
       throw new GalleryLibraryError('E_GALLERY_INVALID_INPUT', '请指定要删除的画廊作品 entryId。');
     }
-    return await this.runExclusive(async () => {
-      const location = await this.ensureLoadedUnlocked();
+    return await this.runWrite(async (location) => {
       const idx = this.entries.findIndex((e) => e.entryId === targetId || e.jobId === targetId);
       if (idx < 0) {
         throw new GalleryLibraryError('E_GALLERY_NOT_FOUND', `未找到画廊作品「${targetId}」。`, 404);

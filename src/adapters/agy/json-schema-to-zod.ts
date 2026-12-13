@@ -7,9 +7,11 @@ function isRecord(value: unknown): value is JsonSchemaObject {
 }
 
 function attachDescription<T extends ZodTypeAny>(schema: T, raw: JsonSchemaObject): T {
-  return typeof raw.description === 'string' && raw.description.trim().length > 0
-    ? (schema.describe(raw.description.trim()) as T)
-    : schema;
+  const description = typeof raw.description === 'string' ? raw.description.trim() : '';
+  // JSON Schema defaults are annotations. Zod.default() would accept missing required keys.
+  const annotation = raw.default === undefined ? '' : `default: ${JSON.stringify(raw.default)}`;
+  const metadata = [description, annotation].filter(Boolean).join('\n');
+  return metadata ? schema.describe(metadata) : schema;
 }
 
 function convertEnumValues(values: readonly unknown[], raw: JsonSchemaObject): ZodTypeAny {
@@ -54,7 +56,9 @@ export function jsonSchemaToZodType(raw: unknown): ZodTypeAny {
     ? raw.oneOf
     : Array.isArray(raw.anyOf)
       ? raw.anyOf
-      : null;
+      : Array.isArray(raw.type)
+        ? raw.type.map((type) => ({ ...raw, type }))
+        : null;
   if (unionBranches && unionBranches.length > 0) {
     const mapped = unionBranches.map((branch) => jsonSchemaToZodType(branch));
     if (mapped.length === 1) {
@@ -77,6 +81,14 @@ export function jsonSchemaToZodType(raw: unknown): ZodTypeAny {
     if (typeof raw.maxLength === 'number' && Number.isFinite(raw.maxLength)) {
       s = s.max(raw.maxLength);
     }
+    if (typeof raw.pattern === 'string') {
+      try {
+        s = s.regex(new RegExp(raw.pattern, 'u'));
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        // Invalid schema patterns must not prevent the other tools from registering.
+      }
+    }
     return attachDescription(s, raw);
   }
 
@@ -87,6 +99,12 @@ export function jsonSchemaToZodType(raw: unknown): ZodTypeAny {
     }
     if (typeof raw.maximum === 'number' && Number.isFinite(raw.maximum)) {
       n = n.max(raw.maximum);
+    }
+    if (typeof raw.exclusiveMinimum === 'number' && Number.isFinite(raw.exclusiveMinimum)) {
+      n = n.gt(raw.exclusiveMinimum);
+    }
+    if (typeof raw.exclusiveMaximum === 'number' && Number.isFinite(raw.exclusiveMaximum)) {
+      n = n.lt(raw.exclusiveMaximum);
     }
     return attachDescription(n, raw);
   }
@@ -107,22 +125,29 @@ export function jsonSchemaToZodType(raw: unknown): ZodTypeAny {
     return attachDescription(arr, raw);
   }
 
-  if (schemaType === 'object' || isRecord(raw.properties)) {
-    if (isRecord(raw.properties)) {
-      const shape = jsonSchemaObjectToZodShape(raw);
-      const obj = z.object(shape);
-      return attachDescription(raw.additionalProperties === true ? obj.passthrough() : obj, raw);
-    }
-    return attachDescription(z.record(z.string(), z.unknown()), raw);
+  if (schemaType === 'object' || (schemaType === undefined && isRecord(raw.properties))) {
+    return convertObject(raw);
   }
 
   return attachDescription(z.unknown(), raw);
 }
 
-/**
- * Converts a top-level JSON Schema object `{ type: 'object', properties, required }`
- * into a Zod raw shape suitable for `McpServer.registerTool(..., { inputSchema })`.
- */
+function convertObject(raw: JsonSchemaObject): z.ZodObject<z.ZodRawShape> {
+  const obj = z.object(jsonSchemaObjectToZodShape(raw));
+  if (raw.additionalProperties === false) return attachDescription(obj.strict(), raw);
+  if (raw.additionalProperties === true || !isRecord(raw.properties)) {
+    return attachDescription(obj.passthrough(), raw);
+  }
+  return attachDescription(obj, raw);
+}
+
+/** MCP serializes Zod's default strip policy as additionalProperties: false.
+ * Register a full object and make the JSON Schema default explicit at this boundary. */
+export function jsonSchemaObjectToZod(raw: JsonSchemaObject) {
+  return convertObject({ additionalProperties: true, ...raw });
+}
+
+/** Convert individual fields, retaining required and optional key semantics. */
 export function jsonSchemaObjectToZodShape(
   raw: Record<string, unknown>,
 ): Record<string, ZodTypeAny> {

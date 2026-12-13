@@ -65,6 +65,7 @@ import {
 import {
   createFileBackedHostStorageAdapter,
   redactHostSettingsForPublic,
+  redactHostUrlForPublic,
   SettingsValidationError,
   validateAndNormalizeSettingsPatch,
   type ComfyAgentToolDefinition,
@@ -744,7 +745,12 @@ export function createHostRuntime(
       }
       return deps.runtimeTempDir
         ? path.join(deps.runtimeTempDir, 'ComfyUI-Shared-Twin')
-        : path.join(os.tmpdir(), 'dsh-comfy-scratch-shared-twin');
+        : path.join(
+            os.tmpdir(),
+            process.env.VITEST
+              ? `dsh-comfy-scratch-shared-twin-${process.pid}`
+              : 'dsh-comfy-scratch-shared-twin',
+          );
     }
   };
 
@@ -769,7 +775,12 @@ export function createHostRuntime(
     const effectiveShared = path.resolve(resolveEffectiveSharedDir());
     const twinFallbackRoot = deps.runtimeTempDir
       ? path.resolve(deps.runtimeTempDir, 'ComfyUI-Shared-Twin')
-      : path.resolve(os.tmpdir(), 'dsh-comfy-scratch-shared-twin');
+      : path.resolve(
+          os.tmpdir(),
+          process.env.VITEST
+            ? `dsh-comfy-scratch-shared-twin-${process.pid}`
+            : 'dsh-comfy-scratch-shared-twin',
+        );
     const autoPersistentRoot = deps.autoPersistentSharedDir
       ? path.resolve(deps.autoPersistentSharedDir)
       : null;
@@ -1465,7 +1476,7 @@ export function createHostRuntime(
       diskVolumes,
       dshBundledPythonPath: bundledPy,
       dshBundledPythonReady: Boolean(bundledPy),
-      comfyBaseUrl: settings.comfyBaseUrl,
+      comfyBaseUrl: redactHostUrlForPublic(settings.comfyBaseUrl),
       externalEndpointReachable: ownershipMode === 'external_attached',
       comfyCodeDir: layout.comfyCodeDir,
       mainPyExists: layout.mainPyExists,
@@ -1748,6 +1759,7 @@ const ALLOWED_MEDIA_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gi
 const ALLOWED_MEDIA_TYPES = new Set(['output', 'temp', 'input', 'gallery']);
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 const SSE_REPLAY_BUFFER_LIMIT = 64;
+const MAX_SSE_CLIENTS = 32;
 const REPLAYABLE_ALERT_EVENTS = new Set<SseEventType>(['watchdog_deadlock', 'vram_purged']);
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -2384,16 +2396,24 @@ export function mountComfyScratchHost(
 
   let batchSweepManagerRef: BatchSweepManager | null = null;
 
-  const persistAndApplyEnvOverrides = async (
-    patch: RuntimeEnvOverrides,
-  ): Promise<AppliedEnvOverrideOutcome> => {
+  const withEnvApplyLock = async <T,>(action: () => Promise<T>): Promise<T> => {
     let releaseLock!: () => void;
     const prevLock = envApplySerialChain;
     envApplySerialChain = new Promise<void>((resolve) => {
       releaseLock = resolve;
     });
     await prevLock;
+    try {
+      return await action();
+    } finally {
+      releaseLock();
+    }
+  };
 
+  const applyEnvOverridesUnlocked = async (
+    patch: RuntimeEnvOverrides,
+    commitSettings?: () => Promise<void>,
+  ): Promise<AppliedEnvOverrideOutcome> => {
     try {
       const prevOverrides: RuntimeEnvOverrides = { ...envOverrides };
       const prevSim = settings.simulatorMode;
@@ -2402,7 +2422,6 @@ export function mountComfyScratchHost(
       const prevPython = settings.pythonExecPath;
       const prevBaseUrl = settings.comfyBaseUrl;
       const prevHw = settings.configuredHardwareProfile;
-      const prevActiveWorkspace = activeWorkspace;
       const prevHasLocalDistro = cachedHasLocalDistro;
 
       const candidateOverrides: RuntimeEnvOverrides = {
@@ -2589,8 +2608,9 @@ export function mountComfyScratchHost(
           hydratedChanged,
         });
         cachedHasLocalDistro = report.discoveredDistrosCount > 0;
-        broadcastSse('env_updated', report);
-        broadcastSse('snapshot', buildSnapshotPayload());
+        // Last fallible commit. A failed settings write uses the same disk, runtime and
+        // workspace rollback as a failed environment switch, before any success event.
+        await commitSettings?.();
         return { report, curatedPacks: packs };
       } catch (applyErr) {
         envOverrides = prevOverrides;
@@ -2673,13 +2693,19 @@ export function mountComfyScratchHost(
           );
         }
         throw applyErr;
-      } finally {
-        envSwitchInProgress = false;
       }
     } finally {
-      releaseLock();
+      envSwitchInProgress = false;
     }
   };
+
+  const persistAndApplyEnvOverrides = (patch: RuntimeEnvOverrides) =>
+    withEnvApplyLock(async () => {
+      const applied = await applyEnvOverridesUnlocked(patch);
+      broadcastSse('env_updated', applied.report);
+      broadcastSse('snapshot', buildSnapshotPayload());
+      return applied;
+    });
 
   (
     runtime.bootstrapProvisioner as unknown as {
@@ -2944,8 +2970,9 @@ export function mountComfyScratchHost(
   });
   batchSweepManagerRef = batchSweepManager;
 
+  let pendingPublicSnapshot: ComfyScratchPublicSettings | undefined;
   const getPublicSettings = (): ComfyScratchPublicSettings =>
-    redactHostSettingsForPublic(settings, adapter.capabilities);
+    pendingPublicSnapshot ?? redactHostSettingsForPublic(settings, adapter.capabilities);
 
   const buildSnapshotPayload = (): Record<string, unknown> => ({
     health: buildHealthSnapshot(),
@@ -3015,6 +3042,10 @@ export function mountComfyScratchHost(
       }
       const effShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
       // Agent tools may NEVER relax an authoritative review_first gate back to auto_run!
+      if (meta?.forceReviewFirst) {
+        authoritativeGateMode = 'review_first';
+        gateModeEpoch += 1;
+      }
       const gatedNext = setGateModeOnAst(nextWorkspace, authoritativeGateMode);
       const nextRev = schedulePersistWorkspace(
         hydrateWorkspaceForInstalledKreaWeights(gatedNext, effShared, settings.simulatorMode),
@@ -3024,6 +3055,7 @@ export function mountComfyScratchHost(
       broadcastSse('workspace_updated', {
         workspace: committedAst,
         workspaceRevision: nextRev,
+        gateMode: committedAst.gateMode,
         compiled,
         ...(meta?.source ? { source: meta.source } : {}),
         ...(meta?.changedBlockIds ? { changedBlockIds: meta.changedBlockIds } : {}),
@@ -3044,6 +3076,30 @@ export function mountComfyScratchHost(
     broadcastSse('settings_updated', { settings: getPublicSettings() });
     broadcastSse('snapshot', buildSnapshotPayload());
   });
+
+  const commitStoragePatch = async (
+    patch: Partial<ComfyScratchSettings>,
+    previous: ComfyScratchSettings,
+  ): Promise<void> => {
+    const keys = Object.keys(patch) as (keyof ComfyScratchSettings)[];
+    if (!keys.length) return;
+    try {
+      await adapter.storage.writeSettingsPatch(patch);
+    } catch (err) {
+      // File-backed writes fail atomically. Compensate adapters that mutated before rejecting.
+      const current = adapter.storage.readSettings();
+      const changed = keys.filter((key) => current[key] !== previous[key]);
+      if (changed.length) {
+        try {
+          await adapter.storage.writeSettingsPatch(Object.fromEntries(changed.map((key) => [key, previous[key]])));
+        } catch {
+          throw new SettingsValidationError('E_SETTINGS_ROLLBACK_FAILED', '宿主设置写入失败，恢复原设置失败。', 500);
+        }
+      }
+      if (err instanceof PathBoundaryViolationError) throw err;
+      throw new SettingsValidationError('E_SETTINGS_PERSIST_FAILED', '宿主设置写入失败，已保留原设置。', 500);
+    }
+  };
 
   const routeHandler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     // Mandatory host-adapter authorization fence (DSH requestRejection / AGY timing-safe bearer token)
@@ -3092,43 +3148,35 @@ export function mountComfyScratchHost(
         const body = await readJsonBody(req);
         const normalized = validateAndNormalizeSettingsPatch(body);
 
-        let envUpdated = false;
-        if (normalized.comfyBaseUrlChange) {
-          const currentNormalizedUrl = settings.comfyBaseUrl.trim().replace(/\/+$/, '');
-          const candidateNormalizedUrl = normalized.comfyBaseUrlChange.comfyBaseUrl
-            .trim()
-            .replace(/\/+$/, '');
-          if (candidateNormalizedUrl !== currentNormalizedUrl) {
-            await persistAndApplyEnvOverrides({
-              comfyBaseUrl: normalized.comfyBaseUrlChange.comfyBaseUrl,
-              ...(normalized.comfyBaseUrlChange.allowRemoteComfyBaseUrl
-                ? { allowRemoteComfyBaseUrl: true }
-                : {}),
-            });
-            envUpdated = true;
+        await withEnvApplyLock(async () => {
+          const previous = { ...adapter.storage.readSettings() };
+          const commit = () => commitStoragePatch(normalized.storagePatch, previous);
+          const change = normalized.comfyBaseUrlChange;
+          if (change && change.comfyBaseUrl !== settings.comfyBaseUrl.trim().replace(/\/+$/, '')) {
+            // Hide the provisional URL from GET and incidental snapshots during backend probes.
+            pendingPublicSnapshot = getPublicSettings();
+            let applied: AppliedEnvOverrideOutcome;
+            try {
+              applied = await applyEnvOverridesUnlocked(change, commit);
+            } finally {
+              pendingPublicSnapshot = undefined;
+            }
+            broadcastSse('env_updated', applied.report);
+          } else {
+            await commit();
           }
-        }
-
-        if (Object.keys(normalized.storagePatch).length > 0) {
-          await adapter.storage.writeSettingsPatch(normalized.storagePatch);
-        }
-
-        // Trigger immediate live runtime policy hot-reload (Watchdog & Proxy read live getters from `settings`)
-        await runtime.processManager.syncPriorityPolicy().catch(() => {});
-        runtime.queueScheduler.rescheduleAutoPurge();
-
-        const publicSettings = getPublicSettings();
-        broadcastSse('settings_updated', { settings: publicSettings });
-        if (!envUpdated) {
+          await runtime.processManager.syncPriorityPolicy().catch(() => {});
+          runtime.queueScheduler.rescheduleAutoPurge();
+          const publicSettings = getPublicSettings();
+          broadcastSse('settings_updated', { settings: publicSettings });
           broadcastSse('snapshot', buildSnapshotPayload());
-        }
-
-        sendJson(res, 200, {
-          ok: true,
-          settings: publicSettings,
-          health: buildHealthSnapshot(),
-          updatedSecretKeys: normalized.updatedSecretKeys,
-          clearedSecretKeys: normalized.clearedSecretKeys,
+          sendJson(res, 200, {
+            ok: true,
+            settings: publicSettings,
+            health: buildHealthSnapshot(),
+            updatedSecretKeys: normalized.updatedSecretKeys,
+            clearedSecretKeys: normalized.clearedSecretKeys,
+          });
         });
         return;
       }
@@ -3155,10 +3203,18 @@ export function mountComfyScratchHost(
           if (method === 'GET' && (pathname === `${API_PREFIX}/stage` || pathname === `${API_PREFIX}/stage/`)) {
             const themeParam = urlObj.searchParams.get('theme');
             const initialTheme = themeParam === 'dark' ? 'dark' : 'light';
-            const html = renderStandaloneStageHtml({ initialTheme });
+            const scriptNonce = randomUUID().replaceAll('-', '');
+            const html = renderStandaloneStageHtml({ initialTheme, scriptNonce, bridgeAuth: auth.tokenAuthenticated });
             res.statusCode = 200;
             res.setHeader('content-type', 'text/html; charset=utf-8');
             res.setHeader('cache-control', 'no-store');
+            res.setHeader('referrer-policy', 'no-referrer');
+            res.setHeader('x-content-type-options', 'nosniff');
+            res.setHeader('x-frame-options', 'DENY');
+            res.setHeader('content-security-policy', [
+              "default-src 'none'", `script-src 'nonce-${scriptNonce}'`, "style-src 'unsafe-inline'",
+              "connect-src 'self'", "img-src 'self' data: blob:", "base-uri 'none'", "frame-ancestors 'none'",
+            ].join('; '));
             res.end(html);
             return;
           }
@@ -5685,6 +5741,12 @@ export function mountComfyScratchHost(
           }
 
           if (method === 'GET' && pathname === `${API_PREFIX}/api/events`) {
+            if (sseClients.size >= MAX_SSE_CLIENTS) {
+              sendJson(res, 429, { ok: false, error: 'SSE 连接数已达上限。' });
+              return;
+            }
+            req.setTimeout?.(0);
+            res.setTimeout?.(0);
             res.statusCode = 200;
             res.setHeader('content-type', 'text/event-stream; charset=utf-8');
             res.setHeader('cache-control', 'no-store, no-transform');
@@ -5693,6 +5755,9 @@ export function mountComfyScratchHost(
             res.flushHeaders?.();
 
             sseClients.add(res);
+            const removeClient = () => sseClients.delete(res);
+            if (res.once) res.once('close', removeClient);
+            else req.on('close', removeClient);
             const lastEventIdHeader = req.headers['last-event-id'];
             const lastSeq = Number.parseInt(
               Array.isArray(lastEventIdHeader) ? (lastEventIdHeader[0] ?? '') : (lastEventIdHeader ?? ''),
@@ -5710,9 +5775,6 @@ export function mountComfyScratchHost(
               }
             }
 
-            req.on('close', () => {
-              sseClients.delete(res);
-            });
             return;
           }
 

@@ -116,6 +116,7 @@ export interface HostToolsController {
       readonly changedBlockIds?: readonly string[];
       readonly actionSummaryZh?: string;
       readonly awaitingUserApproval?: boolean;
+      readonly forceReviewFirst?: boolean;
     },
   ): CompileOutput;
   broadcastSse<T>(type: SseEventType, payload: T): void;
@@ -3764,6 +3765,8 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
       const action = args.action === 'apply_sanitized' ? 'apply_sanitized' : 'inspect';
       const rawWorkflowJson = typeof args.workflowJson === 'string' ? args.workflowJson : '';
       const workflowJson = rawWorkflowJson.trim();
+      // Only in-process callers can supply a Buffer. The public DSH/MCP schema stays JSON-only.
+      const workflowBytes = Buffer.isBuffer(args.workflowBytes) ? args.workflowBytes : undefined;
       const rawFilePath = typeof args.filePath === 'string' ? args.filePath.trim() : '';
       const explicitName = typeof args.filename === 'string' ? args.filename.trim() : '';
 
@@ -3780,24 +3783,22 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
           controller.maxWorkflowImportBytes ?? MAX_WORKFLOW_IMPORT_BYTES,
         );
         let report;
-        if (workflowJson) {
-          const utf8Bytes = Buffer.byteLength(rawWorkflowJson, 'utf8');
-          if (utf8Bytes > maxWorkflowBytes) {
+        if (workflowBytes || workflowJson) {
+          const size = workflowBytes?.byteLength ?? Buffer.byteLength(rawWorkflowJson, 'utf8');
+          if (size > maxWorkflowBytes) {
             return {
               ok: false,
               action,
               appliedToCanvas: false,
               autoRunExemptBlocked: true,
-              summaryZh: `安全拦截：工作流 JSON 文本大小（${utf8Bytes} UTF-8 bytes）超过上限（${maxWorkflowBytes} bytes），已拒绝解析。`,
+              summaryZh: `安全拦截：工作流大小（${size} bytes）超过上限（${maxWorkflowBytes} bytes），已拒绝解析。`,
               report: null,
             };
           }
           report = inspectWorkflowFn(
-            {
-              kind: 'json_text',
-              jsonText: rawWorkflowJson,
-              filename: explicitName || 'agent-workflow.json',
-            },
+            workflowBytes
+              ? { kind: 'bytes', bytes: workflowBytes, filename: explicitName }
+              : { kind: 'json_text', jsonText: rawWorkflowJson, filename: explicitName || 'agent-workflow.json' },
             { installedCustomNodeIds, inflateZlibBytes },
           );
         } else if (rawFilePath) {
@@ -3919,6 +3920,7 @@ export function createComfyAgentTools(controller: HostToolsController): readonly
             source: 'agent_tool',
             actionSummaryZh: report.headlineZh,
             awaitingUserApproval: true,
+            forceReviewFirst: true,
           });
           appliedToCanvas = true;
         } else {

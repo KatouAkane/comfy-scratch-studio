@@ -1109,7 +1109,12 @@ export class QueueScheduler {
         accessSync(configured);
         return configured;
       } catch {
-        return path.join(os.tmpdir(), 'dsh-comfy-scratch-shared-twin');
+        return path.join(
+          os.tmpdir(),
+          process.env.VITEST
+            ? `dsh-comfy-scratch-shared-twin-${process.pid}`
+            : 'dsh-comfy-scratch-shared-twin',
+        );
       }
     }
     return configured;

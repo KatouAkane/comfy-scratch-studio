@@ -5,6 +5,7 @@ import {
   isPathInsideRoot,
   PathBoundaryViolationError,
   readFileWithinRealRoot,
+  withCrossProcessFileLock,
   writeFileAtomicallyWithinRealRoot,
   type WriteFileWithinRealRootParams,
 } from './network-security.js';
@@ -141,6 +142,11 @@ export interface PresetLibraryOptions {
   ) => Promise<{ readonly canonicalPath: string; readonly realRoot: string }>;
 }
 
+interface PresetStorageLocation {
+  readonly sharedDir: string;
+  readonly filePath: string;
+}
+
 interface StorageIdentitySnapshot {
   readonly filePath: string;
   readonly sharedDirRealPath: string | null;
@@ -192,10 +198,7 @@ export class PresetLibrary {
       options.persistFileAtomically ?? writeFileAtomicallyWithinRealRoot;
   }
 
-  private async getStorageLocation(): Promise<{
-    readonly sharedDir: string;
-    readonly filePath: string;
-  }> {
+  private async getStorageLocation(): Promise<PresetStorageLocation> {
     const sharedDirRaw = (await this.resolveSharedDirFn()).trim();
     if (!sharedDirRaw) {
       throw new PresetLibraryError('E_PRESET_INVALID_INPUT', '未配置有效的 ComfyUI-Shared 目录，无法读写自定义模板。');
@@ -363,18 +366,22 @@ export class PresetLibrary {
     };
   }
 
-  private async ensureLoadedUnlocked(): Promise<{
-    readonly sharedDir: string;
-    readonly filePath: string;
-  }> {
-    const location = await this.getStorageLocation();
+  private runWrite<T>(fn: (location: PresetStorageLocation) => Promise<T>): Promise<T> {
+    return this.runExclusive(async () => {
+      const location = await this.getStorageLocation();
+      return withCrossProcessFileLock(location.sharedDir, location.filePath + '.lock', async () => {
+        await this.ensureLoadedUnlocked(location, true);
+        return fn(location);
+      });
+    });
+  }
+
+  private async ensureLoadedUnlocked(location: PresetStorageLocation, writing = false): Promise<void> {
     const { sharedDir, filePath } = location;
 
     // R2-09: ALWAYS verify shared root & templates directory identity BEFORE hitting cache!
     const currentIdentity = await this.inspectAndVerifyStorageIdentity(location);
-    if (sameStorageIdentity(this.loadedIdentity, currentIdentity)) {
-      return location;
-    }
+    if (!writing && sameStorageIdentity(this.loadedIdentity, currentIdentity)) return;
     try {
       const read = await readFileWithinRealRoot(sharedDir, filePath);
       if (!read) {
@@ -404,10 +411,10 @@ export class PresetLibrary {
         this.loadedIdentity = null;
         throw new PresetLibraryError('E_PRESET_PATH_BOUNDARY', err.message, 403);
       }
+      if (writing) throw err;
       this.presets = [];
     }
-    this.loadedIdentity = await this.inspectAndVerifyStorageIdentity(location);
-    return location;
+    this.loadedIdentity = currentIdentity;
   }
 
   private async persistUnlocked(
@@ -443,7 +450,7 @@ export class PresetLibrary {
 
   async listPresets(): Promise<readonly CustomStylePresetRecord[]> {
     return await this.runExclusive(async () => {
-      await this.ensureLoadedUnlocked();
+      await this.ensureLoadedUnlocked(await this.getStorageLocation());
       return [...this.presets];
     });
   }
@@ -502,8 +509,7 @@ export class PresetLibrary {
       .map((b) => String(b.params.loraName ?? '').trim())
       .filter(Boolean);
 
-    return await this.runExclusive(async () => {
-      const location = await this.ensureLoadedUnlocked();
+    return await this.runWrite(async (location) => {
       const nowIso = new Date(this.now()).toISOString();
 
       const explicitId = params.presetId?.trim() ? slugifyPresetId(params.presetId) : '';
@@ -588,8 +594,7 @@ export class PresetLibrary {
       );
     }
 
-    return await this.runExclusive(async () => {
-      const location = await this.ensureLoadedUnlocked();
+    return await this.runWrite(async (location) => {
       const lower = target.toLowerCase();
       const idx = this.presets.findIndex(
         (p) => p.presetId === target || p.labelZh.trim().toLowerCase() === lower,
