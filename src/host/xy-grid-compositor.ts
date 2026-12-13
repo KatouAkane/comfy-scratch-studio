@@ -1,3 +1,4 @@
+import { rasterizePosterGlyph } from './poster-glyphs.js';
 import { deflateSync, inflateSync } from 'node:zlib';
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -541,16 +542,6 @@ const FONT_5X7: Readonly<Record<string, readonly [number, number, number, number
   '~': [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00],
 };
 
-function sanitizeToCleanAscii(raw: string, fallback = 'CELL'): string {
-  const cleaned = raw
-    .replace(/×/g, 'x')
-    .replace(/·/g, '|')
-    .replace(/[^\x20-\x7e]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return cleaned.length > 0 ? cleaned : fallback;
-}
-
 type RgbColor = readonly [number, number, number];
 
 function fillRect(
@@ -609,52 +600,42 @@ function drawBitmapText(
   color: RgbColor,
   align: 'left' | 'center' = 'center',
 ): void {
-  const safe = sanitizeToCleanAscii(text, '');
-  if (!safe || boxW <= 4 || boxH <= 4) return;
-
-  const glyphAdvance = 6 * scale;
-  const maxChars = Math.max(1, Math.floor((boxW - 8) / glyphAdvance));
-  const display =
-    safe.length > maxChars
-      ? maxChars >= 4
-        ? `${safe.slice(0, maxChars - 3)}...`
-        : safe.slice(0, maxChars)
-      : safe;
-
-  const textW = display.length * glyphAdvance - scale;
-  const textH = 7 * scale;
-  const startX =
-    align === 'left'
-      ? Math.floor(boxX + 10)
-      : Math.floor(boxX + Math.max(4, (boxW - textW) / 2));
-  const startY = Math.floor(boxY + Math.max(2, (boxH - textH) / 2));
-
-  const [r, g, b] = color;
-  for (let i = 0; i < display.length; i += 1) {
-    const ch = display[i]!;
-    const rows = FONT_5X7[ch] ?? FONT_5X7['?']!;
-    const gx = startX + i * glyphAdvance;
-    for (let ry = 0; ry < 7; ry += 1) {
-      const mask = rows[ry]!;
-      for (let rx = 0; rx < 5; rx += 1) {
-        if ((mask & (1 << (4 - rx))) === 0) continue;
-        const px0 = gx + rx * scale;
-        const py0 = startY + ry * scale;
-        for (let sy = 0; sy < scale; sy += 1) {
-          const py = py0 + sy;
-          if (py < 0 || py >= canvasH) continue;
-          for (let sx = 0; sx < scale; sx += 1) {
-            const px = px0 + sx;
-            if (px < 0 || px >= canvasW) continue;
-            const dst = (py * canvasW + px) * 4;
-            canvas[dst] = r;
-            canvas[dst + 1] = g;
-            canvas[dst + 2] = b;
-            canvas[dst + 3] = 255;
+  const chars = Array.from(text.trim().replace(/\s+/gu, ' '));
+  const available = boxW - (align === 'left' ? 20 : 8);
+  const size = Math.max(15, Math.min(boxH - 4, scale === 1 ? 15 : 24,
+    Math.floor(available / Math.max(1, chars.length)) - 2));
+  const advance = (ch: string) => FONT_5X7[ch] ? 6 * scale : size + 2;
+  const display: string[] = [];
+  let width = 0;
+  for (const ch of chars) {
+    if (width + advance(ch) > available) {
+      while (display.length && width + 18 * scale > available) width -= advance(display.pop()!);
+      display.push('.', '.', '.');
+      width += 18 * scale;
+      break;
+    }
+    display.push(ch);
+    width += advance(ch);
+  }
+  let x = Math.floor(boxX + (align === 'left' ? 10 : (boxW - width) / 2));
+  for (const ch of display) {
+    const rows = FONT_5X7[ch];
+    const y = Math.floor(boxY + (boxH - (rows ? 7 * scale : size)) / 2);
+    if (rows) {
+      for (let ry = 0; ry < 7; ry++) {
+        for (let rx = 0; rx < 5; rx++) {
+          if (rows[ry]! & (1 << (4 - rx))) {
+            fillRect(canvas, canvasW, canvasH, x + rx * scale, y + ry * scale, scale, scale, color);
           }
         }
       }
+    } else {
+      const mask = rasterizePosterGlyph(ch, size);
+      for (let i = 0; i < mask.length; i++) {
+        if (mask[i]) fillRect(canvas, canvasW, canvasH, x + i % size, y + Math.floor(i / size), 1, 1, color);
+      }
     }
+    x += advance(ch);
   }
 }
 

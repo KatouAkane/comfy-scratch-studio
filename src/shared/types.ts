@@ -1372,7 +1372,8 @@ export interface GalleryArtworkRecord {
   readonly loraNames: readonly string[];
   readonly imageUrls: readonly string[];
   readonly beforeReferenceImageUrl?: string;
-  readonly workspaceSnapshot: ScratchWorkspaceAst;
+  readonly workspaceId?: string;
+  readonly workspaceSnapshot?: ScratchWorkspaceAst;
 }
 
 export interface GalleryFilterQuery {

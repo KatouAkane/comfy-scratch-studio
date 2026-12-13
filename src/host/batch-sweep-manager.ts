@@ -823,13 +823,19 @@ export class BatchSweepManager {
                   : 'EMPTY',
         }));
 
+        const header = (label: string) => {
+          const variant = tracker.plan.promptVariantLegend.find(item => item.code === label);
+          if (variant) return label + ' · ' + variant.text;
+          return label.replace(/^Steps=/, '步数 ').replace(/^Seed=/, '种子 ')
+            .replace(/^Den=/, '重绘 ').replace(/^Tier=/, '档位 ');
+        };
         const composed = composeXyGridPosterPng({
-          titleAscii: buildPosterTitleAscii(tracker.plan),
+          titleAscii: tracker.plan.titleZh + ' · ' + buildPosterTitleAscii(tracker.plan),
           rows: tracker.plan.rows,
           cols: tracker.plan.cols,
-          xHeaders: tracker.plan.xHeaders,
+          xHeaders: tracker.plan.xHeaders.map(header),
           ...(tracker.plan.yHeaders.length > 0 && tracker.plan.mode === 'xy_grid'
-            ? { yHeaders: tracker.plan.yHeaders }
+            ? { yHeaders: tracker.plan.yHeaders.map(header) }
             : {}),
           cells: posterInputs,
         });
@@ -861,7 +867,7 @@ export class BatchSweepManager {
           posterGalleryEntryId = archived.entry.entryId;
           this.onGalleryUpdated?.({
             entries: archived.allEntries,
-            latestEntry: archived.entry,
+            latestEntry: archived.allEntries[0] ?? null,
           });
         }
       } catch (err) {

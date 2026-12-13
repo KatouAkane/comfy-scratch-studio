@@ -24,37 +24,37 @@ export interface ModelCategoryMeta {
 export const BOOTSTRAP_MODEL_CATEGORIES: readonly ModelCategoryMeta[] = [
   {
     id: 'anime_illustration',
-    labelZh: '🎨 二次元·插画·番剧',
+    labelZh: '二次元·插画·番剧',
     badgeZh: '二次元三强',
     summaryZh: '6G/8G/16G 显卡全通吃，覆盖厚涂光影、高上限画师串与清新日漫赛璐璐三大流派',
   },
   {
     id: 'photoreal_oriental',
-    labelZh: '📷 写实摄影·人像·东方国风',
+    labelZh: '写实摄影·人像·东方国风',
     badgeZh: '写实三强',
     summaryZh: '免显存换页秒出好莱坞电影商业大片、毛孔级真实人像与汉服东方纪实审美',
   },
   {
     id: 'fast_concept',
-    labelZh: '⚡ 低显存极速·游戏原画',
+    labelZh: '低显存极速·游戏原画',
     badgeZh: '闪电出图',
     summaryZh: '6~8 步极速采样，轻薄本/低显存也能快速生成奇幻原画与 2.5D 概念图',
   },
   {
     id: 'multimodal_llm',
-    labelZh: '🎬 新一代多模态自然语言',
+    labelZh: '新一代多模态自然语言',
     badgeZh: '共享 CLIP/VAE 去重',
     summaryZh: 'Krea 2 / Qwen-Image 自然语言叙事与中英文字海报底座，自动共享 Qwen3VL 与 VAE 免重复下载',
   },
   {
     id: 'controlnet_models',
-    labelZh: '🎯 ControlNet 精准控图权重',
+    labelZh: 'ControlNet 精准控图权重',
     badgeZh: '一合一通吃',
     summaryZh: '单文件 Union ProMax 通吃姿态骨骼、线稿边缘、空间景深与涂鸦控图，搭配控图积木开箱即用',
   },
   {
     id: 'essential_kit',
-    labelZh: '✨ 超分与防黑图增强微包',
+    labelZh: '超分与防黑图增强微包',
     badgeZh: '黄金配套',
     summaryZh: '配齐保底档纯像素 4x 双超分模型与 SDXL FP16 防溢出黑图修复版 VAE',
   },
@@ -621,7 +621,7 @@ export function evaluatePackGpuFit(
   if (pack.recommendationPaused || pack.sourceVerificationStatus === 'unverified_paused') {
     return {
       fitBadgeKind: 'swap_warning',
-      fitBadgeZh: '⏸ 暂缓推荐（上游架构与摘要待核验）',
+      fitBadgeZh: '暂缓推荐（上游架构与摘要待核验）',
       defaultRecommended: false,
     };
   }
@@ -649,7 +649,7 @@ export function evaluatePackGpuFit(
   if (pack.packId === 'essential_upscale_vae_kit') {
     return {
       fitBadgeKind: 'recommended_best',
-      fitBadgeZh: '✨ 必备增强 · 全显卡通用',
+      fitBadgeZh: '必备增强 · 全显卡通用',
       defaultRecommended: true,
     };
   }
@@ -657,7 +657,7 @@ export function evaluatePackGpuFit(
   if (pack.packId === 'controlnet_union_sdxl_promax') {
     return {
       fitBadgeKind: 'recommended_best',
-      fitBadgeZh: '🎯 一合一通吃线稿/骨骼/景深 · 6G+ 可跑',
+      fitBadgeZh: '一合一通吃线稿/骨骼/景深 · 6G+ 可跑',
       defaultRecommended: false,
     };
   }
@@ -666,13 +666,13 @@ export function evaluatePackGpuFit(
     if (vramGb >= 11.5) {
       return {
         fitBadgeKind: 'smooth_fit',
-        fitBadgeZh: '🎯 12G+ 多模态一合一精准控图',
+        fitBadgeZh: '12G+ 多模态一合一精准控图',
         defaultRecommended: false,
       };
     }
     return {
       fitBadgeKind: 'swap_warning',
-      fitBadgeZh: '⚠ 建议 >=12G 显存开启多模态控图',
+      fitBadgeZh: '建议 >=12G 显存开启多模态控图',
       defaultRecommended: false,
     };
   }
@@ -681,13 +681,13 @@ export function evaluatePackGpuFit(
     if (gpu.vendor === 'nvidia' && gpu.isBlackwellSm120) {
       return {
         fitBadgeKind: 'recommended_best',
-        fitBadgeZh: '⚡ RTX 50系 NVFP4 硬件加速首选',
+        fitBadgeZh: 'RTX 50系 NVFP4 硬件加速首选',
         defaultRecommended: true,
       };
     }
     return {
       fitBadgeKind: 'blackwell_exclusive',
-      fitBadgeZh: '🔒 需 RTX 50系 Blackwell 架构支持',
+      fitBadgeZh: '需 RTX 50系 Blackwell 架构支持',
       defaultRecommended: false,
     };
   }
@@ -696,7 +696,7 @@ export function evaluatePackGpuFit(
     if (gpu.vendor === 'nvidia' && gpu.isBlackwellSm120) {
       return {
         fitBadgeKind: 'smooth_fit',
-        fitBadgeZh: '✅ 可选 GGUF Q4 量化（50系推荐优先选 NVFP4）',
+        fitBadgeZh: '可选 GGUF Q4 量化（50系推荐优先选 NVFP4）',
         defaultRecommended: false,
       };
     }
@@ -705,27 +705,27 @@ export function evaluatePackGpuFit(
       if (vramGb >= 11.5) {
         return {
           fitBadgeKind: 'recommended_best',
-          fitBadgeZh: `🚀 ${genTag}无原生 FP8 硬件加速，GGUF Q4 往往更轻快 · 需启用 ComfyUI-GGUF`,
+          fitBadgeZh: `${genTag}无原生 FP8 硬件加速，GGUF Q4 往往更轻快 · 需启用 ComfyUI-GGUF`,
           defaultRecommended: false,
         };
       }
       return {
         fitBadgeKind: 'recommended_best',
-        fitBadgeZh: `🚀 6G/8G 且${genTag}无原生 FP8 硬件加速，GGUF Q4 更轻快 · 需启用 ComfyUI-GGUF`,
+        fitBadgeZh: `6G/8G 且${genTag}无原生 FP8 硬件加速，GGUF Q4 更轻快 · 需启用 ComfyUI-GGUF`,
         defaultRecommended: false,
       };
     }
     if (archFamily === 'intel_arc_xpu' && vramGb >= 7.5) {
       return {
         fitBadgeKind: 'recommended_best',
-        fitBadgeZh: '🚀 Intel Arc 独显优选 GGUF Q4 量化 · 需启用 ComfyUI-GGUF',
+        fitBadgeZh: 'Intel Arc 独显优选 GGUF Q4 量化 · 需启用 ComfyUI-GGUF',
         defaultRecommended: false,
       };
     }
     if (vramGb >= 5.8 && vramGb < 11.5) {
       return {
         fitBadgeKind: 'recommended_best',
-        fitBadgeZh: '🚀 6G/8G 跑多模态首选 · 需启用 ComfyUI-GGUF',
+        fitBadgeZh: '6G/8G 跑多模态首选 · 需启用 ComfyUI-GGUF',
         defaultRecommended: false,
       };
     }
@@ -734,16 +734,16 @@ export function evaluatePackGpuFit(
         fitBadgeKind: 'smooth_fit',
         fitBadgeZh:
           vramGb >= 22
-            ? '✅ 极省显存备用版（24G+ 推荐直选 FP8 全驻留满血版）'
+            ? '极省显存备用版（24G+ 推荐直选 FP8 全驻留满血版）'
             : !supportsNativeFp8
-              ? '✅ 无原生 FP8 硬件加速，GGUF Q4 往往更轻快 · 需启用 ComfyUI-GGUF'
-              : '✅ 极省显存量化版（12G+ 亦可直选 FP8 满血版）',
+              ? '无原生 FP8 硬件加速，GGUF Q4 往往更轻快 · 需启用 ComfyUI-GGUF'
+              : '极省显存量化版（12G+ 亦可直选 FP8 满血版）',
         defaultRecommended: false,
       };
     }
     return {
       fitBadgeKind: 'swap_warning',
-      fitBadgeZh: '⚠ 建议 >=6G 显存配合 ComfyUI-GGUF 运行',
+      fitBadgeZh: '建议 >=6G 显存配合 ComfyUI-GGUF 运行',
       defaultRecommended: false,
     };
   }
@@ -752,40 +752,40 @@ export function evaluatePackGpuFit(
     if (gpu.vendor === 'nvidia' && gpu.isBlackwellSm120 && vramGb < 12) {
       return {
         fitBadgeKind: 'swap_warning',
-        fitBadgeZh: '💡 8G 50系卡建议改选上方 NVFP4 专享版',
+        fitBadgeZh: '8G 50系卡建议改选上方 NVFP4 专享版',
         defaultRecommended: false,
       };
     }
     if (vramGb >= 22) {
       return {
         fitBadgeKind: 'recommended_best',
-        fitBadgeZh: '🚀 24G+ 全驻留零换页满血直出',
+        fitBadgeZh: '24G+ 全驻留零换页满血直出',
         defaultRecommended: true,
       };
     }
     if (vramGb >= 11.5) {
       const tightPfSuffix =
-        vramGb < 18 && tightPagefile ? ' · ⚠ 页文件 <12G，17.4GB 大模型存在换出风险' : '';
+        vramGb < 18 && tightPagefile ? ' · 页文件 <12G，17.4GB 大模型存在换出风险' : '';
       if (isAmpereOrTuring) {
         return {
           fitBadgeKind: 'smooth_fit',
-          fitBadgeZh: `✅ 12G+ 可运行（30/20系无原生 FP8 硬件加速，可对比 GGUF Q4）${tightPfSuffix}`,
+          fitBadgeZh: `12G+ 可运行（30/20系无原生 FP8 硬件加速，可对比 GGUF Q4）${tightPfSuffix}`,
           defaultRecommended: true,
         };
       }
       if (archFamily === 'intel_arc_xpu') {
         return {
           fitBadgeKind: 'smooth_fit',
-          fitBadgeZh: `✅ 12G+ Arc 独显可运行（无原生 FP8，推荐优先 GGUF Q4）${tightPfSuffix}`,
+          fitBadgeZh: `12G+ Arc 独显可运行（无原生 FP8，推荐优先 GGUF Q4）${tightPfSuffix}`,
           defaultRecommended: false,
         };
       }
       const baseText =
         gpu.vendor === 'amd'
           ? vramGb >= 15
-            ? '✅ 完美适配你的 AMD 16G 大显存'
-            : '✅ 适配 AMD 12G+ 显存'
-          : '✅ 12G+ 显存满血流畅运行';
+            ? '完美适配你的 AMD 16G 大显存'
+            : '适配 AMD 12G+ 显存'
+          : '12G+ 显存满血流畅运行';
       return {
         fitBadgeKind: 'recommended_best',
         fitBadgeZh: `${baseText}${tightPfSuffix}`,
@@ -795,8 +795,8 @@ export function evaluatePackGpuFit(
     return {
       fitBadgeKind: 'swap_warning',
       fitBadgeZh: tightPagefile
-        ? '⚠ <12G 显存且页文件 <12G，17.4GB 大模型换出风险高（建议选 GGUF Q4）'
-        : '⚠ <12G 显存会触发内存换页降速',
+        ? '<12G 显存且页文件 <12G，17.4GB 大模型换出风险高（建议选 GGUF Q4）'
+        : '<12G 显存会触发内存换页降速',
       defaultRecommended: false,
     };
   }
@@ -805,24 +805,24 @@ export function evaluatePackGpuFit(
     if (vramGb >= 22) {
       return {
         fitBadgeKind: 'recommended_best',
-        fitBadgeZh: '🚀 24G+ 全驻留零换页满血直出 · 与 Krea 2 共享 CLIP/VAE',
+        fitBadgeZh: '24G+ 全驻留零换页满血直出 · 与 Krea 2 共享 CLIP/VAE',
         defaultRecommended: true,
       };
     }
     if (vramGb >= 11.5) {
       const tightPfSuffix =
-        vramGb < 18 && tightPagefile ? ' · ⚠ 页文件 <12G 存在换出风险' : '';
+        vramGb < 18 && tightPagefile ? ' · 页文件 <12G 存在换出风险' : '';
       return {
         fitBadgeKind: 'smooth_fit',
-        fitBadgeZh: `✅ 12G+ 推荐 · 与 Krea 2 共享 CLIP/VAE${tightPfSuffix}`,
+        fitBadgeZh: `12G+ 推荐 · 与 Krea 2 共享 CLIP/VAE${tightPfSuffix}`,
         defaultRecommended: vramGb >= 15,
       };
     }
     return {
       fitBadgeKind: 'swap_warning',
       fitBadgeZh: tightPagefile
-        ? '⚠ <12G 显存且页文件 <12G，建议 >=12G 显存再启用'
-        : '⚠ 建议 >=12G 显存（共享 CLIP/VAE 免重下）',
+        ? '<12G 显存且页文件 <12G，建议 >=12G 显存再启用'
+        : '建议 >=12G 显存（共享 CLIP/VAE 免重下）',
       defaultRecommended: false,
     };
   }
@@ -835,14 +835,14 @@ export function evaluatePackGpuFit(
   ) {
     return {
       fitBadgeKind: 'recommended_best',
-      fitBadgeZh: vramGb <= 8.5 ? '🚀 6G/8G 免换页秒出高优推荐' : '✅ 全显卡丝滑直出推荐',
+      fitBadgeZh: vramGb <= 8.5 ? '6G/8G 免换页秒出高优推荐' : '全显卡丝滑直出推荐',
       defaultRecommended: true,
     };
   }
 
   return {
     fitBadgeKind: 'smooth_fit',
-    fitBadgeZh: '✅ 6G+ 显存丝滑运行',
+    fitBadgeZh: '6G+ 显存丝滑运行',
     defaultRecommended: pack.packId === 'helloworld_xl_70' || pack.packId === 'noobai_xl_v11',
   };
 }

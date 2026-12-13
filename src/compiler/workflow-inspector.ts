@@ -113,7 +113,7 @@ export interface InspectWildWorkflowOptions {
   readonly maxTotalChunks?: number;
   /** R2-03: Maximum PNG text chunks (`tEXt`/`zTXt`/`iTXt`) allowed in a file. */
   readonly maxTextChunks?: number;
-  /** R2-03: Maximum occurrences allowed per canonical metadata key (`prompt`/`workflow`). */
+  /** R2-03: Maximum occurrences allowed per canonical metadata key. */
   readonly maxDuplicateKeyOccurrences?: number;
   readonly nowIso?: string;
 }
@@ -128,6 +128,7 @@ export interface ExtractPngMetadataOptions {
 
 export interface ExtractedPngComfyMeta {
   readonly textMap: Readonly<Record<string, string>>;
+  readonly scratchAstRaw?: string;
   readonly promptRaw?: string;
   readonly workflowRaw?: string;
 }
@@ -219,7 +220,8 @@ export function extractComfyMetadataFromPng(
     options?.maxDuplicateKeyOccurrences ?? DEFAULT_MAX_PNG_DUPLICATE_KEY_OCCURRENCES,
   );
 
-  const resolveNeededKey = (rawKey: string): 'prompt' | 'workflow' | null => {
+  const resolveNeededKey = (rawKey: string): 'prompt' | 'workflow' | 'comfy_scratch_ast' | null => {
+    if (rawKey === 'comfy_scratch_ast') return rawKey;
     if (rawKey === 'prompt' || rawKey === 'Prompt') return 'prompt';
     if (rawKey === 'workflow' || rawKey === 'Workflow') return 'workflow';
     return null;
@@ -227,7 +229,9 @@ export function extractComfyMetadataFromPng(
 
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const textMap: Record<string, string> = {};
-  const seenKeyCounts: Record<'prompt' | 'workflow', number> = { prompt: 0, workflow: 0 };
+  const seenKeyCounts: Record<'prompt' | 'workflow' | 'comfy_scratch_ast', number> = {
+    prompt: 0, workflow: 0, comfy_scratch_ast: 0,
+  };
   let totalDecodedBytes = 0;
   let totalChunkCount = 0;
   let textChunkCount = 0;
@@ -235,7 +239,7 @@ export function extractComfyMetadataFromPng(
   let offset = 8;
 
   const consumeBudgetAndRecord = (
-    canonicalKey: 'prompt' | 'workflow',
+    canonicalKey: 'prompt' | 'workflow' | 'comfy_scratch_ast',
     rawKey: string,
     mode: 'raw' | 'zlib',
     payload: Uint8Array,
@@ -386,7 +390,8 @@ export function extractComfyMetadataFromPng(
 
   const promptRaw = textMap.prompt ?? textMap.Prompt;
   const workflowRaw = textMap.workflow ?? textMap.Workflow;
-  if (!promptRaw && !workflowRaw) {
+  const scratchAstRaw = textMap.comfy_scratch_ast;
+  if (!scratchAstRaw && !promptRaw && !workflowRaw) {
     if (sawCompressedChunkWithoutInflater) {
       throw new WorkflowInspectError(
         'E_WORKFLOW_PNG_COMPRESSED_UNSUPPORTED',
@@ -403,6 +408,7 @@ export function extractComfyMetadataFromPng(
 
   return {
     textMap,
+    ...(scratchAstRaw ? { scratchAstRaw } : {}),
     ...(promptRaw ? { promptRaw } : {}),
     ...(workflowRaw ? { workflowRaw } : {}),
   };
@@ -867,18 +873,21 @@ export function inspectAndSanitizeWildWorkflow(
           : {}),
       });
       sourceFormat = 'png_embedded';
-      pngChunkSource =
-        pngMeta.promptRaw && pngMeta.workflowRaw
+      if (pngMeta.scratchAstRaw) {
+        const ast = parseJsonString(pngMeta.scratchAstRaw, 'PNG 内嵌积木配方');
+        if (isScratchWorkspaceRecord(ast)) importedScratchWs = ast as unknown as ScratchWorkspaceAst;
+      }
+      if (pngMeta.promptRaw || pngMeta.workflowRaw) {
+        pngChunkSource = pngMeta.promptRaw && pngMeta.workflowRaw
           ? 'prompt_and_workflow'
-          : pngMeta.promptRaw
-            ? 'prompt_only'
-            : 'workflow_only';
+          : pngMeta.promptRaw ? 'prompt_only' : 'workflow_only';
+      }
 
-      if (pngMeta.promptRaw) {
+      if (!importedScratchWs && pngMeta.promptRaw) {
         const promptObj = parseJsonString(pngMeta.promptRaw, 'PNG 内嵌 prompt 元数据');
         rawGraph = tryExtractApiPromptGraph(promptObj);
       }
-      if (!rawGraph && pngMeta.workflowRaw) {
+      if (!importedScratchWs && !rawGraph && pngMeta.workflowRaw) {
         const wfObj = parseJsonString(pngMeta.workflowRaw, 'PNG 内嵌 workflow 元数据');
         if (isScratchWorkspaceRecord(wfObj)) {
           importedScratchWs = wfObj as unknown as ScratchWorkspaceAst;
@@ -998,6 +1007,42 @@ export function inspectAndSanitizeWildWorkflow(
       }
     }
 
+    // Inspect disconnected and disabled drafts too. They may be reattached after import.
+    const strippedUnsafeWeights: string[] = [];
+    const weightKeys = new Set([
+      'ckptName', 'unetName', 'clipName', 'vaeName', 'externalVaeName',
+      'loraName', 'controlNetName', 'upscaleModelName', 'detectorModelName',
+    ]);
+    for (const [bid, block] of Object.entries(fixedBlocks)) {
+      const params = { ...block.params };
+      for (const [key, raw] of Object.entries(params)) {
+        if (!weightKeys.has(key) || typeof raw !== 'string' || !raw.trim()) continue;
+        const allowed = key === 'unetName' || key === 'clipName'
+          ? /\.(safetensors|gguf)$/i : /\.safetensors$/i;
+        if (allowed.test(raw.trim()) && !raw.includes('..')) continue;
+        strippedUnsafeWeights.push(raw);
+        const fallback = BLOCK_CATALOG[block.kind]?.defaultParams[key];
+        params[key] = typeof fallback === 'string' && allowed.test(fallback) ? fallback : '';
+        if (!initialCompile.diagnostics.some(d =>
+          d.blockId === bid && d.severity === 'BLOCK' && diagToCategory(d.code) === 'security_weight'
+        )) {
+          findings.push({
+            id: 'weight_' + findings.length,
+            category: 'security_weight',
+            severity: 'SECURITY_BLOCK',
+            titleZh: '已移除不安全的权重引用',
+            beforeSummaryZh: raw,
+            afterActionZh: '已恢复安全默认值。',
+            nodeRef: bid,
+          });
+        }
+      }
+      // Do not let an empty detector name implicitly reload a pickle-based default.
+      fixedBlocks[bid] = block.params.detectorModelName && !params.detectorModelName
+        ? { ...block, params, disabled: true }
+        : { ...block, params };
+    }
+
     const sanitizedWs: ScratchWorkspaceAst = {
       ...importedScratchWs,
       gateMode: 'review_first',
@@ -1015,7 +1060,7 @@ export function inspectAndSanitizeWildWorkflow(
     // Record resolved fixes (present in initial BLOCKs, gone after final compile)
     const initialBlockDiags = initialCompile.diagnostics.filter((d) => d.severity === 'BLOCK');
     const recordedCfgBlockIds = new Set<string>();
-    let resolvedCount = 0;
+    let resolvedCount = findings.length;
     for (const diag of initialBlockDiags) {
       const key = `${diag.code}::${diag.blockId ?? ''}`;
       if (remainingBlockKeys.has(key)) continue;
@@ -1115,7 +1160,7 @@ export function inspectAndSanitizeWildWorkflow(
         detectedBaseModel: null,
         usesGgufQuantization: false,
         keptSafeLoras: [],
-        strippedUnsafeWeights: [],
+        strippedUnsafeWeights,
         unsupportedCustomNodesSkipped: [],
         requiredCustomNodeIds: [],
         missingCustomNodeIds: [],

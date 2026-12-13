@@ -1,3 +1,5 @@
+import { deflateSync, inflateSync } from 'node:zlib';
+import { injectSanitizedScratchAstIntoPng } from '../compiler/png-ast-codec.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { lstat, readdir, realpath, unlink } from 'node:fs/promises';
@@ -66,6 +68,105 @@ interface StoredGalleryIndexFileV1 {
   readonly updatedAt: string;
   readonly entries: readonly GalleryArtworkRecord[];
   readonly seenLegacyOutputFiles?: readonly string[];
+}
+
+interface StoredGalleryIndexFileV2 {
+  readonly schemaVersion: 2;
+  readonly updatedAt: string;
+  readonly entries: readonly Pick<GalleryArtworkRecord, 'entryId' | 'workspaceId' | 'jobId' | 'starred'>[];
+  /** Parallel array of display fields only. Compress repeated URLs, prompts and model names together. */
+  readonly summariesDeflate: string;
+  readonly seenLegacyOutputFiles?: readonly string[];
+}
+
+type GalleryRecipe = GalleryArtworkRecord & { readonly workspaceSnapshot: ScratchWorkspaceAst };
+
+function summary({ workspaceSnapshot, ...entry }: GalleryArtworkRecord): GalleryArtworkRecord {
+  return { ...entry, workspaceId: workspaceSnapshot?.workspaceId ?? entry.workspaceId };
+}
+
+function unpackIndex(index: StoredGalleryIndexFileV1 | StoredGalleryIndexFileV2): GalleryArtworkRecord[] {
+  if (!index || typeof index !== 'object') {
+    throw new GalleryLibraryError('E_GALLERY_INVALID_INPUT', '画廊索引损坏，已停止写入。');
+  }
+  let entries: readonly GalleryArtworkRecord[];
+  if (index.schemaVersion === 2) {
+    if (typeof index.summariesDeflate !== 'string' || !Array.isArray(index.entries)) {
+      throw new GalleryLibraryError('E_GALLERY_INVALID_INPUT', '画廊索引摘要缺失或损坏。');
+    }
+    const fields = JSON.parse(inflateSync(Buffer.from(index.summariesDeflate, 'base64'), {
+      maxOutputLength: 16 * 1024 * 1024,
+    }).toString('utf8'));
+    if (!Array.isArray(fields) || fields.length !== index.entries.length) {
+      throw new GalleryLibraryError('E_GALLERY_INVALID_INPUT', '画廊摘要数量不匹配。');
+    }
+    entries = index.entries.map((header, i) => summary({ ...fields[i], ...header }));
+  } else if (index.schemaVersion === 1) {
+    entries = index.entries;
+  } else {
+    throw new GalleryLibraryError('E_GALLERY_INVALID_INPUT', '无法识别的画廊索引版本。');
+  }
+  if (!Array.isArray(entries) || !entries.every(isValidGalleryRecord)) {
+    throw new GalleryLibraryError('E_GALLERY_INVALID_INPUT', '画廊索引损坏，已停止写入。');
+  }
+  return [...entries];
+}
+
+function recipePath(location: GalleryStorageLocation, id: string): string {
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) {
+    throw new GalleryLibraryError('E_GALLERY_PATH_BOUNDARY', '配方标识无效。', 403);
+  }
+  return path.join(location.galleryDir, 'recipes', id + '.json');
+}
+
+// Pin the directory and file identities before committing a removal. An index
+// rename changes the parent clock, so recheck identity, not timestamps, afterwards.
+async function prepareRecipeRemoval(location: GalleryStorageLocation, id: string) {
+  const target = recipePath(location, id);
+  const file = await readFileWithinRealRoot(location.sharedDir, target);
+  if (!file) return null;
+  const dir = path.dirname(file.realPath);
+  const chain = [path.dirname(dir), dir, file.realPath];
+  const pinned = await Promise.all(chain.map(p => lstat(p, { bigint: true })));
+  return async () => {
+    for (const [i, name] of chain.entries()) {
+      const stat = await lstat(name, { bigint: true });
+      if (stat.isSymbolicLink() || stat.dev !== pinned[i]!.dev || stat.ino !== pinned[i]!.ino ||
+          path.relative(name, await realpath(name)) !== '') {
+        throw new GalleryLibraryError('E_GALLERY_PATH_BOUNDARY', '配方路径标识已变化，拒绝删除。', 403);
+      }
+    }
+    await unlink(file.realPath);
+  };
+}
+
+async function loadRecipe(location: GalleryStorageLocation, entry: GalleryArtworkRecord): Promise<GalleryRecipe> {
+  if (entry.workspaceSnapshot) return { ...summary(entry), workspaceSnapshot: entry.workspaceSnapshot };
+  let file: { readonly bytes: Buffer; readonly realPath: string } | null;
+  try {
+    file = await readFileWithinRealRoot(location.sharedDir, recipePath(location, entry.entryId));
+  } catch (err) {
+    if (err instanceof PathBoundaryViolationError) {
+      throw new GalleryLibraryError('E_GALLERY_PATH_BOUNDARY', err.message, 403);
+    }
+    throw err;
+  }
+  if (!file) throw new GalleryLibraryError('E_GALLERY_NOT_FOUND', '作品配方文件缺失。', 404);
+  let workspaceSnapshot: ScratchWorkspaceAst;
+  try {
+    workspaceSnapshot = JSON.parse(file.bytes.toString('utf8')) as ScratchWorkspaceAst;
+  } catch {
+    throw new GalleryLibraryError('E_GALLERY_INVALID_INPUT', '作品配方文件损坏。');
+  }
+  if (
+    !workspaceSnapshot ||
+    typeof workspaceSnapshot !== 'object' ||
+    workspaceSnapshot.workspaceId !== entry.workspaceId ||
+    !workspaceSnapshot.blocks?.[workspaceSnapshot.rootHatId]
+  ) {
+    throw new GalleryLibraryError('E_GALLERY_INVALID_INPUT', '作品配方与索引不匹配。');
+  }
+  return { ...entry, workspaceSnapshot };
 }
 
 export class GalleryLibraryError extends Error {
@@ -270,8 +371,7 @@ function isValidGalleryRecord(raw: unknown): raw is GalleryArtworkRecord {
     typeof r.seed === 'number' &&
     Array.isArray(r.imageUrls) &&
     r.imageUrls.length > 0 &&
-    r.workspaceSnapshot !== null &&
-    typeof r.workspaceSnapshot === 'object'
+    (typeof r.workspaceId === 'string' || (r.workspaceSnapshot !== null && typeof r.workspaceSnapshot === 'object'))
   );
 }
 
@@ -521,7 +621,7 @@ export class GalleryLibrary {
     };
   }
 
-  private runWrite<T>(fn: (location: GalleryStorageLocation) => Promise<T>): Promise<T> {
+  private withLockedIndex<T>(fn: (location: GalleryStorageLocation) => Promise<T>): Promise<T> {
     return this.runExclusive(async () => {
       const location = await this.getStorageLocation();
       return withCrossProcessFileLock(location.sharedDir, location.indexPath + '.lock', async () => {
@@ -544,12 +644,8 @@ export class GalleryLibrary {
         this.seenLegacyOutputFiles = new Set();
         shouldRunInitialBackfill = true;
       } else {
-        const parsed = JSON.parse(read.bytes.toString('utf8')) as Partial<StoredGalleryIndexFileV1>;
-        if (Array.isArray(parsed.entries)) {
-          this.entries = parsed.entries.filter(isValidGalleryRecord);
-        } else {
-          this.entries = [];
-        }
+        const parsed = JSON.parse(read.bytes.toString('utf8')) as StoredGalleryIndexFileV1 | StoredGalleryIndexFileV2;
+        this.entries = unpackIndex(parsed);
         if (Array.isArray(parsed.seenLegacyOutputFiles)) {
           this.seenLegacyOutputFiles = new Set(
             parsed.seenLegacyOutputFiles.filter((f): f is string => typeof f === 'string' && f.length > 0),
@@ -635,6 +731,7 @@ export class GalleryLibrary {
     const importedRecords: GalleryArtworkRecord[] = [];
     const writtenAssets: string[] = [];
     const nextSeen = new Set(this.seenLegacyOutputFiles);
+    const beforeCommit = this.entries;
 
     try {
       for (const item of capped) {
@@ -663,7 +760,7 @@ export class GalleryLibrary {
             kind: 'bytes',
             filename: item.name,
             bytes: read.bytes,
-          });
+          }, { inflateZlibBytes: (data, limit) => inflateSync(data, { maxOutputLength: limit }) });
           if (inspected.compileVerifiedOk && inspected.sanitizedWorkspace) {
             recoveredWs = inspected.sanitizedWorkspace;
           }
@@ -724,12 +821,20 @@ export class GalleryLibrary {
       const merged = [...this.entries, ...importedRecords].sort((a, b) =>
         b.createdAt.localeCompare(a.createdAt),
       );
-      const cappedMerged = merged.slice(0, this.maxEntries);
+      const cappedMerged = [...merged];
+      while (cappedMerged.length > this.maxEntries) {
+        const index = cappedMerged.findLastIndex((entry) => !entry.starred);
+        if (index < 0) break;
+        cappedMerged.splice(index, 1);
+      }
       await this.persistIndexUnlocked(location, cappedMerged, [...nextSeen]);
-      this.entries = cappedMerged;
+      const retained = collectReferencedAssetFilenames(this.entries);
+      const removed = collectReferencedAssetFilenames(merged);
+      await this.safeUnlinkAssetsUnlocked(location, [...removed].filter(name => !retained.has(name)));
       this.seenLegacyOutputFiles = nextSeen;
       return importedRecords.length;
     } catch (err) {
+      if (this.entries !== beforeCommit) throw err; // Index committed. Never remove live assets.
       await this.safeUnlinkAssetsUnlocked(location, writtenAssets);
       if (err instanceof PathBoundaryViolationError) {
         throw new GalleryLibraryError('E_GALLERY_PATH_BOUNDARY', err.message, 403);
@@ -742,14 +847,14 @@ export class GalleryLibrary {
     readonly importedCount: number;
     readonly allEntries: readonly GalleryArtworkRecord[];
   }> {
-    return await this.runWrite(async (location) => {
+    return await this.withLockedIndex(async (location) => {
       const importedCount = await this.backfillUnseenLegacyOutputsUnlocked(location);
       if (importedCount > 0) {
         this.loadedIdentity = await this.inspectAndVerifyStorageIdentity(location);
       }
       return {
         importedCount,
-        allEntries: [...this.entries],
+        allEntries: this.getCachedList(),
       };
     });
   }
@@ -765,25 +870,58 @@ export class GalleryLibrary {
     seenLegacyOverride?: readonly string[],
   ): Promise<void> {
     const seenList = seenLegacyOverride ?? [...this.seenLegacyOutputFiles];
-    const payload: StoredGalleryIndexFileV1 = {
-      schemaVersion: 1,
+    const summaries = candidateEntries.map(summary);
+    const entries = summaries.map(({ entryId, workspaceId, jobId, starred }) => ({
+      entryId, workspaceId, jobId, starred,
+    }));
+    const displayFields = summaries.map(({ entryId, workspaceId, jobId, starred, ...fields }) => fields);
+    const payload: StoredGalleryIndexFileV2 = {
+      schemaVersion: 2,
       updatedAt: new Date(this.now()).toISOString(),
-      entries: candidateEntries,
-      ...(seenList.length > 0 ? { seenLegacyOutputFiles: seenList } : {}),
+      entries,
+      summariesDeflate: deflateSync(JSON.stringify(displayFields)).toString('base64'),
+      seenLegacyOutputFiles: seenList,
     };
+    // The v1 snapshot remains authoritative until the atomic index rename.
+    // Replaying an interrupted migration can safely reuse already written bodies.
+    const staged: string[] = [];
+    const keep = new Set(entries.map(entry => entry.entryId));
+    const removals: Array<() => Promise<void>> = [];
     try {
+      for (const entry of this.entries) {
+        if (keep.has(entry.entryId)) continue;
+        const remove = await prepareRecipeRemoval(location, entry.entryId);
+        if (remove) removals.push(remove);
+      }
+      for (const { entryId, workspaceSnapshot } of candidateEntries) {
+        if (!workspaceSnapshot) continue;
+        const targetPath = recipePath(location, entryId);
+        const existing = await readFileWithinRealRoot(location.sharedDir, targetPath);
+        const data = JSON.stringify(stripTransientWorkspaceFields(workspaceSnapshot));
+        if (existing?.bytes.toString('utf8') === data) continue;
+        await writeFileAtomicallyWithinRealRoot({
+          rootDir: location.sharedDir, targetPath, data, encoding: 'utf8',
+        });
+        if (!existing) staged.push(entryId);
+      }
       await this.persistFileAtomicallyFn({
         rootDir: location.sharedDir,
         targetPath: location.indexPath,
-        data: `${JSON.stringify(payload, null, 2)}\n`,
+        data: JSON.stringify(payload) + '\n',
         encoding: 'utf8',
       });
     } catch (err) {
+      for (const id of staged) {
+        const remove = await prepareRecipeRemoval(location, id);
+        if (remove) await remove();
+      }
       if (err instanceof PathBoundaryViolationError) {
         throw new GalleryLibraryError('E_GALLERY_PATH_BOUNDARY', err.message, 403);
       }
       throw err;
     }
+    this.entries = summaries;
+    for (const remove of removals) await remove();
   }
 
   private async safeUnlinkAssetsUnlocked(
@@ -822,13 +960,20 @@ export class GalleryLibrary {
   }
 
   getCachedList(): readonly GalleryArtworkRecord[] {
-    return [...this.entries];
+    return this.entries.map(summary);
   }
 
-  async listEntries(filter?: GalleryFilterQuery): Promise<readonly GalleryArtworkRecord[]> {
-    return await this.runExclusive(async () => {
+  async listEntries(filter?: GalleryFilterQuery & { includeSnapshots?: boolean }): Promise<readonly GalleryArtworkRecord[]> {
+    if (filter?.includeSnapshots) {
+      return this.withLockedIndex(async location => {
+        const result: GalleryRecipe[] = [];
+        for (const entry of this.applyFilter(this.entries, filter)) result.push(await loadRecipe(location, entry));
+        return result;
+      });
+    }
+    return this.runExclusive(async () => {
       await this.ensureLoadedUnlocked(await this.getStorageLocation());
-      return this.applyFilter(this.entries, filter);
+      return this.applyFilter(this.getCachedList(), filter);
     });
   }
 
@@ -862,11 +1007,21 @@ export class GalleryLibrary {
     });
   }
 
-  async findEntry(entryIdOrJobId: string): Promise<GalleryArtworkRecord | null> {
+  async getEntryRecipe(entryIdOrJobId: string): Promise<GalleryRecipe | null> {
     const query = entryIdOrJobId.trim();
     if (!query) return null;
-    const list = await this.listEntries();
-    return list.find((e) => e.entryId === query || e.jobId === query) ?? null;
+    return this.withLockedIndex(async location => {
+      const entry = this.entries.find(e => e.entryId === query || e.jobId === query);
+      return entry ? loadRecipe(location, entry) : null;
+    });
+  }
+
+  async findEntry(entryIdOrJobId: string): Promise<GalleryRecipe | null> {
+    return this.getEntryRecipe(entryIdOrJobId);
+  }
+
+  async restoreEntry(entryId: string): Promise<GalleryRecipe | null> {
+    return this.getEntryRecipe(entryId);
   }
 
   /**
@@ -882,7 +1037,7 @@ export class GalleryLibrary {
     readonly fallbackBeforeReferenceImageUrl?: string;
     readonly titleZh?: string;
   }): Promise<{
-    readonly entry: GalleryArtworkRecord;
+    readonly entry: GalleryRecipe;
     readonly allEntries: readonly GalleryArtworkRecord[];
   }> {
     if (!params.outputImages || params.outputImages.length === 0) {
@@ -916,7 +1071,7 @@ export class GalleryLibrary {
       }
     }
 
-    return await this.runWrite(async (location) => {
+    return await this.withLockedIndex(async (location) => {
       const nowMs = this.now();
       const nowIso = new Date(nowMs).toISOString();
       const entryId = `gal_${nowMs.toString(36)}_${randomUUID().replace(/-/g, '').slice(0, 8)}`;
@@ -932,7 +1087,9 @@ export class GalleryLibrary {
           await this.persistFileAtomicallyFn({
             rootDir: location.sharedDir,
             targetPath: path.join(location.assetsDir, filename),
-            data: item.bytes,
+            data: item.ext === '.png'
+              ? injectSanitizedScratchAstIntoPng(item.bytes, params.workspaceSnapshot)
+              : item.bytes,
           });
           writtenAssetNames.push(filename);
           imageUrls.push(buildGalleryAssetViewUrl(filename));
@@ -962,7 +1119,8 @@ export class GalleryLibrary {
         updatedAt: nowIso,
       });
 
-      const record: GalleryArtworkRecord = {
+      const record: GalleryRecipe = {
+        workspaceId: sanitizedWorkspace.workspaceId,
         entryId,
         jobId: params.job.jobId,
         createdAt: params.job.finishedAt ?? nowIso,
@@ -988,7 +1146,7 @@ export class GalleryLibrary {
       ];
 
       // Auto-evict oldest UNSTARRED entries beyond maxEntries; starred entries are ALWAYS exempt
-      const evicted: GalleryArtworkRecord[] = [];
+      const evicted = this.entries.filter(entry => entry.jobId === params.job.jobId);
       while (candidate.length > this.maxEntries) {
         let evictIdx = -1;
         for (let i = candidate.length - 1; i >= 0; i -= 1) {
@@ -1004,15 +1162,15 @@ export class GalleryLibrary {
         if (removed) evicted.push(removed);
       }
 
-      // R2-18: Commit atomic index write FIRST before updating in-memory cache
+      const beforeCommit = this.entries;
       try {
         await this.persistIndexUnlocked(location, candidate);
       } catch (err) {
+        if (this.entries !== beforeCommit) throw err; // Only roll back pre-commit failures.
         await this.safeUnlinkAssetsUnlocked(location, writtenAssetNames);
         throw err;
       }
 
-      this.entries = candidate;
       this.loadedIdentity = await this.inspectAndVerifyStorageIdentity(location);
 
       if (evicted.length > 0) {
@@ -1047,7 +1205,7 @@ export class GalleryLibrary {
     if (!targetId) {
       throw new GalleryLibraryError('E_GALLERY_INVALID_INPUT', '作品 entryId 不能为空。');
     }
-    return await this.runWrite(async (location) => {
+    return await this.withLockedIndex(async (location) => {
       const idx = this.entries.findIndex((e) => e.entryId === targetId || e.jobId === targetId);
       if (idx < 0) {
         throw new GalleryLibraryError('E_GALLERY_NOT_FOUND', `未找到画廊作品「${targetId}」。`, 404);
@@ -1061,10 +1219,9 @@ export class GalleryLibrary {
 
       // R2-18: Only update memory cache AFTER atomic index commit succeeds
       await this.persistIndexUnlocked(location, candidate);
-      this.entries = candidate;
       this.loadedIdentity = await this.inspectAndVerifyStorageIdentity(location);
       return {
-        entry: updated,
+        entry: summary(updated),
         allEntries: [...this.entries],
       };
     });
@@ -1079,7 +1236,7 @@ export class GalleryLibrary {
     if (!targetId) {
       throw new GalleryLibraryError('E_GALLERY_INVALID_INPUT', '请指定要删除的画廊作品 entryId。');
     }
-    return await this.runWrite(async (location) => {
+    return await this.withLockedIndex(async (location) => {
       const idx = this.entries.findIndex((e) => e.entryId === targetId || e.jobId === targetId);
       if (idx < 0) {
         throw new GalleryLibraryError('E_GALLERY_NOT_FOUND', `未找到画廊作品「${targetId}」。`, 404);
@@ -1089,7 +1246,6 @@ export class GalleryLibrary {
 
       // R2-18: Commit index removal first, then clean unreferenced asset files
       await this.persistIndexUnlocked(location, candidate);
-      this.entries = candidate;
       this.loadedIdentity = await this.inspectAndVerifyStorageIdentity(location);
 
       const stillReferenced = collectReferencedAssetFilenames(this.entries);
@@ -1183,6 +1339,9 @@ export class GalleryLibrary {
     },
   ): ScratchWorkspaceAst {
     const nowIso = new Date(this.now()).toISOString();
+    if (!entry.workspaceSnapshot) {
+      throw new GalleryLibraryError('E_GALLERY_INVALID_INPUT', '请先读取作品配方。');
+    }
     let restored = stripTransientWorkspaceFields(entry.workspaceSnapshot, {
       forceReviewFirst: options?.forceReviewFirst !== false,
       updatedAt: nowIso,
