@@ -1,3 +1,4 @@
+import { expandCustomMacroGroups } from '../compiler/macro-expander.js';
 import { isVideo, videoDiagnostics } from '../compiler/motion.js';
 import { safeWeight } from '../compiler/creative-guards.js';
 import { referenceInputs } from '../compiler/creative-guards.js';
@@ -207,6 +208,7 @@ export interface PinnedLoraArtifact {
 
 export interface QueueSchedulerOptions {
   readonly getVramGb?: () => number;
+  readonly getRemoteBackend?:()=> 'cuda'|'rocm'|'unknown'|undefined;
   readonly getEnabledNodes?: () => Promise<readonly string[]>;
   readonly settings: QueueSchedulerSettingsView;
   readonly comfyClient: ComfyClient;
@@ -257,6 +259,7 @@ type BackendSubmitPhase = 'not_submitted' | 'submitting' | 'unknown_submitted' |
 interface InternalJobEntry {
   record: QueueJobRecord;
   readonly lane: QueueLane;
+  readonly originalWorkspace?:ScratchWorkspaceAst;
   readonly workspaceSnapshot: ScratchWorkspaceAst;
   comfyPrompt: ComfyPromptGraph;
   /** R2-15: Immutable enqueue-time frozen mask/inpaint-base bindings (never re-read from mutable inputDir). */
@@ -435,7 +438,7 @@ export async function verifyPromptGgufAssetsOnDisk(
 }
 
 /** Check large model files without buffering multi-GiB weights in the host. */
-export async function verifyCreativeWeights(prompt: ComfyPromptGraph, root: string) {
+export async function verifyCreativeWeights(prompt: ComfyPromptGraph, root: string, remoteCatalog?:Record<string,unknown>) {
   const folders: Record<string,string[]> = {
     unet_name: ['unet','diffusion_models'], clip_name: ['clip','text_encoders'],
     clip_name1: ['clip','text_encoders'], clip_name2: ['clip','text_encoders'],
@@ -446,6 +449,13 @@ export async function verifyCreativeWeights(prompt: ComfyPromptGraph, root: stri
       const name = node.inputs[key];
       if (name === undefined) continue;
       if (!safeWeight(name, true)) throw new Error('非法权重文件名：' + key);
+      if (remoteCatalog) {
+        const definition = remoteCatalog[node.class_type] as {input?:{required?:Record<string,unknown[]>}} | undefined;
+        const choices = definition?.input?.required?.[key]?.[0];
+        if (!Array.isArray(choices) || !choices.some(v=>typeof v==='string' && v.replace(/\\/g,'/')===String(name).replace(/\\/g,'/')))
+          throw Error('远程节点未列出所需权重，请在云端核对模型目录：'+String(name));
+        continue;
+      }
       const candidates = node.class_type === 'CLIPVisionLoader' ? ['clip_vision'] : dirs;
       let found = false;
       for (const dir of candidates) {
@@ -698,9 +708,11 @@ export class QueueScheduler {
   private readonly unsubscribeBackendState: () => void;
 
   private readonly getVramGb?: () => number;
+  private readonly getRemoteBackend?:()=> 'cuda'|'rocm'|'unknown'|undefined;
   private readonly getEnabledNodes?: () => Promise<readonly string[]>;
   constructor(options: QueueSchedulerOptions) {
     this.getVramGb = options.getVramGb;
+    this.getRemoteBackend = options.getRemoteBackend;
     this.getEnabledNodes = options.getEnabledNodes;
     this.settings = options.settings;
     this.comfyClient = options.comfyClient;
@@ -1717,13 +1729,14 @@ export class QueueScheduler {
       );
     }
     const targetQueue: QueueLane = params.targetQueue ?? 'normal';
+    const expanded = expandCustomMacroGroups(params.workspace);
     const maskCheck = this.resolveMaskMetricsForWorkspace(
-      params.workspace,
+      expanded.workspace,
       params.measuredMasks,
       params.measuredInputImages,
     );
-    const compiled = compileWorkspaceAst(maskCheck.workspace, {
-      vramGb: this.getVramGb?.(),
+    const compiled = compileWorkspaceAst(Object.keys(expanded.expandedBlockOwnerMap).length ? params.workspace : maskCheck.workspace, {
+      vramGb: this.getVramGb?.(), backend:this.getRemoteBackend?.(),
       ...(params.seedOverride !== undefined ? { seedOverride: params.seedOverride } : {}),
       ...(maskCheck.measuredMasks ? { measuredMasks: maskCheck.measuredMasks } : {}),
       ...(maskCheck.measuredInputImages
@@ -1808,6 +1821,7 @@ export class QueueScheduler {
       record: jobRecord,
       lane: targetQueue,
       workspaceSnapshot: applySeedToWorkspace(maskCheck.workspace, compiled.seed),
+      ...(Object.keys(expanded.expandedBlockOwnerMap).length && {originalWorkspace:applySeedToWorkspace(params.workspace,compiled.seed)}),
       comfyPrompt: prompt,
       ...(maskCheck.measuredMasks ? { boundMeasuredMasks: maskCheck.measuredMasks } : {}),
       ...(maskCheck.measuredInputImages
@@ -2771,7 +2785,7 @@ export class QueueScheduler {
             void Promise.resolve(
               this.onJobSucceeded({
                 job: finalizedRecord,
-                workspaceSnapshot: entry.workspaceSnapshot,
+                workspaceSnapshot: entry.originalWorkspace ?? entry.workspaceSnapshot,
                 outputImages: [...collectedImages],
               }),
             )
@@ -2981,7 +2995,7 @@ export class QueueScheduler {
         };
 
         const initialCompiled = compileWorkspaceAst(preSubmitMask.workspace, {
-            installedCustomNodeIds, vramGb: this.getVramGb?.(),
+            installedCustomNodeIds, vramGb: this.getVramGb?.(), backend:this.getRemoteBackend?.(),
           seedOverride: entry.record.seed,
           ...(boundMeasuredMasks ? { measuredMasks: boundMeasuredMasks } : {}),
           ...(boundMeasuredInputImages ? { measuredInputImages: boundMeasuredInputImages } : {}),
@@ -3090,7 +3104,7 @@ export class QueueScheduler {
           }
 
           const boundCompiled = compileWorkspaceAst(preSubmitMask.workspace, {
-            installedCustomNodeIds, vramGb: this.getVramGb?.(),
+            installedCustomNodeIds, vramGb: this.getVramGb?.(), backend:this.getRemoteBackend?.(),
             seedOverride: entry.record.seed,
             ...(boundMeasuredMasks ? { measuredMasks: boundMeasuredMasks } : {}),
             ...(boundMeasuredInputImages
@@ -3291,7 +3305,8 @@ export class QueueScheduler {
       let effectivePrompt = entry.comfyPrompt;
       if (this.settings.simulatorMode === 'disabled') {
         if (Object.values(entry.comfyPrompt).some(n => /^(DualCLIPLoader|WanImageToVideo|IPAdapter|TextEncodeQwenImageEdit)/.test(n.class_type)))
-          await verifyCreativeWeights(entry.comfyPrompt,activeSharedRoot);
+          await verifyCreativeWeights(entry.comfyPrompt,activeSharedRoot,
+            this.processManager.remoteAttached ? await this.comfyClient.getObjectInfo() : undefined);
         let normalizeWindowsBackslash = false;
         if (process.platform === 'win32' && typeof this.comfyClient.getObjectInfo === 'function') {
           try {
@@ -3383,7 +3398,7 @@ export class QueueScheduler {
       if (runControl.cancelOperationPromise) {
         await runControl.cancelOperationPromise.catch(() => {});
       }
-      if (isVideo(entry.comfyPrompt)) {
+      if (this.processManager.remoteAttached || isVideo(entry.comfyPrompt)) {
         try {
           await this.comfyClient.freeMemory({ unloadModels: true, freeMemory: true });
           this.modelsPotentiallyLoaded = false;

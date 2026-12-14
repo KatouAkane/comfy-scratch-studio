@@ -29,6 +29,7 @@ const SEED_COPY: ParamLearningCopy = {
 
 export const NODE_XRAY: Record<BlockKind, [string,string]> = {
   hat_workflow_entry: ["工作流配置","档位 / Seed"],
+  macro_custom_group: ['自制组合积木','内联展开 / 参数映射'],
   macro_quick_preset: ["预设展开","模型 / 条件 / 采样"],
   model_krea2_loader: ["UNETLoader + CLIPLoader + VAELoader · Qwen3VL","MODEL / CLIP / VAE"],
   model_flux_loader: ["UNETLoader + DualCLIPLoader + VAELoader + FluxGuidance","MODEL / CLIP / VAE / CONDITIONING"],
@@ -67,6 +68,11 @@ export const BLOCK_LEARNING_COPY: Readonly<Record<BlockKind, BlockLearningCopy>>
       seed: SEED_COPY,
       randomizeSeedOnRun: { labelZh: '每次换种子', explainZh: '打开后每次生成都会自动换一个种子，适合“抽卡”找灵感。' },
     },
+  },
+  macro_custom_group: {
+    nicknameZh: '组合积木', roleZh: '把一段常用流程保存起来，在多个分镜中重复使用。',
+    analogyZh: '像相机的自定义模式，只保留常用的旋钮。', tipsZh: ['原地拆开会保留当前的旋钮值。'],
+    params: { labelZh: { labelZh: '名称', explainZh: '用于在积木箱里查找这组积木。' } },
   },
   macro_quick_preset: {
     nicknameZh: '一键配方',

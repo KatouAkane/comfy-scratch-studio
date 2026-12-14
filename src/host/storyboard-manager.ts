@@ -6,7 +6,7 @@ import { estimatePromptMemoryFootprint } from '../simulator/rx9070xt-simulator.j
 import type { BatchSweepManagerOptions } from './batch-sweep-manager.js';
 import { verifyPromptGgufAssetsOnDisk } from './queue-scheduler.js';
 import { readFileWithinRealRoot, withCrossProcessFileLock, writeFileAtomicallyWithinRealRoot } from './network-security.js';
-import { exportEcosystemAsset, importBunkoVisualDna } from './ecosystem-bridge.js';
+import { exportProjectAsset, importCharacterCard } from './ecosystem-bridge.js';
 
 export const MAX_STORYBOARD_TABS = 24;
 type Args = Record<string, unknown>;
@@ -142,7 +142,7 @@ export class StoryboardManager {
 
   private async transaction(a: Args, origin: Origin, signal?: AbortSignal) {
     const o = this.o;
-    if (a.action === 'export_ecosystem_asset') return exportEcosystemAsset(a, o.galleryLibrary, signal);
+    if (a.action === 'export_project_asset' || a.action === 'export_ecosystem_asset') return exportProjectAsset(a, o.galleryLibrary, signal);
     return withCrossProcessFileLock(o.root, this.file + '.lock', async () => {
       signal?.throwIfAborted();
       const read = await readFileWithinRealRoot(o.root, this.file, { maxBytes: 64 * 1024 * 1024 });
@@ -193,8 +193,9 @@ export class StoryboardManager {
           activate = add(ws);
           break;
         }
+        case 'import_character_card':
         case 'import_visual_dna': {
-          const workspaces = await importBunkoVisualDna(a, o.queueScheduler.resolveEffectiveSharedDirSync(), signal);
+          const workspaces = await importCharacterCard(a, o.queueScheduler.resolveEffectiveSharedDirSync(), signal);
           activate = workspaces.map(add)[0];
           review = true;
           break;

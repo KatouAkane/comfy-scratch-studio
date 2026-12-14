@@ -86,7 +86,7 @@ const TOOL_TITLES: Record<string, { titleZh: string; icon: UiIconName; accentCla
     accentClass: 'cs-tv--image',
   },
   comfy_storyboard_manage: {
-    titleZh:'多画布分镜与跨插件直通', icon:'gallery', accentClass:'cs-tv--image',
+    titleZh: '多画布分镜与角色资产直通', icon: 'gallery', accentClass: 'cs-tv--image',
   },
   comfy_batch_sweep: {
     titleZh: '连抽与 X/Y 参数对比',

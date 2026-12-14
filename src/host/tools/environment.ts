@@ -10,14 +10,17 @@ export function createEnvironmentTools(controller: HostToolsController) {
   const envSetupTool: ToolDefinition = {
     name: 'comfy_env_setup',
     description:
-      '体检本机显卡/磁盘与已有 ComfyUI 整合包（秋叶绘世包/便携版/Desktop/Stability Matrix），或按显卡与画风生成本地一键自适应部署/精选底座补装待确认单（严禁静默下载，生成的确认单推送至工作台抽屉由人工点击确认后才启动）。',
+      '导出云算力启动包、申请远程连接或释放实例。体检本机显卡/磁盘与已有 ComfyUI 整合包（秋叶绘世包/便携版/Desktop/Stability Matrix），或按显卡与画风生成本地一键自适应部署/精选底座补装待确认单（严禁静默下载，生成的确认单推送至工作台抽屉由人工点击确认后才启动）。',
     parameters: {
       type: 'object',
+      additionalProperties:false,
       properties: {
+        cloudProvider:{type:'string',enum:['autodl_linux','colab_free_15g','colab_drive_pro']},
+        remoteBaseUrl:{type:'string'},shutdownCloudInstance:{type:'boolean'},
         action: {
           type: 'string',
           enum: [
-            'inspect',
+            'inspect','export_cloud_comfy_bundle','connect_remote_comfy','teardown_remote_comfy',
             'scan_existing',
             'prepare_bootstrap',
             'list_custom_nodes',
@@ -74,6 +77,7 @@ export function createEnvironmentTools(controller: HostToolsController) {
           summaryZh: { type: 'string' },
           started: { type: 'boolean' },
           autoRunExemptBlocked: { type: 'boolean' },
+          cloudBundle:{type:'object'},remoteCompute:{type:'object'},pendingRemoteConnection:{type:'object'},
           report: {
             oneOf: [{ type: 'object' }, { type: 'null' }],
           },
@@ -164,6 +168,11 @@ export function createEnvironmentTools(controller: HostToolsController) {
       const action = typeof args.action === 'string' ? args.action.trim() : 'inspect';
 
       try {
+        if (controller.remoteAction && ['export_cloud_comfy_bundle','connect_remote_comfy','teardown_remote_comfy'].includes(action)) {
+          const result = await controller.remoteAction(args,false,exec.signal);
+          return {ok:true,action,report:null,discoveredDistros:[],recommendedPacks:[],pendingBootstrapJob:null,
+            customNodes:[],pendingCustomNodeJob:null,...result};
+        }
         const report = controller.inspectEnvironment
           ? await controller.inspectEnvironment()
           : null;

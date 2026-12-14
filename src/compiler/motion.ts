@@ -36,7 +36,7 @@ export function videoInputs(t: ActiveWorkflowTopology, block: ScratchBlockNode, 
   };
 }
 
-export function videoDiagnostics(prompt: ComfyPromptGraph, tier: HardwareTierId, vramGb?: number) {
+export function videoDiagnostics(prompt: ComfyPromptGraph, tier: HardwareTierId, vramGb?: number,backend?:string) {
   const result: CompileDiagnostic[] = [];
   if (!isVideo(prompt)) return result;
   const [frames, edge] = videoLimits[vramGb && vramGb < 10 ? 'safe_720p' : tier];
@@ -62,12 +62,12 @@ export function videoDiagnostics(prompt: ComfyPromptGraph, tier: HardwareTierId,
       messageZh: `视频超出档位或参数不合法，最多 ${frames} 帧，长边最多 ${edge} 像素。`,
       remediationZh: '单批次，帧数至少 9 且为 4k+1。' });
   }
-  if (frames === 65) result.push({ severity: 'WARN', code: 'W_VIDEO_HIGH_VRAM_PAGEFILE',
+  if (frames === 65 && !(vramGb && vramGb >= 22 && (backend===undefined || backend==='cuda'))) result.push({ severity: 'WARN', code: 'W_VIDEO_HIGH_VRAM_PAGEFILE',
     messageZh: '高档视频预计耗时数分钟以上，可能耗尽 8.7 GB 页文件。', remediationZh: '监控内存和页文件水位，优先选中档。' });
   return result;
 }
 
-export function checkWan(t: ActiveWorkflowTopology, block: ScratchBlockNode, vramGb?: number) {
+export function checkWan(t: ActiveWorkflowTopology, block: ScratchBlockNode, vramGb?: number, backend?:string) {
   const v = t.vaeBlocks[0]?.params;
   const p = block.params;
   const graph: ComfyPromptGraph = {
@@ -82,7 +82,7 @@ export function checkWan(t: ActiveWorkflowTopology, block: ScratchBlockNode, vra
   };
   if (t.expertSecondSamplers.length || t.singleSamplers.length > 1 || t.faceDetailerBlocks.length)
     graph.second = { class_type: 'KSampler', inputs: {} };
-  return videoDiagnostics(graph, t.tier, vramGb);
+  return videoDiagnostics(graph, t.tier, vramGb,backend);
 }
 
 export function emitWan(t: ActiveWorkflowTopology, block: ScratchBlockNode, seed: number, prefix: string,

@@ -184,6 +184,9 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
 ];
 
 export interface BlockPaletteProps {
+  readonly macros?:readonly import('../../shared/types.js').CustomMacroRecord[];
+  readonly insertMacro?:(id:string)=>void;
+  readonly deleteMacro?:(id:string)=>void;
   readonly activeCategory: BlockModuleCategory | 'all';
   readonly activeChainArch: ModelArch;
   readonly compact?: boolean;
@@ -223,6 +226,7 @@ function getCategorySwatch(category: BlockModuleCategory): string {
 }
 
 export function BlockPalette({
+  macros=[],insertMacro,deleteMacro,
   activeCategory,
   activeChainArch,
   compact = false,
@@ -284,6 +288,14 @@ export function BlockPalette({
 
       {/* Draggable Module Tiles */}
       <div className="cs-palette-list">
+        {activeCategory==='all' && <details open={!!macros.length} className="cs-w5 cs-mono">
+          <summary>自制组合积木 · {macros.length}</summary>
+          {macros.length===0 && <small>在画布中打包连续积木后，可从这里复用。</small>}
+          {macros.map(m=><div key={m.macroId}>
+            <button onClick={()=>insertMacro?.(m.macroId)}>{m.labelZh}</button>
+            <button onClick={()=>deleteMacro?.(m.macroId)}>删除</button>
+          </div>)}
+        </details>}
         {visibleTiles.map((tile) => {
           const archConflict =
             tile.kind !== 'model_flux_loader' &&

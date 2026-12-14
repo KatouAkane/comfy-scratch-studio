@@ -10362,4 +10362,29 @@ body[data-ds-dark-theme] .cs-sweep-cell-btn--apply {
 }
 ${COMFY_SCRATCH_WAVE2B_CSS}
 ${W4_CSS}
+.cs-w5, .cs-pack {
+  min-width: 0; max-width: 100%; box-sizing: border-box;
+  color: var(--cs-text-primary); font-size: 12px; overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.cs-w5 { display: flex; flex-direction: column; gap: 7px; padding: 8px; }
+.cs-w5 > div, .cs-w5 label { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.cs-w5 :is(input,select,button) {
+  box-sizing: border-box; min-width: 0; max-width: 100%; border-radius: 6px; padding: 5px 7px;
+  font: inherit; font-variant-numeric: tabular-nums; color: var(--cs-text-primary);
+  background: var(--cs-surface-elevated); border: 1px solid var(--cs-border-subtle);
+}
+.cs-w5 input:not([type="checkbox"]) { flex: 1 1 140px; }
+.cs-w5 button,.cs-w5 summary,.cs-pack summary { cursor:pointer; }
+.cs-w5 button:hover { border-color:var(--cs-focus-ring); }
+.cs-w5 small { color:var(--cs-text-secondary); font-size:12px; }
+.cs-w5 output { white-space:normal; }
+.cs-pack { margin: 0 8px; padding: 4px 6px; background:var(--cs-surface-card); max-height: 40%; overflow:auto; flex:none; }
+.cs-remote { gap:10px; }
+.cs-remote strong { border-bottom: 1px solid var(--cs-border-subtle); padding: 6px 0; }
+.cs-drawer-tabs:has([data-env-tab="remote"]) { display:flex; flex-wrap:wrap; }
+.cs-macro-controls { color:#fff; background:#C2410C; border-radius:8px; }
+.cs-macro-controls > div { justify-content:space-between; }
+.cs-my-block { height:18px; line-height:18px; padding:0 7px; font-size:11px; border-radius:999px; corner-shape: round; background:rgba(0,0,0,.18); }
+
 `;

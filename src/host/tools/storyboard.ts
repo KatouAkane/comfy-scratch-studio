@@ -12,18 +12,20 @@ const ids = { type: 'array', items: string };
 export const actions = {
   list: 'list_tabs', create: 'create_tab', switch: 'switch_tab', 'update-meta': 'update_tab_meta',
   duplicate: 'duplicate_tab', close: 'close_tab', 'run-batch': 'run_batch',
+  'import-character-card': 'import_character_card', 'export-project-asset': 'export_project_asset',
   'import-visual-dna': 'import_visual_dna', 'export-ecosystem': 'export_ecosystem_asset'
 };
 export function storyboardTool(controller: HostToolsController): ToolDefinition {
   return {
     name: 'comfy_storyboard_manage',
-    description: 'Manage storyboard tabs, preflight/run a serial batch, import Bunko visual DNA or export gallery artwork. Agent cannot approve generation.',
+    description: 'Manage storyboard tabs, preflight/run a serial batch, import 角色设定卡 JSON or export gallery artwork. Agent cannot approve generation.',
     parameters: {
       type: 'object', additionalProperties: false, required: ['action'], properties: {
         action: { type: 'string', enum: Object.values(actions) }, tabId: string, shotCode: string, titleZh: string, notesZh: string,
         presetId: string, blank: { type: 'boolean' }, workflowJson: string, tabIds: ids, targetQueue: { type: 'string', enum: ['normal', 'idle'] },
-        visualDnaPath: string, characterIds: ids, outfitKey: string, propIds: ids, combineMultiCharacterRegional: { type: 'boolean' },
-        targetProjectDir: string, targetPlugin: { type: 'string', enum: ['bunko_illustrator', 'flow_video_director'] },
+        characterCardPath: string, visualDnaPath: string, characterIds: ids, outfitKey: string, propIds: ids, combineMultiCharacterRegional: { type: 'boolean' },
+        targetPreset: { type: 'string', enum: ['generic_project','illustrated_book','video_storyboard'] },
+        subfolderSlug: string, targetProjectDir: string, targetPlugin: { type: 'string', enum: ['bunko_illustrator', 'flow_video_director'] },
         entryId: string, shotSlug: string, volumeSlug: string, includeWorkspaces: { type: 'boolean' }
       }
     },

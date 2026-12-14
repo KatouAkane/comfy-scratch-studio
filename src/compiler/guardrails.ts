@@ -1,3 +1,4 @@
+import { expandCustomMacroGroups } from './macro-expander.js';
 import { creativeChecks, assetMismatch, safeWeight } from './creative-guards.js';
 import { videoDiagnostics } from './motion.js';
 import {
@@ -71,6 +72,7 @@ export interface ValidateAstGuardrailsOptions {
   /** Optional list of enabled custom node IDs known on the active backend. */
   readonly installedCustomNodeIds?: readonly string[];
   readonly vramGb?: number;
+  readonly backend?: 'cuda'|'rocm'|'unknown';
 }
 
 export interface ComfyPromptGuardrailContext {
@@ -83,6 +85,7 @@ export interface ComfyPromptGuardrailContext {
   readonly maskAreaRatio?: number;
   readonly installedCustomNodeIds?: readonly string[];
   readonly vramGb?: number;
+  readonly backend?: 'cuda'|'rocm'|'unknown';
 }
 
 function isSamplerNodeClass(classType: string): boolean {
@@ -443,8 +446,10 @@ export function validateAstGuardrails(
   ast: ScratchWorkspaceAst,
   options?: ValidateAstGuardrailsOptions,
 ): AstGuardrailResult {
+  const expanded = expandCustomMacroGroups(ast);
+  ast = expanded.workspace;
   const topology = collectActiveWorkflowTopology(ast);
-  const diagnostics: CompileDiagnostic[] = [];
+  const diagnostics: CompileDiagnostic[] = [...expanded.diagnostics];
 
   if (!topology.rootHat || topology.rootHat.disabled || topology.rootHat.kind !== 'hat_workflow_entry') {
     diagnostics.push({
@@ -1356,7 +1361,7 @@ export function validateComfyPromptGuardrails(
   const { arch, hasKrea2Loader, hasIllustriousLoader } = inferComfyPromptArch(prompt, context.arch);
   const tier: HardwareTierId = context.tier ?? 'balanced_864p';
 
-  diagnostics.push(...videoDiagnostics(prompt, tier, context.vramGb));
+  diagnostics.push(...videoDiagnostics(prompt, tier, context.vramGb,context.backend));
   if (hasKrea2Loader && hasIllustriousLoader) {
     diagnostics.push({
       code: 'E_ARCH_SLOT_MISMATCH',

@@ -267,6 +267,7 @@ export interface MountedComfyScratchHost {
 }
 
 export interface HostRuntimeInstance {
+  readonly cloud: import('./cloud-compute-hub.js').CloudComputeHub;
   readonly settings: ResolvedHostSettings;
   readonly comfyClient: ComfyClient;
   readonly processManager: ProcessManager;

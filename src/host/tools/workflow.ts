@@ -1,3 +1,4 @@
+import { importCsrecipeJson } from '../../compiler/csrecipe-codec.js';
 import path from 'node:path';
 import { inflateSync } from 'node:zlib';
 import {
@@ -139,7 +140,7 @@ export function createWorkflowTools(controller: HostToolsController) {
             workflowBytes
               ? { kind: 'bytes', bytes: workflowBytes, filename: explicitName }
               : { kind: 'json_text', jsonText: rawWorkflowJson, filename: explicitName || 'agent-workflow.json' },
-            { installedCustomNodeIds, inflateZlibBytes },
+            { installedCustomNodeIds, inflateZlibBytes, decodeRecipe:importCsrecipeJson },
           );
         } else if (rawFilePath) {
           // R2-17: Validate allowed extension (.png/.json) BEFORE opening or reading any file on disk!
@@ -216,7 +217,7 @@ export function createWorkflowTools(controller: HostToolsController) {
           }
           report = inspectWorkflowFn(
             { kind: 'bytes', bytes: loadedBytes, filename: resolvedName },
-            { installedCustomNodeIds, inflateZlibBytes },
+            { installedCustomNodeIds, inflateZlibBytes, decodeRecipe:importCsrecipeJson },
           );
         } else {
           return {

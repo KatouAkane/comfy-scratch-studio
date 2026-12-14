@@ -1,3 +1,4 @@
+import { RemoteComputePanel } from './RemoteComputePanel.js';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   BOOTSTRAP_MODEL_CATEGORIES,
@@ -475,6 +476,9 @@ export function EnvironmentSetupDrawer({
             <UiIcon name="activity" size={12} />
             <span>体检与沙盒</span>
           </button>
+          <button type="button" role="tab" aria-selected={env.activeTab==='remote'} data-env-tab="remote"
+            className={'cs-drawer-tab '+(env.activeTab==='remote'?'cs-drawer-tab--active':'')}
+            onClick={()=>store.setEnvTab('remote')}>远程 / 云算力</button>
           {showSettingsTab && (
             <button
               type="button"
@@ -498,6 +502,7 @@ export function EnvironmentSetupDrawer({
 
         <div className="cs-drawer-body">
           {/* ==================== TAB 1: AUTO BOOTSTRAP & RICH BASE MODEL CATALOG ==================== */}
+          {env.activeTab==='remote' && <RemoteComputePanel store={store} snapshot={snapshot}/>}
           {env.activeTab === 'bootstrap' && (
             <div className="cs-env-section">
               {/* Mode Switcher: Full Engine vs Models-Only */}

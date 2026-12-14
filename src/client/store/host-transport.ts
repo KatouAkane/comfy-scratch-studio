@@ -583,6 +583,9 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
         readonly error?: string;
       };
     },
+    async studioAction(route,body){
+      return checked(await (body ? fetchWrite('api/'+route,'POST',JSON.stringify(body)) : fetchGet('api/'+route)));
+    },
     async storyboard(route,body={}){
       const url='api/storyboard/'+route;
       const resp=route==='list'?await fetchGet(url):await fetchWrite(url,'POST',JSON.stringify(body));
@@ -781,6 +784,7 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
       const eventTypes: readonly SseEventEnvelope['type'][] = [
         'snapshot',
         'workspace_updated',
+        'macros_updated',
         'presets_updated',
         'job_progress',
         'preview_frame',

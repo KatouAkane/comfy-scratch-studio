@@ -1,3 +1,4 @@
+import { importCsrecipeJson } from '../compiler/csrecipe-codec.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { inflateSync } from 'node:zlib';
@@ -883,7 +884,7 @@ export async function handleAssetRoute(
         }
         report = inspectWorkflowFn(
           { kind: 'bytes', bytes: rawBytes, filename: requestedName },
-          { installedCustomNodeIds, inflateZlibBytes },
+          { installedCustomNodeIds, inflateZlibBytes, decodeRecipe:importCsrecipeJson },
         );
       } else if (typeof body.jsonText === 'string' && body.jsonText.trim()) {
         const utf8Bytes = Buffer.byteLength(body.jsonText, 'utf8');
@@ -896,7 +897,7 @@ export async function handleAssetRoute(
         }
         report = inspectWorkflowFn(
           { kind: 'json_text', jsonText: body.jsonText, filename: requestedName },
-          { installedCustomNodeIds, inflateZlibBytes },
+          { installedCustomNodeIds, inflateZlibBytes, decodeRecipe:importCsrecipeJson },
         );
       } else if (
         body.workflowJson !== null &&
@@ -920,7 +921,7 @@ export async function handleAssetRoute(
             data: body.workflowJson as Record<string, unknown>,
             filename: requestedName,
           },
-          { installedCustomNodeIds, inflateZlibBytes },
+          { installedCustomNodeIds, inflateZlibBytes, decodeRecipe:importCsrecipeJson },
         );
       } else {
         sendJson(res, 400, {
@@ -951,7 +952,7 @@ export async function handleAssetRoute(
       }
       report = inspectWorkflowFn(
         { kind: 'bytes', bytes: rawBytes, filename: requestedName },
-        { installedCustomNodeIds, inflateZlibBytes },
+        { installedCustomNodeIds, inflateZlibBytes, decodeRecipe:importCsrecipeJson },
       );
     }
 

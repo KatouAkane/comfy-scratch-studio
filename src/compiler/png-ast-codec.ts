@@ -22,7 +22,7 @@ function compressedText(key: string, value: unknown): Buffer {
   return chunk;
 }
 
-function portableWorkspace(workspace: ScratchWorkspaceAst): ScratchWorkspaceAst {
+export function portableWorkspace(workspace: ScratchWorkspaceAst): ScratchWorkspaceAst {
   const stripped = stripTransientWorkspaceFields(workspace, { forceReviewFirst: true });
   const { schemaVersion, workspaceId, title, gateMode, rootHatId, detachedRootIds, updatedAt } = stripped;
   const blocks = Object.fromEntries(Object.entries(stripped.blocks).map(([key, block]) => {
@@ -30,15 +30,22 @@ function portableWorkspace(workspace: ScratchWorkspaceAst): ScratchWorkspaceAst 
     return [key, { id, kind, category, arch, collapsed, disabled, params, inputs, nextId }];
   }));
   const portable = { schemaVersion, workspaceId, title, gateMode, rootHatId, detachedRootIds, updatedAt, blocks };
-  return JSON.parse(JSON.stringify(portable, (key, value) => {
-    if (typeof value !== 'string') return value;
-    const clean = value.replace(/([a-z][\w+.-]*:\/\/)[^\s/?#]*@/gi, '$1');
-    const fileParam = /(?:path|file|image|mask|filename|ckptName|vaeName|clipName[12]?|clipVisionName|videoTextEncoderName|unetName|loraName|modelName|controlNetName|filenamePrefix)$/i;
-    if (fileParam.test(key) && /[\\/]/.test(clean)) {
-      return clean.split(/[\\/]/).pop();
-    }
-    return clean;
-  }));
+  function cleanObject(value: unknown, depth: number): string {
+    if (depth > 3) throw Error('组合积木嵌套过深');
+    return JSON.stringify(value, (key, v) => {
+      if (/token|session[_-]?id|password|secret|api[_-]?key|authorization|frozenPath|fingerprint|measuredSource|expectedLoraSha256/i.test(key)) return undefined;
+      if (typeof v !== 'string') return v;
+      if (key === 'macroPayloadJson') return cleanObject(JSON.parse(v), depth+1);
+      const clean = v.replace(/([a-z][\w+.-]*:\/\/)[^\s/?#]*@/gi, '$1')
+        .replace(/Bearer\s+\S+|(?:token|api_key|sessionId)=[^&\s]+/gi, '[已移除]');
+      if (/^(?:[a-z]:[\\/]|[\\/])/i.test(clean) ||
+          (/(?:path|file|image|mask|filename|name[12]?|filenamePrefix)$/i.test(key) && /[\\/]/.test(clean))) {
+        return clean.split(/[\\/]/).pop();
+      }
+      return clean.replace(/(?:\b[a-z]:[\\/](?![\\/])|\/(?:Users|home|root|tmp)\/)[^\n,;]*[\\/]/gi,'');
+    });
+  }
+  return JSON.parse(cleanObject(portable,0));
 }
 
 /** Host-only codec. Copy existing chunks verbatim, including IDAT and native Comfy metadata. */

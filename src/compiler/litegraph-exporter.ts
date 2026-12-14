@@ -1,3 +1,4 @@
+import { expandCustomMacroGroups } from './macro-expander.js';
 import { creativeNodes } from '../shared/creative-nodes.js';
 import type { ScratchWorkspaceAst } from '../shared/index.js';
 import { compileWorkspaceAst } from './compile.js';
@@ -59,6 +60,9 @@ interface NativeNode {
 
 /** Compiler emits numeric IDs in dependency order. Lay out each layer independently. */
 export function exportAnnotatedLiteGraphJson(workspace: ScratchWorkspaceAst) {
+  const expanded = expandCustomMacroGroups(workspace);
+  if (expanded.diagnostics.length) throw Error(expanded.diagnostics[0]!.messageZh);
+  workspace = expanded.workspace;
   const compiled = compileWorkspaceAst(workspace);
   if (!compiled.ok || !compiled.comfyPrompt) throw new Error(compiled.summaryZh);
   const graph = compiled.comfyPrompt;

@@ -4,8 +4,7 @@
 
 ## 里程碑总览
 
-- [x] **T000** 宿主实测勘探与架构/视觉契约冻结（`Carbon High`）— 已冻结 `ARCHITECTURE.md` / `DESIGN_TOKENS.md` / `PROJECT_RULES.md §6`
-- [x] **T001** 双面工程脚手架、`shared/types.ts` 与 RX 9070 XT 16G 高保真仿真器（`Orchestrator` / `Neon High`）— 已交付双面构建与纯度校验门禁、`src/shared/*` 冻结契约及 `src/simulator/` 仿真器
+- [x] **T000 & T001** 宿主实测勘探、架构/视觉契约冻结、双面工程脚手架与 RX 9070 XT 16G 高保真仿真器 — 冻结 `ARCHITECTURE.md` / `DESIGN_TOKENS.md` / `PROJECT_RULES.md §6`，交付双面构建纯度门禁、`src/shared/*` 契约及 `src/simulator/`
 - [x] **T002** 双架构（Krea 2 / Illustrious）编译器 + 三条崩溃红线静态拦截引擎（`Carbon High`）— 已交付 `src/compiler/*` 确定性编译器、AST 前置 + `comfyPrompt` 后置双重静态拦截及仿真器真出图回归测试
 - [x] **T003** Host 进程按需冷启、串行队列、10min 静默死锁 8s 重启 Watchdog、Auto-Purge 与闲时队列（`Carbon High`）— 已交付 `src/host/{comfy-client,process-manager,watchdog,queue-scheduler}.ts` 并接入 `src/host/index.ts` 与仿真器故障注入回归测试
 - [x] **T004** React 现代类 Scratch SVG 积木画布（七色统一模块与翡翠绿统一 VAE 槽口 + 双快捷预设）（`Neon XHigh` + 浏览器视觉验收）— 已交付 `src/client/{store,scratch,styles,index}` 双槽位画布、架构/类型磁吸防呆与抖动气泡、双快捷预设 + 三档安全预设、撤销重做栈及亮/暗色浏览器验收零报错通过
@@ -17,9 +16,7 @@
 - [x] **T009** 本机 RTX 5070 Laptop 8G（Blackwell `sm_120`）真机双架构全栈部署与实跑验收闭环（部署 `PyTorch 2.11+cu128` + `ComfyUI` + `19.8GB` Illustrious SDXL / Krea 2 Turbo NVFP4 / 双架构 LoRA 全套权重；新增 `cuda_nvidia` 启动档、Krea 2 真机节点与 Windows `_pinned` 路径自适应、异步 `/free` 显存回收差值采样；真卡实跑产出 `1728×972` 与 `1920×1080` 成图、捕获 24 帧实时去噪流并实测回收 `+4355.4MB` 显存，已挂载至 `DSH NEXT` 真机模式）
 - [x] **T010** 持久化自定义模板库 + `comfy_preset_manage` Agent 模板管理工具闭环（新增 `src/host/preset-library.ts` 原子持久化 `<ComfyUI-Shared>/templates/custom-presets.json`，接入 `/api/presets/*`、`comfy_preset_manage` `list/save/apply/delete`、`comfy_workspace_patch` 自定义模板展开、`EventSource` `presets_updated` 穷尽订阅及顶栏卡片/行内保存表单；代码轨 `npm run check` + 亮/暗色浏览器视觉轨验收全绿）
 - [x] **T011** 存量整合包（秋叶绘世包/便携版/Desktop/Stability Matrix）零配置原位互通、绘世启动器 `:8188` 和平附着、基于 DSH 内置 Python 3.12 (`cp312`) 的零环境一键自适应部署引擎与五大分类 10+1 款精选底座库（含共享组件去重计费、HTTP `206 Range` 断点续传、防 Zip-Slip、`EnvironmentSetupDrawer`、智能顶部引导条与第 8 个 Agent Tool `comfy_env_setup`）
-- [x] **T012** 黄金混合精准控图（图生图 `Img2Img` + 官方免插件 `Canny` / `Aux` 骨骼景深 `ControlNet` + 三模自适应防死锁修脸 `Detailer`）、四大锁定版本白名单扩展节点管家（含 PyTorch 版本约束锁防覆盖与 `.disabled` 一键隔离）及可扩展多显卡「零显存体验沙盒」画像系统（`twin-profiles.ts` + 自定义仿真显卡持久化）
-- [x] **T012-UI** 全界面视觉减负与文案精修（线性矢量图标体系 `UiIcons.tsx`、顶栏 14→6 精简合并 + 算力气泡菜单 + 分裂生成入队按钮、积木去工程化文案与模型友好简称胶囊、一键「精简视图」主链高度压缩 `58.6%`、窄栏 `460px` 横排预设条及抽屉单行可展开安全护盾条；代码轨 + 浏览器亮/暗色视觉轨全绿）
-- [x] **UI-R2** 商业级深度 UI/交互与微文案精修及盲审收口（`UiIcons` 扩至 45 枚并全量替换主工作台/抽屉/独立预览窗 `/stage` 的系统 emoji、`display-copy.ts` 展示层清洗、宽屏 grid `minmax(0,1fr)` 防裁切、460px 顶栏 2 行 + 窄态限定预设芯片 + 右栏全屏容器自适应 + 积木箱左侧滑出面板与分层 `Esc` 守卫、算力气泡窄栏锚定、三大抽屉与 Store 提示去工程化文案；`npm run check` 16 套件 91 测试全绿 + 浏览器视觉验收零报错 + `dsh:fast-sync`）
+- [x] **T012 & T012-UI & UI-R2** 黄金混合控图（`Img2Img` + 免插件/Aux `ControlNet` + 防死锁 `Detailer`）、白名单扩展管家、多显卡沙盒画像及全界面视觉减负与零 Emoji 精修（45 枚线性矢量 `UiIcons`、顶栏 14→6 精简、主链高度压缩 `58.6%`、宽屏/460px 自适应与分层 `Esc` 守卫）
 - [x] **T013** `.gguf` 二进制魔数安全校验与低显存量化加载 + 外部野生 `.png`/`.json` 工作流体检与红线自动清洗（新增 `src/host/gguf-security.ts` GGUF v2/v3 魔数/KV/张量边界校验、`krea2_turbo_gguf_q4km` 6G/8G 量化底座、`UnetLoaderGGUF`/`CLIPLoaderGGUF` 编译路由与运行前磁盘体检、`src/compiler/workflow-inspector.ts` PNG `tEXt/zTXt/iTXt` 与 API/LiteGraph 双格式体检及三条红线/`.ckpt` 自动清洗、`comfy_workflow_import` 第 9 工具与 `WorkflowDoctorDrawer` 拖放导入；`npm run check` 18 套件 96 测试全绿 + 浏览器亮/暗色与 460px 视觉轨验收通过 + `dsh:fast-sync`）
 - [x] **R2（R2-V1～R2-V3）** 二轮全仓异构红队盲审与终态返修收官（基线 `a462def`，闭环 `R2-01`～`R2-26` 共 10 P0 + 15 P1 + 1 P2：SSE 凭证隔离、实根非跟随原子写入、PNG/ZIP 解压预算、外部 LoRA 实体摘要证明、Preset/Profile 只读预验、断点强 ETag/最终源绑定、GGUF 原名零改写、Auto-Purge 同步共享 Promise、全入口 UTF-8 字节预算、离线 wheel 锁与固定 Impact-Pack 132 文件代码树 + `512/64` 解码边界核验；冷态 `npm run check` 20 套件 125 测试通过）
 - [x] **T014** 全谱系 Windows 显卡仿真矩阵、32 款型号快选库与物理级显存/页文件水位及步速联动（`GpuArchitectureFamily` 9 代际枚举 + 10 档内置阶梯画像向后兼容旧 5 ID + 32 款 `WINDOWS_GPU_SKU_CATALOG` + 旧持久化画像无损推导 + 代际感知 `evaluatePackGpuFit` 与动态 `TrainerHub` 风险预检 + `estimatePromptMemoryFootprint` 物理显存/页文件换出与相对步速联动 + 冷态切画像首单同步修复 + 抽屉阵营筛选与快选表单；冷态 `npm run check` 21 套件 129 测试全绿 + 亮/暗色与 460px 浏览器视觉验收零报错 + `dsh:fast-sync`）
@@ -34,7 +31,8 @@
 - [x] **T022-W2** `v0.3.0` Wave 2 五类新创作积木、第三架构域 `'flux'`、零显存 2.5D / `Wan` 微动效 `.webp` 与 Redline #4（扩至 22 类 `BlockKind` 与三架构磁吸隔离；新增 MIT 第 5 扩展 `comfyui_ipadapter_plus` 与 `Qwen-Image-Edit` FP8/GGUF Q4 零字节共享 CLIP/VAE 等 18 款实测 SHA-256 精选包；落地免插件多区域分区、角色锁双轨、单/双图 `R1-07` 冻结指令改图、纯 Node RFC 9649 无损循环 `.webp` 2.5D 视差合成与 `WanImageToVideo` 编译 + `512/64/64/8` 时序分块/三档帧数上限/终态强制 `/free`；冷态 47 套件 343 通过 + 浏览器双轨 0 报错）
 - [x] **T022-W3** `v0.3.0` Wave 3 本地 `.safetensors` 有界二进制头零联网自省、Colab/AutoDL 离线云炼丹 PKZIP 包、多 Tab `StoryboardManager` 串行批跑与跨插件直通车（`readVerified` 只读 `<=16MiB` 头提取 `ss_tag_frequency` Top 12 触发词与三架构防错挂；纯 Node PKZIP 含相对路径 `ai-toolkit` YAML 与 `finally: runtime.unassign()` 防漏点 `.ipynb`；24-Tab 分镜跨进程锁持久化 + `review_first` 批跑门禁 + `bunko` `visual_dna.json` / `flow` 实根安全桥 + 第 12 核心工具 `comfy_storyboard_manage` 12 工具 `Ajv` 等价；冷态 48 套件 346 通过）
 - [x] **T022-W4** `v0.3.0` Wave 4 学习模式 2.0 七大 0-Token 交互教学引擎、多 Tab 分镜顶栏、5 类新积木专属卡片与全画布生产力精修（三档渐进 + `NODE_XRAY` 原生节点透视与教学 JSON 导出、5 关残局微闯关、Live Coach 动态把脉、WS `executingNodeId→nodeToBlockId` 电流脉冲、6 症状急救箱、6 槽填空 + 矛盾标签体检、分段显存账本；舞台/独立 `/stage` `.webp` 定格 + A/B 自动配方 Diff 胶囊条、涂抹板自由/多边形套索+矩形+反选+`48px` 羽化、`Ctrl+K` 命令面板与快捷键流、`800×800` 双栏自适应闭环；冷态 49 套件 371 通过 + 浏览器五视图 0 报错）
+- [x] **T022-W5** `v0.3.0` Wave 5 去私有化通用创作者界面、三模远程/云端 ComfyUI 算力直连仓与 Scratch `macro_custom_group` 自制组合积木及 `.csrecipe.json`（零私有插件名暴露 + `character-card.json`/`visual_dna.json` 双协议兼容；AutoDL 256-bit 门卫 `.sh` + Colab 15GB 免费盘/Drive Pro 双档 `.ipynb` + HTTP/WS 钉扎 Bearer 防 SSRF 直连与 24G+ CUDA/ROCm 动态护栏；第 23 类 `macro_custom_group` 1~4 旋钮/3 层防环内联展开穿透四条红线 + `<=64KB` 光栅缩略图 `.csrecipe.json`；冷态 51 套件 380 通过 + 浏览器三画幅 0 报错）
 
 ## 当前指针
-- **最新完成**：`T022-W4`（学习模式 2.0 与全画布生产力 UI 盲审 `PASS`）+ 二轮 `/grill-me` 冻结 `docs/T022_V030_MASTER_PLAN.md` v2.0 八波次通用旗舰总蓝图（新增 `D11` 去私有化、`D12` 三模远程云算力仓、`D13` 自制组合积木宏、`D14` 三合一构图摆姿导演板、`D15` 零白边抠图/漫画网点/角色设定拼板、`D16` 漫格对白与通用 BPM 卡点）。
-- **下一阶段**：派发 `T022-W5`（去私有化通用接口升级 + 三模远程/云端 ComfyUI 算力直连仓 + Scratch `macro_custom_group` 自制组合积木与 `.csrecipe.json`，`GPT-6.2 Astra + 高`）。
+- **最新完成**：`T022-W5`（去私有化通用创作者界面 + 三模远程/云算力直连仓 + `macro_custom_group` 与 `.csrecipe.json` 双轨盲审 `PASS` 封版同步）。
+- **下一阶段**：派发 `T022-W6`（三合一「可视化构图导演板」：1~3 人 COCO-18 彩骨摆姿器 + 姿态像素对齐分区画板 + 机位焦段/主辅光位罗盘，`GPT-6.2 Astra + 高`）。

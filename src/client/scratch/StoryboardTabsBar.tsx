@@ -26,7 +26,7 @@ export function StoryboardTabsBar({store,snapshot,search}:PanelProps & {search:(
       <button disabled={!active || busy} onClick={()=>set('edit')}>编辑分镜</button>
       <button disabled={!active || busy} onClick={()=>void run('duplicate',{tabId:active?.tabId})}>复制当前镜</button>
       <button disabled={!active || busy} onClick={()=>set('batch')}>串行批跑分镜</button>
-      <button onClick={()=>set('bridge')}>跨插件直通</button>
+      <button onClick={()=>set('bridge')}>角色卡与资产直通</button>
     </nav>
     {panel && <div role="dialog" key={active?.tabId} className="cs-w4 cs-floating" onKeyDown={e=>{if(e.key==='Escape')set(undefined)}}>
       <button autoFocus onClick={()=>set(undefined)}>关闭面板</button>
@@ -55,20 +55,23 @@ export function StoryboardTabsBar({store,snapshot,search}:PanelProps & {search:(
           e.preventDefault();
           const data = new FormData(e.currentTarget);
           const ids = String(data.get('ids')).split(/[,，]/).map(s=>s.trim()).filter(Boolean);
-          void run('import-visual-dna',{visualDnaPath:data.get('path'),...(ids.length && {characterIds:ids}),combineMultiCharacterRegional:true});
+          void run('import-character-card',{characterCardPath:data.get('path'),...(ids.length && {characterIds:ids}),combineMultiCharacterRegional:true});
         }}>
-          <label>visual_dna.json 路径<input name="path" required/></label>
+          <label>角色设定卡 JSON 路径<input name="path" required/></label>
           <label>角色 ID（可选，逗号分隔）<input name="ids"/></label>
-          <button disabled={busy}>导入 visual_dna.json 角色卡</button>
+          <button disabled={busy}>导入角色设定卡 JSON</button>
         </form>
         <form onSubmit={e=>{
           e.preventDefault();
-          void run('export-ecosystem',{entryId,...Object.fromEntries(new FormData(e.currentTarget))});
+          void run('export-project-asset',{entryId,...Object.fromEntries(new FormData(e.currentTarget))});
         }}>
-          <select name="targetPlugin" aria-label="目标插件"><option value="bunko_illustrator">文库插画</option>
-            <option value="flow_video_director">Flow 视频导演</option></select>
+          <label>资产目录结构预设<select name="targetPreset">
+            <option value="generic_project">通用项目资产目录 (成图 + .csrecipe.json)</option>
+            <option value="illustrated_book">图文 / 轻小说章节插画目录 (assets/illust/volXX/)</option>
+            <option value="video_storyboard">视频分镜与净底动效素材目录 (input/ + inbox/)</option>
+          </select></label>
           <label>目标工程资产目录<input name="targetProjectDir" required/></label>
-          <button disabled={!entryId || busy}>{entryId?'导出当前成图或循环 WebP':'请先选择画廊成图'}</button>
+          <button disabled={!entryId || busy}>{entryId?'导出成图/动效到项目资产目录':'请先选择画廊成图'}</button>
         </form>
       </>}
       <output>{snapshot.statusMessageZh}</output>

@@ -38,13 +38,16 @@ export function CommandPaletteModal({store,snapshot,close,doctor}:PanelProps & {
   const list=useRef<HTMLDivElement>(null);
   const {workspace,compiled}=snapshot;
   const loader=getActiveChainIds(workspace).map(id=>workspace.blocks[id]).find(b=>b?.kind==='model_flux_loader');
-  const choices=searchCommands(query,compiled.arch,String(loader?.params.fluxVariant));
+  const choices=searchCommands(query,compiled.arch,String(loader?.params.fluxVariant)).filter(x=>x.key!=='macro_custom_group');
+  for (const m of snapshot.customMacros??[]) if (('自制组合积木 '+m.labelZh).toLowerCase().includes(query.toLowerCase()))
+    choices.unshift({key:'macro:'+m.macroId,label:m.labelZh,detail:m.summaryZh,reason:'',rank:0});
   useEffect(()=>{list.current?.children[cursor]?.scrollIntoView({block:'nearest'});},[cursor]);
   function run(i:number) {
     const item=choices[i];
     if (!item) return;
     const {key,reason}=item;
-    if (key in tiers) store.setLearningTier(key as LearningTier);
+    if (key.startsWith('macro:')) store.insertMacro(key.slice(6));
+    else if (key in tiers) store.setLearningTier(key as LearningTier);
     else if (key==='doctor') doctor();
     else if (key==='native') void store.exportNative();
     else if (key==='shot') void store.manageStoryboard('create');

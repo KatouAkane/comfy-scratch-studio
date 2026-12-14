@@ -258,7 +258,7 @@ export interface BlockCatalogEntry {
   readonly defaultParams: Readonly<Record<string, BlockParamValue>>;
 }
 
-/** Complete catalog of all 22 Scratch block kinds (ARCHITECTURE.md §3) */
+/** Complete catalog of all 23 Scratch block kinds (ARCHITECTURE.md §3) */
 export const BLOCK_CATALOG: Readonly<Record<BlockKind, BlockCatalogEntry>> = {
   hat_workflow_entry: {
     kind: 'hat_workflow_entry',
@@ -277,6 +277,11 @@ export const BLOCK_CATALOG: Readonly<Record<BlockKind, BlockCatalogEntry>> = {
       seed: 849201442,
       randomizeSeedOnRun: false,
     },
+  },
+  macro_custom_group: {
+    kind: 'macro_custom_group', category: 'preset_hat', defaultArch: 'universal',
+    titleZh: '自制组合积木', titleEn: 'My Block', subtitleZh: '调节公开参数或原地拆开',
+    hasTopNotch: true, hasBottomTab: true, expertCollapsedByDefault: false, ports: [], defaultParams: {},
   },
   macro_quick_preset: {
     kind: 'macro_quick_preset',

@@ -1,3 +1,4 @@
+import { MacroBlockControls } from './MacroBlockControls.js';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
@@ -69,6 +70,7 @@ export interface ScratchBlockCardProps {
   readonly onPromptFocused: () => void;
   readonly onSelect: (blockId: string) => void;
   readonly onStartDrag: (block: ScratchBlockNode, event: React.PointerEvent) => void;
+  readonly onUnpackMacro?:(id:string)=>void;
   readonly onUpdateParam: (blockId: string, key: string, value: BlockParamValue) => void;
   readonly onSwitchTier: (tier: HardwareTierId) => void;
   readonly onToggleCollapsed: (blockId: string) => void;
@@ -162,6 +164,7 @@ export function ScratchBlockCard({
   onPromptFocused,
   onSelect,
   onStartDrag,
+  onUnpackMacro,
   onUpdateParam,
   onSwitchTier,
   onToggleCollapsed,
@@ -336,7 +339,7 @@ export function ScratchBlockCard({
             <span className="cs-block-glyph-badge" title={MODULE_THEME_PALETTE[block.category].labelZh}>
               <SlotGlyphIcon slotType={categoryToGlyphType(block.category)} size={14} />
             </span>
-            <span className="cs-block-title">{stripEmoji(spec.titleZh)}</span>
+            <span className="cs-block-title">{stripEmoji(block.kind==='macro_custom_group'?String(block.params.labelZh):spec.titleZh)}</span>
           </div>
 
           <div className="cs-block-header-right">
@@ -549,7 +552,7 @@ export function ScratchBlockCard({
             )}
 
             {/* Block-Specific Parameters Editor */}
-            {renderBlockControls({
+            {block.kind==='macro_custom_group' ? <MacroBlockControls block={block} update={onUpdateParam} unpack={onUnpackMacro}/> : renderBlockControls({
               block,
               chainArch,
               effectiveArch,

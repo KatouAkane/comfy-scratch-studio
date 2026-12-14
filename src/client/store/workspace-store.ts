@@ -122,6 +122,8 @@ export abstract class WorkspaceStore {
   protected statusMessageZh: string | null = null;
   protected focusPromptBlockId: string | null = null;
   protected dirtyFromPreset = false;
+  protected customMacros: import('../../shared/types.js').CustomMacroRecord[] = [];
+  protected dependencyHint?:string;
   protected customPresets: readonly CustomStylePresetRecord[] = [];
   protected selectedStageJobId: string | null = null;
   protected selectedGalleryEntryId: string | null = null;
@@ -204,8 +206,8 @@ export abstract class WorkspaceStore {
         tier: 'balanced_864p',
       });
     this.syncedBaselineWorkspace = this.workspace;
-    this.compiled = compileWorkspaceAst(this.workspace);
     this.health = createDefaultHealth(this.workspace);
+    this.compiled = this.compileForDevice(this.workspace);
     this.cachedSnapshot = this.buildSnapshot();
   }
 
@@ -426,6 +428,7 @@ export abstract class WorkspaceStore {
       dirtyFromPreset: this.dirtyFromPreset,
       activePresetId: inferActivePresetId(this.workspace, this.customPresets),
       customPresets: this.customPresets,
+      customMacros:this.customMacros,dependencyHint:this.dependencyHint,
       selectedStageJobId: this.selectedStageJobId,
       selectedGalleryEntryId: this.selectedGalleryEntryId,
       selectedImageIndex: this.selectedImageIndex,
@@ -504,7 +507,7 @@ export abstract class WorkspaceStore {
     const prevArch = inferWorkspaceChainArch(this.workspace);
     this.workspace = nextAst;
     this.localWorkspaceVersion += 1;
-    this.compiled = options?.compiled ?? compileWorkspaceAst(nextAst);
+    this.compiled = options?.compiled ?? this.compileForDevice(nextAst);
     if (options?.markSynced !== false) {
       this.lastSyncedUpdatedAt = nextAst.updatedAt;
     }
@@ -1359,6 +1362,11 @@ export abstract class WorkspaceStore {
     }
   }
 
+  protected compileForDevice(ws:ScratchWorkspaceAst) {
+    const remote=this.health.remoteCompute;
+    return compileWorkspaceAst(ws,remote?.connected ? {vramGb:remote.vramTotalBytes/2**30,backend:remote.backend}:undefined);
+  }
+
   protected commitWorkspace(
     nextAst: ScratchWorkspaceAst,
     labelZh: string,
@@ -1384,7 +1392,7 @@ export abstract class WorkspaceStore {
     this.workspace = nextAst;
     this.localWorkspaceVersion += 1;
     this.localUserEditSeq += 1;
-    this.compiled = compileWorkspaceAst(nextAst);
+    this.compiled = this.compileForDevice(nextAst);
     this.rejectedFeedback = null;
     if (options.markDirty !== undefined) {
       this.dirtyFromPreset = options.markDirty;
@@ -1424,7 +1432,7 @@ export abstract class WorkspaceStore {
     this.workspace = previous.workspace;
     this.localWorkspaceVersion += 1;
     this.localUserEditSeq += 1;
-    this.compiled = compileWorkspaceAst(this.workspace);
+    this.compiled = this.compileForDevice(this.workspace);
     this.undoToast = null;
     this.scheduleWorkspaceSync(this.workspace);
     this.reconcileLoraTrendingForWorkspaceArchChange(prevArch);
@@ -1449,7 +1457,7 @@ export abstract class WorkspaceStore {
     this.workspace = nextEntry.workspace;
     this.localWorkspaceVersion += 1;
     this.localUserEditSeq += 1;
-    this.compiled = compileWorkspaceAst(this.workspace);
+    this.compiled = this.compileForDevice(this.workspace);
     this.scheduleWorkspaceSync(this.workspace);
     this.reconcileLoraTrendingForWorkspaceArchChange(prevArch);
     this.flashStatus(`已重做：${nextEntry.labelZh}`);

@@ -1,3 +1,4 @@
+import { expandCustomMacroGroups } from './macro-expander.js';
 import { controlWeight } from './creative-guards.js';
 import { applyCreativeBlocks } from './creative.js';
 import { emitWan } from './motion.js';
@@ -39,6 +40,7 @@ import {
 
 export interface CompileWorkspaceOptions {
   readonly vramGb?: number;
+  readonly backend?: 'cuda'|'rocm'|'unknown';
   /** Explicit seed override (e.g. Watchdog new-seed retry or explicit run seed); keeps compilation pure. */
   readonly seedOverride?: number;
   /** Host-measured PNG mask ratios & SHA-256 fingerprints keyed by inpaint block.id (R1-07). */
@@ -185,7 +187,8 @@ export function compileWorkspaceAst(
   ast: ScratchWorkspaceAst,
   options?: CompileWorkspaceOptions,
 ): CompileOutput {
-  const expandedAst = expandWorkspaceMacros(ast);
+  const custom = expandCustomMacroGroups(ast);
+  const expandedAst = expandWorkspaceMacros(custom.workspace);
   const preCheck = validateAstGuardrails(expandedAst, options);
   const { topology } = preCheck;
   const seed = resolveWorkflowSeed(topology, options);
@@ -221,8 +224,9 @@ export function compileWorkspaceAst(
       class_type: classType,
       inputs,
     };
-    nodeToBlockId[nodeId] = owner.id;
-    (blockToNodeTypes[owner.id] ??= []).push(classType);
+    const ownerId = custom.expandedBlockOwnerMap[owner.id] ?? owner.id;
+    nodeToBlockId[nodeId] = ownerId;
+    (blockToNodeTypes[ownerId] ??= []).push(classType);
     promptGraph[nodeId] = spec;
     return nodeId;
   };

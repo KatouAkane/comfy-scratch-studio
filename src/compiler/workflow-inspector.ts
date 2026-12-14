@@ -97,6 +97,7 @@ export class WorkflowInspectError extends Error {
 }
 
 export interface InspectWildWorkflowOptions {
+  readonly decodeRecipe?: (json:string)=>{workspace:ScratchWorkspaceAst};
   readonly sourceFilename?: string;
   readonly installedCustomNodeIds?: readonly string[];
   readonly installedModels?: {
@@ -919,7 +920,10 @@ export function inspectAndSanitizeWildWorkflow(
         ? parseJsonString(input.jsonText, '工作流文件')
         : input.data;
 
-    if (isScratchWorkspaceRecord(rootObj)) {
+    if (rootObj.format === 'comfy-scratch-recipe' && options.decodeRecipe) {
+      sourceFormat = 'scratch_workspace_json';
+      importedScratchWs = options.decodeRecipe(input.kind === 'json_text' ? input.jsonText : JSON.stringify(rootObj)).workspace;
+    } else if (isScratchWorkspaceRecord(rootObj)) {
       sourceFormat = 'scratch_workspace_json';
       importedScratchWs = rootObj as unknown as ScratchWorkspaceAst;
     } else if (Array.isArray(rootObj.nodes)) {

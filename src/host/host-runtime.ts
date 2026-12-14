@@ -1,3 +1,5 @@
+import { expandCustomMacroGroups } from '../compiler/macro-expander.js';
+import { CloudComputeHub } from './cloud-compute-hub.js';
 import { createHash } from 'node:crypto';
 import { renderParallaxWebP } from './webp-motion-synthesizer.js';
 import { collectActiveWorkflowTopology } from '../compiler/guardrails.js';
@@ -70,7 +72,7 @@ import type {
 } from './host-settings.js';
 
 export function createHostRuntime(
-  settings: ResolvedHostSettings,
+  local: ResolvedHostSettings,
   deps: HostRuntimeDeps = {},
   callbacks?: {
     readonly onSseBroadcast?: <T>(type: SseEventType, payload: T) => void;
@@ -79,9 +81,20 @@ export function createHostRuntime(
 ): HostRuntimeInstance {
   let processManagerRef: ProcessManager | null = null;
 
+  const cloud:CloudComputeHub = new CloudComputeHub({
+    stateDir:()=>deps.hostStateDir ?? path.join(resolveEffectiveSharedDir(),'plugin-state'),
+    trust:()=>local.trustedRemoteComfyOrigins,
+    transport:{dnsLookup:deps.dnsLookup,fetchImpl:deps.fetchImpl},
+    attach:origin=>processManagerRef!.setRemote(origin,resolveEffectiveSharedDir()),
+  });
+  const settings:ResolvedHostSettings = Object.create(local,{
+    hardwareProfile:{get:()=>cloud.remoteCompute?.backend==='cuda'?'cuda_nvidia':cloud.remoteCompute?.backend==='rocm'?'rocm_rx9070xt':local.hardwareProfile},
+    simulatorMode:{get:()=>cloud.remoteCompute ? 'disabled' : local.simulatorMode},
+  });
   const comfyClient = new ComfyClient({
+    getAuthHeaders:()=>cloud.headers(),
     getBaseUrl: () => (processManagerRef ? processManagerRef.activeBaseUrl : settings.comfyBaseUrl),
-    getTrustedRemoteOrigins: () => settings.trustedRemoteComfyOrigins,
+    getTrustedRemoteOrigins: () => cloud.trustedRemoteOrigins,
     ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
     ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
   });
@@ -160,14 +173,14 @@ export function createHostRuntime(
   const resolveScanPaths = async (layout: ReturnType<typeof resolveDistroLayout>) => {
     const warm = processManager.state === 'ready_idle' || processManager.state === 'executing'
       || processManager.ownershipMode === 'external_attached';
-    const runtimePaths = settings.simulatorMode === 'disabled' && warm
+    const runtimePaths = !cloud.remoteCompute && settings.simulatorMode === 'disabled' && warm
       ? await comfyClient.getRuntimeModelPaths().catch(() => null) : null;
     return mergeParsedExtraModelPaths([layout.extraModelPaths, runtimePaths]);
   };
 
   const resolveEffectiveSharedDir = (): string => {
     const configured = settings.comfySharedDir.trim();
-    if (settings.simulatorMode !== 'rx9070xt_twin') {
+    if (local.simulatorMode !== 'rx9070xt_twin') {
       const layout = resolveCurrentDistroLayout();
       return layout.primaryAssetRoot || configured;
     }
@@ -243,7 +256,7 @@ export function createHostRuntime(
       if (!img.filename || img.filename.includes('..') || img.filename.includes('\0')) continue;
       let loadedBytes: Buffer | null = null;
       try {
-        const localRead = await readFileWithinRealRoot(
+        const localRead = !cloud.remoteCompute && await readFileWithinRealRoot(
           outputDir,
           path.resolve(outputDir, img.subfolder ?? '', img.filename),
         );
@@ -268,7 +281,8 @@ export function createHostRuntime(
       }
     }
     if (outBuffers.length === 0) return;
-    const motion = collectActiveWorkflowTopology(info.workspaceSnapshot).activeBlocks
+    const expandedWorkspace=expandCustomMacroGroups(info.workspaceSnapshot).workspace;
+    const motion = collectActiveWorkflowTopology(expandedWorkspace).activeBlocks
       .find(b => b.kind === 'video_motion_i2v' && b.params.engineMode !== 'wan_i2v');
     if (motion) {
       let source = outBuffers[0]!.bytes;
@@ -284,7 +298,7 @@ export function createHostRuntime(
 
     // Persist before-reference input image alongside output when Img2Img / Inpaint / ControlNet / FaceDetailer used
     let beforeReferenceImage: { readonly bytes: Buffer } | null = null;
-    const refInputPath = extractWorkspaceReferenceInputPath(info.workspaceSnapshot);
+    const refInputPath = extractWorkspaceReferenceInputPath(expandedWorkspace);
     if (refInputPath) {
       const inputDir = path.resolve(processManager.activeInputDir);
       try {
@@ -321,6 +335,7 @@ export function createHostRuntime(
     comfyClient,
     processManager,
     watchdog,
+    getRemoteBackend:()=>cloud.remoteCompute?.backend,
     getVramGb: () => (hardwareBaselineResolver?.()?.vramTotalBytes ?? 0) / 2 ** 30,
     getEnabledNodes: () => customNodeManager.getEnabledNodeIds(),
     resolveSharedDir: resolveEffectiveSharedDir,
@@ -652,6 +667,8 @@ export function createHostRuntime(
   };
 
   hardwareBaselineResolver = (): TrainerHardwareBaseline | null => {
+    const remote = cloud.remoteCompute;
+    if (remote) return {gpuName:remote.gpuName,vramTotalBytes:remote.vramTotalBytes,pagefileTotalBytes:0};
     if (settings.simulatorMode !== 'rx9070xt_twin') {
       if (cachedHostGpuSync && cachedHostGpuSync.vramTotalBytes > 0) {
         return {
@@ -1136,6 +1153,7 @@ export function createHostRuntime(
       }) => Promise<void>;
     }) => void;
   } = {
+    cloud,
     settings,
     comfyClient,
     processManager,

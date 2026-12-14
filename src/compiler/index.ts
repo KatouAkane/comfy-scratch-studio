@@ -1,3 +1,4 @@
+export * from './macro-expander.js';
 export * from './presets.js';
 export * from './guardrails.js';
 export * from './compile.js';

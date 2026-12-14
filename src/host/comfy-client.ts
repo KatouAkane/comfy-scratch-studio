@@ -133,6 +133,7 @@ export type ComfyPinnedHttpTransport = (
 ) => Promise<Response>;
 
 export interface ComfyClientOptions {
+  readonly getAuthHeaders?: () => Readonly<Record<string,string>>;
   readonly getBaseUrl: () => string;
   readonly getTrustedRemoteOrigins?: () => ReadonlySet<string>;
   readonly dnsLookup?: DnsLookupFn;
@@ -651,6 +652,7 @@ function writeMaskedWsControlFrame(socket: Duplex, opcode: number, payload: Buff
 }
 
 async function connectPinnedNodeWebSocket(params: {
+  readonly authHeaders?: Readonly<Record<string,string>>;
   readonly targetUrl: URL;
   readonly dest: ResolvedComfyDestination;
   readonly clientId: string;
@@ -672,6 +674,7 @@ async function connectPinnedNodeWebSocket(params: {
     path: `${params.targetUrl.pathname}${params.targetUrl.search}`,
     method: 'GET',
     headers: {
+      ...params.authHeaders,
       Host: params.targetUrl.host,
       Upgrade: 'websocket',
       Connection: 'Upgrade',
@@ -823,14 +826,13 @@ async function connectPinnedNodeWebSocket(params: {
 
     req.on('response', (res) => {
       const status = res.statusCode ?? 0;
-      const loc = Array.isArray(res.headers.location) ? res.headers.location[0] : res.headers.location;
       res.resume();
       if (status >= 300 && status < 400) {
         failHandshake(
           new EnvSecurityError(
             'E_ENV_REDIRECT_BLOCKED',
             403,
-            `ComfyUI WebSocket 握手返回重定向（HTTP ${status} -> ${loc ?? '未指定'}），已拒绝跟随。`,
+            `ComfyUI WebSocket 握手返回重定向（HTTP ${status}），已拒绝跟随。`,
           ),
         );
         return;
@@ -984,16 +986,13 @@ async function sendPinnedNodeComfyHttpRequest(params: {
 
     req = (isHttps ? https.request : http.request)(requestOpts, (res) => {
       const status = res.statusCode ?? 0;
-      const locationHeader = Array.isArray(res.headers.location)
-        ? res.headers.location[0]
-        : res.headers.location;
       if (status >= 300 && status < 400) {
         res.resume();
         fail(
           new EnvSecurityError(
             'E_ENV_REDIRECT_BLOCKED',
             403,
-            `ComfyUI 端点返回重定向（HTTP ${status} -> ${locationHeader ?? '未指定'}），已拒绝跟随。`,
+            `ComfyUI 端点返回重定向（HTTP ${status}），已拒绝跟随。`,
           ),
         );
         return;
@@ -1042,6 +1041,7 @@ async function sendPinnedNodeComfyHttpRequest(params: {
  * Protocol-accurate HTTP + WebSocket client for ComfyUI Desktop v0.42.1 and Rx9070XtSimulator.
  */
 export class ComfyClient {
+  private readonly getAuthHeaders?: ComfyClientOptions['getAuthHeaders'];
   private readonly getBaseUrlFn: () => string;
   private readonly getTrustedRemoteOriginsFn?: () => ReadonlySet<string>;
   private readonly dnsLookupFn?: DnsLookupFn;
@@ -1052,6 +1052,7 @@ export class ComfyClient {
   private readonly tlsCa?: string | Buffer | ReadonlyArray<string | Buffer>;
 
   constructor(options: ComfyClientOptions) {
+    this.getAuthHeaders = options.getAuthHeaders;
     this.getBaseUrlFn = options.getBaseUrl;
     if (options.getTrustedRemoteOrigins) {
       this.getTrustedRemoteOriginsFn = options.getTrustedRemoteOrigins;
@@ -1091,6 +1092,7 @@ export class ComfyClient {
       readonly signal?: AbortSignal;
     },
   ): Promise<Response> {
+    const authHeaders = this.getAuthHeaders?.();
     const dest = await this.resolveValidatedDestination();
     const targetUrl = new URL(pathAndQuery, `${dest.origin}/`);
     if (targetUrl.origin !== dest.origin) {
@@ -1101,7 +1103,7 @@ export class ComfyClient {
       );
     }
 
-    const reqHeaders: Record<string, string> = { ...(init.headers ?? {}) };
+    const reqHeaders: Record<string, string> = { ...init.headers, ...authHeaders };
     if (!Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'host')) {
       reqHeaders.host = targetUrl.host;
     }
@@ -1131,7 +1133,7 @@ export class ComfyClient {
       }
       resp = await this.fetchFn(targetUrl.toString(), {
         method: init.method,
-        ...(init.headers ? { headers: init.headers } : {}),
+        headers: reqHeaders,
         ...(init.body !== undefined ? { body: init.body as BodyInit } : {}),
         redirect: 'manual',
         ...(init.signal ? { signal: init.signal } : {}),
@@ -1141,7 +1143,7 @@ export class ComfyClient {
         targetUrl,
         dest,
         method: init.method,
-        ...(init.headers ? { headers: init.headers } : {}),
+        headers: reqHeaders,
         ...(init.body !== undefined ? { body: init.body } : {}),
         ...(init.signal ? { signal: init.signal } : {}),
         ...(this.tlsCa ? { tlsCa: this.tlsCa } : {}),
@@ -1153,12 +1155,22 @@ export class ComfyClient {
       resp.type === 'opaqueredirect' ||
       resp.redirected
     ) {
-      const location = resp.headers.get('location') ?? '未指定';
       throw new EnvSecurityError(
         'E_ENV_REDIRECT_BLOCKED',
         403,
-        `ComfyUI 端点返回重定向（HTTP ${resp.status} -> ${location}），出于防 SSRF 与防数据泄露安全策略已拒绝跟随。`,
+        `ComfyUI 端点返回重定向（HTTP ${resp.status}），出于防 SSRF 与防数据泄露安全策略已拒绝跟随。`,
       );
+    }
+    const bearer = authHeaders?.Authorization?.slice(7);
+    if (bearer && pathAndQuery.split('?')[0] !== '/view' && resp.body) {
+      const raw = await resp.text();
+      let body = raw;
+      if (raw.includes(bearer)) {
+        try {
+          body = JSON.stringify(JSON.parse(raw),(_key,v)=>typeof v==='string'?v.replaceAll(bearer,'[已隐藏]'):v);
+        } catch { throw Error('远程响应不是合法 JSON'); }
+      }
+      return new Response(body,{status:resp.status,headers:resp.headers});
     }
     return resp;
   }
@@ -1565,6 +1577,16 @@ export class ComfyClient {
   /**
    * Auto-Purge VRAM & system RAM/pagefile cache (`POST /free`).
    */
+  async teardownGateway(signal?:AbortSignal) {
+    const timed = createTimeoutSignal(this.defaultTimeoutMs,signal);
+    try {
+      const resp = await this.sendComfyRequest('/comfy-scratch-gateway/teardown',{ method:'POST',signal:timed.signal });
+      if (resp.status === 404) return false;
+      if (!resp.ok) throw Error('云端停机失败，请手动关闭实例');
+      return true;
+    } finally { timed.cleanup(); }
+  }
+
   async freeMemory(options?: {
     readonly unloadModels?: boolean;
     readonly freeMemory?: boolean;
@@ -1637,17 +1659,23 @@ export class ComfyClient {
     readonly onClose?: () => void;
     readonly onError?: (err: Error) => void;
   }): Promise<ComfyWsSession> {
+    const authHeaders = this.getAuthHeaders?.();
     const dest = await this.resolveValidatedDestination();
     const wsUrl = deriveComfyWsUrl(dest.origin, params.clientId);
     const targetUrl = new URL(wsUrl);
     const connectTimeoutMs = Math.max(250, params.connectTimeoutMs ?? 5_000);
     return await connectPinnedNodeWebSocket({
+      authHeaders,
       targetUrl,
       dest,
       clientId: params.clientId,
       connectTimeoutMs,
       ...(this.tlsCa ? { tlsCa: this.tlsCa } : {}),
-      onEvent: params.onEvent,
+      onEvent:event=>{
+        const secret=authHeaders?.Authorization?.slice(7);
+        if (secret && event.kind!=='preview_binary' && JSON.stringify(event).includes(secret)) return;
+        params.onEvent(event);
+      },
       ...(params.onClose ? { onClose: params.onClose } : {}),
       ...(params.onError ? { onError: params.onError } : {}),
     });

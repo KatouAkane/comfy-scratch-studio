@@ -341,13 +341,13 @@ export async function createAgyMcpAppServer(
     {
       title: '打开 Comfy 积木工坊',
       description:
-        '打开 Comfy 积木工坊（Comfy Scratch Studio）侧栏或全屏工作台：支持类 Scratch 模块化拼装 Krea 2 Turbo / Illustrious (SDXL) 工作流、RX 9070 XT 16G 三条防崩红线拦截、实时去噪预览舞台、手绘局部重绘、持久化作品画廊与脱敏运行设置。可选传入 recipePath（例如 bunko-illustrator 导出的 *_scratch_recipe.json）自动清洗载入画布并保持「先审积木再跑」门禁。',
+        '打开 Comfy 积木工坊（Comfy Scratch Studio）侧栏或全屏工作台：支持类 Scratch 模块化拼装 Krea 2 Turbo / Illustrious (SDXL) 工作流、RX 9070 XT 16G 三条防崩红线拦截、实时去噪预览舞台、手绘局部重绘、持久化作品画廊与脱敏运行设置。可选传入 recipePath（.csrecipe.json 或 *_scratch_recipe.json）自动清洗载入画布并保持「先审积木再跑」门禁。',
       inputSchema: {
         recipePath: z
           .string()
           .optional()
           .describe(
-            '可选：本地 .json 积木配方（如 bunko-illustrator 的 *_scratch_recipe.json）或 ComfyUI .png 原图路径；打开面板同时经红线体检安全载入画布并保持先审再跑模式。',
+            '可选：本地 .json 积木配方（.csrecipe.json 或 *_scratch_recipe.json）或 ComfyUI .png 原图路径；打开面板同时经红线体检安全载入画布并保持先审再跑模式。',
           ),
         initialView: z
           .enum(AGY_INITIAL_VIEW_VALUES)

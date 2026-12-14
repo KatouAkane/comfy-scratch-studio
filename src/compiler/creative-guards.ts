@@ -86,7 +86,7 @@ export function creativeChecks(t: ActiveWorkflowTopology, options?: ValidateAstG
       if (count(b.kind) > 1 || !range(p.fps,1,60) || !['wan_i2v','parallax_25d'].includes(String(p.engineMode)))
         fail('请保留一个有效动效积木，帧率范围为 1 至 60。');
       if (p.engineMode === 'wan_i2v') {
-        out.push(...checkWan(t,b,options?.vramGb));
+        out.push(...checkWan(t,b,options?.vramGb,options?.backend));
         if (!wanSource(t,b)) fail('请指定 Wan 起始帧或参考图，以免串联第二个采样器。');
       } else if (!range(p.frameCount,9,65) || Number(p.frameCount)%4 !== 1 || !range(p.motionAmplitude,0,.25))
         fail('视差动效须为 9 至 65 帧且符合 4k+1，幅度范围 0 至 0.25。');

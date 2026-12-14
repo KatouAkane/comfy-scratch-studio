@@ -44,16 +44,21 @@ export function createPresetTools(controller: HostToolsController) {
   const presetManageTool: ToolDefinition = {
     name: 'comfy_preset_manage',
     description:
-      'List, save, apply, or delete persistent custom Scratch workflow templates stored in ComfyUI-Shared/templates/custom-presets.json. Built-in presets remain protected. Saving or applying a template NEVER flips gateMode to auto_run and NEVER starts image generation.',
+      'Manage macros and .csrecipe.json files. List, save, apply, or delete persistent custom Scratch workflow templates stored in ComfyUI-Shared/templates/custom-presets.json. Built-in presets remain protected. Saving or applying a template NEVER flips gateMode to auto_run and NEVER starts image generation.',
     parameters: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'save', 'apply', 'delete'],
+          enum: ['list', 'save', 'apply', 'delete','list_macros','save_macro','unpack_macro','delete_macro','export_csrecipe','import_csrecipe'],
           description:
             'Template library action: list all built-in and custom templates, save current Scratch canvas as a custom card, apply a template to the canvas, or delete a custom template.',
         },
+        macroId:{type:'string'}, macroBlockId:{type:'string'}, csrecipeJson:{type:'string'}, outputPath:{type:'string'},
+        blockIds:{type:'array',items:{type:'string'}},
+        exposedKnobs:{type:'array',items:{type:'object', additionalProperties:false,
+          required:['targetInnerBlockId','paramKey'],properties:{knobId:{type:'string'},labelZh:{type:'string'},
+            targetInnerBlockId:{type:'string'},paramKey:{type:'string'}}}},
         presetId: {
           type: 'string',
           description:
@@ -98,6 +103,8 @@ export function createPresetTools(controller: HostToolsController) {
           customPresets: { type: 'array', items: { type: 'object' } },
           savedPreset: { oneOf: [{ type: 'object' }, { type: 'null' }] },
           deletedPresetId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+          customMacros:{type:'array',items:{type:'object'}}, savedMacro:{type:'object'},
+          csrecipeJson:{type:'string'}, dependencyReport:{type:'object'},
           submittedToQueue: { type: 'boolean' },
         },
         required: [
@@ -166,7 +173,7 @@ export function createPresetTools(controller: HostToolsController) {
         };
       },
     },
-    isConcurrencySafe: (rawArgs) => asRecord(rawArgs).action === 'list',
+    isConcurrencySafe: (rawArgs) => ['list','list_macros'].includes(String(asRecord(rawArgs).action)),
     async execute(rawArgs, exec: ToolRunContext) {
       throwIfAborted(exec.signal);
       const args = asRecord(rawArgs);
@@ -192,6 +199,12 @@ export function createPresetTools(controller: HostToolsController) {
       }
 
       try {
+        if (controller.macroActions && ['list_macros','save_macro','unpack_macro','delete_macro','export_csrecipe','import_csrecipe'].includes(action)) {
+          const result = await controller.macroActions(args,exec.signal);
+          return { ok:true,action, messageZh:'组合积木与配方操作完成', activePresetId:readActivePresetId(controller.getWorkspace()),
+            builtInPresets,customPresets:controller.presetLibrary.getCachedList().map(serializeCustomPresetSummary),
+            savedPreset:null,deletedPresetId:null,submittedToQueue:false,...result };
+        }
         if (action === 'list') {
           const list = await controller.presetLibrary.listPresets();
           throwIfAborted(exec.signal);

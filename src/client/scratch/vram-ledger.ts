@@ -1,9 +1,10 @@
+import { expandCustomMacroGroups } from '../../compiler/macro-expander.js';
 import { collectActiveWorkflowTopology } from '../../compiler/guardrails.js';
 import type { HealthSnapshotPayload, ScratchWorkspaceAst } from '../../shared/index.js';
 
 export function computeWorkspaceVramLedger(workspace: ScratchWorkspaceAst,
   health: Partial<HealthSnapshotPayload> & {vramTotalBytes?: number; pagefileTotalBytes?: number} = {}) {
-  const t = collectActiveWorkflowTopology(workspace);
+  const t = collectActiveWorkflowTopology(expandCustomMacroGroups(workspace).workspace);
   const wan = t.activeBlocks.find(b => b.kind === 'video_motion_i2v' && b.params.engineMode === 'wan_i2v');
   const model = t.modelLoaders[0]?.params;
   const name = String(wan?.params.videoModelName ?? model?.unetName ?? model?.ckptName ?? '');
@@ -22,7 +23,8 @@ export function computeWorkspaceVramLedger(workspace: ScratchWorkspaceAst,
   const segments = { '模型':base, [sdxl ? 'CLIP' : t.arch==='krea2' && !wan ? 'Qwen3VL' : 'T5']:encoder,
     '附加':extras, [wan ? '时序解码' : '分块解码']:decode };
   const total = base + encoder + extras + decode;
-  const capacity = health.vramTotalBytes ? health.vramTotalBytes / 2**30 : 15.92;
+  const bytes = health.remoteCompute?.connected ? health.remoteCompute.vramTotalBytes : health.vramTotalBytes;
+  const capacity = bytes ? bytes / 2**30 : 15.92;
   const pagefile = health.pagefileTotalBytes === undefined ? 8.7 : health.pagefileTotalBytes / 2**30;
   const status = total <= capacity * .92 ? 'safe' : base + extras + decode > capacity || total > capacity + pagefile
     ? 'tight' : 'swap_managed';

@@ -19,7 +19,7 @@ import {
 } from '../src/shared/index.js';
 
 describe('src/shared frozen contracts & unified slot rules', () => {
-  it('defines all 22 frozen BlockKinds and all 7 module categories with emerald VAE_UNIFIED', () => {
+  it('defines all 23 frozen BlockKinds and all 7 module categories with emerald VAE_UNIFIED', () => {
     const expectedKinds: BlockKind[] = [
       'model_flux_loader',
       'reference_character_lock',
@@ -27,6 +27,7 @@ describe('src/shared frozen contracts & unified slot rules', () => {
       'image_instruction_edit',
       'video_motion_i2v',
       'hat_workflow_entry',
+      'macro_custom_group',
       'macro_quick_preset',
       'model_krea2_loader',
       'model_illustrious_loader',

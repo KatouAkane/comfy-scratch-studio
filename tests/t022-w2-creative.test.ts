@@ -35,7 +35,7 @@ function types(ws: ScratchWorkspaceAst, ids?: string[]) {
 const codes = (ws: ScratchWorkspaceAst) => compileWorkspaceAst(ws).diagnostics.map(d=>d.code);
 
 it('isolates FLUX weights, supports FP8 and dual GGUF and keeps universal blocks portable',()=>{
-  expect(Object.keys(BLOCK_CATALOG)).toHaveLength(22);
+  expect(Object.keys(BLOCK_CATALOG)).toHaveLength(23);
   expect(inferWorkspaceChainArch(flux)).toBe('flux');
   expect(types(flux)).toEqual(expect.arrayContaining(['UNETLoader','DualCLIPLoader','FluxGuidance','ConditioningZeroOut']));
   const quant = insert(base(),'model_flux_loader',{unetName:'flux.gguf',clipName2:'t5.gguf'});

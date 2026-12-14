@@ -1,3 +1,9 @@
+import { exportCloudComfyBundle } from './cloud-compute-hub.js';
+export * from './cloud-compute-hub.js';
+import { expandCustomMacroGroups } from '../compiler/macro-expander.js';
+import { macroRoutes, macroActions } from './macro-library.js';
+export * from './macro-library.js';
+export * from '../compiler/csrecipe-codec.js';
 import { renderMotionRequest } from './motion-route.js';
 import { referenceInputs } from '../compiler/creative-guards.js';
 import { randomUUID } from 'node:crypto';
@@ -612,7 +618,7 @@ export function mountComfyScratchHost(
         runtime.queueScheduler.getIdleQueueDepth() > 0 ||
         runtime.processManager.state === 'executing' ||
         sweepActive;
-      if (backendChanged && queueBusy) {
+      if (backendChanged && (queueBusy || envSwitchInProgress || runtime.cloud.remoteCompute)) {
         throw new EnvSecurityError(
           'E_ENV_BUSY_QUEUE',
           409,
@@ -866,7 +872,10 @@ export function mountComfyScratchHost(
         ...(options?.presetId ? { presetId: options.presetId } : {}),
       });
     }
-    const activeTopology = collectActiveWorkflowTopology(workspace);
+    const expanded = expandCustomMacroGroups(workspace);
+    const remote = runtime.cloud.remoteCompute;
+    const hardware = remote ? {vramGb:remote.vramTotalBytes/2**30,backend:remote.backend} : {};
+    const activeTopology = collectActiveWorkflowTopology(expanded.workspace);
     const hasInpaint = activeTopology.inpaintBlocks.length > 0;
     const hasRefInputs =
       referenceInputs(activeTopology.activeBlocks).length > 0;
@@ -878,14 +887,14 @@ export function mountComfyScratchHost(
       return {
         workspace,
         compiled: compileWorkspaceAst(workspace, {
-          ...options,
+          ...options,...hardware,
           ...(installedCustomNodeIds ? { installedCustomNodeIds } : {}),
         }),
       };
     }
     const inputDir = runtime.processManager.activeInputDir;
     const frozenStagingDir = runtime.processManager.activeFrozenInputDir;
-    let nextWorkspace = workspace;
+    let nextWorkspace = expanded.workspace;
     let measuredMasks: Readonly<Record<string, import('../shared/index.js').MeasuredInpaintMaskInfo>> | undefined;
     let measuredInputImages: Readonly<Record<string, import('../shared/index.js').MeasuredInputImageInfo>> | undefined;
 
@@ -900,8 +909,9 @@ export function mountComfyScratchHost(
       nextWorkspace = r.hydratedWorkspace;
     }
 
+    if (Object.keys(expanded.expandedBlockOwnerMap).length) nextWorkspace = workspace;
     const compiled = compileWorkspaceAst(nextWorkspace, {
-      ...options,
+      ...options,...hardware,
       ...(measuredMasks ? { measuredMasks } : {}),
       ...(measuredInputImages ? { measuredInputImages } : {}),
       ...(installedCustomNodeIds ? { installedCustomNodeIds } : {}),
@@ -980,7 +990,7 @@ export function mountComfyScratchHost(
   }
 
   const buildHealthSnapshot = (): HealthSnapshotPayload => {
-    const isSim = settings.simulatorMode === 'rx9070xt_twin';
+    const isSim = runtime.settings.simulatorMode === 'rx9070xt_twin';
     const layout = isSim
       ? null
       : resolveDistroLayout({
@@ -995,15 +1005,17 @@ export function mountComfyScratchHost(
       ok: true,
       plugin: name,
       version: PLUGIN_VERSION,
-      simulatorMode: settings.simulatorMode,
+      ...runtime.cloud.status,
+      simulatorMode: runtime.settings.simulatorMode,
       configuredHardwareProfile: settings.configuredHardwareProfile,
-      hardwareProfile: settings.hardwareProfile,
+      hardwareProfile: runtime.cloud.remoteCompute?.backend==='cuda'?'cuda_nvidia':
+        runtime.cloud.remoteCompute?.backend==='rocm'?'rocm_rx9070xt':settings.hardwareProfile,
       ownershipMode: runtime.processManager.ownershipMode,
       distroKind,
       distroLabelZh: getDistroKindLabelZh(distroKind),
       hasExistingLocalDistro: cachedHasLocalDistro,
       canBootstrapLocalGpu: Boolean(detectedGpuSnapshot?.canBootstrapLocal),
-      gpuLabel: resolveActiveGpuLabel(),
+      gpuLabel: runtime.cloud.remoteCompute?.gpuName ?? resolveActiveGpuLabel(),
       backendState: runtime.processManager.state,
       defaultGateMode: settings.defaultGateMode,
       defaultTier: settings.defaultTier,
@@ -1095,8 +1107,44 @@ export function mountComfyScratchHost(
     },
   });
   const storyboardReady=persistState && existsSync(path.join(stateStorageDir,'storyboard-tabs.json')) && storyboard.execute({action:'list_tabs'},'http_ui').catch(e=>console.error('分镜初始化失败',e));
+  const remoteAction = async (args:Record<string,unknown>, ui=false, signal?:AbortSignal) => {
+    signal?.throwIfAborted();
+    if (args.action==='export_cloud_comfy_bundle') {
+      const cloudBundle = await exportCloudComfyBundle(runtime.queueScheduler.resolveEffectiveSharedDirSync(),
+        (ui && args.workspace ? args.workspace as ScratchWorkspaceAst : activeWorkspace),args.cloudProvider,signal);
+      return {cloudBundle,started:false,autoRunExemptBlocked:false,summaryZh:'已导出云端启动包'};
+    }
+    return withEnvApplyLock(async()=>{
+      if(envSwitchInProgress || runtime.queueScheduler.getQueueDepth() || runtime.queueScheduler.getIdleQueueDepth() ||
+         runtime.processManager.state==='executing' || batchSweepManager.getActiveSweep()?.status==='running')
+        throw Error('请等待队列和环境切换完成');
+      envSwitchInProgress=true;
+      try {
+        await runtime.waitForGalleryArchiveIdle();
+        if (args.action==='connect_remote_comfy') return await runtime.cloud.connectRemoteComfy(args,ui,signal);
+        return await runtime.cloud.teardownRemoteComfy(runtime.comfyClient,args.shutdownCloudInstance===true,signal);
+      } finally {
+        envSwitchInProgress=false;
+        broadcastSse('snapshot',buildSnapshotPayload());
+      }
+    });
+  };
+  const runMacro = macroActions({
+    root:()=>runtime.queueScheduler.resolveEffectiveSharedDirSync(), current:()=>activeWorkspace,
+    nodes:()=>runtime.customNodeManager.getEnabledNodeIds(),
+    publish:customMacros=>broadcastSse('macros_updated',{customMacros}),
+    apply(ws) {
+      authoritativeGateMode='review_first';
+      gateModeEpoch++;
+      const revision=schedulePersistWorkspace(setGateModeOnAst(ws,authoritativeGateMode));
+      broadcastSse('workspace_updated',{workspace:activeWorkspace,workspaceRevision:revision,
+        gateMode:authoritativeGateMode,compiled:compileWorkspaceAst(activeWorkspace)});
+    },
+  });
   const toolDefinitions: readonly ComfyAgentToolDefinition[] = createComfyAgentTools({
     storyboard,
+    macroActions:runMacro,
+    remoteAction,
     settings,
     comfyClient: runtime.comfyClient,
     processManager: runtime.processManager,
@@ -1229,6 +1277,30 @@ export function mountComfyScratchHost(
     const pathname = urlObj.pathname;
 
     try {
+      const routeKey=pathname.slice((API_PREFIX+'/api/').length);
+      if(pathname.startsWith(API_PREFIX+'/api/env/remote/')){
+        const route=routeKey.slice('env/remote/'.length);
+        if(route==='status' && method==='GET'){sendJson(res,200,{ok:true,...runtime.cloud.status});return;}
+        const routes={'export-bundle':'export_cloud_comfy_bundle',connect:'connect_remote_comfy',teardown:'teardown_remote_comfy'};
+        if(method!=='POST'||!Object.hasOwn(routes,route)){sendJson(res,404,{ok:false});return;}
+        try {
+          const body=await readJsonBody(req);
+          const result=await remoteAction({...body,action:routes[route as keyof typeof routes]},true);
+          sendJson(res,200,{ok:true,...result,health:buildHealthSnapshot()});
+        } catch(e) {
+          const message=e instanceof Error?e.message:'';
+          const code=message.includes('HTTP 401')?401:400;
+          sendJson(res,code,{ok:false,error:code===401?'门卫鉴权失败':e instanceof EnvSecurityError?e.code:
+            route==='connect'?'连接失败，请检查地址、显卡和队列':route==='teardown'?'释放失败，请检查实例并手动关机':message});
+        }
+        return;
+      }
+      if(pathname.startsWith(API_PREFIX+'/api/') && Object.hasOwn(macroRoutes,routeKey)){
+        const action=macroRoutes[routeKey as keyof typeof macroRoutes];
+        if(method!==(action==='list_macros'?'GET':'POST')) {sendJson(res,405,{ok:false});return;}
+        const body=method==='POST'?await readJsonBody(req):{};
+        sendJson(res,200,{ok:true,...await runMacro({...body,action})});return;
+      }
       const prefix=API_PREFIX+'/api/storyboard/';
       if(pathname.startsWith(prefix)){
         const route=pathname.slice(prefix.length);

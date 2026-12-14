@@ -1,3 +1,4 @@
+import { macroInstance, unpackMacroGroupInWorkspace } from '../../compiler/macro-expander.js';
 import { inspectAndSanitizeWildWorkflow } from '../../compiler/index.js';
 import {
   hydrateCuratedModelPacks,
@@ -50,6 +51,58 @@ export class StudioStore extends GalleryStore {
     if (this.recipes.size >= 48) this.recipes.delete(this.recipes.keys().next().value!);
     this.recipes.set(id,pending);
     return pending;
+  }
+
+  async studioAction(route:string,body?:Record<string,unknown>) {
+    if (!this.transport.studioAction) throw Error('宿主未提供此操作');
+    const result=await this.transport.studioAction(route,body);
+    if (result.health) this.health=result.health;
+    if (result.customMacros) this.customMacros=result.customMacros;
+    this.emit();
+    return result;
+  }
+
+  async packMacro(args:Record<string,unknown>) {
+    const before=this.workspace;
+    const result=await this.studioAction('macros/save',{...args,workspace:before,previewOnly:true});
+    if(before!==this.workspace || !result.workspace) throw Error('已保存组合，画布有变更，请从积木箱插入');
+    this.applyLesson(result.workspace,'打包组合积木');
+  }
+
+  unpackMacro(id:string) {
+    try { this.applyLesson(unpackMacroGroupInWorkspace(this.workspace,id),'原地拆开还原'); }
+    catch(e) { this.notifyStatus(String(e)); }
+  }
+
+  insertMacro(id:string) {
+    const record=this.customMacros.find(x=>x.macroId===id);
+    if (!record) return;
+    const chain=workspaceOps.getActiveChainIds(this.workspace);
+    const at=this.selectedBlockId && chain.includes(this.selectedBlockId) && this.workspace.blocks[this.selectedBlockId]?.kind!=='image_output_stage'
+      ? this.selectedBlockId : chain.at(-2) ?? this.workspace.rootHatId;
+    this.addBlockAfter('macro_custom_group',at,{arch:'universal',params:macroInstance(record,'template').params,collapsed:false});
+  }
+
+  async recipe(json?:string) {
+    try {
+      if (json !== undefined) {
+        await this.awaitCanvasSync();
+        const {workspace,dependencyReport:d}=await this.studioAction('presets/import-csrecipe',{csrecipeJson:json});
+        if (!workspace || !d) throw Error('配方无效');
+        this.dependencyHint=[...d.missingModelPacks,...d.missingCustomNodes].join('、') || '已齐备';
+        this.adoptAuthoritativeWorkspace(workspace);
+        this.notifyStatus('已载入配方，先审积木再跑。依赖检查 · '+this.dependencyHint);
+        this.emit();
+      } else {
+        const {csrecipeJson}=await this.studioAction('presets/export-csrecipe',{workspace:this.workspace});
+        if (!csrecipeJson) throw Error('导出失败');
+        const a=document.createElement('a');
+        a.href=URL.createObjectURL(new Blob([csrecipeJson],{type:'application/json'}));
+        a.download='workspace.csrecipe.json';
+        a.click();
+        setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+      }
+    } catch(e) { this.dependencyHint=String(e); this.notifyStatus(String(e));this.emit(); }
   }
 
   async exportNative() {
@@ -158,6 +211,7 @@ export class StudioStore extends GalleryStore {
     } catch (error) { this.notifyStatus(String(error)); }
   }
 
+  private healthPending=false;
   private storyboardBusy = false;
   async manageStoryboard(route: Parameters<NonNullable<import('./studio-types.js').StudioTransport['storyboard']>>[0],
     body: Record<string,unknown> = {}) {
@@ -190,7 +244,7 @@ export class StudioStore extends GalleryStore {
         }
         this.emit();
       }
-      this.notifyStatus(route==='run-batch' ? '已加入串行队列' : route==='export-ecosystem' ? '资产已导出' : '分镜已同步');
+      this.notifyStatus(route==='run-batch' ? '已加入串行队列' : (route==='export-ecosystem'||route==='export-project-asset') ? '资产已导出' : '分镜已同步');
       return true;
     } catch (error) {
       this.notifyStatus(String(error));
@@ -617,7 +671,12 @@ export class StudioStore extends GalleryStore {
     if (envelope.type === 'snapshot') {
       if (payload.health && typeof payload.health === 'object') {
         const nextHealth = payload.health as HealthSnapshotPayload;
+        const changedDevice=nextHealth.remoteCompute?.baseUrlRedacted!==this.health.remoteCompute?.baseUrlRedacted ||
+          nextHealth.remoteCompute?.backend!==this.health.remoteCompute?.backend || nextHealth.remoteCompute?.vramTotalBytes!==this.health.remoteCompute?.vramTotalBytes;
         this.health = nextHealth;
+        if(changedDevice) this.compiled=this.compileForDevice(this.workspace);
+        if(nextHealth.pendingRemoteConnection && !this.healthPending) this.openEnvDrawer({tab:'remote'});
+        this.healthPending=!!nextHealth.pendingRemoteConnection;
         if (nextHealth.hostCapabilities) {
           this.hostCapabilities = this.mergeHostCapabilities(nextHealth.hostCapabilities);
         }
@@ -746,6 +805,11 @@ export class StudioStore extends GalleryStore {
       return;
     }
 
+    if (envelope.type==='macros_updated' && Array.isArray(payload.customMacros)) {
+      this.customMacros=payload.customMacros;
+      this.emit();
+      return;
+    }
     if (envelope.type === 'presets_updated' && Array.isArray(payload.customPresets)) {
       this.customPresets = payload.customPresets as CustomStylePresetRecord[];
       this.emit();
@@ -1288,6 +1352,7 @@ export class StudioStore extends GalleryStore {
           })
           .catch(() => {});
       }
+      if(this.transport.studioAction) void this.studioAction('macros').catch(e=>this.notifyStatus(String(e)));
       if (this.transport.fetchPresets) {
         void this.transport
           .fetchPresets()

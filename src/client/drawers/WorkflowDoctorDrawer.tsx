@@ -159,6 +159,10 @@ export function WorkflowDoctorDrawer({
   const handleFilesSelected = async (files: FileList | null): Promise<void> => {
     const file = files?.[0];
     if (!file) return;
+    if (/\.csrecipe\.json$/i.test(file.name)) {
+      if (file.size>524288) {store.notifyStatus('配方超过 512 KB');return;}
+      return store.recipe(await file.text());
+    }
     const ab = await file.arrayBuffer();
     await store.inspectWildWorkflowInput({
       filename: file.name,
@@ -169,6 +173,7 @@ export function WorkflowDoctorDrawer({
   const handleInspectPastedJson = async (): Promise<void> => {
     const raw = workflowDoctor.jsonDraftText.trim();
     if (!raw) return;
+    if (raw.includes('comfy-scratch-recipe')) return store.recipe(raw);
     await store.inspectWildWorkflowInput({
       filename: 'pasted-workflow.json',
       jsonText: raw,
@@ -231,6 +236,11 @@ export function WorkflowDoctorDrawer({
         )}
 
         <div className="cs-drawer-body">
+          <div className="cs-w5">
+            <button onClick={()=>void store.recipe()}>导出 .csrecipe.json</button>
+            <small>拖入或粘贴 .csrecipe.json，载入后先审积木再跑</small>
+            {snapshot.dependencyHint && <output>依赖检查 · {snapshot.dependencyHint==='已齐备'?'已齐备':'待处理 '+snapshot.dependencyHint}</output>}
+          </div>
           {/* Collapsible 1-line guard strip */}
           <div className="cs-shield-strip">
             <div className="cs-shield-strip-bar">

@@ -79,7 +79,7 @@ it('remembers the learning tier, renders all teaching controls and exports nativ
   expect(render()).toContain('VAEDecodeTiled(512/64)');
   await store.exportNative();
   expect(exportNative).toHaveBeenCalledWith(store.getSnapshot().workspace);
-  expect(Object.keys(BLOCK_CATALOG)).toHaveLength(22);
+  expect(Object.keys(BLOCK_CATALOG)).toHaveLength(23);
   for(const b of Object.values(BLOCK_CATALOG)) {
     const copy=BLOCK_LEARNING_COPY[b.kind];
     expect(copy.nicknameZh && copy.analogyZh && copy.tipsZh.length && Object.keys(copy.params).length).toBeTruthy();

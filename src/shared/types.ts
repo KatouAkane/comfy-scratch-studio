@@ -139,6 +139,7 @@ export interface BlockPortSpec {
 export type BlockParamValue = string | number | boolean | readonly string[];
 
 export type BlockKind =
+  | 'macro_custom_group'
   | 'model_flux_loader'
   | 'reference_character_lock'
   | 'regional_multi_subject'
@@ -196,6 +197,17 @@ export interface ScratchBlockNode {
 }
 
 /** 完整积木画布工作区文档（支持 JSON 导入/导出、撤销栈与 Agent Tool 原子 Patch） */
+export interface MacroKnobSpec {
+  knobId: string; labelZh: string; targetInnerBlockId: string; paramKey: string;
+  valueType: 'number' | 'string' | 'boolean'; defaultValue: string | number | boolean;
+  min?: number; max?: number; step?: number;
+}
+export interface CustomMacroRecord {
+  macroId: string; labelZh: string; summaryZh: string; arch: ModelArch;
+  innerBlocks: readonly ScratchBlockNode[]; exposedKnobs: readonly MacroKnobSpec[];
+  createdAt: string; updatedAt: string;
+}
+
 export interface ScratchWorkspaceAst {
   readonly schemaVersion: 1;
   readonly workspaceId: string;
@@ -212,6 +224,7 @@ export interface ScratchWorkspaceAst {
 export type DiagnosticSeverity = 'BLOCK' | 'WARN' | 'INFO';
 
 export type GuardrailRuleCode =
+  | 'E_MACRO_EXPANSION_UNSAFE'
   | 'E_RX9070_VIDEO_TEMPORAL_TILE_UNSAFE'
   | 'E_VIDEO_TIER_FRAME_RES_EXCEEDED'
   | 'E_VIDEO_SECOND_SAMPLER_FORBIDDEN'
@@ -759,6 +772,7 @@ export type SseEventType =
   | 'custom_nodes_progress'
   | 'env_updated'
   | 'workflow_inspected'
+  | 'macros_updated'
   | 'storyboard_updated'
   | 'gallery_updated'
   | 'sweep_updated'
@@ -771,7 +785,15 @@ export interface SseEventEnvelope<TPayload = unknown> {
   readonly payload: TPayload;
 }
 
+export type CloudProvider = 'autodl_linux' | 'colab_free_15g' | 'colab_drive_pro';
+export interface RemoteCompute {
+  connected:boolean; provider:CloudProvider|'local_ssh_tunnel'|'lan_or_https';
+  baseUrlRedacted:string; gpuName:string; backend:'cuda'|'rocm'|'unknown';
+  vramTotalBytes:number; vramFreeBytes:number; hasAuthToken:boolean;
+}
 export interface HealthSnapshotPayload {
+  readonly remoteCompute?: RemoteCompute;
+  readonly pendingRemoteConnection?: {origin:string};
   readonly ok: true;
   readonly plugin: 'dsh-plugin-comfy-scratch';
   readonly version: string;

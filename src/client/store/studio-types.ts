@@ -153,7 +153,7 @@ export interface TrainingDrawerState {
   readonly unreadAgentDraftCount: number;
 }
 
-export type EnvDrawerTab = 'bootstrap' | 'existing' | 'nodes' | 'inspect' | 'settings';
+export type EnvDrawerTab = 'bootstrap' | 'existing' | 'nodes' | 'inspect' | 'remote' | 'settings';
 
 export interface HostSettingsDrawerState {
   readonly data: ComfyScratchPublicSettings | null;
@@ -340,6 +340,8 @@ export interface StudioStoreSnapshot {
   readonly dirtyFromPreset: boolean;
   readonly activePresetId: string | null;
   readonly customPresets: readonly CustomStylePresetRecord[];
+  readonly customMacros?: readonly import('../../shared/types.js').CustomMacroRecord[];
+  readonly dependencyHint?:string;
   readonly selectedStageJobId: string | null;
   readonly selectedGalleryEntryId: string | null;
   readonly selectedImageIndex: number;
@@ -367,12 +369,17 @@ export interface StudioStoreSnapshot {
 }
 
 export interface StudioTransport {
+  readonly studioAction?:(route:string,body?:Record<string,unknown>)=>Promise<{
+    workspace?:ScratchWorkspaceAst; customMacros?:import('../../shared/types.js').CustomMacroRecord[];
+    health?:HealthSnapshotPayload; summaryZh?:string; cloudBundle?:{directory:string;models:string[];manualModels:string[]};
+    csrecipeJson?:string; dependencyReport?:{missingModelPacks:string[];missingCustomNodes:string[]};
+  }>;
   readonly fetchGalleryRecipe?: (entryId:string) => Promise<GalleryArtworkRecord>;
   readonly exportNative?: (workspace: ScratchWorkspaceAst) => Promise<{ filename:string; litegraphJson:unknown }>;
   readonly inspectLocal?: (arch: ModelArch) => Promise<import('../../shared/types.js').LocalInspectItem[]>;
   readonly exportColabBundle?: (sessionId:string) => Promise<import('../../shared/types.js').ColabBundle>;
   readonly renderParallax?: (body: Record<string,unknown>) => Promise<string>;
-  readonly storyboard?: (route:'list'|'create'|'switch'|'update-meta'|'duplicate'|'close'|'run-batch'|'import-visual-dna'|'export-ecosystem',body?:Record<string,unknown>)=>Promise<Partial<import('../../shared/types.js').StoryboardState>&{ok:boolean;status?:string;error?:string;accepted?:boolean}>;
+  readonly storyboard?: (route:'list'|'create'|'switch'|'update-meta'|'duplicate'|'close'|'run-batch'|'import-character-card'|'export-project-asset'|'import-visual-dna'|'export-ecosystem',body?:Record<string,unknown>)=>Promise<Partial<import('../../shared/types.js').StoryboardState>&{ok:boolean;status?:string;error?:string;accepted?:boolean}>;
   readonly fetchWorkspace?: () => Promise<{
     readonly workspace?: ScratchWorkspaceAst;
     readonly workspaceRevision?: number;

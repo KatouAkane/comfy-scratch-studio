@@ -1,3 +1,4 @@
+import { MacroPackForm } from './MacroBlockControls.js';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BLOCK_CATALOG,
@@ -74,6 +75,7 @@ export interface ScratchCanvasProps {
 /** Canonical top-to-bottom pipeline order used to place ghost-slot one-click inserts. */
 const CANONICAL_CHAIN_RANK: Readonly<Record<BlockKind, number>> = {
   hat_workflow_entry: 0,
+  macro_custom_group: 2,
   macro_quick_preset: 1,
   model_flux_loader: 2,
   reference_character_lock: 3,
@@ -449,6 +451,7 @@ export function ScratchCanvas({
         </div>
       </div>
 
+      <MacroPackForm store={store} blocks={chainIds.map(id=>workspace.blocks[id]!)}/>
       {/* Dot-Grid Interactive Workspace Surface */}
       <div
         ref={canvasSurfaceRef}
@@ -488,7 +491,7 @@ export function ScratchCanvas({
                   className={`cs-stack-slot ${index > 0 ? 'cs-stack-slot--interlock' : ''}`}
                   style={{ zIndex: chainIds.length - index + 2 }}
                 >
-                  <ScratchBlockCard
+                  <ScratchBlockCard onUnpackMacro={id=>store.unpackMacro(id)}
                     block={block}
                     workspace={workspace}
                     chainArch={chainArch}
@@ -592,7 +595,7 @@ export function ScratchCanvas({
                     externalDrag.payload.source === 'block' &&
                     externalDrag.payload.block.id === detachedId;
                   return (
-                    <ScratchBlockCard
+                    <ScratchBlockCard onUnpackMacro={id=>store.unpackMacro(id)}
                       key={detachedId}
                       block={block}
                       workspace={workspace}

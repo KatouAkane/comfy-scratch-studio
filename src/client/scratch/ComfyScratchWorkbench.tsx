@@ -963,6 +963,7 @@ export function ComfyScratchWorkbench({
 
       {/* 2. Quick Style & Persistent Custom Template Strip (DESIGN_TOKENS.md §4.2 + T010) */}
       <section className="cs-preset-strip" aria-label="风格预设与自定义模板库">
+        <button className="cs-preset-card" onClick={()=>void store.recipe()}>导出 .csrecipe.json</button>
         {QUICK_PRESET_ORDER.map((presetId) => {
           const preset = QUICK_STYLE_PRESETS[presetId];
           const selected = snapshot.activePresetId === presetId;
@@ -1199,7 +1200,8 @@ export function ComfyScratchWorkbench({
             !paletteOpenInCompact ? 'cs-palette-host--collapsed-narrow' : ''
           } ${paletteOpenInCompact ? 'cs-palette-host--sheet-open' : ''}`}
         >
-          <BlockPalette
+          <BlockPalette macros={snapshot.customMacros} insertMacro={id=>store.insertMacro(id)}
+            deleteMacro={macroId=>void store.studioAction('macros/delete',{macroId}).catch(e=>store.notifyStatus(String(e)))}
             activeCategory={snapshot.paletteCategory}
             activeChainArch={activeChainArch}
             compact={mode === 'right-dock'}

@@ -37,6 +37,8 @@ export interface HostToolsSettingsView {
 }
 
 export interface HostToolsController {
+  readonly remoteAction?: (args:Record<string,unknown>,ui?:boolean,signal?:AbortSignal)=>Promise<Record<string,unknown>>;
+  readonly macroActions?: ReturnType<typeof import('../macro-library.js').macroActions>;
   readonly storyboard?:import('../storyboard-manager.js').StoryboardManager;
   readonly settings: HostToolsSettingsView;
   readonly comfyClient: ComfyClient;

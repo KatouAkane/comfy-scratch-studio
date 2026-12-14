@@ -77,6 +77,7 @@ export function findPredecessorId(ast: ScratchWorkspaceAst, targetId: string): s
 export function generateBlockId(ast: ScratchWorkspaceAst, kind: BlockKind): string {
   const prefixMap: Readonly<Record<BlockKind, string>> = {
     hat_workflow_entry: 'hat',
+    macro_custom_group: 'group',
     macro_quick_preset: 'macro',
     model_flux_loader: 'model_flux_loader',
     reference_character_lock: 'reference_character_lock',
@@ -1234,6 +1235,7 @@ export function formatCollapsedBlockSummary(
       const seed = Number(block.params.seed ?? 849201442);
       return `${tierShort} · #${String(seed).slice(-6)}`;
     }
+    case 'macro_custom_group': return String(block.params.summaryZh);
     case 'macro_quick_preset':
       return String(block.params.presetId ?? '快捷预设');
     case 'model_flux_loader': return String(block.params.unetName ?? '');

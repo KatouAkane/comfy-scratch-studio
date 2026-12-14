@@ -564,11 +564,19 @@ export class ProcessManager {
     if (options.onUnexpectedExit) this.unexpectedExitListeners.add(options.onUnexpectedExit);
   }
 
+  private remote?: { origin:string; shared:string; state:BackendProcessState };
+  setRemote(origin?:string, shared='') {
+    this.remote = origin ? {origin, shared, state:'ready_idle'} : undefined;
+  }
+  get remoteAttached() { return !!this.remote; }
+
   get state(): BackendProcessState {
+    if (this.remote) return this.remote.state;
     return this.currentState;
   }
 
   get activeBaseUrl(): string {
+    if (this.remote) return this.remote.origin;
     if (this.resolvedBaseUrl) return this.resolvedBaseUrl;
     const sim = this.injectedSimulator ?? this.ownedSimulator;
     if (this.settings.simulatorMode === 'rx9070xt_twin' && sim && sim.getTelemetrySnapshot().running) {
@@ -592,6 +600,7 @@ export class ProcessManager {
   }
 
   get activeInputDir(): string {
+    if (this.remote) return path.join(this.remote.shared,'input');
     if (this.settings.simulatorMode === 'rx9070xt_twin') {
       const configured = this.settings.comfySharedDir.trim();
       const isDefaultUnmounted =
@@ -632,10 +641,11 @@ export class ProcessManager {
   }
 
   get isExternalUnmanagedInstance(): boolean {
-    return this.managedExternalInstance;
+    return !!this.remote || this.managedExternalInstance;
   }
 
   get ownershipMode(): BackendOwnershipMode {
+    if (this.remote) return 'external_attached';
     if (this.settings.simulatorMode === 'rx9070xt_twin') {
       return 'simulator_twin';
     }
@@ -654,6 +664,7 @@ export class ProcessManager {
    * - If an attached external instance was closed by the user while idle, cleanly detaches back to `cold_stopped`.
    */
   async probeExternalAttach(timeoutMs = 800): Promise<boolean> {
+    if (this.remote) return true;
     if (this.settings.simulatorMode === 'rx9070xt_twin' || this.transitionPromise) {
       return false;
     }
@@ -752,18 +763,21 @@ export class ProcessManager {
   }
 
   markExecuting(): void {
+    if (this.remote) {this.remote.state='executing';return;}
     if (this.currentState === 'ready_idle' || this.currentState === 'starting') {
       this.setState('executing');
     }
   }
 
   markIdle(): void {
+    if (this.remote) {this.remote.state='ready_idle';return;}
     if (this.currentState === 'executing') {
       this.setState('ready_idle');
     }
   }
 
   markDeadlocked(): void {
+    if (this.remote) {this.remote.state='deadlocked';return;}
     this.setState('deadlocked');
   }
 
@@ -792,6 +806,10 @@ export class ProcessManager {
    * race past `probeReadyFn` to spawn duplicate processes!
    */
   async ensureReady(options?: { readonly requireManagedChild?: boolean }): Promise<string> {
+    if (this.remote) {
+      if (options?.requireManagedChild) throw Error('远程实例不允许本机进程托管');
+      return this.remote.origin;
+    }
     if (this.transitionPromise) {
       const baseUrl = await this.transitionPromise;
       if (options?.requireManagedChild && this.ownershipMode !== 'managed_child') {
@@ -836,6 +854,7 @@ export class ProcessManager {
    * 3. Cold-starts fresh backend with verified ROCm args and polls `/system_stats` until ready
    */
   async forceKillAndRestart(): Promise<ProcessRestartResult> {
+    if (this.remote) throw Error('远程算力需人工重启');
     while (this.transitionPromise) {
       await this.transitionPromise.catch(() => {});
     }

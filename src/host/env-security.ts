@@ -807,7 +807,7 @@ export function validateComfyBaseUrl(
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new EnvSecurityError('E_ENV_INVALID_BASE_URL', 400, `ComfyUI 地址格式无效：${trimmed}`);
+    throw new EnvSecurityError('E_ENV_INVALID_BASE_URL', 400, 'ComfyUI 地址格式无效');
   }
 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
