@@ -36,4 +36,4 @@
 
 ## 当前指针
 - **最新完成**：`R3-FIX` 终审 `11/11 CLOSED` 与 **`v0.3.0`（0.x Early Access）** 三端正式封版发布（`Standalone Desktop` / `Antigravity & Generic MCP` / `DSH NEXT`，6 件发行包 + 双宿主同步）。
-- **下一阶段**：`v0.3.0` 里程碑完结待命（后续进入 `v0.4.0` 规划池或跨项目通用配方生态联动）。
+- **下一阶段**：`v0.3.0` 里程碑完结待命；已冻结跨插件联动总蓝图 `../../docs/ECOSYSTEM_V030_LINKAGE_PLAN.md`（`#1`）与下一代总蓝图 `docs/T023_V040_MASTER_PLAN.md`（`#3` `v0.4.0`），按序先完成 `#1` 再启动 `T023-W1`。
