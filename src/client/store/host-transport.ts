@@ -81,6 +81,9 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
     async exportColabBundle(sessionId) {
       return checked(await fetchWrite('api/train/export-colab-bundle','POST',JSON.stringify({sessionId})));
     },
+    async prepareDirector(workspace,edit) {
+      return checked(await fetchWrite('api/workspace/director','POST',JSON.stringify({...edit,workspace,prepareOnly:true})));
+    },
     async exportNative(workspace) {
       return checked(await fetchWrite('api/workspace/export-native','POST',JSON.stringify({workspace})));
     },

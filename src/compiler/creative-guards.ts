@@ -81,7 +81,7 @@ export function creativeChecks(t: ActiveWorkflowTopology, options?: ValidateAstG
       if (count(b.kind) > 1 || t.inpaintBlocks.length || t.img2imgBlocks.length) fail('请只保留一种初始图像编辑方式。');
     }
     if (b.kind === 'regional_multi_subject' && (!regionBoxes(b).length || !range(p.overlapFeatherPx,0,4096) ||
-      [1,2,3].some(i => !range(p['region'+i+'Strength'],0,10)))) fail('请检查分区参数，区域须为归一化矩形数组。');
+      [1,2,3,4].some(i => !range(p['region'+i+'Strength'],0,10)))) fail('请检查分区参数，区域须为归一化矩形数组。');
     if (b.kind === 'video_motion_i2v') {
       if (count(b.kind) > 1 || !range(p.fps,1,60) || !['wan_i2v','parallax_25d'].includes(String(p.engineMode)))
         fail('请保留一个有效动效积木，帧率范围为 1 至 60。');

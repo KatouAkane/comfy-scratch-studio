@@ -1036,11 +1036,13 @@ function renderBlockControls({
             .map((t) => t.trim())
             .filter(Boolean);
 
-      const wizard = block.kind==='prompt_positive' && <PromptSlotBuilder arch={isIllustriousMode ? 'illustrious' : effectiveArch}
+      const wizard = block.kind==='prompt_positive' && <>
+        <button type="button" data-director-tab="camera" className="cs-toolbar-btn">构图导演板 · 机位罗盘</button>
+        <PromptSlotBuilder arch={isIllustriousMode ? 'illustrious' : effectiveArch}
         text={isIllustriousMode ? rawTags.join(', ') : (textVal || rawTags.join(', '))}
         onApply={next=>isIllustriousMode
           ? onUpdateParam(block.id,'tags',next.split(/,\s*/).map(t=>t.trim()).filter(Boolean))
-          : onUpdateParam(block.id,'text',next)}/>;
+          : onUpdateParam(block.id,'text',next)}/></>;
       if (isIllustriousMode) {
         return (
           <>{wizard}<DanbooruTagEditor
@@ -1537,6 +1539,7 @@ function renderBlockControls({
 
       return (
         <div className="cs-ctrl-stack">
+          <button type="button" data-director-tab="pose" className="cs-toolbar-btn">构图导演板 · OpenPose 摆姿</button>
           <div className="cs-ctrl-row cs-ctrl-row--wrap">
             <label className="cs-ctrl-label cs-ctrl-label--grow">
               <span>控图参考图（线稿 / 姿态 / 构图）</span>

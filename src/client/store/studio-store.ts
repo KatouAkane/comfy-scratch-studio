@@ -105,6 +105,15 @@ export class StudioStore extends GalleryStore {
     } catch(e) { this.dependencyHint=String(e); this.notifyStatus(String(e));this.emit(); }
   }
 
+  async applyDirector(edit:import('../../compiler/director.js').DirectorEdit) {
+    if (!this.transport.prepareDirector) throw new Error('当前宿主未启用构图导演板。');
+    const base=this.workspace;
+    const {workspace,changedBlockIds}=await this.transport.prepareDirector(base,edit);
+    if (this.workspace!==base) throw new Error('画布已更新，请重新打开导演板。');
+    this.commitWorkspace(workspace,'应用构图导演板',{markDirty:true,highlightBlockIds:changedBlockIds,
+      showUndoToastMessage:'构图已写入画布'});
+  }
+
   async exportNative() {
     try {
       if (!this.transport.exportNative) throw new Error('当前宿主不支持教学导出');

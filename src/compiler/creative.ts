@@ -15,7 +15,7 @@ export function regionBoxes(block: ScratchBlockNode): Box[] {
       if (typeof raw === 'string') {
         try { raw = JSON.parse(raw); } catch { return []; }
       }
-      if (!Array.isArray(raw) || raw.length > 3 || !raw.every(box =>
+      if (!Array.isArray(raw) || raw.length < 1 || raw.length > 4 || !raw.every(box =>
         Array.isArray(box) && box.length === 4 && box.every(x => Number.isFinite(x) && x >= 0 && x <= 1) &&
         box[2] > 0 && box[3] > 0 && box[0]+box[2] <= 1.000001 && box[1]+box[3] <= 1.000001)) return [];
       return raw as Box[];

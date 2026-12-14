@@ -1,5 +1,6 @@
 import { exportCloudComfyBundle } from './cloud-compute-hub.js';
 export * from './cloud-compute-hub.js';
+import { createDirectorHandler, StaleDirectorEdit } from './director-route.js';
 import { expandCustomMacroGroups } from '../compiler/macro-expander.js';
 import { macroRoutes, macroActions } from './macro-library.js';
 export * from './macro-library.js';
@@ -1141,7 +1142,19 @@ export function mountComfyScratchHost(
         gateMode:authoritativeGateMode,compiled:compileWorkspaceAst(activeWorkspace)});
     },
   });
+  const applyDirector = createDirectorHandler({
+    current:()=>activeWorkspace,gated:ws=>setGateModeOnAst(ws,authoritativeGateMode),
+    revision:()=>workspaceRevision,epoch:()=>gateModeEpoch,input:()=>runtime.processManager.activeInputDir,
+    compile:ws=>compileWorkspaceOnHost(ws,{route:'director'}),
+    commit(workspace,compiled,changedBlockIds) {
+      const revision=schedulePersistWorkspace(workspace);
+      broadcastSse('workspace_updated',{workspace:activeWorkspace,workspaceRevision:revision,
+        gateMode:authoritativeGateMode,compiled,changedBlockIds,actionSummaryZh:'更新构图导演板'});
+      return revision;
+    },
+  });
   const toolDefinitions: readonly ComfyAgentToolDefinition[] = createComfyAgentTools({
+    applyDirector,
     storyboard,
     macroActions:runMacro,
     remoteAction,
@@ -2177,6 +2190,15 @@ export function mountComfyScratchHost(
             return;
           }
 
+          if (method === 'POST' && pathname === API_PREFIX + '/api/workspace/director') {
+            const body=await readJsonBody(req);
+            try {
+              sendJson(res,200,await applyDirector(body,undefined,true));
+            } catch (error) {
+              sendJson(res,error instanceof StaleDirectorEdit?409:400,{ok:false,error:String(error)});
+            }
+            return;
+          }
           if (method === 'POST' && pathname === `${API_PREFIX}/api/workspace/compile`) {
             const body = await readJsonBody(req);
             const targetWorkspace = isScratchWorkspaceCandidate(body.workspace)

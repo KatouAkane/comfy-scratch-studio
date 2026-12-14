@@ -29,10 +29,16 @@ export function searchCommands(query:string,arch: ModelArch,fluxVariant?:string)
       rank:Math.min(...[name,b.titleZh,b.titleEn,b.subtitleZh,BLOCK_LEARNING_COPY[b.kind].tipsZh.join(' '),b.kind,nodes,...nodes.split(/ [+/] /)].map(score))};
   });
   for (const [key,label] of Object.entries(commands)) choices.push({key,label,detail:'工作台',reason:'',rank:score(label)});
+  for (const [key,alias] of Object.entries({pose:'OpenPose 摆姿',regions:'分区对齐',camera:'机位罗盘'})) {
+    const label='构图导演板 · '+alias;
+    choices.push({key:'director:'+key,label,detail:'工作台',reason:'',rank:Math.min(score(label),score(alias),score(alias.split(' ').at(-1)!))});
+  }
   return choices.filter(b=>Number.isFinite(b.rank)).sort((a,b)=>a.rank-b.rank);
 }
 
-export function CommandPaletteModal({store,snapshot,close,doctor}:PanelProps & {close:()=>void;doctor:()=>void}) {
+export function CommandPaletteModal({store,snapshot,close,doctor,director}:PanelProps & {
+  close:()=>void;doctor:()=>void;director?:(tab:'pose'|'regions'|'camera')=>void;
+}) {
   const [query,setQuery]=useState('');
   const [cursor,setCursor]=useState(0);
   const list=useRef<HTMLDivElement>(null);
@@ -48,6 +54,7 @@ export function CommandPaletteModal({store,snapshot,close,doctor}:PanelProps & {
     const {key,reason}=item;
     if (key.startsWith('macro:')) store.insertMacro(key.slice(6));
     else if (key in tiers) store.setLearningTier(key as LearningTier);
+    else if (key.startsWith('director:')) director?.(key.slice(9) as 'pose'|'regions'|'camera');
     else if (key==='doctor') doctor();
     else if (key==='native') void store.exportNative();
     else if (key==='shot') void store.manageStoryboard('create');

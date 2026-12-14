@@ -1956,7 +1956,7 @@ export function inspectAndSanitizeWildWorkflow(
       params: { ...spec.defaultParams, ...params },
     });
   }
-  const areas = entries.filter(([,n]) => n.class_type === 'ConditioningSetArea').slice(0,3);
+  const areas = entries.filter(([,n]) => n.class_type === 'ConditioningSetArea').slice(0,4);
   if (areas.length) {
     const params: Record<string,BlockParamValue> = { layoutMode: 'custom_boxes', overlapFeatherPx: 0 };
     const boxes = areas.map(([,n],i) => {

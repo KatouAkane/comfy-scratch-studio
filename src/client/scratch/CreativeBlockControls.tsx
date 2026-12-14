@@ -1,3 +1,4 @@
+import { regionBoxes } from '../../compiler/creative.js';
 import { useId, useState } from 'react';
 import { BLOCK_CATALOG, type BlockParamValue } from '../../shared/index.js';
 import { ParamHint } from './LearningMode.js';
@@ -80,7 +81,8 @@ export function CreativeBlockControls({block,onUpdateParam,localModels,installed
         <rect x="1" y="1" width="88" height="43"/>
         <path d={vertical?'M1 22H89':triple?'M30 1V44M60 1V44':custom?'M8 8h35v25H8ZM48 18h33v22H48Z':'M45 1V44'}/>
       </svg>
-      {Array.from({length:triple?3:2},(_,i)=><div key={i}>
+      <button type="button" data-director-tab="regions" className="cs-toolbar-btn">打开构图导演板</button>
+      {Array.from({length:custom?Math.max(2,Math.min(4,regionBoxes(block).length)):triple?3:2},(_,i)=><div key={i}>
         {text('region'+(i+1)+'Prompt',undefined,'只描述这一侧的角色')}{slider('region'+(i+1)+'Strength',2)}
       </div>)}
       {custom && text('customBoxesJson',undefined,'[[0,0,0.5,1],[0.5,0,0.5,1]]')}{slider('overlapFeatherPx',256,8)}

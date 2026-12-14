@@ -124,6 +124,8 @@ export const BLOCK_LEARNING_COPY: Readonly<Record<BlockKind, BlockLearningCopy>>
       region2Strength: { labelZh:'区域2强度', explainZh:'过大会压住全局描述' },
       region3Prompt: { labelZh:'区域3描述', explainZh:'写这个区域独有的服饰和外貌' },
       region3Strength: { labelZh:'区域3强度', explainZh:'过大会压住全局描述' },
+      region4Prompt: { labelZh:'区域4描述', explainZh:'写这个区域独有的服饰和外貌' },
+      region4Strength: { labelZh:'区域4强度', explainZh:'过大会压住全局描述' },
     },
   },
   image_instruction_edit: {

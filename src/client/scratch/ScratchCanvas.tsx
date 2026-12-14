@@ -382,6 +382,7 @@ export function ScratchCanvas({
         </div>
 
         <div className="cs-canvas-controls">
+          <button type="button" className="cs-toolbar-btn" data-action="open-director-board" data-director-tab="pose">构图导演板</button>
           <button
             type="button"
             data-action="toggle-smart-compact"

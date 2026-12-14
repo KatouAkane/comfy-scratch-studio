@@ -41,6 +41,7 @@ import {
 } from './ScratchCanvas.js';
 import { UiIcon } from './UiIcons.js';
 import { getCoachContext, useCoachValue, LearningQuestsPanel, SymptomDoctorModal } from './LearningCoach.js';
+import { DirectorBoardDrawer, type DirectorTab } from '../director/DirectorBoardDrawer.js';
 import { CommandPaletteModal } from './CommandPaletteModal.js';
 import { StoryboardTabsBar } from './StoryboardTabsBar.js';
 import { getLearningModeContext } from './LearningMode.js';
@@ -123,11 +124,13 @@ export function ComfyScratchWorkbench({
   const broadcastRef = useRef<StageBroadcastBridge | null>(null);
 
   const root = useRef<HTMLDivElement>(null);
+  const [director,setDirector]=useState<DirectorTab>();
   const [dialog,setDialog] = useState<'search'|'doctor'>();
   const [peek,setPeek] = useState(false);
   const Coach = getCoachContext();
   const coach = useCoachValue({store,snapshot});
   const hasModalDrawerOpen =
+    !!director ||
     !!dialog ||
     snapshot.lora.open ||
     snapshot.training.open ||
@@ -404,6 +407,10 @@ export function ComfyScratchWorkbench({
     <Coach.Provider value={coach}>
     <div ref={root}
       className={`cs-studio-root cs-studio-root--${mode}`}
+      onClickCapture={event=>{
+        const tab=(event.target as Element).closest<HTMLElement>('[data-director-tab]')?.dataset.directorTab;
+        if (tab==='pose'||tab==='camera'||tab==='regions') setDirector(tab);
+      }}
       data-cs-mode={mode}
       data-cs-arch={activeChainArch}
       data-cs-tier={activeTier}
@@ -918,7 +925,9 @@ export function ComfyScratchWorkbench({
       <StoryboardTabsBar store={store} snapshot={snapshot} search={()=>setDialog('search')}/>
       {snapshot.learningMode && <LearningQuestsPanel store={store} snapshot={snapshot} onDoctor={()=>setDialog('doctor')}/>}
       {dialog==='doctor' && <SymptomDoctorModal store={store} snapshot={snapshot} close={()=>setDialog(undefined)}/>}
-      {dialog==='search' && <CommandPaletteModal store={store} snapshot={snapshot} doctor={()=>setDialog('doctor')}
+      {director && <DirectorBoardDrawer workspace={workspace} initialTab={director} close={()=>setDirector(undefined)}
+        apply={edit=>store.applyDirector(edit)}/>}
+      {dialog==='search' && <CommandPaletteModal store={store} snapshot={snapshot} director={setDirector} doctor={()=>setDialog('doctor')}
         close={()=>setDialog(old=>old==='search'?undefined:old)}/>}
 
       {/* T011: Smart Non-Intrusive First-Time Local Onboarding Guidance Banner */}

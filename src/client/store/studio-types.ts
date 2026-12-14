@@ -375,6 +375,8 @@ export interface StudioTransport {
     csrecipeJson?:string; dependencyReport?:{missingModelPacks:string[];missingCustomNodes:string[]};
   }>;
   readonly fetchGalleryRecipe?: (entryId:string) => Promise<GalleryArtworkRecord>;
+  readonly prepareDirector?: (workspace: ScratchWorkspaceAst,edit:import('../../compiler/director.js').DirectorEdit) =>
+    Promise<{workspace:ScratchWorkspaceAst;changedBlockIds:string[]}>;
   readonly exportNative?: (workspace: ScratchWorkspaceAst) => Promise<{ filename:string; litegraphJson:unknown }>;
   readonly inspectLocal?: (arch: ModelArch) => Promise<import('../../shared/types.js').LocalInspectItem[]>;
   readonly exportColabBundle?: (sessionId:string) => Promise<import('../../shared/types.js').ColabBundle>;

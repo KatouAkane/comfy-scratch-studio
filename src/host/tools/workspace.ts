@@ -8,6 +8,7 @@ import {
   QUICK_STYLE_PRESETS,
   resolveHardwareTierId,
 } from '../../compiler/index.js';
+import { directorParameters } from '../director-schema.js';
 import type { ContentBlock, ToolDefinition, ToolRunContext } from '../../dsh-ambient.js';
 import {
   areArchitecturesCompatible,
@@ -228,10 +229,12 @@ export function createWorkspaceTools(controller: HostToolsController) {
   const workspacePatchTool: ToolDefinition = {
     name: 'comfy_workspace_patch',
     description:
+      'Direct composition with openposeSkeleton, regionAlignment or cameraLighting via the corresponding action. ' +
       'Atomically assemble or edit Scratch blocks (apply Krea 2 / Illustrious quick preset, switch RX 9070 XT safety tier, update positive/negative prompts, seed/steps/cfg, add compatible LoRA, remove blocks, or auto-fix redlines). Compiles immediately and NEVER starts generation or flips gateMode to auto_run. For new or niche characters beyond the base model training cutoff (~2024), use comfy_lora_search with character aliases or trending to find a .safetensors LoRA for user confirmation.',
     parameters: {
       type: 'object',
       properties: {
+        ...directorParameters,
         presetId: {
           type: 'string',
           description:
@@ -375,6 +378,9 @@ export function createWorkspaceTools(controller: HostToolsController) {
         properties: {
           ok: { type: 'boolean' },
           applied: { type: 'boolean' },
+          openposeAsset: { type: 'string' },
+          alignedBoxes: { type:'array',items:{type:'array',items:{type:'number'}} },
+          cameraPromptFragment: {type:'string'},
           presetStatus: { type: 'string' },
           actionSummaryZh: { type: 'string' },
           changedBlockIds: { type: 'array', items: { type: 'string' } },
@@ -477,6 +483,23 @@ export function createWorkspaceTools(controller: HostToolsController) {
       throwIfAborted(exec.signal);
       const args = asRecord(rawArgs);
       let working: ScratchWorkspaceAst = controller.getWorkspace();
+      if (args.action!==undefined && args.action!=='patch_blocks') {
+        try {
+          if (!controller.applyDirector) throw new Error('当前宿主未启用构图导演板。');
+          const result=await controller.applyDirector(args,exec.signal);
+          const {workspace,compiled,changedBlockIds,openposeAsset,alignedBoxes,cameraPromptFragment}=result;
+          return {ok:true,applied:true,actionSummaryZh:'已应用构图导演板',changedBlockIds,
+            rejectedReasonZh:null,summary:summarizeWorkspaceForModel(workspace,compiled),submittedToQueue:false,
+            ...(openposeAsset?{openposeAsset}:{}),...(alignedBoxes?{alignedBoxes}:{}),
+            ...(cameraPromptFragment?{cameraPromptFragment}:{})};
+        } catch (error) {
+          throwIfAborted(exec.signal);
+          const current=controller.getWorkspace();
+          return {ok:false,applied:false,actionSummaryZh:'构图未应用',changedBlockIds:[],
+            rejectedReasonZh:String(error),summary:summarizeWorkspaceForModel(current,compileWorkspaceAst(current)),
+            submittedToQueue:false};
+        }
+      }
       const changedIds = new Set<string>();
       const removedIds = new Set<string>();
       const preservedIds = new Set<string>();

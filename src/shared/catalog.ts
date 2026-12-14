@@ -405,7 +405,8 @@ export const BLOCK_CATALOG: Readonly<Record<BlockKind, BlockCatalogEntry>> = {
     defaultParams: {
       layoutMode: 'left_right', overlapFeatherPx: 64,
       region1Prompt: '', region1Strength: 1, region2Prompt: '', region2Strength: 1,
-      region3Prompt: '', region3Strength: 1, customBoxesJson: '[[0,0,0.5,1],[0.5,0,0.5,1]]',
+      region3Prompt: '', region3Strength: 1, region4Prompt: '', region4Strength: 1,
+      customBoxesJson: '[[0,0,0.5,1],[0.5,0,0.5,1]]',
     },
   },
   image_instruction_edit: {

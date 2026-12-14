@@ -48,7 +48,7 @@ export function computeRecipeDiffItems(a:RecipeSide,b:RecipeSide) {
           case 'prompt_negative':put('负向词',p.text || p.tags);break;
           case 'lora_stack_item':if(p.loraName)put('LoRA 权重',p.strengthModel);break;
           case 'image_instruction_edit':put('改图指令',p.instructionText);break;
-          case 'regional_multi_subject':put('分区',[p.region1Prompt,p.region2Prompt,p.region3Prompt]);break;
+          case 'regional_multi_subject':put('分区',[p.region1Prompt,p.region2Prompt,p.region3Prompt,p.region4Prompt]);break;
         }
       }
       return values;

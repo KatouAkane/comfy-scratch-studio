@@ -60,6 +60,7 @@ export interface HostToolsController {
   readonly maxWorkflowImportBytes?: number;
   /** R2-17: Optional injectable workflow parser for deterministic pre-parse rejection testing. */
   readonly inspectWorkflow?: typeof inspectAndSanitizeWildWorkflow;
+  readonly applyDirector?: ReturnType<typeof import('../director-route.js').createDirectorHandler>;
   getWorkspace(): ScratchWorkspaceAst;
   setWorkspace(
     nextWorkspace: ScratchWorkspaceAst,
