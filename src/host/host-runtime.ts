@@ -1,3 +1,4 @@
+import { extractCleanCutoutPng, renderMangaScreentonePng } from './postprocess-raster.js';
 import { expandCustomMacroGroups } from '../compiler/macro-expander.js';
 import { CloudComputeHub } from './cloud-compute-hub.js';
 import { createHash } from 'node:crypto';
@@ -282,7 +283,16 @@ export function createHostRuntime(
     }
     if (outBuffers.length === 0) return;
     const expandedWorkspace=expandCustomMacroGroups(info.workspaceSnapshot).workspace;
-    const motion = collectActiveWorkflowTopology(expandedWorkspace).activeBlocks
+    const active = collectActiveWorkflowTopology(expandedWorkspace).activeBlocks;
+    const stage = active.find(b => b.kind === 'image_output_stage')?.params;
+    if (stage?.exportCleanCutout === true || stage?.exportMangaScreentone === true) {
+      for (const { bytes } of outBuffers.slice()) {
+        if (bytes.toString('ascii',1,4) !== 'PNG') continue;
+        if (stage.exportCleanCutout === true) outBuffers.push({ bytes: extractCleanCutoutPng(bytes) });
+        if (stage.exportMangaScreentone === true) outBuffers.push({ bytes: renderMangaScreentonePng(bytes,{lpi:Number(stage.screentoneLpi ?? 45)}) });
+      }
+    }
+    const motion = active
       .find(b => b.kind === 'video_motion_i2v' && b.params.engineMode !== 'wan_i2v');
     if (motion) {
       let source = outBuffers[0]!.bytes;

@@ -27,7 +27,7 @@ async function directory(p: string) {
   if (path.relative(p, await realpath(p))) throw Error('路径重定向');
   return cur;
 }
-function slug(value: unknown) {
+export function slug(value: unknown) {
   const s = String(value ?? '');
   if (!/^[\p{L}\p{N}_-]{1,96}$/u.test(s) || reserved.test(s)) throw Error('非法文件名');
   return s;
@@ -73,7 +73,7 @@ export async function importCharacterCard(a: Args, shared: string, signal?: Abor
       return [...tags(c.immutable_identity_tags), ...tags(outfit), ...tags((outfit as Args)?.tags), ...tags((outfit as Args)?.visual_tags)].join(', ');
     });
     const pos = [...tags(art.global_quality_tags), ...tags(art.bunko_mono_style_tags), ...props, ...regional ? [] : subjects];
-    const neg = [...tags(art.negative_tags), 'text', 'watermark', 'signature', 'kanji', 'letters', 'logo'];
+    const neg = [...tags(art.negative_tags), 'text', 'watermark', 'signature', 'kanji', 'hanzi', 'letters', 'logo', 'typography'];
     const blocks = { ...base.blocks };
     for (const [id, words] of [['prompt_pos_1', pos], ['prompt_neg_1', neg]] as const) {
       const b = blocks[id];
@@ -82,6 +82,11 @@ export async function importCharacterCard(a: Args, shared: string, signal?: Abor
     if (krea) {
       const b = blocks.prompt_pos_1!;
       blocks.prompt_pos_1 = { ...b, params: { ...b.params, text: pos.join(', ') + '. Avoid: ' + neg.join(', ') } };
+    }
+    if(!legacy && !dna.characters && dna.schemaVersion===1 && dna.views && dna.paletteHex) {
+      const b=blocks.prompt_pos_1!;
+      blocks[b.id]={...b,params:{...b.params,identityTags:tags(dna.identityTags),paletteHex:tags(dna.paletteHex),
+        sheetViews:tags(dna.views),characterId:String(dna.id??dna.name)}};
     }
     let ws: ScratchWorkspaceAst = { ...base, blocks, title: group.map(c => c.name_zh || c.name_en || c.id).join(' / ') };
     if (art.primary_engine === 'flux') {
@@ -126,11 +131,38 @@ export async function importCharacterCard(a: Args, shared: string, signal?: Abor
   return workspaces;
 }
 
-export async function exportProjectAsset(a: Args, gallery: GalleryLibrary, signal?: AbortSignal) {
-  const rootDir = await directory(String(a.targetProjectDir ?? ''));
+async function projectDirectory(value:unknown) {
+  const rootDir = await directory(String(value ?? ''));
   const inside = (dir: string) => { const rel = path.relative(dir, rootDir); return !rel.startsWith('..') && !path.isAbsolute(rel); };
   if (rootDir === path.parse(rootDir).root || [process.cwd(), process.env.SystemRoot, process.env.ProgramFiles, process.env.ProgramData].some(p => p && inside(p)) ||
     /(^|[\\/])(windows|program files( \(x86\))?|dsh-plugin-comfy-scratch|etc|usr|sys|proc|dev|boot|bin)([\\/]|$)/i.test(rootDir)) throw Error('禁止写入受保护目录');
+  return rootDir;
+}
+
+export async function readWorkshopInput(value:unknown,audio:boolean) {
+  const file=String(value);
+  validate(file);
+  const root=await directory(path.dirname(file));
+  const result=await readFileWithinRealRoot(root,file,{
+    maxBytes:(audio?64:2)*1024*1024, allowedExtensions:audio?['.mp3','.wav']:['.json']
+  });
+  if(!result) throw Error('未找到节拍文件');
+  return result.bytes;
+}
+
+export async function workshopWriter(a:Args,shared:string,signal?:AbortSignal) {
+  const custom=a.targetProjectDir!==undefined;
+  const rootDir=custom?await projectDirectory(a.targetProjectDir):await directory(shared);
+  const files:string[]=[];
+  return {files,slug:slug(a.shotSlug??'studio'),async write(name:string,data:Buffer|string){
+    signal?.throwIfAborted();
+    const targetPath=path.join(rootDir,custom?'':'exports',name);
+    files.push((await writeFileAtomicallyWithinRealRoot({rootDir,targetPath,data})).canonicalPath);
+  }};
+}
+
+export async function exportProjectAsset(a: Args, gallery: GalleryLibrary, signal?: AbortSignal) {
+  const rootDir = await projectDirectory(a.targetProjectDir);
   const shot = slug(a.shotSlug ?? a.shotCode ?? a.entryId);
   const entry = await gallery.getEntryRecipe(String(a.entryId ?? ''));
   const filename = extractGalleryAssetFilenameFromUrl(entry?.imageUrls[0]);

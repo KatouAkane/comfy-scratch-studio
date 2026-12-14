@@ -7,6 +7,8 @@ import type { BatchSweepManagerOptions } from './batch-sweep-manager.js';
 import { verifyPromptGgufAssetsOnDisk } from './queue-scheduler.js';
 import { readFileWithinRealRoot, withCrossProcessFileLock, writeFileAtomicallyWithinRealRoot } from './network-security.js';
 import { exportProjectAsset, importCharacterCard } from './ecosystem-bridge.js';
+import { characterWorkspaces, composeCharacterSheet } from './character-sheet-compositor.js';
+import { alignShots, artworkIds, exportComic, selectShots } from './storyboard-workshop.js';
 
 export const MAX_STORYBOARD_TABS = 24;
 type Args = Record<string, unknown>;
@@ -14,6 +16,7 @@ type Origin = 'http_ui' | 'agent_tool';
 type Options = Required<Pick<BatchSweepManagerOptions, 'compileWorkspaceOnHost' | 'queueScheduler' | 'galleryLibrary'>> & {
   root: string; current: () => ScratchWorkspaceAst; gate: () => ExecutionGateMode; revision: () => number;
   activate: (ws: ScratchWorkspaceAst, review: boolean) => void; publish: (s: StoryboardState) => void;
+  galleryUpdated?:(payload:{entries:readonly import('../shared/types.js').GalleryArtworkRecord[];latestEntry:import('../shared/types.js').GalleryArtworkRecord})=>void;
 };
 const now = () => new Date().toISOString();
 function tab(ws: ScratchWorkspaceAst, n: number): StoryboardTab {
@@ -166,6 +169,32 @@ export class StoryboardManager {
         return item;
       };
       switch (a.action) {
+        case 'create_character_sheet_tabs': {
+          const created=characterWorkspaces(a,MAX_STORYBOARD_TABS-s.tabs.length).map(add);
+          activate=created[0];
+          result.createdTabIds=created.map(t=>t.tabId);
+          review=true;
+          break;
+        }
+        case 'compose_character_sheet': {
+          const ids=artworkIds(selectShots(s.tabs,a),a);
+          const sheet=await composeCharacterSheet(a,ids,o.galleryLibrary,o.queueScheduler.resolveEffectiveSharedDirSync(),signal);
+          result=sheet.result;
+          o.galleryUpdated?.({entries:sheet.archived.allEntries,latestEntry:sheet.archived.allEntries[0]!});
+          break;
+        }
+        case 'export_comic_layout':
+          result=await exportComic(selectShots(s.tabs,a),a,o.galleryLibrary,o.queueScheduler.resolveEffectiveSharedDirSync(),signal);
+          break;
+        case 'align_bpm_timeline': {
+          const shots=selectShots(s.tabs,a);
+          result=await alignShots(shots,a,o.queueScheduler.resolveEffectiveSharedDirSync(),signal);
+          if(a.applyToTabs===true){
+            review=true;
+            activate=current;
+          }
+          break;
+        }
         case 'list_tabs': break;
         case 'update_tab_meta': meta(target, a); break;
         case 'close_tab':

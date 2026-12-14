@@ -223,7 +223,8 @@ export class StudioStore extends GalleryStore {
   private healthPending=false;
   private storyboardBusy = false;
   async manageStoryboard(route: Parameters<NonNullable<import('./studio-types.js').StudioTransport['storyboard']>>[0],
-    body: Record<string,unknown> = {}) {
+    body: Record<string,unknown> = {},
+    onResult?:(result:Awaited<ReturnType<NonNullable<import('./studio-types.js').StudioTransport['storyboard']>>>)=>void) {
     if (this.storyboardBusy) return false;
     this.storyboardBusy = true;
     try {
@@ -237,7 +238,7 @@ export class StudioStore extends GalleryStore {
       if (result.tabs && result.activeTabId) {
         this.storyboard = {tabs:result.tabs,activeTabId:result.activeTabId};
         const next = result.tabs.find(t=>t.tabId===result.activeTabId);
-        if (next && route !== 'list' && previous !== next.tabId) {
+        if (next && route !== 'list' && (previous !== next.tabId || (route==='align-bpm-timeline' && body.applyToTabs===true))) {
           if (this.hasUncommittedLocalWorkspaceEdits()) {
             await this.syncWorkspaceFromHost();
             throw new Error('切镜期间画布已编辑，请检查同步状态');
@@ -253,6 +254,7 @@ export class StudioStore extends GalleryStore {
         }
         this.emit();
       }
+      onResult?.(result);
       this.notifyStatus(route==='run-batch' ? '已加入串行队列' : (route==='export-ecosystem'||route==='export-project-asset') ? '资产已导出' : '分镜已同步');
       return true;
     } catch (error) {

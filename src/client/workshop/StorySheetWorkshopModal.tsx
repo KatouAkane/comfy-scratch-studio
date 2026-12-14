@@ -1,0 +1,158 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { PanelProps } from '../scratch/LearningCoach.js';
+import { ComicEditor, download } from './ComicEditor.js';
+import { alignBpmTimeline, estimateBpmFromMp3, estimateBpmFromPcmMono, estimateBpmFromWav,
+  parseBeatGridJson, timelineFiles, type Timeline } from '../../shared/bpm-analyzer.js';
+import { resolveHardwareTierId } from '../../compiler/presets.js';
+
+const split=(s:string)=>s.split(/[,，\n]/).map(t=>t.trim()).filter(Boolean);
+const pages=['角色原画设定卡','漫格对白','BPM 卡点'];
+async function measure(file:File){
+  const bytes=await file.arrayBuffer();
+  if(typeof AudioContext!=='undefined'){
+    const ctx=new AudioContext();
+    try{
+      const audio=await ctx.decodeAudioData(bytes.slice(0));
+      const mono=new Float32Array(audio.length);
+      for(let c=0;c<audio.numberOfChannels;c++){
+        const samples=audio.getChannelData(c);
+        for(let i=0;i<mono.length;i++) mono[i]=mono[i]!+samples[i]!/audio.numberOfChannels;
+      }
+      return estimateBpmFromPcmMono(mono,audio.sampleRate);
+    } catch(e){ if(!/\.(wav|mp3)$/i.test(file.name)) throw e; }
+    finally {await ctx.close();}
+  }
+  return (/\.wav$/i.test(file.name)?estimateBpmFromWav:estimateBpmFromMp3)(new Uint8Array(bytes));
+}
+
+export function StorySheetWorkshopModal({store,snapshot,close}:PanelProps & {close:()=>void}){
+  const dialog=useRef<HTMLDialogElement>(null);
+  const [page,go]=useState(0);
+  const [busy,setBusy]=useState(false);
+  const [status,report]=useState('');
+  const [dir,folder]=useState('');
+  const [name,rename]=useState('');
+  const [identity,describe]=useState('');
+  const [palette,colors]=useState<string[]>([]);
+  const [bpm,tempo]=useState(120);
+  const [fps,rate]=useState(16);
+  const [sig,meter]=useState('4/4');
+  const [beats,count]=useState('4');
+  const [grid,setGrid]=useState('');
+  const [timeline,show]=useState<Timeline>([]);
+  const tabs=snapshot.storyboard?.tabs;
+  const [ids,select]=useState(()=>tabs?.map(t=>t.tabId)??[]);
+  const selected=useMemo(()=>tabs?.filter(t=>ids.includes(t.tabId))??[],[tabs,ids]);
+  const finished=useMemo(()=>selected.filter(t=>t.lastGalleryEntryId&&t.latestOutputUrl),[selected]);
+  const tabIds=finished.map(t=>t.tabId);
+  useEffect(()=>{
+    const el=dialog.current!;
+    el.showModal();
+    el.querySelector<HTMLButtonElement>('nav button')?.focus();
+    return ()=>el.close();
+  },[]);
+  async function run(fn:()=>Promise<void>){
+    setBusy(true);report('');
+    try{await fn();}catch(e){report(String(e));}finally{setBusy(false);}
+  }
+  function execute(route:'create-character-sheet-tabs'|'compose-character-sheet'|'export-comic-layout'|'align-bpm-timeline',args:Record<string,unknown>){
+    void run(async()=>{
+      const ok=await store.manageStoryboard(route,{...args,...dir.trim()?{targetProjectDir:dir.trim()}:{}},result=>{
+        if(result.createdTabIds) select(result.createdTabIds);
+        if(result.paletteHex) colors(result.paletteHex);
+        if(result.timeline) show(result.timeline);
+        report(result.files?.join(' · ')||'已创建待审分镜');
+      });
+      if(!ok) report(store.getSnapshot().statusMessageZh || '分镜操作未完成');
+    });
+  }
+  function load(file?:File){
+    if(!file)return;
+    void run(async()=>{
+      if(file.size>64*1024*1024) throw Error('文件超过 64 MiB');
+      if(/\.json$/i.test(file.name)){
+        const text=await file.text(),parsed=parseBeatGridJson(text);
+        tempo(parsed.bpm);meter(parsed.timeSignature);setGrid(text);count('');
+      }else{
+        tempo(await measure(file));setGrid('');
+      }
+      report('已读取 '+file.name);
+    });
+  }
+  const values=split(beats).map(Number);
+  const timing={bpm,fps,timeSignature:sig,...grid?{beatGridJson:grid}:{},
+    ...values.length>1?{shotBeats:values}:{beatsPerShot:values[0]}};
+  function localTimeline(){
+    if(!selected.length) throw Error('请选择分镜');
+    return alignBpmTimeline(selected.map(({workspace,shotCode,titleZh,tabId,notesZh})=>({
+      shotCode,titleZh,tabId,notesZh:notesZh.replace(/^\[BPM .*?\]\n?/,''),
+      tier:resolveHardwareTierId(workspace.blocks[workspace.rootHatId]?.params.tier,'balanced_864p')
+    })),timing);
+  }
+  return <dialog ref={dialog} aria-label="设定卡与漫格卡点" className="cs-w4 cs-workshop" onCancel={close}>
+    <header className="cs-sheet-row"><strong>设定卡与漫格卡点</strong><button onClick={close}>关闭</button></header>
+    <nav className="cs-sheet-row">{pages.map((label,i)=><button key={i} ref={el=>el?.toggleAttribute('autofocus',i===0)}
+      aria-pressed={page===i} onClick={()=>{go(i);report('');}}>{label}</button>)}</nav>
+    <fieldset disabled={busy}>
+      <details><summary>已选 {selected.length} 镜 · 可用成图 {finished.length} 张</summary>
+        {tabs?.map(t=><label key={t.tabId}><input type="checkbox" checked={ids.includes(t.tabId)}
+          onChange={e=>select(e.target.checked?[...ids,t.tabId]:ids.filter(id=>id!==t.tabId))}/>
+          {t.shotCode} · {t.titleZh} · {t.lastGalleryEntryId?'已出图':'待出图'}</label>)}
+      </details>
+      <label>导出目录<input placeholder="默认使用共享目录下的 exports" value={dir} onChange={e=>folder(e.target.value)}/></label>
+      <div hidden={page!==0} className="cs-sheet-grid">
+        <form onSubmit={e=>{
+          e.preventDefault();
+          const data=new FormData(e.currentTarget);
+          execute('create-character-sheet-tabs',{characterName:name,identityTags:split(identity),
+            outfitTags:split(String(data.get('outfit'))),referenceImagePath:data.get('ref'),
+            arch:data.get('arch'),lockWeight:Number(data.get('weight')),views:data.getAll('views')});
+        }}>
+          <label>角色名<input required value={name} onChange={e=>rename(e.target.value)} placeholder="仅用于设定卡和镜头标题"/></label>
+          <label>身份特征<textarea rows={3} required value={identity} onChange={e=>describe(e.target.value)} placeholder="silver hair, amber eyes"/></label>
+          <label>服装特征<input name="outfit" placeholder="以逗号分隔"/></label>
+          <label>底座<select name="arch"><option value="illustrious">Illustrious</option><option value="krea2">Krea 2</option><option value="flux">Flux</option></select></label>
+          <label>参考图<input name="ref" placeholder="可选，输入目录内的相对路径"/></label>
+          <label>锁脸权重<input name="weight" type="number" min={.65} max={.80} step={.01} defaultValue={.72}/></label>
+          <div className="cs-sheet-row">{['front_full','back_full','side_portrait','expressions_4'].map((v,i)=>
+            <label key={v}><input name="views" type="checkbox" defaultChecked value={v}/>{['正面全身','背面全身','侧面半身','四表情特写'][i]}</label>)}</div>
+          <button className="cs-primary">创建待审分镜</button>
+        </form>
+        <section><h3>拼合角色原画卡</h3>
+          <p>在分镜列表勾选 2 至 6 张成图。按镜头顺序拼版，提取主色并导出角色设定卡 JSON。</p>
+          <div className="cs-sheet-row">{finished.slice(0,6).map(t=><img key={t.tabId} width="112" alt={t.titleZh} src={store.resolveAssetUrl(t.latestOutputUrl)}/>)}</div>
+          <button disabled={tabIds.length<2||tabIds.length>6} onClick={()=>execute('compose-character-sheet',
+            {tabIds,characterName:name,...identity.trim()?{identityTags:split(identity)}:{}})}>合成并归档 PNG + JSON</button>
+          {palette.map(h=><div className="cs-mono" key={h}><i style={{background:h}}/>{h}</div>)}
+        </section>
+      </div>
+      {page===1 && <ComicEditor key={tabIds.join()} store={store} shots={finished} report={report}
+        save={a=>execute('export-comic-layout',{...a,tabIds})}/>}
+      {page===2 && <div className="cs-sheet-grid">
+        <section>
+          <label className="cs-sheet-drop" onDragOver={e=>e.preventDefault()} onDrop={e=>{
+            e.preventDefault();e.stopPropagation();load(e.dataTransfer.files[0]);
+          }}>拖入本地 WAV / MP3，或导入节拍网格 JSON
+            <input type="file" accept=".wav,.mp3,.json" onChange={e=>load(e.target.files?.[0])}/></label>
+          <label>BPM<input type="number" min={30} max={240} value={bpm} onChange={e=>{tempo(+e.target.value);setGrid('');}}/></label>
+          <label>拍号<select value={sig} onChange={e=>{meter(e.target.value);setGrid('');}}>{['4/4','3/4','6/8'].map(v=><option key={v}>{v}</option>)}</select></label>
+          <label>帧率<select value={fps} onChange={e=>rate(+e.target.value)}>{[8,12,16,24].map(v=><option key={v}>{v}</option>)}</select></label>
+          <label>每镜拍数<input value={beats} placeholder="默认按段落，或输入 4,8,4" onChange={e=>count(e.target.value)}/></label>
+          <div className="cs-sheet-row">
+            <button onClick={()=>void run(async()=>show(localTimeline()))}>预览时间轴</button>
+            <button onClick={()=>void run(async()=>{
+              const t=localTimeline();show(t);
+              for(const [ext,data] of Object.entries(timelineFiles(t))) download('timeline.'+ext,data);
+            })}>下载 SRT / CSV / JSON</button>
+            <button className="cs-primary" disabled={!selected.length} onClick={()=>execute('align-bpm-timeline',
+              {...timing,tabIds:selected.map(t=>t.tabId),applyToTabs:true})}>回写待审分镜并导出</button>
+          </div>
+        </section>
+        <section><h3>剪辑场记 · 4k+1 帧</h3>
+          {timeline.map(t=><p key={t.tabId} className="cs-mono">{t.shotCode} · {t.startSec.toFixed(3)} – {t.endSec.toFixed(3)} s · {t.frameCount} 帧</p>)}
+        </section>
+      </div>}
+    </fieldset>
+    <output aria-live="polite">{busy?'处理中…':status||snapshot.statusMessageZh}</output>
+  </dialog>;
+}

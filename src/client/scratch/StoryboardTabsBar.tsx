@@ -1,7 +1,7 @@
 import {useState} from 'react';
 import type {PanelProps} from './LearningCoach.js';
 
-export function StoryboardTabsBar({store,snapshot,search}:PanelProps & {search:()=>void}) {
+export function StoryboardTabsBar({store,snapshot,search,workshop}:PanelProps & {search:()=>void;workshop?:()=>void}) {
   const board = snapshot.storyboard;
   const tabs = board?.tabs ?? [];
   const active = tabs.find(t=>t.tabId===board?.activeTabId);
@@ -18,6 +18,7 @@ export function StoryboardTabsBar({store,snapshot,search}:PanelProps & {search:(
   return <div className="cs-w4 cs-story" data-storyboard-bar="true">
     <nav aria-label="分镜">
       <button onClick={search}>搜索积木 Ctrl+K</button>
+      <button onClick={workshop}>设定卡与漫格卡点</button>
       {tabs.map(t=><button key={t.tabId} aria-pressed={active===t} disabled={busy}
         onClick={()=>void run('switch',{tabId:t.tabId})}>
         <span title={t.status} data-shot-state={t.status}>●</span> {t.shotCode} {t.titleZh}

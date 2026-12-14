@@ -385,7 +385,7 @@ export function encodeRgbaToPng(
   width: number,
   height: number,
   rgba: Uint8Array,
-  options?: { readonly softwareTag?: string },
+  options?: { readonly softwareTag?: string; readonly alpha?: boolean },
 ): Buffer {
   if (width <= 0 || height <= 0 || rgba.length < width * height * 4) {
     throw new XyGridCompositorError('E_PNG_ENCODE_INPUT', 'PNG 编码尺寸或像素缓冲区非法。');
@@ -395,12 +395,13 @@ export function encodeRgbaToPng(
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
   ihdr[8] = 8; // bit depth 8
-  ihdr[9] = 2; // color type 2 (Truecolor RGB)
+  ihdr[9] = options?.alpha ? 6 : 2;
   ihdr[10] = 0; // deflate
   ihdr[11] = 0; // adaptive filter
   ihdr[12] = 0; // non-interlaced
 
-  const rowStride = width * 3;
+  const channels = options?.alpha ? 4 : 3;
+  const rowStride = width * channels;
   const rawScanlines = Buffer.allocUnsafe((1 + rowStride) * height);
 
   for (let y = 0; y < height; y += 1) {
@@ -416,7 +417,8 @@ export function encodeRgbaToPng(
       const r = rgba[s]!;
       const g = rgba[s + 1]!;
       const b = rgba[s + 2]!;
-      const d = dstRow + 1 + x * 3;
+      const d = dstRow + 1 + x * channels;
+      if (channels === 4) rawScanlines[d + 3] = rgba[s + 3]! - (x ? rgba[s - 1]! : 0);
       rawScanlines[d] = (r - prevR) & 0xff;
       rawScanlines[d + 1] = (g - prevG) & 0xff;
       rawScanlines[d + 2] = (b - prevB) & 0xff;
@@ -544,7 +546,7 @@ const FONT_5X7: Readonly<Record<string, readonly [number, number, number, number
 
 type RgbColor = readonly [number, number, number];
 
-function fillRect(
+export function fillRect(
   canvas: Uint8Array,
   canvasW: number,
   canvasH: number,
@@ -587,7 +589,7 @@ function strokeRect(
   fillRect(canvas, canvasW, canvasH, x0 + w - 1, y0, 1, h, color);
 }
 
-function drawBitmapText(
+export function drawBitmapText(
   canvas: Uint8Array,
   canvasW: number,
   canvasH: number,
@@ -642,7 +644,7 @@ function drawBitmapText(
 /**
  * Aspect-preserving letterbox blit with bilinear interpolation (zero stretch distortion).
  */
-function blitRgbaLetterbox(
+export function blitRgbaLetterbox(
   canvas: Uint8Array,
   canvasW: number,
   canvasH: number,

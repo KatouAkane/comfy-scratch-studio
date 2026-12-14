@@ -1,5 +1,6 @@
 import { MODULE_THEME_PALETTE } from '../shared/index.js';
 import { W6_CSS } from './styles-w6.js';
+import { W7_CSS } from './styles-w7.js';
 import { W4_CSS } from './styles-w4.js';
 import { COMFY_SCRATCH_WAVE2B_CSS } from './styles-wave2b.js';
 
@@ -10364,6 +10365,7 @@ body[data-ds-dark-theme] .cs-sweep-cell-btn--apply {
 ${COMFY_SCRATCH_WAVE2B_CSS}
 ${W4_CSS}
 ${W6_CSS}
+${W7_CSS}
 .cs-w5, .cs-pack {
   min-width: 0; max-width: 100%; box-sizing: border-box;
   color: var(--cs-text-primary); font-size: 12px; overflow-wrap: anywhere;

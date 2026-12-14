@@ -1100,6 +1100,7 @@ export function mountComfyScratchHost(
     root:persistState?stateStorageDir:path.join(runtime.queueScheduler.resolveEffectiveSharedDirSync(),'plugin-state'),queueScheduler:runtime.queueScheduler,galleryLibrary:runtime.galleryLibrary,compileWorkspaceOnHost,
     current:()=>activeWorkspace,gate:()=>authoritativeGateMode,revision:()=>workspaceRevision,
     publish:s=>broadcastSse('storyboard_updated',s),
+    galleryUpdated:payload=>broadcastSse('gallery_updated',payload),
     activate(ws,review){
       if(review){authoritativeGateMode='review_first';gateModeEpoch++}
       const revision=schedulePersistWorkspace(setGateModeOnAst(ws,authoritativeGateMode));
@@ -2018,6 +2019,13 @@ export function mountComfyScratchHost(
             res.setHeader('Cache-Control', 'no-store');
             res.setHeader('Content-Length', result.bytes.length);
             res.end(result.bytes);
+            return;
+          }
+
+          if (method === 'POST' && pathname === API_PREFIX + '/api/gallery/postprocess') {
+            const {entry,allEntries}=await runtime.galleryLibrary.postprocess(await readJsonBody(req));
+            broadcastSse('gallery_updated',{entries:allEntries,latestEntry:allEntries[0]});
+            sendJson(res,200,{ok:true,entryId:entry.entryId,entry:allEntries[0]});
             return;
           }
 
@@ -3098,6 +3106,10 @@ export function mountComfyScratchHost(
               code: err.code,
               error: err.message,
             });
+            return;
+          }
+          if (err instanceof Error && 'code' in err && err.code==='E_POSTPROCESS_UNSUPPORTED_FORMAT') {
+            sendJson(res,415,{ok:false,code:err.code,error:err.message});
             return;
           }
           if (err instanceof GalleryLibraryError) {

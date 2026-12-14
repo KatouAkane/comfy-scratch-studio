@@ -1862,6 +1862,17 @@ function renderBlockControls({
             />
             <span>完成后自动释放显存</span>
           </label>
+          {([['guidedCleanBackdrop','引导净底'], ['exportCleanCutout','同步透明抠图'],
+            ['exportMangaScreentone','同步黑白网点']] as const).map(([key,label]) =>
+            <label className="cs-well-check" key={key}>
+              <input type="checkbox" checked={block.params[key] === true}
+                onChange={e => onUpdateParam(block.id,key,e.target.checked)}/>{label}
+            </label>)}
+          {block.params.exportMangaScreentone === true && <label className="cs-well-check cs-mono">
+            网线 {Number(block.params.screentoneLpi ?? 45)} LPI
+            <input type="range" min={25} max={90} value={Number(block.params.screentoneLpi ?? 45)}
+              onChange={e=>onUpdateParam(block.id,'screentoneLpi',e.target.valueAsNumber)}/>
+          </label>}
         </div>
       );
     }

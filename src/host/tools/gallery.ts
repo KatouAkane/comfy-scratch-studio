@@ -12,15 +12,18 @@ export function createGalleryTools(controller: HostToolsController) {
   const galleryManageTool: ToolDefinition = {
     name: 'comfy_gallery_manage',
     description:
-      '管理持久化作品画廊（位于 <ComfyUI-Shared>/gallery/）：支持检索历史出图（list）、星标收藏防淘汰（star）、一键恢复原配方与锁定 Seed 到画布（restore）、将画廊成图原子送入画布的图生图/ControlNet/局部重绘积木（send_to_img2img / send_to_controlnet / send_to_inpaint）以及删除作品与清理无引用资产（delete）。所有画布回写动作均保持「先审积木再跑」且严禁静默出图。',
+      '管理持久化作品画廊，支持检索、星标、恢复配方、送入画布、删除，以及净底去白边抠图（extract_clean_cutout）和 45° 黑白网点（render_manga_screentone）。衍生作品独立归档，画布回写保持「先审积木再跑」。',
     parameters: {
       type: 'object',
+      additionalProperties:false,
       properties: {
         action: {
           type: 'string',
           enum: [
             'list',
             'sync_outputs',
+            'extract_clean_cutout',
+            'render_manga_screentone',
             'star',
             'restore',
             'send_to_img2img',
@@ -56,9 +59,14 @@ export function createGalleryTools(controller: HostToolsController) {
           type: 'boolean',
           description: '仅 restore：是否将采样器锁定为原作品 Seed（默认 true）。',
         },
+        tolerance: {type:'number',description:'净底容差 8–96'},
+        backdropHex: {type:'string',description:'指定净底色 #RRGGBB'},
+        defringeStrength: {type:'number',description:'边缘去溢色强度 0 至 1，默认 0.85'},
+        screentoneLpi: {type:'number',description:'漫画网线 25–90 LPI'},
+        preserveLineArt: {type:'boolean'},
         imageIndex: {
           type: 'number',
-          description: '仅 send_to_*：多图输出时的图片索引（默认 0）。',
+          description: '送入画布、净底去白边抠图或渲染黑白网点时的图片索引（默认 0）。',
         },
         limit: {
           type: 'number',
@@ -118,6 +126,11 @@ export function createGalleryTools(controller: HostToolsController) {
       }
 
       try {
+        if (action==='extract_clean_cutout'||action==='render_manga_screentone') {
+          const {entry,allEntries}=await gallery.postprocess(args,runCtx.signal);
+          controller.broadcastSse('gallery_updated',{entries:allEntries,latestEntry:allEntries[0]});
+          return {ok:true,action,entryId:entry.entryId,outputImageUrls:entry.imageUrls,summaryZh:'衍生作品已归档 · '+entry.titleZh};
+        }
         if (action === 'list') {
           const q = typeof args.q === 'string' ? args.q : undefined;
           const arch =
@@ -360,6 +373,7 @@ export function createGalleryTools(controller: HostToolsController) {
           ok: false,
           action,
           summaryZh: err instanceof Error ? err.message : '作品画廊操作异常',
+          ...(err instanceof Error && 'code' in err && typeof err.code==='string'?{code:err.code}:{}),
         };
       }
     },

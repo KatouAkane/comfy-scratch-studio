@@ -1057,6 +1057,10 @@ export const BLOCK_CATALOG: Readonly<Record<BlockKind, BlockCatalogEntry>> = {
     ],
     defaultParams: {
       filenamePrefix: 'ComfyScratch',
+      guidedCleanBackdrop: false,
+      exportCleanCutout: false,
+      exportMangaScreentone: false,
+      screentoneLpi: 45,
       autoPurgeAfterSave: true,
     },
   },
@@ -1248,6 +1252,7 @@ export function buildPresetWorkspaceAst(
         category: 'image_io',
         arch: 'universal',
         params: {
+          ...BLOCK_CATALOG.image_output_stage.defaultParams,
           filenamePrefix: 'ComfyScratch_Krea2_Cinema',
           autoPurgeAfterSave: true,
         },
@@ -1415,6 +1420,7 @@ export function buildPresetWorkspaceAst(
       category: 'image_io',
       arch: 'universal',
       params: {
+        ...BLOCK_CATALOG.image_output_stage.defaultParams,
         filenamePrefix: 'ComfyScratch_Illustrious_Wallpaper',
         autoPurgeAfterSave: true,
       },

@@ -35,6 +35,25 @@ export function GalleryDrawer({
   snapshot,
 }: GalleryDrawerProps): React.ReactElement | null {
   const gallery = snapshot.gallery;
+  const [dark,setDark]=useState(false);
+  const [indices,pick]=useState<Record<string,number>>({});
+  const [tolerance,setTolerance]=useState(28);
+  const [lpi,setLpi]=useState(45);
+  const [preserveLineArt,protectLines]=useState(true);
+  const [strength,setStrength]=useState(.85);
+  const [busy,setBusy]=useState(false);
+  const [message,setMessage]=useState('');
+  async function derive(entryId:string,action:string) {
+    setBusy(true);
+    setMessage('正在处理…');
+    try {
+      await store.studioAction('gallery/postprocess',{entryId,action,imageIndex:indices[entryId]??0,
+        tolerance,defringeStrength:strength,screentoneLpi:lpi,preserveLineArt});
+      await store.refreshGallery();
+      setMessage('衍生作品已入库');
+    } catch(e){ setMessage(String(e)); }
+    finally {setBusy(false);}
+  }
   const [lockSeedOnRestore, setLockSeedOnRestore] = useState(true);
 
   useEffect(() => {
@@ -78,12 +97,12 @@ export function GalleryDrawer({
   const starredCount = gallery.entries.filter((e) => e.starred).length;
 
   const handlePreviewOnStage = (entry: GalleryArtworkRecord): void => {
-    store.selectGalleryArtworkOnStage(entry.entryId);
+    store.selectGalleryArtworkOnStage(entry.entryId,indices[entry.entryId]??0);
     store.closeGalleryDrawer();
   };
 
   const handlePinAnchorA = (entry: GalleryArtworkRecord): void => {
-    const imgUrl = entry.imageUrls[0];
+    const imgUrl = entry.imageUrls[indices[entry.entryId]??0];
     if (!imgUrl) return;
     const isAlreadyPinned = snapshot.stageCompare.pinnedAnchorA?.sourceId === entry.entryId;
     if (isAlreadyPinned) {
@@ -99,7 +118,7 @@ export function GalleryDrawer({
 
   const handleOpenInpaint = (entry: GalleryArtworkRecord): void => {
     if (!entry.imageUrls[0]) return;
-    void store.sendImageToInpaintRefine({ origin: 'gallery', entryId: entry.entryId });
+    void store.sendImageToInpaintRefine({ origin: 'gallery', entryId: entry.entryId, imageIndex:indices[entry.entryId]??0 });
   };
 
   const canSendToConversation =
@@ -110,7 +129,7 @@ export function GalleryDrawer({
     const tierInfo = HARDWARE_TIER_PRESETS[entry.tier];
     void store.sendArtworkToConversation({
       title: entry.titleZh,
-      imageUrl: entry.imageUrls[0] ?? null,
+      imageUrl: entry.imageUrls[indices[entry.entryId]??0] ?? null,
       workspaceId: entry.workspaceId ?? entry.workspaceSnapshot?.workspaceId ?? null,
       seed: entry.seed,
       arch: entry.arch,
@@ -246,8 +265,19 @@ export function GalleryDrawer({
             </div>
           ) : (
             <div className="cs-gallery-grid" data-gallery-grid="true">
+              <div className="cs-w4 cs-proof-controls cs-mono">
+                <button type="button" aria-pressed={dark} onClick={()=>setDark(!dark)}>
+                  验白边 · {dark?'#0B0D12 深暗底':'棋盘格'}
+                </button>
+                <label>容差 {tolerance}<input type="range" min={8} max={96} value={tolerance} onChange={e=>setTolerance(+e.target.value)}/></label>
+                <label>去溢色 {strength.toFixed(2)}<input type="range" min={0} max={1} step={.05} value={strength} onChange={e=>setStrength(+e.target.value)}/></label>
+                <label>{lpi} LPI<input type="range" min={25} max={90} value={lpi} onChange={e=>setLpi(+e.target.value)}/></label>
+                <label><input type="checkbox" checked={preserveLineArt} onChange={e=>protectLines(e.target.checked)}/>保护线稿</label>
+                <output>{message}</output>
+              </div>
               {filteredEntries.map((entry) => {
-                const thumbUrl = store.resolveAssetUrl(entry.imageUrls[0] ?? '');
+                const index=indices[entry.entryId]??0;
+                const thumbUrl = store.resolveAssetUrl(entry.imageUrls[index] ?? '');
                 const isPinnedA = snapshot.stageCompare.pinnedAnchorA?.sourceId === entry.entryId;
                 const tierInfo = HARDWARE_TIER_PRESETS[entry.tier];
                 return (
@@ -256,7 +286,7 @@ export function GalleryDrawer({
                     className={`cs-gallery-card ${entry.starred ? 'cs-gallery-card--starred' : ''}`}
                     data-gallery-entry={entry.entryId}
                   >
-                    <div className="cs-gallery-thumb-wrap">
+                    <div className="cs-gallery-thumb-wrap" data-proof={dark?'dark':'grid'}>
                       <button
                         type="button"
                         className="cs-gallery-thumb-btn"
@@ -354,7 +384,7 @@ export function GalleryDrawer({
                           data-gallery-action="send-img2img"
                           title="送入图生图参考底图（自动解除互斥冲突）"
                           onClick={() => {
-                            void store.sendGalleryEntryToInput(entry.entryId, 'img2img').then((ok) => {
+                            void store.sendGalleryEntryToInput(entry.entryId, 'img2img',index).then((ok) => {
                               if (ok) store.closeGalleryDrawer();
                             });
                           }}
@@ -369,7 +399,7 @@ export function GalleryDrawer({
                           data-gallery-action="send-controlnet"
                           title="送入 ControlNet 精准控图"
                           onClick={() => {
-                            void store.sendGalleryEntryToInput(entry.entryId, 'controlnet').then((ok) => {
+                            void store.sendGalleryEntryToInput(entry.entryId, 'controlnet',index).then((ok) => {
                               if (ok) store.closeGalleryDrawer();
                             });
                           }}
@@ -386,9 +416,17 @@ export function GalleryDrawer({
                           onClick={() => handleOpenInpaint(entry)}
                         >
                           <UiIcon name="brush" size={11} />
-                          <span>局部重绘</span>
+                          <span>局部重绘 · 送入套索涂抹微调</span>
                         </button>
 
+                        {entry.imageUrls.length>1 && <select className="cs-gallery-act-btn cs-mono" aria-label="选择验边图片"
+                          value={index} onChange={e=>pick({...indices,[entry.entryId]:+e.target.value})}>
+                          {entry.imageUrls.map((url,i)=><option key={url} value={i}>第 {i+1} 张</option>)}
+                        </select>}
+                        <button type="button" className="cs-gallery-act-btn" disabled={busy}
+                          onClick={()=>void derive(entry.entryId,'extract_clean_cutout')}>净底去白边抠图</button>
+                        <button type="button" className="cs-gallery-act-btn cs-mono" disabled={busy}
+                          onClick={()=>void derive(entry.entryId,'render_manga_screentone')}>45° 黑白网点</button>
                         {canSendToConversation && (
                           <button
                             type="button"

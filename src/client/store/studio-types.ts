@@ -381,7 +381,12 @@ export interface StudioTransport {
   readonly inspectLocal?: (arch: ModelArch) => Promise<import('../../shared/types.js').LocalInspectItem[]>;
   readonly exportColabBundle?: (sessionId:string) => Promise<import('../../shared/types.js').ColabBundle>;
   readonly renderParallax?: (body: Record<string,unknown>) => Promise<string>;
-  readonly storyboard?: (route:'list'|'create'|'switch'|'update-meta'|'duplicate'|'close'|'run-batch'|'import-character-card'|'export-project-asset'|'import-visual-dna'|'export-ecosystem',body?:Record<string,unknown>)=>Promise<Partial<import('../../shared/types.js').StoryboardState>&{ok:boolean;status?:string;error?:string;accepted?:boolean}>;
+  readonly storyboard?: (route:'list'|'create'|'switch'|'update-meta'|'duplicate'|'close'|'run-batch'|'import-character-card'|'export-project-asset'|'import-visual-dna'|'export-ecosystem'
+    |'create-character-sheet-tabs'|'compose-character-sheet'|'export-comic-layout'|'align-bpm-timeline',
+    body?:Record<string,unknown>)=>Promise<Partial<import('../../shared/types.js').StoryboardState>&{
+      ok:boolean;status?:string;error?:string;accepted?:boolean;files?:string[];
+      timeline?:import('../../shared/bpm-analyzer.js').Timeline;paletteHex?:string[];createdTabIds?:string[]
+    }>;
   readonly fetchWorkspace?: () => Promise<{
     readonly workspace?: ScratchWorkspaceAst;
     readonly workspaceRevision?: number;

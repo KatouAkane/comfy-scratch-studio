@@ -44,6 +44,7 @@ import { getCoachContext, useCoachValue, LearningQuestsPanel, SymptomDoctorModal
 import { DirectorBoardDrawer, type DirectorTab } from '../director/DirectorBoardDrawer.js';
 import { CommandPaletteModal } from './CommandPaletteModal.js';
 import { StoryboardTabsBar } from './StoryboardTabsBar.js';
+import { StorySheetWorkshopModal } from '../workshop/StorySheetWorkshopModal.js';
 import { getLearningModeContext } from './LearningMode.js';
 import { stripEmoji, stripLeadingEmoji } from './display-copy.js';
 
@@ -125,7 +126,7 @@ export function ComfyScratchWorkbench({
 
   const root = useRef<HTMLDivElement>(null);
   const [director,setDirector]=useState<DirectorTab>();
-  const [dialog,setDialog] = useState<'search'|'doctor'>();
+  const [dialog,setDialog] = useState<'search'|'doctor'|'workshop'>();
   const [peek,setPeek] = useState(false);
   const Coach = getCoachContext();
   const coach = useCoachValue({store,snapshot});
@@ -922,12 +923,14 @@ export function ComfyScratchWorkbench({
           </div>
         </div>
       </header>
-      <StoryboardTabsBar store={store} snapshot={snapshot} search={()=>setDialog('search')}/>
+      <StoryboardTabsBar store={store} snapshot={snapshot} search={()=>setDialog('search')} workshop={()=>setDialog('workshop')}/>
+      {dialog==='workshop' && <StorySheetWorkshopModal store={store} snapshot={snapshot} close={()=>setDialog(undefined)}/>}
       {snapshot.learningMode && <LearningQuestsPanel store={store} snapshot={snapshot} onDoctor={()=>setDialog('doctor')}/>}
       {dialog==='doctor' && <SymptomDoctorModal store={store} snapshot={snapshot} close={()=>setDialog(undefined)}/>}
       {director && <DirectorBoardDrawer workspace={workspace} initialTab={director} close={()=>setDirector(undefined)}
         apply={edit=>store.applyDirector(edit)}/>}
       {dialog==='search' && <CommandPaletteModal store={store} snapshot={snapshot} director={setDirector} doctor={()=>setDialog('doctor')}
+        workshop={()=>setDialog('workshop')}
         close={()=>setDialog(old=>old==='search'?undefined:old)}/>}
 
       {/* T011: Smart Non-Intrusive First-Time Local Onboarding Guidance Banner */}

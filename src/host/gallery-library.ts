@@ -1,4 +1,5 @@
 import { deflateSync, inflateSync } from 'node:zlib';
+import { extractCleanCutoutPng, renderMangaScreentonePng } from './postprocess-raster.js';
 import { injectSanitizedScratchAstIntoPng } from '../compiler/png-ast-codec.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -1020,6 +1021,35 @@ export class GalleryLibrary {
     return this.getEntryRecipe(entryIdOrJobId);
   }
 
+  async sourceImage(entryId:string, imageIndex=0) {
+    const entry=await this.getEntryRecipe(entryId);
+    const filename=entry && extractGalleryAssetFilenameFromUrl(entry.imageUrls[imageIndex]);
+    const asset=filename && await this.readGalleryAsset(filename);
+    if(!entry || !asset) throw new GalleryLibraryError('E_GALLERY_INVALID_INPUT','未找到指定作品或图片。');
+    return {entry,asset};
+  }
+
+  recordDerivative(source:GalleryRecipe,bytes:Buffer,titleZh:string) {
+    const {arch,tier,seed,totalSteps,workspaceSnapshot}=source;
+    return this.recordCompletedJob({job:{arch,tier,seed,totalSteps,jobId:'derived_'+randomUUID()},
+      workspaceSnapshot,outputImages:[{bytes}],titleZh});
+  }
+
+  async postprocess(a:Record<string,unknown>,signal?:AbortSignal) {
+    const cut=a.action==='extract_clean_cutout';
+    if(!cut && a.action!=='render_manga_screentone') throw Error('未知后处理方式');
+    const index=a.imageIndex??0;
+    if(typeof index!=='number'||!Number.isInteger(index)||index<0) throw Error('图片序号无效');
+    const {entry,asset}=await this.sourceImage(String(a.entryId??''),index);
+    signal?.throwIfAborted();
+    const number=(n:unknown)=>typeof n==='number' && Number.isFinite(n) ? n : undefined;
+    const bytes=cut ? extractCleanCutoutPng(asset.bytes,{
+      tolerance:number(a.tolerance),defringeStrength:number(a.defringeStrength),
+      backdropHex:typeof a.backdropHex==='string'?a.backdropHex:undefined
+    }) : renderMangaScreentonePng(asset.bytes,{lpi:number(a.screentoneLpi),preserveLineArt:a.preserveLineArt!==false});
+    return this.recordDerivative(entry,bytes,(cut?'透明立绘':'黑白网点')+' · '+entry.titleZh);
+  }
+
   async restoreEntry(entryId: string): Promise<GalleryRecipe | null> {
     return this.getEntryRecipe(entryId);
   }
@@ -1030,7 +1060,7 @@ export class GalleryLibrary {
    * atomically. Starred entries are exempt from `MAX_GALLERY_ENTRIES` eviction.
    */
   async recordCompletedJob(params: {
-    readonly job: QueueJobRecord;
+    readonly job: Pick<QueueJobRecord,'arch'|'tier'|'seed'|'jobId'|'totalSteps'|'finishedAt'|'secPerIter'> | QueueJobRecord;
     readonly workspaceSnapshot: ScratchWorkspaceAst;
     readonly outputImages: readonly { readonly bytes: Buffer }[];
     readonly beforeReferenceImage?: { readonly bytes: Buffer } | null;

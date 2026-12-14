@@ -415,9 +415,17 @@ export function compileWorkspaceAst(
     if (b.kind === 'reference_character_lock') activeTriggerWords.push(...String(b.params.identityTags ?? '').split(/[,，\n]/));
   }
   const edit = topology.activeBlocks.find(b => b.kind === 'image_instruction_edit');
-  const positiveText = formatPositivePrompt(concreteArch, edit
+  let positiveText = formatPositivePrompt(concreteArch, edit
     ? { ...boundPositiveBlock, params: { text: String(edit.params.instructionText ?? '') } }
     : boundPositiveBlock, activeTriggerWords);
+  if (topology.activeBlocks.some(b => b.kind === 'image_output_stage' && b.params.guidedCleanBackdrop === true)) {
+    const guide = concreteArch === 'illustrious'
+      ? 'simple background, solid flat neutral gray background, crisp silhouette'
+      : 'isolated full subject on a uniform flat neutral studio backdrop, crisp silhouette edges';
+    const avoid = positiveText.search(/\bAvoid:/i);
+    positiveText = avoid < 0 ? [positiveText, guide].filter(Boolean).join(', ')
+      : positiveText.slice(0, avoid) + guide + '. ' + positiveText.slice(avoid);
+  }
   const posNodeId = emitFor(edit ?? boundPositiveBlock)('CLIPTextEncode', {
     text: positiveText,
     clip: [...clipRef],

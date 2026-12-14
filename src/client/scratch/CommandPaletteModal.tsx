@@ -4,7 +4,7 @@ import {getActiveChainIds} from '../store/workspace-ops.js';
 import {BLOCK_LEARNING_COPY,NODE_XRAY} from './learning-copy.js';
 import {tiers, type PanelProps} from './LearningCoach.js';
 
-const commands = {...tiers,doctor:'打开症状急救箱',native:'导出原生 LiteGraph JSON',shot:'新建分镜 Tab'};
+const commands = {...tiers,doctor:'打开症状急救箱',native:'导出原生 LiteGraph JSON',shot:'新建分镜 Tab',workshop:'设定卡与漫格卡点 · BPM 工坊'};
 export function searchCommands(query:string,arch: ModelArch,fluxVariant?:string) {
   const q = query.toLowerCase().replace(/\s/g,'');
   function score(field:string) {
@@ -36,7 +36,8 @@ export function searchCommands(query:string,arch: ModelArch,fluxVariant?:string)
   return choices.filter(b=>Number.isFinite(b.rank)).sort((a,b)=>a.rank-b.rank);
 }
 
-export function CommandPaletteModal({store,snapshot,close,doctor,director}:PanelProps & {
+export function CommandPaletteModal({store,snapshot,close,doctor,director,workshop}:PanelProps & {
+  workshop?:()=>void;
   close:()=>void;doctor:()=>void;director?:(tab:'pose'|'regions'|'camera')=>void;
 }) {
   const [query,setQuery]=useState('');
@@ -56,6 +57,7 @@ export function CommandPaletteModal({store,snapshot,close,doctor,director}:Panel
     else if (key in tiers) store.setLearningTier(key as LearningTier);
     else if (key.startsWith('director:')) director?.(key.slice(9) as 'pose'|'regions'|'camera');
     else if (key==='doctor') doctor();
+    else if (key==='workshop') workshop?.();
     else if (key==='native') void store.exportNative();
     else if (key==='shot') void store.manageStoryboard('create');
     else {

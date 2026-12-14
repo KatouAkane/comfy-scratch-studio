@@ -1,6 +1,17 @@
 // Original monoline glyphs on a 15 × 15 grid. Each pair of hex digits is
 // (x, y), and a space lifts the pen. No OS font lookup or locale dependency.
 const STROKES: Readonly<Record<string, string>> = {
+  '设':'2143 15454c79 6764a4a6d6 78c89b5e 78adce',
+  '原':'22d2 222a1e 8465 45b5ba4a45 48b8 8a8e6e 5b3d abde',
+  '卡':'7176 73c3 16d6 767e 79bc',
+  '侧':'4116 343e 5a52a2aa 747a5d 8b9d b3bb d1dece',
+  '身':'7143 4b43b3be9e 45b5 47b7 19b9 d6996b1d',
+  '半':'717e 2345 c395 26c6 19d9',
+  '表':'22c2 34b4 16d6 7076 762a 5a5d9b 779accde b79a',
+  '情':'313e 1518 4557 62c2 64c4 56d6 9096 6e68c8cebe 6aca 6ccc',
+  '主':'6172 23c3 737d 37b7 1ddd',
+  '面':'11d1 7264 24c4cd2d24 545d 949d 5797 5a9a',
+  '特':'2216 414e 1464 1957 72c2 9591 65d5 68d8 b6be9e 7a8b',
   '·': '7787',
   '：': '7484 7a8a',
   '（': '9254454a5c9e',
