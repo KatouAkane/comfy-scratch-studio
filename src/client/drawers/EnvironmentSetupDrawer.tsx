@@ -185,6 +185,7 @@ export function EnvironmentSetupDrawer({
     hostSettings.data?.comfyBaseUrl ?? '',
   );
   const [settingsAllowRemote, setSettingsAllowRemote] = useState(false);
+  const [githubMirrorPrefix, setGithubMirrorPrefix] = useState(hostSettings.data?.githubMirrorPrefix ?? '');
   const [settingsProxyUrl, setSettingsProxyUrl] = useState(hostSettings.data?.proxyUrl ?? '');
   const [settingsCloudTrainerUrl, setSettingsCloudTrainerUrl] = useState(
     hostSettings.data?.cloudTrainerBaseUrl ?? '',
@@ -222,6 +223,7 @@ export function EnvironmentSetupDrawer({
     if (!data) return;
     setSettingsComfyBaseUrl(data.comfyBaseUrl);
     setSettingsProxyUrl(data.proxyUrl);
+    setGithubMirrorPrefix(data.githubMirrorPrefix ?? '');
     setSettingsCloudTrainerUrl(data.cloudTrainerBaseUrl);
     setSettingsWatchdogSec(String(Math.max(1, Math.round(data.watchdogSilentMs / 1000))));
     setSettingsAutoPurgeSec(String(Math.max(0, Math.round(data.autoPurgeIdleMs / 1000))));
@@ -304,6 +306,8 @@ export function EnvironmentSetupDrawer({
         ? env.curatedPacks
         : CURATED_BASE_MODEL_PACKS.map((p) => ({
             ...p,
+            missingFiles: p.files,
+            downloadRouteTier: p.files.every(file => file.modelscopeUrl) ? 'domestic_direct' as const : 'cross_border_fallback' as const,
             installed: false,
             partiallyInstalledCount: 0,
             missingBytesToDownload: p.nominalTotalBytes,
@@ -573,6 +577,12 @@ export function EnvironmentSetupDrawer({
                       value={env.targetRootDirInput}
                       onChange={(e) => store.setEnvTargetRootDir(e.target.value)}
                     />
+                    <label className="cs-env-manual-field">
+                      <span className="cs-env-manual-label">本地离线 ComfyUI-0.3.27.zip 路径（可选）</span>
+                      <input className="cs-env-input cs-env-path cs-mono" data-testid="bootstrap-local-zip-input"
+                        value={env.localReleaseZipPath ?? ''} placeholder="留空自动下载官方归档"
+                        onChange={e => store.setLocalReleaseZipPath(e.target.value)} />
+                    </label>
                     {env.report?.detectedGpu.limitationReasonZh && (
                       <div className="cs-env-warn-inline">
                         <UiIcon name="info" size={12} /> {env.report.detectedGpu.limitationReasonZh}
@@ -666,9 +676,14 @@ export function EnvironmentSetupDrawer({
                           )}
                           <strong className="cs-env-pack-title">{pack.titleZh}</strong>
                         </label>
-                        <span className={`cs-env-fit cs-env-fit--${pack.fitBadgeKind}`}>
-                          {stripEmoji(pack.fitBadgeZh)}
-                        </span>
+                        <div className="cs-env-route">
+                          <span className={`cs-env-fit cs-env-fit--${pack.fitBadgeKind}`}>
+                            {stripEmoji(pack.fitBadgeZh)}
+                          </span>
+                          {pack.downloadRouteTier === 'domestic_direct'
+                            ? <span className="cs-env-fit cs-env-fit--recommended_best">魔搭国内直连</span>
+                            : <span className="cs-env-fit cs-env-fit--swap_warning">跨境源 · 可本地导入</span>}
+                        </div>
                       </div>
 
                       <p className="cs-env-pack-desc">{pack.subtitleZh}</p>
@@ -710,6 +725,28 @@ export function EnvironmentSetupDrawer({
                           )}
                         </div>
                       </div>
+
+                      {!pack.installed && (
+                        <details className="cs-env-import">
+                          <summary data-import-pack-toggle={pack.packId}>导入本地已下载权重</summary>
+                          {pack.missingFiles.map((file) => (
+                            <form key={file.artifactKey} onSubmit={(event) => {
+                              event.preventDefault();
+                              const source = new FormData(event.currentTarget).get('sourceFilePath');
+                              if (typeof source === 'string' && source.trim()) {
+                                void store.importLocalModelWeight(file.artifactKey, source.trim());
+                              }
+                            }}>
+                              <label>
+                                <span className="cs-mono">{file.filename}</span>
+                                <input className="cs-env-input cs-mono" name="sourceFilePath" required
+                                  placeholder="本地文件绝对路径" spellCheck={false} disabled={env.isApplying || isJobRunning} />
+                              </label>
+                              <button type="submit" disabled={env.isApplying || isJobRunning}>核验并导入</button>
+                            </form>
+                          ))}
+                        </details>
+                      )}
 
                       {pack.installed && pack.canvasBinding && (
                         <div className="cs-env-pack-actions">
@@ -771,6 +808,7 @@ export function EnvironmentSetupDrawer({
                         下载确认单 · 需你手动确认（不会后台静默下载，严格校验 .safetensors / .gguf 魔数）
                       </strong>
                       <span className="cs-mono">安装到：{pendingTicket.targetRootDir}</span>
+                      {pendingTicket.localReleaseZipPath && <span className="cs-mono">离线归档：{pendingTicket.localReleaseZipPath}</span>}
                     </div>
                     <div className="cs-env-ticket-grid">
                       <span>显卡与档位：{pendingTicket.gpuModelName} ({pendingTicket.effectiveHardwareProfile})</span>
@@ -1938,6 +1976,7 @@ export function EnvironmentSetupDrawer({
                       ...(trimmedComfyUrl ? { comfyBaseUrl: trimmedComfyUrl } : {}),
                       ...(settingsAllowRemote ? { allowRemoteComfyBaseUrl: true } : {}),
                       proxyUrl: settingsProxyUrl.trim(),
+                      githubMirrorPrefix: githubMirrorPrefix.trim(),
                       cloudTrainerBaseUrl: settingsCloudTrainerUrl.trim(),
                       watchdogSilentMs: Math.round(watchdogSecNum * 1000),
                       autoPurgeIdleMs: Math.round(autoPurgeSecNum * 1000),
@@ -2008,7 +2047,17 @@ export function EnvironmentSetupDrawer({
                       onChange={(e) => setSettingsProxyUrl(e.target.value)}
                     />
                     <span className="cs-env-manual-hint">
-                      用于访问 Civitai / HuggingFace 搜 LoRA 与下载权重，国内源不受影响。
+                      {hostSettings.data?.systemProxyDetected ? '已检出系统代理' : '未检出系统代理'}，魔搭和高校镜像始终直连。
+                    </span>
+                  </label>
+                  <label className="cs-env-manual-field">
+                    <span className="cs-env-manual-label">自定义 GitHub 加速前缀（可选）</span>
+                    <input className="cs-env-input cs-env-path cs-mono" data-settings-input="githubMirrorPrefix"
+                      type="url" spellCheck={false} value={githubMirrorPrefix}
+                      onChange={e => setGithubMirrorPrefix(e.target.value)}
+                      placeholder="留空默认多节点自动切换，如 https://gh-proxy.org" />
+                    <span className="cs-env-manual-hint">
+                      仅适用于 ComfyUI 源码和白名单扩展归档，下载后核验 SHA-256。
                     </span>
                   </label>
                 </section>

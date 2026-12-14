@@ -52,7 +52,7 @@ import { QueueScheduler } from './queue-scheduler.js';
 import { TrainerHub } from './trainer-hub.js';
 import { SilentDeadlockWatchdog } from './watchdog.js';
 
-export const PLUGIN_VERSION = '0.3.0';
+export const PLUGIN_VERSION = '0.3.1';
 export const API_PREFIX = '/comfy-scratch';
 
 /** Cordis root plugin name — must match bare package name for dsh-client-modules. */
@@ -88,6 +88,7 @@ export const Config = z.object({
   watchdogSilentMs: z.number().min(1_000).default(600_000).volatile(),
   autoPurgeIdleMs: z.number().min(0).default(15_000).volatile(),
   belowNormalPriority: z.boolean().default(true).volatile(),
+  githubMirrorPrefix: z.string().default('').volatile(),
   proxyUrl: z.string().default('').volatile(),
   civitaiApiKey: z.string().default('').role('secret').volatile(),
   hfToken: z.string().default('').role('secret').volatile(),
@@ -125,6 +126,7 @@ export interface HostPluginRawConfig {
   readonly watchdogSilentMs?: LiveConfigValue<number>;
   readonly autoPurgeIdleMs?: LiveConfigValue<number>;
   readonly belowNormalPriority?: LiveConfigValue<boolean>;
+  readonly githubMirrorPrefix?: LiveConfigValue<string>;
   readonly proxyUrl?: LiveConfigValue<string>;
   readonly civitaiApiKey?: LiveConfigValue<string>;
   readonly hfToken?: LiveConfigValue<string>;
@@ -147,6 +149,7 @@ export interface ResolvedHostSettings {
   readonly watchdogSilentMs: number;
   readonly autoPurgeIdleMs: number;
   readonly belowNormalPriority: boolean;
+  readonly githubMirrorPrefix?: string;
   readonly proxyUrl: string;
   readonly civitaiApiKey: string;
   readonly hfToken: string;
@@ -458,6 +461,9 @@ export function createHostSettingsReader(
     get belowNormalPriority() {
       if (readStorage) return readStorage().belowNormalPriority;
       return bool(raw.belowNormalPriority, true);
+    },
+    get githubMirrorPrefix() {
+      return readStorage ? readStorage().githubMirrorPrefix ?? '' : str(raw.githubMirrorPrefix, '');
     },
     get proxyUrl() {
       if (readStorage) return readStorage().proxyUrl;

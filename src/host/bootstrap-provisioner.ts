@@ -1,6 +1,6 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import {
   lstat,
   mkdir,
@@ -21,6 +21,7 @@ import { inflateRawSync } from 'node:zlib';
 import { buildPresetWorkspaceAst, resolveHardwareTierId } from '../compiler/index.js';
 import {
   computeDeduplicatedSelectionPlan,
+  CURATED_BASE_MODEL_PACKS,
   CURATED_BASE_MODEL_PACK_MAP,
   hydrateCuratedModelPacks,
   isBootstrapModelPackId,
@@ -64,8 +65,11 @@ import {
   verifyTrustedComfyLayout,
 } from './env-security.js';
 import { verifyGgufFile } from './gguf-security.js';
-import { verifySafetensorsFile } from './lora-hub.js';
+import { resolveSystemEnvProxyUrl, verifySafetensorsFile } from './lora-hub.js';
 import {
+  normalizeGithubMirrorPrefix,
+  readActiveChunks,
+  readSafeStreamToBuffer,
   atomicReplaceFileWithBackup,
   canonicalTmpdir,
   isPathInsideRoot,
@@ -85,10 +89,105 @@ export const MODELS_ONLY_SAFETY_MARGIN_BYTES = Math.round(1.0 * GB);
 const TICKET_TTL_MS = 30 * 60 * 1_000;
 const MAX_LOG_TAIL_LINES = 80;
 
-export const OFFICIAL_COMFY_RELEASE_ZIP_URLS = [
-  'https://github.com/comfyanonymous/ComfyUI/archive/refs/tags/v0.3.27.zip',
-  'https://ghfast.top/https://github.com/comfyanonymous/ComfyUI/archive/refs/tags/v0.3.27.zip',
-] as const;
+const githubMirrors = ['https://v6.gh-proxy.org', 'https://gh-proxy.org', 'https://gh-proxy.com'];
+const officialGithub = 'https://github.com/comfyanonymous/ComfyUI/archive/refs/tags/v0.3.27.zip';
+
+export function buildGithubArchiveCandidateUrls(
+  officialGithubUrl: string,
+  options: { domesticPreferred: boolean; customMirrorPrefix?: string },
+): string[] {
+  const prefix = normalizeGithubMirrorPrefix(options.customMirrorPrefix ?? '');
+  const mirrors = [...new Set([prefix, ...githubMirrors].filter(Boolean))].map((url) => url + '/' + officialGithubUrl);
+  return options.domesticPreferred ? [...mirrors, officialGithubUrl] : [officialGithubUrl, ...mirrors];
+}
+
+export const OFFICIAL_COMFY_RELEASE_ZIP_URLS = buildGithubArchiveCandidateUrls(officialGithub, { domesticPreferred: false });
+
+export function canonicalizeFinalObjectEndpoint(rawUrl: string | null): string | null {
+  if (!rawUrl) return null;
+  try {
+    const u = new URL(rawUrl);
+    return ['https:', 'http:'].includes(u.protocol) ? u.origin + u.pathname : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface ProxyOptions {
+  readonly proxyUrl?: string;
+  readonly windowsSystemProxyReader?: () => string | undefined;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+let registryCache: { until: number; value: string } | undefined;
+function readWindowsProxy(): string {
+  if (process.platform !== 'win32' || process.env.VITEST) return '';
+  if (registryCache && registryCache.until > Date.now()) return registryCache.value;
+  let value = '';
+  try {
+    const result = execFileSync(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'reg.exe'),
+      ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+      { encoding: 'utf8', windowsHide: true, timeout: 1200 });
+    if (/ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(result)) {
+      value = result.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i)?.[1]?.trim() ?? '';
+    }
+  } catch {
+    // A missing registry key or disabled reg.exe means no discoverable proxy.
+  }
+  registryCache = { until: Date.now() + 10_000, value };
+  return value;
+}
+
+export function resolveSmartOutboundProxyUrl(targetUrl: string, options: ProxyOptions = {}): string {
+  const target = new URL(targetUrl);
+  const host = target.hostname.replace(/\.+$/, '');
+  if (/(^|\.)(modelscope\.cn|aliyuncs\.com|aliyun\.com|tsinghua\.edu\.cn|nju\.edu\.cn|sjtu\.edu\.cn|npmmirror\.com|localhost)$/.test(host)
+      || host === '127.0.0.1' || host === '[::1]') return '';
+  if (options.proxyUrl?.trim()) return options.proxyUrl.trim();
+  const env = options.env ?? process.env;
+  const fromEnv = resolveSystemEnvProxyUrl(targetUrl, env);
+  if (fromEnv) return fromEnv;
+  const raw = (options.windowsSystemProxyReader ?? readWindowsProxy)()?.trim();
+  if (!raw) return '';
+  const scheme = target.protocol.slice(0, -1);
+  const server = raw.includes('=')
+    ? raw.split(';').map(s => s.trim()).find(s => s.toLowerCase().startsWith(scheme + '='))?.split('=')[1]
+    : raw;
+  if (!server) return '';
+  try {
+    const proxy = new URL(server.includes('://') ? server : 'http://' + server);
+    if (proxy.username || proxy.password) return '';
+    // Apply the same environment exclusions to the WinINET fallback.
+    const allowed = resolveSystemEnvProxyUrl(targetUrl, { NO_PROXY: env.NO_PROXY ?? env.no_proxy, ALL_PROXY: proxy.origin });
+    return allowed ? proxy.origin : '';
+  } catch {
+    return '';
+  }
+}
+
+export const PIP_FLAGS = ['--timeout', '45', '--retries', '3', '--no-input'];
+export function pipEnvironment(index: string, options: ProxyOptions): NodeJS.ProcessEnv {
+  const env = { ...(options.env ?? process.env) };
+  for (const key of Object.keys(env)) {
+    if (/^((https?|all|no|pip)_proxy|pip_(extra_)?index_url)$/i.test(key)) delete env[key];
+  }
+  const proxy = index && ['download.pytorch.org', 'pypi.org'].includes(new URL(index).hostname)
+    ? resolveSmartOutboundProxyUrl(index, options) : '';
+  if (proxy) env.HTTPS_PROXY = env.HTTP_PROXY = proxy;
+  else env.NO_PROXY = '*';
+  return env;
+}
+
+export function buildArchivePolicy(options: {
+  allowedOutboundOrigins?: readonly string[]; dnsLookup?: DnsLookupFn; getGithubMirrorPrefix?: () => string;
+}, simOrigin?: string): OutboundPolicy {
+  const origins = new Set<string>(options.allowedOutboundOrigins ?? DEFAULT_BOOTSTRAP_ALLOWED_ORIGINS);
+  if (simOrigin) origins.add(new URL(simOrigin).origin);
+  const prefix = normalizeGithubMirrorPrefix(options.getGithubMirrorPrefix?.() ?? '');
+  const publicOnlyOrigin = prefix ? new URL(prefix).origin : undefined;
+  if (publicOnlyOrigin) origins.add(publicOnlyOrigin);
+  return { allowedOrigins: origins, publicOnlyOrigin, dnsLookup: options.dnsLookup };
+}
 
 export const DEFAULT_BOOTSTRAP_ALLOWED_ORIGINS = [
   'https://hf-mirror.com',
@@ -101,7 +200,17 @@ export const DEFAULT_BOOTSTRAP_ALLOWED_ORIGINS = [
   'https://github.com',
   'https://codeload.github.com',
   'https://objects.githubusercontent.com',
-  'https://ghfast.top',
+  ...githubMirrors,
+  'https://hk.gh-proxy.com',
+  'https://hk.gh-proxy.org',
+  'https://cdn-lfs-cn-1.modelscope.cn',
+  'https://cdn-lfs-cn-2.modelscope.cn',
+  'https://cdn-lfs-cn-3.modelscope.cn',
+  'https://cdn-lfs.modelscope.cn',
+  'https://modelscope-open.oss-cn-hangzhou.aliyuncs.com',
+  'https://modelscope-open.oss-cn-beijing.aliyuncs.com',
+  'https://mirror.nju.edu.cn',
+  'https://mirror.sjtu.edu.cn',
   'https://pypi.tuna.tsinghua.edu.cn',
   'https://mirrors.aliyun.com',
   'https://pypi.org',
@@ -543,13 +652,13 @@ async function isSimulatorTorchStub(
   return (await verifyExactSimulatorStubFile(verPath, SIMULATOR_TORCH_VERSION_STUB_BUFFERS)) === 'exact_stub';
 }
 
-async function isSimulatorModelWeightStub(filePath: string): Promise<boolean> {
+async function isSimulatorModelWeightStub(filePath: string, extension = path.extname(filePath)): Promise<boolean> {
   try {
     const st = await stat(filePath);
     if (!st.isFile() || st.size > 16 * 1024) {
       return false;
     }
-    const lower = filePath.toLowerCase();
+    const lower = extension.toLowerCase();
     if (lower.endsWith('.safetensors')) {
       if (st.size < 8) return true;
       const readLen = Math.min(st.size, 4096);
@@ -585,6 +694,13 @@ export interface BootstrapSubprocessRunnerParams {
   readonly env?: NodeJS.ProcessEnv;
   readonly signal: AbortSignal;
   readonly onLine: (line: string) => void;
+}
+
+export class BootstrapProcessExitError extends BootstrapError {
+  constructor(readonly exitCode: number | null, command: string, args: readonly string[]) {
+    super('E_BOOTSTRAP_EXEC_FAILED', 500,
+      '命令执行失败（exit=' + exitCode + '）：' + path.basename(command) + ' ' + args.slice(0, 3).join(' '));
+  }
 }
 
 export type BootstrapSubprocessRunner = (
@@ -1258,13 +1374,7 @@ function defaultRunSubprocess(params: BootstrapSubprocessRunnerParams): Promise<
       if (code === 0) {
         resolve();
       } else {
-        reject(
-          new BootstrapError(
-            'E_BOOTSTRAP_EXEC_FAILED',
-            500,
-            `命令执行失败（exit=${String(code)}）：${path.basename(params.command)} ${params.args.slice(0, 3).join(' ')}`,
-          ),
-        );
+        reject(new BootstrapProcessExitError(code, params.command, params.args));
       }
     });
   });
@@ -1289,6 +1399,12 @@ function buildInitialStages(mode: BootstrapJobMode): BootstrapStageProgress[] {
 }
 
 export interface BootstrapProvisionerOptions {
+  readonly getGithubMirrorPrefix?: () => string;
+  readonly windowsSystemProxyReader?: ProxyOptions['windowsSystemProxyReader'];
+  readonly connectTimeoutMs?: number;
+  readonly idleChunkTimeoutMs?: number;
+  readonly archiveConnectTimeoutMs?: number;
+  readonly archiveIdleTimeoutMs?: number;
   readonly getProxyUrl: () => string;
   readonly getInstalledModelFiles: (assetRootDir: string) => Promise<{
     readonly checkpoints: readonly string[];
@@ -1411,6 +1527,7 @@ export class BootstrapProvisioner {
    * independently trusted release material without trusting current disk contents.
    */
   async fetchVerifiedOfficialReleaseArchive(options?: {
+    readonly domesticPreferred?: boolean;
     readonly expectedSha256?: string;
     readonly signal?: AbortSignal;
   }): Promise<Buffer> {
@@ -1434,10 +1551,11 @@ export class BootstrapProvisioner {
     }
     const policy = this.buildOutboundPolicy();
     const proxyUrl = this.opts.getProxyUrl().trim();
+    const preferred = options?.domesticPreferred ?? true;
     const abortCtrl = new AbortController();
     const signal = options?.signal ?? abortCtrl.signal;
     return await this.downloadSmallBufferWithFallback(
-      [...OFFICIAL_COMFY_RELEASE_ZIP_URLS],
+      this.archiveUrls(preferred),
       policy,
       proxyUrl,
       signal,
@@ -1555,19 +1673,20 @@ export class BootstrapProvisioner {
   }
 
   private buildOutboundPolicy(simOrigin?: string): OutboundPolicy {
-    const origins = new Set<string>(
-      this.opts.allowedOutboundOrigins ?? DEFAULT_BOOTSTRAP_ALLOWED_ORIGINS,
-    );
-    if (simOrigin) {
-      origins.add(new URL(simOrigin).origin);
-    }
-    return {
-      allowedOrigins: origins,
-      ...(this.opts.dnsLookup ? { dnsLookup: this.opts.dnsLookup } : {}),
-    };
+    return buildArchivePolicy(this.opts, simOrigin);
   }
 
-  async probeMirrors(signal?: AbortSignal): Promise<BootstrapMirrorStatus> {
+  private archiveUrls(domesticPreferred: boolean) {
+    return buildGithubArchiveCandidateUrls(officialGithub, {
+      domesticPreferred, customMirrorPrefix: this.opts.getGithubMirrorPrefix?.(),
+    });
+  }
+
+  private proxyFor(url: string, proxyUrl: string) {
+    return resolveSmartOutboundProxyUrl(url, { proxyUrl, windowsSystemProxyReader: this.opts.windowsSystemProxyReader });
+  }
+
+  async probeMirrors(signal?: AbortSignal, pending: readonly CuratedModelArtifactFile[] = []): Promise<BootstrapMirrorStatus> {
     this.throwIfAborted(signal);
     const sim = await this.resolveActiveSimulator();
     this.throwIfAborted(signal);
@@ -1593,7 +1712,8 @@ export class BootstrapProvisioner {
           method: 'HEAD',
           policy,
           timeoutMs: 1_500,
-          ...(proxyUrl ? { proxyUrl } : {}),
+          signal,
+          resolveProxyUrl: (target) => this.proxyFor(target, proxyUrl),
           ...(this.opts.fetchImpl ? { fetchImpl: this.opts.fetchImpl } : {}),
         });
         resp.bodyStream.destroy();
@@ -1604,33 +1724,137 @@ export class BootstrapProvisioner {
       }
     };
 
-    const [tunaOk, hfMirrorOk, officialHfOk] = await Promise.all([
+    const [modelscopeOk, tunaOk, hfMirrorOk, officialHfOk] = await Promise.all([
+      quickCheck('https://www.modelscope.cn/'),
       quickCheck('https://pypi.tuna.tsinghua.edu.cn/simple/'),
       quickCheck('https://hf-mirror.com/'),
       quickCheck('https://huggingface.co/'),
     ]);
     this.throwIfAborted(signal);
 
-    const domesticPreferred = tunaOk || hfMirrorOk || !officialHfOk;
-    const requiresProxyWarning = !hfMirrorOk && !officialHfOk && !proxyUrl;
+    const domesticPreferred = modelscopeOk || tunaOk || hfMirrorOk || !officialHfOk;
+    const crossBorder = pending.some((file) => !file.modelscopeUrl);
+    const direct = pending.length > 0 && !crossBorder && modelscopeOk;
+    const requiresProxyWarning = !direct && (crossBorder || !hfMirrorOk) && !officialHfOk &&
+      !this.proxyFor('https://huggingface.co/', proxyUrl);
 
     return {
       pypiSourceLabelZh: tunaOk ? '清华大学 TUNA PyPI 镜像' : '官方 PyPI 源',
       pypiIndexUrl: tunaOk
         ? 'https://pypi.tuna.tsinghua.edu.cn/simple'
         : 'https://pypi.org/simple',
-      modelMirrorLabelZh: hfMirrorOk ? '国内 HF-Mirror 高速源' : 'HuggingFace 官方源',
+      modelMirrorLabelZh: direct ? '魔搭 ModelScope 国内直连' : domesticPreferred ? '多源自动切换' : 'HuggingFace 官方源',
       domesticPreferred,
       requiresProxyWarning,
-      noticeZh: requiresProxyWarning
-        ? '当前网络访问模型源受阻，建议检查网络连接或在插件设置配置 HTTP 代理后再启动部署'
-        : domesticPreferred
-          ? '已自动优选国内高速镜像源（TUNA + HF-Mirror），支持断点续传'
-          : '海外官方源直连畅通，支持断点续传',
+      noticeZh: direct
+        ? '已锁定魔搭 ModelScope 国内直连源，支持断点续传'
+        : requiresProxyWarning
+          ? (crossBorder ? '所选列表含跨境源权重，' : '模型源连接受阻，') +
+            '无代理可能较慢或超时，建议配置代理或使用卡片上的「导入本地已下载权重」'
+          : '已启用多源自动切换，支持断点续传',
     };
   }
 
+  private async readLocalRelease(file: string, signal?: AbortSignal): Promise<Buffer> {
+    const { realPath } = await validateLocalFilesystemPath(file, {
+      labelZh: '离线 ComfyUI 归档', requireExists: true, expectKind: 'file',
+    });
+    const handle = await open(realPath, 'r');
+    try {
+      const { size } = await handle.stat();
+      if (size > 250 * MB) throw new BootstrapError('E_BOOTSTRAP_ZIP_BUDGET_EXCEEDED', 422, '离线归档超过 250 MB。');
+      const data = Buffer.alloc(size);
+      let offset = 0;
+      while (offset < size) {
+        this.throwIfAborted(signal);
+        const { bytesRead } = await handle.read(data, offset, size - offset, offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      if (offset !== size || (await handle.stat()).size !== size ||
+          !timingSafeEqual(createHash('sha256').update(data).digest(), Buffer.from(OFFICIAL_COMFY_RELEASE_SHA256, 'hex'))) {
+        throw new BootstrapError('E_BOOTSTRAP_ARCHIVE_HASH_MISMATCH', 422, '离线归档与 ComfyUI 0.3.27 官方 SHA-256 不匹配。');
+      }
+      return data;
+    } finally {
+      await handle.close();
+    }
+  }
+
+  async importLocalModelWeight(params: {
+    readonly artifactKey?: unknown;
+    readonly packId?: unknown;
+    readonly filename?: unknown;
+    readonly sourceFilePath?: unknown;
+    readonly signal?: AbortSignal;
+  }) {
+    const { artifactKey, packId, filename, sourceFilePath, signal } = params;
+    this.throwIfAborted(signal);
+    const file = artifactKey !== undefined
+      ? CURATED_BASE_MODEL_PACKS.flatMap((pack) => pack.files).find((entry) => entry.artifactKey === artifactKey)
+      : isBootstrapModelPackId(packId)
+        ? CURATED_BASE_MODEL_PACK_MAP[packId].files.find((entry) => entry.filename === filename)
+        : undefined;
+    if (!file) throw new BootstrapError('E_BOOTSTRAP_INVALID_PACK', 400, '请选择精选模型包中已登记的权重。');
+    const invalid = (message: string) => new BootstrapError('E_BOOTSTRAP_MODEL_VERIFY', 422, message);
+    const extension = path.extname(file.filename).toLowerCase();
+    if (typeof sourceFilePath !== 'string' || path.extname(sourceFilePath).toLowerCase() !== extension ||
+        !['.safetensors', '.gguf'].includes(extension)) throw invalid('本地权重格式与目标文件不一致。');
+    const { realPath: source } = await validateLocalFilesystemPath(sourceFilePath, {
+      labelZh: '本地权重', requireExists: true, expectKind: 'file',
+    });
+    const root = this.opts.getCurrentActiveAssetRoot().trim();
+    if (!root || !path.isAbsolute(root)) throw new BootstrapError('E_BOOTSTRAP_INVALID_TARGET', 400, '请先设置本地共享资产目录。');
+    const verify = async (filePath: string) => {
+      try {
+        if (await isSimulatorModelWeightStub(filePath, extension)) throw invalid('禁止导入沙盒占位权重。');
+        return extension === '.gguf' ? await verifyGgufFile(filePath) : await verifySafetensorsFile(filePath);
+      } catch (err) {
+        throw invalid(err instanceof Error ? err.message : '本地权重校验失败。');
+      }
+    };
+    const meta = await verify(source);
+    if (meta.sizeBytes > 25 * GB) throw invalid('权重文件超出 25 GB 上限。');
+    const parent = path.join(root, 'models', file.subfolder);
+    const target = path.join(parent, file.filename);
+    const validateTarget = () => validateLocalFilesystemPath(target, {
+      labelZh: '模型入库位置', requireExists: false, expectKind: 'file',
+    });
+    await validateTarget();
+    await mkdir(parent, { recursive: true });
+    await validateTarget();
+    const temp = target + '.import-' + randomBytes(12).toString('hex') + '.part';
+    this.throwIfAborted(signal);
+    const handle = await open(temp, 'wx', 0o600);
+    try {
+      const hash = createHash('sha256');
+      try {
+        for await (const chunk of createReadStream(source, { signal, end: meta.sizeBytes - 1, highWaterMark: MB })) {
+          hash.update(chunk);
+          await handle.writeFile(chunk);
+        }
+      } finally {
+        await handle.close();
+      }
+      const sha256 = hash.digest('hex');
+      if (file.sha256 && sha256 !== file.sha256.toLowerCase()) throw invalid('权重 SHA-256 校验不一致。');
+      if ((await verify(temp)).sizeBytes !== meta.sizeBytes) throw invalid('复制时权重长度发生变化。');
+      await validateTarget();
+      this.throwIfAborted(signal);
+      await atomicReplaceFileWithBackup(temp, target, {
+        onCommitted: () => {
+          recordCommittedWeightFile({ absolutePath: target, sha256, ownerId: file.artifactKey, source: 'bootstrap_provisioner' });
+        },
+      });
+    } finally {
+      await rm(temp, { force: true });
+    }
+    const { packs } = await this.getHydratedCatalog({ targetAssetRoot: root, signal });
+    return { curatedPacks: packs };
+  }
+
   async preparePlan(params: {
+    readonly localReleaseZipPath?: string;
     readonly mode?: BootstrapJobMode;
     readonly targetRootDir?: string;
     readonly hardwareProfile?: HardwareBackendProfile;
@@ -1648,6 +1872,8 @@ export class BootstrapProvisioner {
     }
 
     const mode: BootstrapJobMode = params.mode ?? 'full_engine_and_models';
+    const localReleaseZipPath = params.localReleaseZipPath?.trim();
+    if (localReleaseZipPath) await this.readLocalRelease(localReleaseZipPath, params.signal);
     const rawSelected = params.selectedPacks ?? [];
     const selectedPacks: BootstrapModelPackId[] = [];
     for (const id of rawSelected) {
@@ -1776,7 +2002,7 @@ export class BootstrapProvisioner {
       ? `磁盘空间充足：可用 ${freeGb} GB ≥ 预计占用含安全余量 ${reqGb} GB`
       : `磁盘剩余空间不足：当前可用 ${freeGb} GB，至少需要 ${reqGb} GB（含安全余量），请切换其他盘符或减少勾选模型包`;
 
-    const mirrorStatus = await this.probeMirrors(params.signal);
+    const mirrorStatus = await this.probeMirrors(params.signal, dedupPlan.orderedUniqueFiles);
     // R2-22: Final abort guard IMMEDIATELY before issuing ticket or publishing SSE state!
     this.throwIfAborted(params.signal);
     const nowMs = this.now();
@@ -1786,6 +2012,7 @@ export class BootstrapProvisioner {
     const expiresAt = new Date(nowMs + TICKET_TTL_MS).toISOString();
 
     const ticket: BootstrapApprovalTicket = {
+      ...(localReleaseZipPath ? { localReleaseZipPath } : {}),
       planId,
       mode,
       targetRootDir,
@@ -2111,7 +2338,7 @@ export class BootstrapProvisioner {
 
     return {
       ...freshAst,
-      title: `🎯 ${spec.titleZh.split('·')[0]!.trim()}`,
+      title: `${spec.titleZh.split('·')[0]!.trim()}`,
       blocks: nextBlocks,
     };
   }
@@ -2240,6 +2467,7 @@ export class BootstrapProvisioner {
           await rm(`${destPath}.part.meta.json`, { force: true });
           await rm(`${destPath}.resume`, { force: true });
           await rm(`${destPath}.resume.meta.json`, { force: true });
+          await rm(`${destPath}.resume.json`, { force: true });
           removedCount += 1;
         }
       }
@@ -2493,7 +2721,8 @@ export class BootstrapProvisioner {
             }
             await this.subprocessRunner({
               command: verifiedCreatedVenv.pythonExecPath,
-              args: ['-m', 'pip', 'install', '--upgrade', 'pip', '-i', ticket.mirrorStatus.pypiIndexUrl],
+              args: ['-m', 'pip', 'install', '--upgrade', 'pip', '-i', ticket.mirrorStatus.pypiIndexUrl, ...PIP_FLAGS],
+              env: pipEnvironment(ticket.mirrorStatus.pypiIndexUrl, { proxyUrl, windowsSystemProxyReader: this.opts.windowsSystemProxyReader }),
               cwd: ticket.targetRootDir,
               signal,
               onLine: (l) => this.pushLog(l),
@@ -2613,6 +2842,12 @@ export class BootstrapProvisioner {
                   }
                 }
               }
+              if (ticket.localReleaseZipPath) {
+                backfillArchiveBuf = await this.readLocalRelease(ticket.localReleaseZipPath, signal);
+                if (originalArchiveSha !== OFFICIAL_COMFY_RELEASE_SHA256) {
+                  throw new BootstrapError('E_BOOTSTRAP_ARCHIVE_HASH_MISMATCH', 422, '原断点发行归档与离线包不一致。');
+                }
+              }
               if (!backfillArchiveBuf && typeof trustCtx.resolveVerifiedReleaseArchive === 'function') {
                 try {
                   const resolvedBuf = await trustCtx.resolveVerifiedReleaseArchive(originalArchiveSha);
@@ -2627,9 +2862,7 @@ export class BootstrapProvisioner {
                 }
               }
               if (!backfillArchiveBuf) {
-                const backfillUrls = ticket.mirrorStatus.domesticPreferred
-                  ? [OFFICIAL_COMFY_RELEASE_ZIP_URLS[1], OFFICIAL_COMFY_RELEASE_ZIP_URLS[0]]
-                  : [...OFFICIAL_COMFY_RELEASE_ZIP_URLS];
+                const backfillUrls = this.archiveUrls(ticket.mirrorStatus.domesticPreferred);
                 try {
                   backfillArchiveBuf = await this.downloadSmallBufferWithFallback(
                     backfillUrls,
@@ -2690,9 +2923,7 @@ export class BootstrapProvisioner {
           });
           const releaseUrls = simOrigin
             ? [`${simOrigin}/releases/comfyui-stable.zip`]
-            : ticket.mirrorStatus.domesticPreferred
-              ? [OFFICIAL_COMFY_RELEASE_ZIP_URLS[1], OFFICIAL_COMFY_RELEASE_ZIP_URLS[0]]
-              : [...OFFICIAL_COMFY_RELEASE_ZIP_URLS];
+            : this.archiveUrls(ticket.mirrorStatus.domesticPreferred);
           const expectedReleaseSha = simOrigin
             ? null
             : (this.opts.expectedComfyReleaseSha256?.trim() || OFFICIAL_COMFY_RELEASE_SHA256).toLowerCase();
@@ -2703,13 +2934,15 @@ export class BootstrapProvisioner {
               '独立 ComfyUI 发行摘要配置无效，拒绝继续下载或安装。',
             );
           }
-          const zipBytes = await this.downloadSmallBufferWithFallback(
-            releaseUrls,
-            policy,
-            proxyUrl,
-            signal,
-            expectedReleaseSha ?? undefined,
-          );
+          const zipBytes = ticket.localReleaseZipPath
+            ? await this.readLocalRelease(ticket.localReleaseZipPath, signal)
+            : await this.downloadSmallBufferWithFallback(
+                releaseUrls,
+                policy,
+                proxyUrl,
+                signal,
+                expectedReleaseSha ?? undefined,
+              );
           const releaseArchiveSha256 = createHash('sha256').update(zipBytes).digest('hex');
 
           // Refuse extracting into a pre-existing non-empty untrusted ComfyUI directory in real mode!
@@ -2861,52 +3094,40 @@ export class BootstrapProvisioner {
                 targetRootDir: ticket.targetRootDir,
                 trustContext: trustCtx,
               });
+              const install = (python: string, index: string, args: string[]) => this.subprocessRunner({
+                command: python,
+                args: ['-m', 'pip', 'install', ...args, ...PIP_FLAGS],
+                env: pipEnvironment(index, { proxyUrl, windowsSystemProxyReader: this.opts.windowsSystemProxyReader }),
+                cwd: ticket.comfyCodeDir,
+                signal,
+                onLine: (line) => this.pushLog(line),
+              });
               if (ticket.effectiveHardwareProfile === 'cuda_nvidia') {
-                await this.subprocessRunner({
-                  command: verifiedPipPy.pythonExecPath,
-                  args: [
-                    '-m',
-                    'pip',
-                    'install',
-                    'torch',
-                    'torchvision',
-                    'torchaudio',
-                    '--index-url',
-                    'https://download.pytorch.org/whl/cu128',
-                  ],
-                  cwd: ticket.comfyCodeDir,
-                  signal,
-                  onLine: (l) => this.pushLog(l),
-                });
+                const domestic = ['https://mirror.nju.edu.cn/pytorch/whl/cu128', 'https://mirror.sjtu.edu.cn/pytorch-wheels/cu128'];
+                const official = 'https://download.pytorch.org/whl/cu128';
+                const indexes = ticket.mirrorStatus.domesticPreferred ? [...domestic, official] : [official, ...domestic];
+                for (const index of indexes) {
+                  this.throwIfAborted(signal);
+                  try {
+                    await install(verifiedPipPy.pythonExecPath, index, ['torch', 'torchvision', 'torchaudio', '--index-url', index]);
+                    break;
+                  } catch (err) {
+                    // Retry an exited pip process only. Interruptions and launch errors must preserve staged trust.
+                    const code = (err as { exitCode?: number } | null)?.exitCode;
+                    if (!code || !Number.isInteger(code) || signal.aborted || index === indexes.at(-1)) throw err;
+                    this.pushLog('PyTorch 安装失败，正在从 ' + index + ' 切换至下一下载源。');
+                  }
+                }
               } else {
-                await this.subprocessRunner({
-                  command: verifiedPipPy.pythonExecPath,
-                  args: ['-m', 'pip', 'install', '--no-cache-dir', ...AMD_WINDOWS_ROCM_CP312_WHEELS],
-                  cwd: ticket.comfyCodeDir,
-                  signal,
-                  onLine: (l) => this.pushLog(l),
-                });
+                await install(verifiedPipPy.pythonExecPath, '', ['--no-cache-dir', ...AMD_WINDOWS_ROCM_CP312_WHEELS]);
               }
               const verifiedReqPy = await verifyTrustedBootstrapVenvInterpreter({
                 venvPythonPath,
                 targetRootDir: ticket.targetRootDir,
                 trustContext: trustCtx,
               });
-              await this.subprocessRunner({
-                command: verifiedReqPy.pythonExecPath,
-                args: [
-                  '-m',
-                  'pip',
-                  'install',
-                  '-r',
-                  controlledRequirementsPath,
-                  '-i',
-                  ticket.mirrorStatus.pypiIndexUrl,
-                ],
-                cwd: ticket.comfyCodeDir,
-                signal,
-                onLine: (l) => this.pushLog(l),
-              });
+              const index = ticket.mirrorStatus.pypiIndexUrl;
+              await install(verifiedReqPy.pythonExecPath, index, ['-r', controlledRequirementsPath, '-i', index]);
             } finally {
               await rm(reqStageDir, { recursive: true, force: true }).catch(() => {});
             }
@@ -2968,9 +3189,9 @@ export class BootstrapProvisioner {
 
           const candidateUrls = simOrigin
             ? [`${simOrigin}/models/${file.subfolder}/${file.filename}`]
-            : ticket.mirrorStatus.domesticPreferred
-              ? [file.domesticUrl, file.fallbackUrl]
-              : [file.fallbackUrl, file.domesticUrl];
+            : [...new Set((ticket.mirrorStatus.domesticPreferred
+                ? [file.modelscopeUrl, file.domesticUrl, file.fallbackUrl]
+                : [file.fallbackUrl, file.modelscopeUrl, file.domesticUrl]).filter((url): url is string => Boolean(url)))];
 
           this.pushLog(`开始下载权重：${file.subfolder}/${file.filename}（支持 HTTP Range 断点续传）`);
           const actualBytes = await this.downloadSafetensorsWithResume({
@@ -3178,7 +3399,7 @@ export class BootstrapProvisioner {
       this.updateStage('smoke_verify', 'completed', 100, {
         detailZh: '自检通过 · 已就绪（0MB 待命）',
       });
-      this.pushLog('🎉 全部阶段完成！已就绪并保持空闲 0MB 显存待命。');
+      this.pushLog('全部阶段完成！已就绪并保持空闲 0MB 显存待命。');
 
       const doneSnapshot: BootstrapJobSnapshot = {
         ...this.currentJob!,
@@ -3239,8 +3460,9 @@ export class BootstrapProvisioner {
           method: 'GET',
           policy,
           timeoutMs: 120_000,
+          connectTimeoutMs: this.opts.archiveConnectTimeoutMs ?? this.opts.connectTimeoutMs ?? 10_000,
           signal,
-          ...(proxyUrl ? { proxyUrl } : {}),
+          resolveProxyUrl: (target) => this.proxyFor(target, proxyUrl),
           ...(this.opts.fetchImpl ? { fetchImpl: this.opts.fetchImpl } : {}),
         });
         if (resp.status < 200 || resp.status >= 300) {
@@ -3248,22 +3470,9 @@ export class BootstrapProvisioner {
           resp.dispose();
           throw new Error(`HTTP ${resp.status} from ${url}`);
         }
-        const chunks: Buffer[] = [];
-        let total = 0;
-        const maxZipBytes = 250 * MB;
-        try {
-          for await (const chunk of resp.bodyStream) {
-            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-            total += buf.length;
-            if (total > maxZipBytes) {
-              throw new Error('源码压缩包超出 250MB 安全上限');
-            }
-            chunks.push(buf);
-          }
-        } finally {
-          resp.dispose();
-        }
-        const payload = Buffer.concat(chunks);
+        const payload = await readSafeStreamToBuffer(resp, 250 * MB, {
+          signal, idleReadTimeoutMs: this.opts.archiveIdleTimeoutMs ?? this.opts.idleChunkTimeoutMs ?? 15_000,
+        });
         if (normExpected) {
           const actualSha = createHash('sha256').update(payload).digest('hex');
           const expBuf = Buffer.from(normExpected, 'utf8');
@@ -3278,7 +3487,7 @@ export class BootstrapProvisioner {
         }
         return payload;
       } catch (err) {
-        if (signal.aborted) throw err;
+        if (signal.aborted || err instanceof BootstrapError) throw err;
         lastError = err;
       }
     }
@@ -3308,7 +3517,8 @@ export class BootstrapProvisioner {
     }
 
     const resumePath = `${params.destPath}.resume`;
-    const metaPath = `${resumePath}.meta.json`;
+    const metaPath = resumePath + '.json';
+    const legacyMetaPath = resumePath + '.meta.json';
     const expectedSha256 =
       !params.skipCatalogSha256 && params.file.sha256?.trim()
         ? params.file.sha256.trim().toLowerCase()
@@ -3327,7 +3537,7 @@ export class BootstrapProvisioner {
 
     const readResumeMeta = async (): Promise<ResumeMetaSidecar | null> => {
       try {
-        const raw = await readFile(metaPath, 'utf8');
+        const raw = await readFile(existsSync(metaPath) ? metaPath : legacyMetaPath, 'utf8');
         const parsed = JSON.parse(raw) as Partial<ResumeMetaSidecar>;
         if (!parsed || typeof parsed !== 'object' || typeof parsed.url !== 'string') {
           return null;
@@ -3355,12 +3565,13 @@ export class BootstrapProvisioner {
     };
 
     const writeResumeMeta = async (meta: ResumeMetaSidecar): Promise<void> => {
-      await writeFile(metaPath, JSON.stringify(meta), 'utf8').catch(() => {});
+      await writeFile(metaPath, JSON.stringify(meta), 'utf8');
     };
 
     const clearResumeState = async (): Promise<void> => {
       await rm(resumePath, { force: true }).catch(() => {});
       await rm(metaPath, { force: true }).catch(() => {});
+      await rm(legacyMetaPath, { force: true }).catch(() => {});
     };
 
     // RFC 9110 entity-tag: one quoted opaque tag with no embedded quotes or spaces.
@@ -3456,7 +3667,8 @@ export class BootstrapProvisioner {
             policy: params.policy,
             timeoutMs: 3_600_000,
             signal: params.signal,
-            ...(params.proxyUrl ? { proxyUrl: params.proxyUrl } : {}),
+            connectTimeoutMs: this.opts.connectTimeoutMs ?? 15_000,
+            resolveProxyUrl: (target) => this.proxyFor(target, params.proxyUrl),
             ...(this.opts.fetchImpl ? { fetchImpl: this.opts.fetchImpl } : {}),
           });
 
@@ -3539,7 +3751,8 @@ export class BootstrapProvisioner {
             const missingRequiredStrongEtag =
               !hasTrustedFullDigest &&
               (savedMeta.url !== url ||
-                savedMeta.finalUrl !== resp.finalUrl ||
+                canonicalizeFinalObjectEndpoint(savedMeta.finalUrl) === null ||
+                canonicalizeFinalObjectEndpoint(savedMeta.finalUrl) !== canonicalizeFinalObjectEndpoint(resp.finalUrl) ||
                 !isStrongEtag(savedMeta.etag) ||
                 !isStrongEtag(respEtag) ||
                 respEtag !== savedMeta.etag);
@@ -3576,18 +3789,13 @@ export class BootstrapProvisioner {
           const maxModelBytes = 25 * GB;
           const fh = await open(resumePath, isPartial206 ? 'a' : 'w');
           try {
-            for await (const rawChunk of resp.bodyStream) {
-              if (params.signal.aborted) {
-                throw new Error('下载已取消');
-              }
-              const chunk = Buffer.isBuffer(rawChunk)
-                ? rawChunk
-                : Buffer.from(rawChunk as Uint8Array);
+            for await (const chunk of readActiveChunks(resp, this.opts.idleChunkTimeoutMs ?? 25_000, params.signal)) {
+              this.throwIfAborted(params.signal);
               receivedInAttempt += chunk.length;
               if (baseOffset + receivedInAttempt > maxModelBytes) {
                 throw new Error('权重文件超出 25GB 安全上限');
               }
-              await fh.write(chunk);
+              await fh.writeFile(chunk);
               const elapsedSec = Math.max(0.05, (this.now() - startedAtMs) / 1_000);
               const speedBps = Math.round(receivedInAttempt / elapsedSec);
               params.onBytesProgress(baseOffset + receivedInAttempt, speedBps);
@@ -3651,6 +3859,7 @@ export class BootstrapProvisioner {
 
           await atomicReplaceFileWithBackup(resumePath, params.destPath);
           await rm(metaPath, { force: true }).catch(() => {});
+          await rm(legacyMetaPath, { force: true }).catch(() => {});
           recordCommittedWeightFile({
             absolutePath: params.destPath,
             sha256,

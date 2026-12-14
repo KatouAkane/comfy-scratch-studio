@@ -52,7 +52,8 @@ import {
   type ComfyScratchSettings,
 } from '../core/index.js';
 import { BatchSweepError, BatchSweepManager } from './batch-sweep-manager.js';
-import { BootstrapError } from './bootstrap-provisioner.js';
+import { assertOutboundUrlAllowed } from './network-security.js';
+import { BootstrapError, resolveSmartOutboundProxyUrl } from './bootstrap-provisioner.js';
 import { CustomNodeError } from './custom-node-manager.js';
 import { formatShortGpuBadgeLabel, getDistroKindLabelZh, resolveDistroLayout } from './distro-detector.js';
 import { GgufSecurityError } from './gguf-security.js';
@@ -1070,7 +1071,10 @@ export function mountComfyScratchHost(
 
   let pendingPublicSnapshot: ComfyScratchPublicSettings | undefined;
   const getPublicSettings = (): ComfyScratchPublicSettings =>
-    pendingPublicSnapshot ?? redactHostSettingsForPublic(settings, adapter.capabilities);
+    pendingPublicSnapshot ?? {
+      ...redactHostSettingsForPublic(settings, adapter.capabilities),
+      systemProxyDetected: Boolean(resolveSmartOutboundProxyUrl('https://huggingface.co/')),
+    };
 
   const buildSnapshotPayload = (): Record<string, unknown> => ({
     health: buildHealthSnapshot(),
@@ -1365,9 +1369,16 @@ export function mountComfyScratchHost(
         return;
       }
 
-      if (method === 'POST' && pathname === `${API_PREFIX}/api/settings`) {
+      if ((method === 'POST' || method === 'PUT') && pathname === `${API_PREFIX}/api/settings`) {
         const body = await readJsonBody(req);
         const normalized = validateAndNormalizeSettingsPatch(body);
+        if (normalized.storagePatch.githubMirrorPrefix) {
+          try {
+            await assertOutboundUrlAllowed(normalized.storagePatch.githubMirrorPrefix, undefined, { deadlineMs: Date.now() + 5000 });
+          } catch {
+            throw new SettingsValidationError('E_SETTINGS_INVALID_MIRROR', 'GitHub 加速前缀必须解析到可用的公网地址。');
+          }
+        }
 
         await withEnvApplyLock(async () => {
           const previous = { ...adapter.storage.readSettings() };
@@ -2427,6 +2438,15 @@ export function mountComfyScratchHost(
             return;
           }
 
+          if (method === 'POST' && pathname === `${API_PREFIX}/api/env/bootstrap/import-local-weight`) {
+            const body = await readJsonBody(req);
+            const result = await runtime.bootstrapProvisioner.importLocalModelWeight({
+              artifactKey: body.artifactKey, packId: body.packId, filename: body.filename, sourceFilePath: body.sourceFilePath,
+            });
+            sendJson(res, 200, { ok: true, ...result });
+            return;
+          }
+
           if (method === 'POST' && pathname === `${API_PREFIX}/api/env/bootstrap/prepare`) {
             const body = await readJsonBody(req);
             const mode =
@@ -2441,6 +2461,7 @@ export function mountComfyScratchHost(
               ? body.selectedPacks.filter(isBootstrapModelPackId)
               : [];
             const job = await runtime.bootstrapProvisioner.preparePlan({
+              localReleaseZipPath: typeof body.localReleaseZipPath === 'string' ? body.localReleaseZipPath : undefined,
               mode,
               ...(targetRootDir ? { targetRootDir } : {}),
               ...(hardwareProfile ? { hardwareProfile } : {}),

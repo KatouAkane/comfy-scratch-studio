@@ -189,6 +189,7 @@ export interface EnvDrawerState {
   readonly curatedPacks: readonly HydratedModelPackCard[];
   readonly categoryFilter: EnvModelCategoryFilter;
   readonly selectedPackIds: readonly BootstrapModelPackId[];
+  readonly localReleaseZipPath?: string;
   readonly targetRootDirInput: string;
   readonly customScanDirInput: string;
   readonly bootstrapMode: BootstrapJobMode;
@@ -638,7 +639,11 @@ export interface StudioTransport {
     readonly workspace?: ScratchWorkspaceAst;
     readonly error?: string;
   }>;
+  readonly importLocalModelWeight?: (params: { artifactKey: string; sourceFilePath: string }) => Promise<{
+    ok: boolean; curatedPacks?: readonly HydratedModelPackCard[]; error?: string;
+  }>;
   readonly prepareBootstrapPlan?: (params: {
+    readonly localReleaseZipPath?: string;
     readonly mode: BootstrapJobMode;
     readonly targetRootDir?: string;
     readonly selectedPacks: readonly BootstrapModelPackId[];

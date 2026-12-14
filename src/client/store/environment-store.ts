@@ -908,6 +908,28 @@ export class EnvironmentStore extends LoraTrainingStore {
     }
   }
 
+  async importLocalModelWeight(artifactKey: string, sourceFilePath: string): Promise<void> {
+    if (this.env.isApplying || !this.transport.importLocalModelWeight) return;
+    this.env = { ...this.env, isApplying: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const result = await this.transport.importLocalModelWeight({ artifactKey, sourceFilePath });
+      if (!result.ok || !result.curatedPacks) throw new Error(result.error || '权重核验失败');
+      this.env = { ...this.env, curatedPacks: result.curatedPacks };
+      await this.refreshEnvironmentInspection();
+    } catch (err) {
+      this.env = { ...this.env, lastErrorZh: err instanceof Error ? err.message : '导入权重失败' };
+    } finally {
+      this.env = { ...this.env, isApplying: false };
+      this.emit();
+    }
+  }
+
+  setLocalReleaseZipPath(localReleaseZipPath: string): void {
+    this.env = { ...this.env, localReleaseZipPath };
+    this.emit();
+  }
+
   async prepareBootstrapTicket(overrideMode?: BootstrapJobMode): Promise<boolean> {
     if (!this.transport.prepareBootstrapPlan) return false;
     const mode = overrideMode ?? this.env.bootstrapMode;
@@ -920,6 +942,7 @@ export class EnvironmentStore extends LoraTrainingStore {
           ? this.env.targetRootDirInput.trim() || undefined
           : undefined;
       const res = await this.transport.prepareBootstrapPlan({
+        localReleaseZipPath: mode === 'full_engine_and_models' ? this.env.localReleaseZipPath?.trim() : undefined,
         mode,
         ...(targetRootDir ? { targetRootDir } : {}),
         selectedPacks: this.env.selectedPackIds,

@@ -27,7 +27,12 @@ export {
 import type { CustomNodeSimulator } from '../simulator/index.js';
 import {
   BootstrapError,
-  DEFAULT_BOOTSTRAP_ALLOWED_ORIGINS,
+  buildArchivePolicy,
+  buildGithubArchiveCandidateUrls,
+  pipEnvironment,
+  PIP_FLAGS,
+  resolveSmartOutboundProxyUrl,
+  type ProxyOptions,
   extractZipBufferSafe,
   type BootstrapSubprocessRunner,
 } from './bootstrap-provisioner.js';
@@ -35,6 +40,7 @@ import {
   canonicalTmpdir,
   isPathInsideRoot,
   performSafeHttpRequest,
+  readSafeStreamToBuffer,
   readFileWithinRealRoot,
   type DnsLookupFn,
   type OutboundPolicy,
@@ -648,6 +654,7 @@ export function validatePipInstallPlanJson(params: {
 }
 
 async function defaultSubprocessRunner(params: {
+  readonly env?: NodeJS.ProcessEnv;
   readonly command: string;
   readonly args: readonly string[];
   readonly cwd: string;
@@ -657,6 +664,7 @@ async function defaultSubprocessRunner(params: {
   await new Promise<void>((resolve, reject) => {
     const child = spawn(params.command, [...params.args], {
       cwd: params.cwd,
+      env: params.env ?? process.env,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -700,6 +708,12 @@ interface StoredCustomNodeTicket {
 }
 
 export interface CustomNodeManagerOptions {
+  readonly getGithubMirrorPrefix?: () => string;
+  readonly windowsSystemProxyReader?: ProxyOptions['windowsSystemProxyReader'];
+  readonly connectTimeoutMs?: number;
+  readonly idleChunkTimeoutMs?: number;
+  readonly archiveConnectTimeoutMs?: number;
+  readonly archiveIdleTimeoutMs?: number;
   readonly getTargetEnvironment: () => {
     readonly simulatorMode: 'disabled' | 'rx9070xt_twin';
     readonly comfyCodeDir: string;
@@ -728,6 +742,7 @@ export interface CustomNodeManagerOptions {
   readonly gpuStackProbe?: (pythonExecPath: string) => Promise<Readonly<Record<string, string>>>;
   /** R2-20: Optional hook running `pip install --dry-run --report <reportPath>` before real installation. */
   readonly pipDryRunPlanRunner?: (params: {
+    readonly env?: NodeJS.ProcessEnv;
     readonly command: string;
     readonly args: readonly string[];
     readonly reportPath: string;
@@ -1327,16 +1342,7 @@ export class CustomNodeManager {
   }
 
   private buildOutboundPolicy(simOrigin?: string): OutboundPolicy {
-    const origins = new Set<string>(
-      this.opts.allowedOutboundOrigins ?? DEFAULT_BOOTSTRAP_ALLOWED_ORIGINS,
-    );
-    if (simOrigin) {
-      origins.add(new URL(simOrigin).origin);
-    }
-    return {
-      allowedOrigins: origins,
-      ...(this.opts.dnsLookup ? { dnsLookup: this.opts.dnsLookup } : {}),
-    };
+    return buildArchivePolicy(this.opts, simOrigin);
   }
 
   private verifyArchiveSha256OrThrow(
@@ -1380,9 +1386,12 @@ export class CustomNodeManager {
           url,
           method: 'GET',
           policy: params.policy,
-          timeoutMs: 30_000,
+          timeoutMs: 120_000,
+          connectTimeoutMs: this.opts.archiveConnectTimeoutMs ?? this.opts.connectTimeoutMs ?? 10_000,
           signal: params.signal,
-          ...(params.proxyUrl ? { proxyUrl: params.proxyUrl } : {}),
+          resolveProxyUrl: (target) => resolveSmartOutboundProxyUrl(target, {
+            proxyUrl: params.proxyUrl, windowsSystemProxyReader: this.opts.windowsSystemProxyReader,
+          }),
           ...(this.opts.fetchImpl ? { fetchImpl: this.opts.fetchImpl } : {}),
         });
         if (resp.status < 200 || resp.status >= 300) {
@@ -1390,21 +1399,9 @@ export class CustomNodeManager {
           resp.dispose();
           throw new Error(`HTTP ${resp.status} when fetching ${url}`);
         }
-        const chunks: Buffer[] = [];
-        let total = 0;
-        try {
-          for await (const chunk of resp.bodyStream) {
-            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-            total += buf.length;
-            if (total > MAX_ZIP_BYTES) {
-              throw new Error(`Archive exceeds ${MAX_ZIP_BYTES} byte limit`);
-            }
-            chunks.push(buf);
-          }
-        } finally {
-          resp.dispose();
-        }
-        const archiveBytes = Buffer.concat(chunks);
+        const archiveBytes = await readSafeStreamToBuffer(resp, MAX_ZIP_BYTES, {
+          signal: params.signal, idleReadTimeoutMs: this.opts.archiveIdleTimeoutMs ?? this.opts.idleChunkTimeoutMs ?? 15_000,
+        });
         // R2-08: Verify SHA-256 against the ticket-bound digest for EVERY mirror & upstream response BEFORE extraction!
         this.verifyArchiveSha256OrThrow(
           archiveBytes,
@@ -1414,7 +1411,7 @@ export class CustomNodeManager {
         );
         return archiveBytes;
       } catch (err) {
-        if (err instanceof CustomNodeError) {
+        if (params.signal.aborted || err instanceof CustomNodeError) {
           throw err;
         }
         lastErr = err;
@@ -1486,7 +1483,9 @@ export class CustomNodeManager {
 
         const candidateUrls = simUrlMap
           ? [simUrlMap[nodeId]]
-          : [spec.domesticZipUrl, spec.fallbackZipUrl];
+          : buildGithubArchiveCandidateUrls(spec.fallbackZipUrl, {
+              domesticPreferred: true, customMirrorPrefix: this.opts.getGithubMirrorPrefix?.(),
+            });
         const zipBytes = await this.downloadArchiveBuffer({
           urls: candidateUrls,
           policy,
@@ -1607,7 +1606,7 @@ export class CustomNodeManager {
           }
           if (torchGuarded.strippedPackages.length > 0) {
             this.pushLog(
-              `🛡 Torch 防覆盖锁已剥离危险重装项 [${torchGuarded.strippedPackages.join(', ')}]（保护本机 GPU 版 PyTorch）`,
+              `Torch 防覆盖锁已剥离危险重装项 [${torchGuarded.strippedPackages.join(', ')}]（保护本机 GPU 版 PyTorch）`,
             );
           }
 
@@ -1635,6 +1634,7 @@ export class CustomNodeManager {
               'only-if-needed',
               '-i',
               pypiIndex,
+              ...PIP_FLAGS,
             ];
 
             if (torchGuarded.constraintContent) {
@@ -1661,6 +1661,7 @@ export class CustomNodeManager {
               if (this.opts.pipDryRunPlanRunner) {
                 await this.opts.pipDryRunPlanRunner({
                   command: verifiedPyCmd,
+                  env: pipEnvironment(pypiIndex, { proxyUrl, windowsSystemProxyReader: this.opts.windowsSystemProxyReader }),
                   args: dryRunArgs,
                   reportPath: planReportPath,
                   cwd: nodeStageDir,
@@ -1669,6 +1670,7 @@ export class CustomNodeManager {
               } else {
                 await this.subprocessRunner({
                   command: verifiedPyCmd,
+                  env: pipEnvironment(pypiIndex, { proxyUrl, windowsSystemProxyReader: this.opts.windowsSystemProxyReader }),
                   args: dryRunArgs,
                   cwd: nodeStageDir,
                   signal: abortCtrl.signal,
@@ -1723,7 +1725,9 @@ export class CustomNodeManager {
                     policy: pipDownloadPolicy,
                     timeoutMs: 300_000,
                     signal: abortCtrl.signal,
-                    ...(proxyUrl ? { proxyUrl } : {}),
+                    resolveProxyUrl: (target) => resolveSmartOutboundProxyUrl(target, {
+                      proxyUrl, windowsSystemProxyReader: this.opts.windowsSystemProxyReader,
+                    }),
                     ...(this.opts.fetchImpl ? { fetchImpl: this.opts.fetchImpl } : {}),
                   });
                   let artifactBytes: Buffer;
@@ -1799,6 +1803,7 @@ export class CustomNodeManager {
                   '--require-hashes',
                   '-r',
                   verifiedLockPath,
+                  ...PIP_FLAGS,
                 ];
 
                 this.pushLog(`正在从本地已核验摘要制品离线安装 ${spec.dirName} 依赖（禁止联网重解析）…`, {
@@ -1816,6 +1821,7 @@ export class CustomNodeManager {
                 }
                 await this.subprocessRunner({
                   command: verifiedPyCmd,
+                  env: pipEnvironment('', {}),
                   args: offlineInstallArgs,
                   cwd: nodeStageDir,
                   signal: abortCtrl.signal,

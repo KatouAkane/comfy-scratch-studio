@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isIP } from 'node:net';
 import path from 'node:path';
 import {
+  normalizeGithubMirrorPrefix,
   isPrivateOrRestrictedIp,
   writeFileAtomicallyWithinRealRoot,
 } from '../host/network-security.js';
@@ -30,6 +31,7 @@ export interface ComfyScratchSettings {
   readonly watchdogSilentMs: number;
   readonly autoPurgeIdleMs: number;
   readonly belowNormalPriority: boolean;
+  readonly githubMirrorPrefix?: string;
   readonly proxyUrl: string;
   readonly civitaiApiKey: string;
   readonly hfToken: string;
@@ -49,6 +51,7 @@ export const DEFAULT_COMFY_SCRATCH_SETTINGS: ComfyScratchSettings = {
   watchdogSilentMs: 600_000,
   autoPurgeIdleMs: 15_000,
   belowNormalPriority: true,
+  githubMirrorPrefix: '',
   proxyUrl: '',
   civitaiApiKey: '',
   hfToken: '',
@@ -166,6 +169,7 @@ export function redactHostSettingsForPublic(
     | 'watchdogSilentMs'
     | 'autoPurgeIdleMs'
     | 'belowNormalPriority'
+    | 'githubMirrorPrefix'
     | 'proxyUrl'
     | 'cloudTrainerBaseUrl'
     | 'civitaiApiKey'
@@ -186,6 +190,7 @@ export function redactHostSettingsForPublic(
     watchdogSilentMs: settings.watchdogSilentMs,
     autoPurgeIdleMs: settings.autoPurgeIdleMs,
     belowNormalPriority: settings.belowNormalPriority,
+    githubMirrorPrefix: settings.githubMirrorPrefix ?? '',
     proxyUrl: redactHostUrlForPublic(settings.proxyUrl),
     cloudTrainerBaseUrl: redactHostUrlForPublic(settings.cloudTrainerBaseUrl),
     secretsConfigured: {
@@ -262,6 +267,17 @@ export function validateAndNormalizeSettingsPatch(
       comfyBaseUrl: validateHttpUrlSetting(trimmed, 'ComfyUI 地址', 'E_ENV_INVALID_BASE_URL'),
       allowRemoteComfyBaseUrl: rawBody.allowRemoteComfyBaseUrl === true,
     };
+  }
+
+  if (rawBody.githubMirrorPrefix !== undefined) {
+    if (typeof rawBody.githubMirrorPrefix !== 'string') {
+      throw new SettingsValidationError('E_SETTINGS_INVALID_MIRROR', 'GitHub 加速前缀必须为字符串。');
+    }
+    try {
+      storagePatch.githubMirrorPrefix = normalizeGithubMirrorPrefix(rawBody.githubMirrorPrefix);
+    } catch (err) {
+      throw new SettingsValidationError('E_SETTINGS_INVALID_MIRROR', (err as Error).message);
+    }
   }
 
   if ('proxyUrl' in rawBody && rawBody.proxyUrl !== undefined) {
@@ -477,6 +493,10 @@ function sanitizePersistedSettingsObject(raw: unknown): Partial<ComfyScratchSett
   if (typeof obj.belowNormalPriority === 'boolean') {
     out.belowNormalPriority = obj.belowNormalPriority;
   }
+  if (typeof obj.githubMirrorPrefix === 'string') {
+    try { out.githubMirrorPrefix = normalizeGithubMirrorPrefix(obj.githubMirrorPrefix); }
+    catch { out.githubMirrorPrefix = ''; }
+  }
   if (typeof obj.proxyUrl === 'string') {
     try {
       out.proxyUrl = validateHttpUrlSetting(obj.proxyUrl, '代理地址', 'E_SETTINGS_INVALID_PROXY');
@@ -588,6 +608,7 @@ export function createFileBackedHostStorageAdapter(
       watchdogSilentMs: pick('watchdogSilentMs'),
       autoPurgeIdleMs: pick('autoPurgeIdleMs'),
       belowNormalPriority: pick('belowNormalPriority'),
+      githubMirrorPrefix: pick('githubMirrorPrefix'),
       proxyUrl: pick('proxyUrl'),
       civitaiApiKey: pick('civitaiApiKey'),
       hfToken: pick('hfToken'),

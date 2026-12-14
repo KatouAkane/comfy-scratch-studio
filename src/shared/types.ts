@@ -66,6 +66,8 @@ export interface ComfyScratchPublicSettings {
   readonly watchdogSilentMs: number;
   readonly autoPurgeIdleMs: number;
   readonly belowNormalPriority: boolean;
+  readonly githubMirrorPrefix?: string;
+  readonly systemProxyDetected?: boolean;
   readonly proxyUrl: string;
   readonly cloudTrainerBaseUrl: string;
   readonly secretsConfigured: ComfyScratchSecretsConfigured;
@@ -80,6 +82,7 @@ export interface ComfyScratchSettingsPatchRequest {
   readonly watchdogSilentMs?: number;
   readonly autoPurgeIdleMs?: number;
   readonly belowNormalPriority?: boolean;
+  readonly githubMirrorPrefix?: string;
   readonly proxyUrl?: string;
   readonly cloudTrainerBaseUrl?: string;
   readonly secrets?: Partial<Record<ComfyScratchSecretKey, string>>;
@@ -1003,6 +1006,7 @@ export interface CuratedModelArtifactFile {
   readonly sha256?: string;
   readonly architecture?: string;
   readonly quantization?: string;
+  readonly modelscopeUrl?: string;
   readonly domesticUrl: string;
   readonly fallbackUrl: string;
   readonly sharedAcrossPacks?: boolean;
@@ -1046,6 +1050,8 @@ export type PackGpuFitBadgeKind =
   | 'swap_warning';
 
 export interface HydratedModelPackCard extends CuratedModelPackSpec {
+  readonly missingFiles: readonly CuratedModelArtifactFile[];
+  readonly downloadRouteTier: 'domestic_direct' | 'cross_border_fallback';
   readonly installed: boolean;
   readonly partiallyInstalledCount: number;
   readonly missingBytesToDownload: number;
@@ -1083,6 +1089,7 @@ export interface BootstrapMirrorStatus {
 }
 
 export interface BootstrapApprovalTicket {
+  readonly localReleaseZipPath?: string;
   readonly planId: string;
   readonly mode: BootstrapJobMode;
   readonly targetRootDir: string;

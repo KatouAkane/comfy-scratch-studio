@@ -417,6 +417,10 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
         readonly error?: string;
       };
     },
+    async importLocalModelWeight(params) {
+      const resp = await fetchWrite('api/env/bootstrap/import-local-weight', 'POST', JSON.stringify(params));
+      return await resp.json();
+    },
     async prepareBootstrapPlan(params) {
       if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持生成部署确认单' };
       const resp = await fetchWrite('api/env/bootstrap/prepare', 'POST', JSON.stringify(params));

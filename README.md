@@ -1,4 +1,4 @@
-# Comfy 积木工坊 · Comfy Scratch Studio v0.3.0
+# Comfy 积木工坊 · Comfy Scratch Studio v0.3.1
 
 把提示词、模型、采样和输出拼成一张可复用的画布。第一次用 ComfyUI，可以先在零显存仿真沙盒里走完一遍流程。要出真实作品，再接入本机或远程 ComfyUI 并准备相应模型。
 
@@ -10,9 +10,9 @@
 
 | 使用方式 | 下载文件 | 打开位置 |
 | --- | --- | --- |
-| Windows x64 独立桌面版 | `ComfyScratchStudio-v0.3.0-standalone-win.zip` | 独立窗口或默认浏览器 |
-| Antigravity 和通用 MCP | `comfy-scratch-v0.3.0-agy-plugin.zip` | 内嵌画布或本机伴随窗 |
-| DSH NEXT | `dsh-plugin-comfy-scratch.tgz` 或 `dsh-plugin-comfy-scratch-v0.3.0-win-installer.zip` | 会话侧栏或宽屏面板 |
+| Windows x64 独立桌面版 | `ComfyScratchStudio-v0.3.1-standalone-win.zip` | 独立窗口或默认浏览器 |
+| Antigravity 和通用 MCP | `comfy-scratch-v0.3.1-agy-plugin.zip` | 内嵌画布或本机伴随窗 |
+| DSH NEXT | `dsh-plugin-comfy-scratch.tgz` 或 `dsh-plugin-comfy-scratch-v0.3.1-win-installer.zip` | 会话侧栏或宽屏面板 |
 
 下载后用 PowerShell 的 `Get-FileHash -Algorithm SHA256 -LiteralPath "文件名"` 和同一发行页的 `SHA256SUMS.txt` 核对摘要。请完整解压 ZIP，再运行其中的文件。
 
@@ -46,7 +46,7 @@ Claude Desktop、Cursor 等本地客户端可将下列服务合并到 MCP 配置
 
 ### 3. DSH NEXT 插件
 
-在「设置 → 插件 → 安装插件」选择本地 `.tgz`，或粘贴[固定下载链接](https://github.com/KatouAkane/comfy-scratch-studio/releases/latest/download/dsh-plugin-comfy-scratch.tgz)。需要固定版本时选 `dsh-plugin-comfy-scratch-0.3.0.tgz`。市场索引为 `dsh-index.json`。
+在「设置 → 插件 → 安装插件」选择本地 `.tgz`，或粘贴[固定下载链接](https://github.com/KatouAkane/comfy-scratch-studio/releases/latest/download/dsh-plugin-comfy-scratch.tgz)。需要固定版本时选 `dsh-plugin-comfy-scratch-0.3.1.tgz`。市场索引为 `dsh-index.json`。
 
 离线安装时先退出 DSH NEXT，包括托盘进程。解压安装包，运行「一键安装或更新到DSH.bat」，重新打开 DSH NEXT。需要撤回时退出宿主后运行「一键卸载回滚.bat」。
 

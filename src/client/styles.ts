@@ -6158,6 +6158,63 @@ body[data-ds-dark-theme] .cs-drawer-backdrop {
   font-size: 12px;
 }
 
+.cs-env-import {
+  min-width: 0;
+  padding: 6px 9px;
+  background: var(--dsw-alias-card-fill, var(--cs-surface-card));
+  border: 1px solid var(--dsw-alias-border-l2, var(--cs-border-subtle));
+  border-radius: 8px;
+  color: var(--dsw-alias-label-primary, var(--cs-text-primary));
+  font-size: 12px;
+}
+
+.cs-env-import summary { cursor: pointer; }
+.cs-env-import form {
+  display: flex;
+  gap: 6px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.cs-env-import label {
+  min-width: 0;
+  flex: 1 1 190px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  overflow-wrap: anywhere;
+  color: var(--dsw-alias-label-secondary, var(--cs-text-secondary));
+}
+
+.cs-env-import button, .cs-env-pack-card .cs-env-input, .cs-env-input.cs-env-path {
+  min-width: 0;
+  box-sizing: border-box;
+  max-width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--dsw-alias-border-l2, var(--cs-border-subtle));
+  border-radius: 6px;
+  background: var(--dsw-alias-bg-layer-2, var(--cs-surface-elevated));
+  color: var(--dsw-alias-label-primary, var(--cs-text-primary));
+}
+
+.cs-env-import button { cursor: pointer; font: inherit; }
+.cs-env-import button:disabled { cursor: wait; }
+.cs-env-import button:hover { border-color: currentColor; }
+.cs-env-pack-check, .cs-env-pack-card, .cs-env-pack-tags { min-width: 0; overflow-wrap: anywhere; }
+.cs-env-route { display: flex; gap: 4px; flex-wrap: wrap; }
+.cs-env-route .cs-env-fit--smooth_fit { color: color-mix(in srgb, var(--cs-accent-primary) 72%, black); }
+body[data-ds-dark-theme] .cs-env-route .cs-env-fit--smooth_fit { color: color-mix(in srgb, var(--cs-accent-primary) 65%, white); }
+.cs-env-route .cs-env-fit--recommended_best { color: color-mix(in srgb, var(--cs-state-ok) 55%, black); }
+.cs-env-route .cs-env-fit--swap_warning, .cs-env-route .cs-env-fit--blackwell_exclusive {
+  color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #a95400) 60%, black);
+}
+body[data-ds-dark-theme] .cs-env-route .cs-env-fit--recommended_best { color: color-mix(in srgb, var(--cs-state-ok) 60%, white); }
+body[data-ds-dark-theme] .cs-env-route .cs-env-fit--swap_warning,
+body[data-ds-dark-theme] .cs-env-route .cs-env-fit--blackwell_exclusive {
+  color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #ffb146) 55%, white);
+}
+
 .cs-env-pack-grid {
   display: flex;
   flex-direction: column;

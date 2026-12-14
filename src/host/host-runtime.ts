@@ -733,6 +733,7 @@ export function createHostRuntime(
   const customNodeManager =
     deps.customNodeManager ??
     new CustomNodeManager({
+      getGithubMirrorPrefix: () => settings.githubMirrorPrefix ?? '',
       getTargetEnvironment: () => {
         const isSim = settings.simulatorMode === 'rx9070xt_twin';
         if (isSim) {
@@ -804,6 +805,7 @@ export function createHostRuntime(
   const bootstrapProvisioner =
     deps.bootstrapProvisioner ??
     new BootstrapProvisioner({
+      getGithubMirrorPrefix: () => settings.githubMirrorPrefix ?? '',
       getProxyUrl: () => settings.proxyUrl,
       detectGpu: resolveEffectiveGpuForCatalog,
       detectHostGpu: detectGpuCached,

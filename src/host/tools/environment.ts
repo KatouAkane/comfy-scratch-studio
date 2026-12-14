@@ -23,12 +23,18 @@ export function createEnvironmentTools(controller: HostToolsController) {
             'inspect','export_cloud_comfy_bundle','connect_remote_comfy','teardown_remote_comfy',
             'scan_existing',
             'prepare_bootstrap',
+            'import_local_weight',
             'list_custom_nodes',
             'prepare_custom_nodes',
           ],
           description:
             'inspect=读取全景硬件/盘符/模型与扩展节点体检；scan_existing=扫描本机可用整合包；prepare_bootstrap=生成待确认的部署/底座下载单；list_custom_nodes=查看四大白名单扩展节点安装状态；prepare_custom_nodes=生成受控扩展节点安装确认单。',
         },
+        localReleaseZipPath: { type: 'string' },
+        sourceFilePath: { type: 'string', description: '导入已下载权重的本地绝对路径，另需 artifactKey 或 packId 与 filename。' },
+        artifactKey: { type: 'string' },
+        packId: { type: 'string' },
+        filename: { type: 'string' },
         customScanDir: {
           type: 'string',
           description: '可选：指定要识别的整合包根目录路径（scan_existing 时使用）。',
@@ -73,6 +79,7 @@ export function createEnvironmentTools(controller: HostToolsController) {
         type: 'object',
         properties: {
           ok: { type: 'boolean' },
+          curatedPacks: { type: 'array', items: { type: 'object' } },
           action: { type: 'string' },
           summaryZh: { type: 'string' },
           started: { type: 'boolean' },
@@ -173,6 +180,15 @@ export function createEnvironmentTools(controller: HostToolsController) {
           return {ok:true,action,report:null,discoveredDistros:[],recommendedPacks:[],pendingBootstrapJob:null,
             customNodes:[],pendingCustomNodeJob:null,...result};
         }
+        if (action === 'import_local_weight') {
+          if (!controller.bootstrapProvisioner) throw new Error('当前宿主不支持导入权重。');
+          const result = await controller.bootstrapProvisioner.importLocalModelWeight({ ...args, signal: exec.signal });
+          return {
+            ok: true, action, ...result, summaryZh: '本地权重已核验并导入。', started: false, autoRunExemptBlocked: false,
+            report: null, discoveredDistros: [], recommendedPacks: [], pendingBootstrapJob: null,
+            customNodes: [], pendingCustomNodeJob: null,
+          };
+        }
         const report = controller.inspectEnvironment
           ? await controller.inspectEnvironment()
           : null;
@@ -229,7 +245,7 @@ export function createEnvironmentTools(controller: HostToolsController) {
           return {
             ok: true,
             action,
-            summaryZh: `已生成 ${preparedNodes.selectedNodes.length} 个白名单扩展节点安装确认单（含 PyTorch 防覆盖版本锁），已推送至「🩺 环境与底座 -> 🧩 扩展节点」页签，请人工确认后启动安装。`,
+            summaryZh: `已生成 ${preparedNodes.selectedNodes.length} 个白名单扩展节点安装确认单（含 PyTorch 防覆盖版本锁），已推送至「环境与底座 -> 扩展节点」页签，请人工确认后启动安装。`,
             started: false,
             autoRunExemptBlocked: true,
             report,
@@ -253,7 +269,7 @@ export function createEnvironmentTools(controller: HostToolsController) {
             action,
             summaryZh:
               distros.length > 0
-                ? `扫描到 ${distros.length} 个本机可用 ComfyUI 环境（可在工作台「🩺 环境与底座」抽屉一键无损接入）。`
+                ? `扫描到 ${distros.length} 个本机可用 ComfyUI 环境（可在工作台「环境与底座」抽屉一键无损接入）。`
                 : '未在常见盘符路径下扫描到已有 ComfyUI 整合包，可使用一键本地自适应部署功能。',
             started: false,
             autoRunExemptBlocked: false,
@@ -321,6 +337,7 @@ export function createEnvironmentTools(controller: HostToolsController) {
 
           throwIfAborted(exec.signal);
           const prepared = await controller.bootstrapProvisioner.preparePlan({
+            localReleaseZipPath: typeof args.localReleaseZipPath === 'string' ? args.localReleaseZipPath : undefined,
             mode,
             ...(targetRootDir ? { targetRootDir } : {}),
             selectedPacks: chosenPacks,
@@ -333,7 +350,7 @@ export function createEnvironmentTools(controller: HostToolsController) {
           return {
             ok: true,
             action,
-            summaryZh: `已按本机显卡（${gpu.modelName}）生成待确认${mode === 'models_only' ? '精选底座下载' : '本地自适应部署'}单（勾选 ${chosenPacks.length} 款模型包），已推送至「🩺 环境与底座」抽屉，请人工核对磁盘空间并点击确认后启动。`,
+            summaryZh: `已按本机显卡（${gpu.modelName}）生成待确认${mode === 'models_only' ? '精选底座下载' : '本地自适应部署'}单（勾选 ${chosenPacks.length} 款模型包），已推送至「环境与底座」抽屉，请人工核对磁盘空间并点击确认后启动。`,
             started: false,
             autoRunExemptBlocked: true,
             report,

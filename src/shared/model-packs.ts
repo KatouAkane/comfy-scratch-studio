@@ -68,6 +68,7 @@ export const SHARED_QWEN3VL_CLIP_ARTIFACT: CuratedModelArtifactFile = {
   sha256: '54bd5144df0bbc25dd6ccadfcb826b521445a1b06ae5a42570bdd2974ca87094',
   architecture: 'qwen3vl_4b',
   quantization: 'fp8_scaled',
+  modelscopeUrl: 'https://www.modelscope.cn/models/Comfy-Org/Krea-2/resolve/master/text_encoders/qwen3vl_4b_fp8_scaled.safetensors',
   domesticUrl:
     'https://hf-mirror.com/Comfy-Org/Krea-2/resolve/main/text_encoders/qwen3vl_4b_fp8_scaled.safetensors',
   fallbackUrl:
@@ -83,6 +84,7 @@ export const SHARED_QWEN_IMAGE_VAE_ARTIFACT: CuratedModelArtifactFile = {
   sha256: 'a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f',
   architecture: 'qwen_image_vae',
   quantization: 'bf16',
+  modelscopeUrl: 'https://www.modelscope.cn/models/Comfy-Org/Krea-2/resolve/master/vae/qwen_image_vae.safetensors',
   domesticUrl:
     'https://hf-mirror.com/Comfy-Org/Krea-2/resolve/main/vae/qwen_image_vae.safetensors',
   fallbackUrl:
@@ -109,6 +111,7 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
         subfolder: 'checkpoints',
         filename: 'Illustrious-XL-v2.0.safetensors',
         sizeBytes: Math.round(6.46 * GB),
+        modelscopeUrl: 'https://www.modelscope.cn/models/OnomaAIResearch/Illustrious-XL-v2.0/resolve/master/Illustrious-XL-v2.0.safetensors',
         domesticUrl:
           'https://hf-mirror.com/OnomaAIResearch/Illustrious-XL-v2.0/resolve/main/Illustrious-XL-v2.0.safetensors',
         fallbackUrl:
@@ -185,6 +188,7 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
         subfolder: 'checkpoints',
         filename: 'Animagine-XL-4.0-Opt.safetensors',
         sizeBytes: Math.round(6.46 * GB),
+        modelscopeUrl: 'https://www.modelscope.cn/models/cagliostrolab/animagine-xl-4.0/resolve/master/animagine-xl-4.0-opt.safetensors',
         domesticUrl:
           'https://hf-mirror.com/cagliostrolab/animagine-xl-4.0/resolve/main/animagine-xl-4.0-opt.safetensors',
         fallbackUrl:
@@ -222,6 +226,7 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
         subfolder: 'checkpoints',
         filename: 'Juggernaut-XL-v11.safetensors',
         sizeBytes: Math.round(6.62 * GB),
+        modelscopeUrl: 'https://www.modelscope.cn/models/RunDiffusion/Juggernaut-XI-v11/resolve/master/Juggernaut-XI-byRunDiffusion.safetensors',
         domesticUrl:
           'https://hf-mirror.com/RunDiffusion/Juggernaut-XI-v11/resolve/main/Juggernaut-XI-byRunDiffusion.safetensors',
         fallbackUrl:
@@ -368,6 +373,7 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
         sha256: '61527003b2d537055494d01bc8efe51d6e86e64192ba23e3721a5647231fe394',
         architecture: 'krea2',
         quantization: 'nvfp4',
+        modelscopeUrl: 'https://www.modelscope.cn/models/Comfy-Org/Krea-2/resolve/master/diffusion_models/krea2_turbo_nvfp4.safetensors',
         domesticUrl:
           'https://hf-mirror.com/Comfy-Org/Krea-2/resolve/main/diffusion_models/krea2_turbo_nvfp4.safetensors',
         fallbackUrl:
@@ -408,6 +414,7 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
         sha256: 'bc12f539de7a7a6ddf9bac17ec6e5bfecd42c3517190f491131d8464a1034b40',
         architecture: 'krea2',
         quantization: 'gguf_q4_k_m',
+        modelscopeUrl: 'https://www.modelscope.cn/models/vantagewithai/Krea-2-Turbo-GGUF/resolve/master/krea2_turbo-Q4_K_M.gguf',
         domesticUrl:
           'https://hf-mirror.com/vantagewithai/Krea-2-Turbo-GGUF/resolve/main/krea2_turbo-Q4_K_M.gguf',
         fallbackUrl:
@@ -446,6 +453,7 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
         sha256: 'eb4dd8c612cfd10f64f25b057e6e6bbcb5737c94a7372177e456dbf7579502f1',
         architecture: 'krea2',
         quantization: 'fp8_scaled',
+        modelscopeUrl: 'https://www.modelscope.cn/models/Comfy-Org/Krea-2/resolve/master/diffusion_models/krea2_turbo_fp8_scaled.safetensors',
         domesticUrl:
           'https://hf-mirror.com/Comfy-Org/Krea-2/resolve/main/diffusion_models/krea2_turbo_fp8_scaled.safetensors',
         fallbackUrl:
@@ -483,6 +491,7 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
         sha256: '98763a127701eb6fb59096f7742cb3aa7d64ed510b9f4e882d8351f8176e3ce3',
         architecture: 'qwen_image',
         quantization: 'fp8_e4m3fn',
+        modelscopeUrl: 'https://www.modelscope.cn/models/Comfy-Org/Qwen-Image_ComfyUI/resolve/master/split_files/diffusion_models/qwen_image_fp8_e4m3fn.safetensors',
         domesticUrl:
           'https://hf-mirror.com/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_fp8_e4m3fn.safetensors',
         fallbackUrl:
@@ -517,6 +526,7 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
         subfolder: 'controlnet',
         filename: 'controlnet-union-sdxl-promax.safetensors',
         sizeBytes: Math.round(2.51 * GB),
+        modelscopeUrl: 'https://www.modelscope.cn/models/AI-ModelScope/controlnet-union-sdxl-1.0/resolve/master/diffusion_pytorch_model_promax.safetensors',
         domesticUrl:
           'https://hf-mirror.com/xinsir/controlnet-union-sdxl-1.0/resolve/main/diffusion_pytorch_model_promax.safetensors',
         fallbackUrl:
@@ -540,6 +550,7 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
         subfolder: 'controlnet',
         filename: 'flux-krea-union-controlnet-fp8.safetensors',
         sizeBytes: Math.round(2.85 * GB),
+        modelscopeUrl: 'https://www.modelscope.cn/models/AI-ModelScope/FLUX.1-dev-ControlNet-Union-Pro/resolve/master/diffusion_pytorch_model.safetensors',
         domesticUrl:
           'https://hf-mirror.com/Shakker-Labs/FLUX.1-dev-ControlNet-Union-Pro/resolve/main/diffusion_pytorch_model.safetensors',
         fallbackUrl:
@@ -581,6 +592,7 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
         subfolder: 'vae',
         filename: 'sdxl_vae_fp16fix.safetensors',
         sizeBytes: 335 * MB,
+        modelscopeUrl: 'https://www.modelscope.cn/models/madebyollin/sdxl-vae-fp16-fix/resolve/master/sdxl.vae.safetensors',
         domesticUrl:
           'https://hf-mirror.com/madebyollin/sdxl-vae-fp16-fix/resolve/main/sdxl.vae.safetensors',
         fallbackUrl:
@@ -603,6 +615,7 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
         subfolder: 'unet', filename: 'qwen_image_edit_2509_fp8_e4m3fn.safetensors',
         sizeBytes: 20_430_698_424,
         sha256: '318568f61951ab9da21100c7b896e3c1da67f0d2efad6421545e022cfaa2b2b4',
+        modelscopeUrl: 'https://www.modelscope.cn/models/Comfy-Org/Qwen-Image-Edit_ComfyUI/resolve/master/split_files/diffusion_models/qwen_image_edit_2509_fp8_e4m3fn.safetensors',
         domesticUrl: 'https://hf-mirror.com/Comfy-Org/Qwen-Image-Edit_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_edit_2509_fp8_e4m3fn.safetensors',
         fallbackUrl: 'https://huggingface.co/Comfy-Org/Qwen-Image-Edit_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_edit_2509_fp8_e4m3fn.safetensors',
       },
@@ -631,6 +644,7 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
         subfolder: 'unet', filename: 'Qwen_Image_Edit-Q4_K_M.gguf',
         sizeBytes: 13_065_746_976,
         sha256: '52fde8590c26b361158bf40c573cc18805c65279cdd86fb38710863771c8eaf0',
+        modelscopeUrl: 'https://www.modelscope.cn/models/QuantStack/Qwen-Image-Edit-GGUF/resolve/master/Qwen_Image_Edit-Q4_K_M.gguf',
         domesticUrl: 'https://hf-mirror.com/QuantStack/Qwen-Image-Edit-GGUF/resolve/main/Qwen_Image_Edit-Q4_K_M.gguf',
         fallbackUrl: 'https://huggingface.co/QuantStack/Qwen-Image-Edit-GGUF/resolve/main/Qwen_Image_Edit-Q4_K_M.gguf',
       },
@@ -659,6 +673,7 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
         subfolder: 'clip_vision', filename: 'CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors',
         sizeBytes: 1_264_219_396, sharedAcrossPacks: true,
         sha256: '64a7ef761bfccbadbaa3da77366aac4185a6c58fa5de5f589b42a65bcc21f161',
+        modelscopeUrl: 'https://www.modelscope.cn/models/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/master/split_files/clip_vision/clip_vision_h.safetensors',
         domesticUrl: 'https://hf-mirror.com/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/clip_vision/clip_vision_h.safetensors',
         fallbackUrl: 'https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/clip_vision/clip_vision_h.safetensors',
       },
@@ -667,6 +682,7 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
         subfolder: 'ipadapter', filename: 'ip-adapter-plus-face_sdxl_vit-h.safetensors',
         sizeBytes: 847_517_512,
         sha256: '677ad8860204f7d0bfba12d29e6c31ded9beefdf3e4bbd102518357d31a292c1',
+        modelscopeUrl: 'https://www.modelscope.cn/models/AI-ModelScope/IP-Adapter/resolve/master/sdxl_models/ip-adapter-plus-face_sdxl_vit-h.safetensors',
         domesticUrl: 'https://hf-mirror.com/h94/IP-Adapter/resolve/main/sdxl_models/ip-adapter-plus-face_sdxl_vit-h.safetensors',
         fallbackUrl: 'https://huggingface.co/h94/IP-Adapter/resolve/main/sdxl_models/ip-adapter-plus-face_sdxl_vit-h.safetensors',
       },
@@ -675,6 +691,7 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
         subfolder: 'ipadapter', filename: 'ip-adapter-plus_sdxl_vit-h.safetensors',
         sizeBytes: 847_517_512,
         sha256: '3f5062b8400c94b7159665b21ba5c62acdcd7682262743d7f2aefedef00e6581',
+        modelscopeUrl: 'https://www.modelscope.cn/models/AI-ModelScope/IP-Adapter/resolve/master/sdxl_models/ip-adapter-plus_sdxl_vit-h.safetensors',
         domesticUrl: 'https://hf-mirror.com/h94/IP-Adapter/resolve/main/sdxl_models/ip-adapter-plus_sdxl_vit-h.safetensors',
         fallbackUrl: 'https://huggingface.co/h94/IP-Adapter/resolve/main/sdxl_models/ip-adapter-plus_sdxl_vit-h.safetensors',
       },
@@ -1040,6 +1057,7 @@ export function hydrateCuratedModelPacks(params: {
 
   return CURATED_BASE_MODEL_PACKS.map((spec) => {
     const fit = evaluatePackGpuFit(spec, params.gpu);
+    const missingFiles: CuratedModelArtifactFile[] = [];
     let installedCount = 0;
     let missingBytes = 0;
     let sharedSavedBytes = 0;
@@ -1051,6 +1069,7 @@ export function hydrateCuratedModelPacks(params: {
           sharedSavedBytes += file.sizeBytes;
         }
       } else {
+        missingFiles.push(file);
         const ownerPack = sharedClaimedByPack.get(file.artifactKey);
         if (file.sharedAcrossPacks && ownerPack && ownerPack !== spec.packId) {
           sharedSavedBytes += file.sizeBytes;
@@ -1062,6 +1081,9 @@ export function hydrateCuratedModelPacks(params: {
 
     return {
       ...spec,
+      missingFiles,
+      downloadRouteTier: (missingFiles.length ? missingFiles : spec.files).every((file) => file.modelscopeUrl)
+        ? 'domestic_direct' : 'cross_border_fallback',
       installed: installedCount === spec.files.length,
       partiallyInstalledCount: installedCount,
       missingBytesToDownload: missingBytes,
@@ -1153,7 +1175,7 @@ export const CURATED_CUSTOM_NODE_PACKS: readonly CuratedCustomNodePackSpec[] = [
     trustedArchiveSha256: '1afd3b708bce982edca19a4a142289eea2e325af45f3839645541afdca1fb2df',
     repoUrl: 'https://github.com/Fannovel16/comfyui_controlnet_aux',
     domesticZipUrl:
-      'https://ghfast.top/https://github.com/Fannovel16/comfyui_controlnet_aux/archive/c2655d2970d810d8a3d71deed204cdf416b66132.zip',
+      'https://v6.gh-proxy.org/https://github.com/Fannovel16/comfyui_controlnet_aux/archive/c2655d2970d810d8a3d71deed204cdf416b66132.zip',
     fallbackZipUrl:
       'https://github.com/Fannovel16/comfyui_controlnet_aux/archive/c2655d2970d810d8a3d71deed204cdf416b66132.zip',
     estimatedSizeBytes: 39_937_261,
@@ -1175,7 +1197,7 @@ export const CURATED_CUSTOM_NODE_PACKS: readonly CuratedCustomNodePackSpec[] = [
     trustedArchiveSha256: 'aad273a0b774684285b4496f6edff7e2293bd29d71ef89926d6861bfdf4947ac',
     repoUrl: 'https://github.com/city96/ComfyUI-GGUF',
     domesticZipUrl:
-      'https://ghfast.top/https://github.com/city96/ComfyUI-GGUF/archive/6ea2651e7df66d7585f6ffee804b20e92fb38b8a.zip',
+      'https://v6.gh-proxy.org/https://github.com/city96/ComfyUI-GGUF/archive/6ea2651e7df66d7585f6ffee804b20e92fb38b8a.zip',
     fallbackZipUrl:
       'https://github.com/city96/ComfyUI-GGUF/archive/6ea2651e7df66d7585f6ffee804b20e92fb38b8a.zip',
     estimatedSizeBytes: 38_051,
@@ -1194,7 +1216,7 @@ export const CURATED_CUSTOM_NODE_PACKS: readonly CuratedCustomNodePackSpec[] = [
     trustedArchiveSha256: 'ba8b4024fd4803ea96407b0bbd0da1d6e1ca745fd9d121c042cdb3ed63e79ab5',
     repoUrl: 'https://github.com/kijai/ComfyUI-KJNodes',
     domesticZipUrl:
-      'https://ghfast.top/https://github.com/kijai/ComfyUI-KJNodes/archive/e44b59eac99910372ccc14d55f8ac377a254c5c7.zip',
+      'https://v6.gh-proxy.org/https://github.com/kijai/ComfyUI-KJNodes/archive/e44b59eac99910372ccc14d55f8ac377a254c5c7.zip',
     fallbackZipUrl:
       'https://github.com/kijai/ComfyUI-KJNodes/archive/e44b59eac99910372ccc14d55f8ac377a254c5c7.zip',
     estimatedSizeBytes: 1_221_644,
@@ -1213,7 +1235,7 @@ export const CURATED_CUSTOM_NODE_PACKS: readonly CuratedCustomNodePackSpec[] = [
     trustedArchiveSha256: 'caf61c0635f2a3e70ce8fc9db84eb4ed4d53e101a3f33fb77986f1e54158b668',
     repoUrl: 'https://github.com/ltdrdata/ComfyUI-Impact-Pack',
     domesticZipUrl:
-      'https://ghfast.top/https://github.com/ltdrdata/ComfyUI-Impact-Pack/archive/7185cc86a2552fbc2b50f5d1161c8396055474e6.zip',
+      'https://v6.gh-proxy.org/https://github.com/ltdrdata/ComfyUI-Impact-Pack/archive/7185cc86a2552fbc2b50f5d1161c8396055474e6.zip',
     fallbackZipUrl:
       'https://github.com/ltdrdata/ComfyUI-Impact-Pack/archive/7185cc86a2552fbc2b50f5d1161c8396055474e6.zip',
     estimatedSizeBytes: 3_095_897,
@@ -1235,7 +1257,7 @@ export const CURATED_CUSTOM_NODE_PACKS: readonly CuratedCustomNodePackSpec[] = [
     trustedArchiveSha256: 'c6c49c82aa65cb96b93bdf9f9b547f9c95310a2668a7a9aaa0285cccf4590347',
     estimatedSizeBytes: 306_422,
     repoUrl: 'https://github.com/cubiq/ComfyUI_IPAdapter_plus',
-    domesticZipUrl: 'https://ghfast.top/https://github.com/cubiq/ComfyUI_IPAdapter_plus/archive/a0f451a5113cf9becb0847b92884cb10cbdec0ef.zip',
+    domesticZipUrl: 'https://v6.gh-proxy.org/https://github.com/cubiq/ComfyUI_IPAdapter_plus/archive/a0f451a5113cf9becb0847b92884cb10cbdec0ef.zip',
     fallbackZipUrl: 'https://github.com/cubiq/ComfyUI_IPAdapter_plus/archive/a0f451a5113cf9becb0847b92884cb10cbdec0ef.zip',
     verifyNodeClasses: ['IPAdapterUnifiedLoader', 'IPAdapterModelLoader', 'IPAdapterAdvanced'],
     titleZh: 'IPAdapter Plus 角色参考',

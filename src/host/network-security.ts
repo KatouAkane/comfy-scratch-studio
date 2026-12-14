@@ -47,6 +47,8 @@ export type DnsLookupFn = (hostname: string) => Promise<readonly string[]>;
 export interface OutboundPolicy {
   /** Exact URL origins explicitly exempted from private/loopback restrictions (e.g. injected simulator/test servers). */
   readonly allowedOrigins?: ReadonlySet<string>;
+  /** User mirrors are candidates, never private-address exemptions. */
+  readonly publicOnlyOrigin?: string;
   /** Custom DNS resolver hook for deterministic unit testing; defaults to `dns.lookup(..., { all: true })`. */
   readonly dnsLookup?: DnsLookupFn;
   /** Optional custom CA bundle (PEM) for testing real TLS verification (`rejectUnauthorized: true`) against local test servers. */
@@ -592,7 +594,7 @@ export async function assertOutboundUrlAllowed(
     throw new OutboundAddressBlockedError(rawUrl, '出站 URL 缺少有效主机名。');
   }
 
-  const isExemptOrigin = Boolean(policy?.allowedOrigins?.has(parsed.origin));
+  const isExemptOrigin = Boolean(policy?.allowedOrigins?.has(parsed.origin) && policy.publicOnlyOrigin !== parsed.origin);
 
   if (isIpLiteralHostname(host)) {
     const normalized = normalizeIpLiteral(host);
@@ -1145,7 +1147,22 @@ async function nodeProxySingleRequest(params: {
   });
 }
 
+export function normalizeGithubMirrorPrefix(raw: string): string {
+  const value = raw.trim();
+  if (!value) return '';
+  const invalid = new Error('GitHub 加速前缀须为公网 HTTPS 地址，不能包含账密、查询参数或片段。');
+  if (!/^https:\/\/[^/]+/i.test(value) || /[?#\\\s]/.test(value) || value.length > 2048) throw invalid;
+  let url: URL;
+  try { url = new URL(value); } catch { throw invalid; }
+  const ip = normalizeIpLiteral(url.hostname);
+  if (url.username || url.password || value.split('/')[2]?.includes('@') ||
+      isRestrictedLocalHostname(url.hostname) || (ip && isPrivateOrRestrictedIp(ip.address))) throw invalid;
+  return url.href.replace(/\/+$/, '');
+}
+
 export interface PerformSafeHttpRequestParams {
+  readonly resolveProxyUrl?: (targetUrl: string) => string;
+  readonly connectTimeoutMs?: number;
   readonly url: string;
   readonly method?: string;
   /** Base non-auth headers applied on each hop. */
@@ -1189,11 +1206,26 @@ export interface PerformSafeHttpRequestParams {
 export async function performSafeHttpRequest(
   params: PerformSafeHttpRequestParams,
 ): Promise<SafeHttpResponse> {
+  if (params.connectTimeoutMs === undefined) return requestThroughRedirects(params);
+  const controller = new AbortController();
+  const signal = params.signal ? AbortSignal.any([params.signal, controller.signal]) : controller.signal;
+  const timeout = new DownloadTimeoutError('等待响应头超时，正在切换下载源。');
+  const timer = setTimeout(() => controller.abort(timeout), Math.min(params.timeoutMs, params.connectTimeoutMs));
+  try {
+    return await requestThroughRedirects({ ...params, signal });
+  } catch (err) {
+    if (controller.signal.aborted) throw timeout;
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function requestThroughRedirects(params: PerformSafeHttpRequestParams): Promise<SafeHttpResponse> {
   const maxRedirects = params.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
   let currentMethod = (params.method ?? 'GET').toUpperCase();
   let currentUrlStr = params.url;
   let currentBody: string | Buffer | undefined = params.body;
-  const useNodeProxy = Boolean(params.proxyUrl && params.proxyUrl.trim() && !params.fetchImpl);
 
   const deadlineMs =
     params.deadlineMs ?? Date.now() + Math.max(1, params.timeoutMs);
@@ -1231,13 +1263,14 @@ export async function performSafeHttpRequest(
     }
 
     let response: SafeHttpResponse;
-    if (useNodeProxy) {
+    const proxyUrl = params.resolveProxyUrl?.(hopUrl.href) ?? params.proxyUrl?.trim();
+    if (proxyUrl && !params.fetchImpl) {
       response = await nodeProxySingleRequest({
         target: hopTarget,
         method: currentMethod,
         headers: hopHeaders,
         ...(currentBody !== undefined ? { body: currentBody } : {}),
-        proxyUrl: params.proxyUrl!.trim(),
+        proxyUrl,
         deadlineMs,
         ...(params.signal ? { signal: params.signal } : {}),
         ...(params.policy?.tlsCaCert ? { tlsCaCert: params.policy.tlsCaCert } : {}),
@@ -1253,13 +1286,13 @@ export async function performSafeHttpRequest(
             : Buffer.isBuffer(currentBody)
               ? new Uint8Array(currentBody)
               : currentBody;
-        const res = await params.fetchImpl(hopUrl.href, {
+        const res = await runWithDeadline(params.fetchImpl(hopUrl.href, {
           method: currentMethod,
           headers: hopHeaders,
           ...(fetchBody !== undefined ? { body: fetchBody } : {}),
           redirect: 'manual',
           signal: lifetime.signal,
-        });
+        }), deadlineMs, lifetime.signal, '请求头超时');
         const bodyStream = res.body
           ? Readable.fromWeb(res.body as unknown as Parameters<typeof Readable.fromWeb>[0])
           : Readable.from([]);
@@ -1341,6 +1374,25 @@ export async function performSafeHttpRequest(
   throw new Error('Too many redirects');
 }
 
+export async function* readActiveChunks(response: SafeHttpResponse, idleMs: number, signal?: AbortSignal) {
+  const iterator = response.bodyStream[Symbol.asyncIterator]();
+  let idleDeadline = Date.now() + idleMs;
+  try {
+    while (true) {
+      const budget = computeChunkTimeoutMs(idleMs, Math.min(idleDeadline, response.deadlineMs ?? Infinity));
+      const next = await readNextChunkWithTimeout(iterator, budget, signal);
+      if (next.done) return;
+      const bytes = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value as Uint8Array);
+      if (!bytes.length) continue;
+      idleDeadline = Date.now() + idleMs;
+      yield bytes;
+    }
+  } finally {
+    response.bodyStream.destroy();
+    response.dispose();
+  }
+}
+
 export async function readSafeStreamToBuffer(
   response: SafeHttpResponse,
   maxBytes = 8 * 1024 * 1024,
@@ -1420,7 +1472,7 @@ async function readNextChunkWithTimeout(
       cleanup();
       reject(
         new DownloadTimeoutError(
-          `响应体读取停滞超过 ${timeoutMs}ms，已中止下载并清理部分文件。`,
+          `响应体读取停滞超过 ${timeoutMs}ms，已中止本次传输。`,
         ),
       );
     }, timeoutMs);
