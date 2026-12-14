@@ -41,13 +41,13 @@ function buildLogoSvg() {
 }
 
 function buildPluginManifest(pkg) {
-  const version = typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.2.3';
+  const version = typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.3.0';
   const manifest = {
     name: 'comfy-scratch',
     displayName: 'Comfy 积木工坊',
     version,
     description:
-      '类 Scratch 模块化 ComfyUI 工作台（Krea 2 Turbo & Illustrious SDXL），内置 RX 9070 XT 16G 三条防崩红线拦截、实时去噪预览舞台、手绘局部重绘、持久化画廊与零显存显卡仿真沙盒。',
+      '用积木编排 Krea 2 Turbo、Illustrious SDXL 和 Flux 工作流，导入通用配方，制作分镜、动效与角色设定卡。支持本机、云端与零显存仿真。',
     logo: 'assets/logo.svg',
     author: typeof pkg.author === 'string' && pkg.author.trim() ? pkg.author.trim() : 'KatouAkane',
     homepage:
@@ -61,7 +61,7 @@ function buildPluginManifest(pkg) {
     suggestedPrompts: [
       '打开 Comfy 积木工坊，在右侧栏查看当前积木画布与实时预览舞台',
       '帮我切到 Illustrious 细腻笔触壁纸预设，拼好二次元光影提示词，等我审完积木再生成',
-      '把刚生成的 *_scratch_recipe.json 载入 Comfy 积木工坊并打开画廊/涂抹重绘工作台',
+      '把刚生成的 通用 .csrecipe.json 载入 Comfy 积木工坊并打开画廊/涂抹重绘工作台',
     ],
   };
 
@@ -93,11 +93,12 @@ function buildAgentsRuleMarkdown() {
     '',
     '1. **双入口工作台优先（`open_comfy_scratch`）**：',
     '   - 需要可视化拼积木、实时看去噪帧、涂抹局部重绘、查看画廊或配置运行参数/密钥时，调用 `open_comfy_scratch` 唤起侧栏（`aux_pane`）或全屏（`global`）工作台。',
-    '   - 与 `bunko-illustrator` 联动精修时，直接向 `open_comfy_scratch` 传入 `recipePath`（例如 `*_scratch_recipe.json`），自动执行红线体检并载入画布，始终保持 `review_first`（先审积木再跑）。',
-    '2. **RX 9070 XT 16G 三条崩溃红线不可绕过**：',
+    '   - 导入通用配方或 PNG 原图时，直接向 `open_comfy_scratch` 传入 `recipePath`（例如 `*_scratch_recipe.json`），自动执行红线体检并载入画布，始终保持 `review_first`（先审积木再跑）。',
+    '2. **RX 9070 XT 16G 四条崩溃红线不可绕过**：',
     '   - `VAEDecodeTiled` 锁死 `tile_size = 512, overlap = 64`；',
     '   - 保底档/中档禁止隐式插入第二个 KSampler（高清放大默认走纯像素放大）；',
     '   - Krea 2 Turbo 默认锁死 `cfg = 1.0`，禁止 `cfg > 1.0` 叠加超过 25% 的大面积遮罩重绘。',
+    '   - Wan 动效按档限制帧数与画幅，保持时空分块解码 512/64/64/8。',
     '3. **严禁静默下载、严禁静默出图与静默炼丹**：',
     '   - `comfy_lora_search` 联网下载 `.safetensors` 与 `comfy_train_prepare` 启动云端 `ai-toolkit` 训练永远需要人工在界面确认，不受 `auto_run` 豁免。',
     '   - 严禁下载 `.ckpt` / `.pt` / `.pickle` 非安全权重。',
@@ -118,6 +119,7 @@ function buildSingleFileHtml(bundledJs) {
     '  <meta charset="utf-8" />',
     '  <meta name="viewport" content="width=device-width, initial-scale=1" />',
     '  <meta name="referrer" content="no-referrer" />',
+    `  <link rel="icon" href="data:image/svg+xml;base64,${Buffer.from(buildLogoSvg()).toString('base64')}" />`,
     '  <title>Comfy 积木工坊 · Comfy Scratch Studio</title>',
     '</head>',
     '<body>',
@@ -154,7 +156,14 @@ export async function buildAgyPluginBundle() {
     },
   });
 
-  // 2. Single-file self-contained MCP App HTML (React 18 + @modelcontextprotocol/ext-apps + Workbench)
+  const appHtml = await buildAppHtml();
+  const appHtmlBytes = Buffer.byteLength(appHtml);
+  const htmlOutPath = path.join(outDir, 'ui', 'app.html');
+  await writeFile(htmlOutPath, appHtml, 'utf8');
+  return finishPlugin(pkg, serverOutPath, appHtml, appHtmlBytes);
+}
+
+export async function buildAppHtml() {
   const clientBuild = await esbuild.build({
     entryPoints: [path.join(rootDir, 'src', 'adapters', 'agy', 'client-entry.tsx')],
     bundle: true,
@@ -182,9 +191,10 @@ export async function buildAgyPluginBundle() {
       `dist/agy-plugin/ui/app.html (${appHtmlBytes} bytes) exceeds 10 MiB MCP App limit`,
     );
   }
-  const htmlOutPath = path.join(outDir, 'ui', 'app.html');
-  await writeFile(htmlOutPath, appHtml, 'utf8');
+  return appHtml;
+}
 
+async function finishPlugin(pkg, serverOutPath, appHtml, appHtmlBytes) {
   // 3. Manifest, MCP config, square 128x128 logo, and frontmatter-free rules/AGENTS.md
   const manifest = buildPluginManifest(pkg);
   await writeFile(

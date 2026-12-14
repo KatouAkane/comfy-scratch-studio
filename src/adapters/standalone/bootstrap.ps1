@@ -1,0 +1,79 @@
+param([switch]$Diagnostic)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$root = Join-Path $env:APPDATA 'ComfyScratchStudio'
+$runtime = Join-Path $root 'runtime'
+$installed = Join-Path $runtime 'node.exe'
+
+function Find-StudioNode {
+    $paths = @((Join-Path $PSScriptRoot 'runtime\node.exe'), $installed)
+    $paths += @(Get-Command node.exe -CommandType Application -All -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty Source)
+    $programs = Join-Path $env:LOCALAPPDATA 'Programs'
+    $roots = @((Join-Path $programs 'ComfyUI'), (Join-Path $env:ProgramFiles 'ComfyUI'),
+        (Join-Path $PSScriptRoot '..\ComfyUI_windows_portable'), (Join-Path $PSScriptRoot '..\ComfyUI'))
+    foreach ($drive in Get-PSDrive -PSProvider FileSystem) {
+        foreach ($folder in 'ComfyUI_windows_portable','ComfyUI','Comfy-Desktop') {
+            $roots += Join-Path $drive.Root $folder
+        }
+    }
+    $roots += @((Join-Path $programs 'DSH NEXT'), (Join-Path $env:ProgramFiles 'DSH NEXT'))
+    foreach ($dir in $roots) {
+        foreach ($rel in 'node.exe','node\node.exe','runtime\node.exe','resources\node.exe','resources\node\node.exe','resources\app.asar.unpacked\node.exe') {
+            $paths += Join-Path $dir $rel
+        }
+    }
+    foreach ($file in $paths) {
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            try {
+                $v = & $file --version 2>$null
+                if ($LASTEXITCODE -eq 0 -and $v -match '^v(\d+)\.' -and [int]$Matches[1] -ge 20) { return $file }
+            } catch { continue }
+        }
+    }
+}
+
+function Install-StudioNode {
+    # https://nodejs.org/en/blog/release/v22.23.1
+    $version = 'v22.23.1'
+    $expected = '7df0bc9375723f4a86b3aa1b7cc73342423d9677a8df4538aca31a049e309c29'
+    $name = "node-$version-win-x64"
+    $notice = '未找到 Node 20 或更高版本。正在下载便携版 Node 22，校验通过后仅保存到工坊数据目录。'
+    if ($Diagnostic) { Write-Host $notice }
+    else { [void](New-Object -ComObject WScript.Shell).Popup($notice, 4, 'Comfy Scratch Studio', 64) }
+    [void][IO.Directory]::CreateDirectory($runtime)
+    $zip = [IO.Path]::GetTempFileName()
+    $tmp = Join-Path $runtime ([IO.Path]::GetRandomFileName())
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        try {
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 90 -Uri "https://npmmirror.com/mirrors/node/$version/$name.zip" -OutFile $zip
+        } catch {
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri "https://nodejs.org/dist/$version/$name.zip" -OutFile $zip
+        }
+        if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
+            throw '便携版 Node 校验失败，已停止安装。'
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+        try {
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($archive.GetEntry("$name/node.exe"), $tmp)
+        } finally { $archive.Dispose() }
+        Move-Item -LiteralPath $tmp -Destination $installed -Force
+    } finally {
+        Remove-Item -LiteralPath $zip,$tmp -Force -ErrorAction SilentlyContinue
+    }
+    return $installed
+}
+
+try {
+    $node = Find-StudioNode
+    if (!$node) { $node = Install-StudioNode }
+    $entry = Join-Path $PSScriptRoot 'app\standalone.mjs'
+    if ($Diagnostic) { & $node $entry; exit $LASTEXITCODE }
+    Start-Process -FilePath $node -ArgumentList ('"' + $entry + '"') -WindowStyle Hidden
+} catch {
+    if ($Diagnostic) { throw }
+    [void](New-Object -ComObject WScript.Shell).Popup($_.Exception.Message, 0, 'Comfy Scratch Studio', 16)
+    exit 1
+}

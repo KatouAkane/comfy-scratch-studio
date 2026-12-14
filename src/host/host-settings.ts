@@ -52,7 +52,7 @@ import { QueueScheduler } from './queue-scheduler.js';
 import { TrainerHub } from './trainer-hub.js';
 import { SilentDeadlockWatchdog } from './watchdog.js';
 
-export const PLUGIN_VERSION = '0.2.3';
+export const PLUGIN_VERSION = '0.3.0';
 export const API_PREFIX = '/comfy-scratch';
 
 /** Cordis root plugin name — must match bare package name for dsh-client-modules. */

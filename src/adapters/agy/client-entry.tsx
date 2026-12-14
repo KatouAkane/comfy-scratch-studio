@@ -100,6 +100,22 @@ body[data-ds-dark-theme] .cs-agy-shell {
   --dsw-focus-ring-color: var(--color-ring-primary, #7aaaff);
 }
 
+.cs-app-theme {
+  align-self: flex-end;
+  flex: none;
+  margin: 3px 10px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  corner-shape: round;
+  border: 1px solid var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-card-fill);
+  font: 600 12px/18px var(--dsw-font-family);
+  cursor: pointer;
+}
+.cs-app-theme:focus-visible { outline: 2px solid var(--dsw-focus-ring-color); }
+.cs-app-content { flex: 1; min-height: 0; }
+
 .cs-agy-boot-state {
   width: 100%;
   height: 100%;
@@ -267,29 +283,7 @@ function readStandalonePreviewBootstrap(): {
     }
   }
 
-  const params = new URLSearchParams(window.location.search);
-  const apiBaseUrl = params.get('apiBaseUrl')?.trim() || '';
-  const authToken = params.get('token')?.trim() || '';
-  if (!apiBaseUrl || !authToken) return null;
-
-  const surface = params.get('surface')?.trim() || 'aux_pane';
-  const supportsChatBridge = surface !== 'global';
-  return {
-    payload: {
-      apiBaseUrl: apiBaseUrl.replace(/\/+$/, ''),
-      authToken,
-      capabilities: {
-        platform: 'agy_mcp',
-        showBuiltinSettingsTab: true,
-        supportsNativeFloat: false,
-        supportsBrowserPopout: true,
-        supportsChatBridge,
-      },
-      initialView: (params.get('view') as AgyInitialView | null) ?? 'studio',
-    },
-    theme: params.get('theme') === 'dark' ? 'dark' : 'light',
-    supportsChatBridge,
-  };
+  return null;
 }
 
 function applyInitialViewAction(
@@ -334,6 +328,17 @@ function ComfyScratchAgyApp(): React.ReactElement {
   const lastViewKeyRef = useRef<string>('');
 
   const [bootstrap, setBootstrap] = useState<BootstrapPayload | null>(null);
+  const [dark, setDark] = useState(false);
+  const topLevel = bootstrap?.capabilities.platform === 'standalone_desktop' ||
+    bootstrap?.capabilities.platform === 'generic_mcp';
+  function setTheme(enabled: boolean, persist = false) {
+    document.body.toggleAttribute('data-ds-dark-theme', enabled);
+    setDark(enabled);
+    if (persist) {
+      try { localStorage.setItem('comfy-scratch-theme', enabled ? 'dark' : 'light'); }
+      catch { /* Storage can be disabled in private windows. */ }
+    }
+  }
   const [hostCaps, setHostCaps] = useState<AgyHostCapabilities | undefined>(undefined);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [isWide, setIsWide] = useState<boolean>(() =>
@@ -365,14 +370,19 @@ function ComfyScratchAgyApp(): React.ReactElement {
 
     const preview = readStandalonePreviewBootstrap();
     if (preview) {
-      applyAgyHostTheme({ theme: preview.theme });
+      if (['standalone_desktop', 'generic_mcp'].includes(preview.payload.capabilities.platform)) {
+        let saved: string | null = null;
+        try { saved = localStorage.getItem('comfy-scratch-theme'); }
+        catch { /* Fall back to the system preference. */ }
+        setTheme(saved ? saved === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches);
+      } else applyAgyHostTheme({ theme: preview.theme });
       setStandalonePreviewChatEnabled(preview.supportsChatBridge);
       setBootstrap(preview.payload);
       return undefined;
     }
 
     let cancelled = false;
-    const app = new App({ name: 'Comfy 积木工坊', version: '0.2.3' }, {}, { autoResize: true });
+    const app = new App({ name: 'Comfy 积木工坊', version: '0.3.0' }, {}, { autoResize: true });
     appRef.current = app;
 
     // Register ALL handlers BEFORE app.connect() so no initial tool result or theme event is missed
@@ -431,7 +441,7 @@ function ComfyScratchAgyApp(): React.ReactElement {
       : Boolean(hostCapsRef.current?.message || hostCapsRef.current?.updateModelContext);
 
     const resolvedCapabilities: HostCapabilities = {
-      platform: 'agy_mcp',
+      platform: bootstrap.capabilities.platform,
       showBuiltinSettingsTab: true,
       supportsNativeFloat: false,
       supportsBrowserPopout: canOpenLinks,
@@ -534,7 +544,16 @@ function ComfyScratchAgyApp(): React.ReactElement {
 
   return (
     <div ref={shellRef} className="cs-agy-shell" data-agy-surface={isWide ? 'wide' : 'narrow'}>
-      {store ? (
+      {store && topLevel ? (
+        <>
+          <button className="cs-app-theme" type="button" onClick={() => setTheme(!dark, true)}>
+            {dark ? '切换浅色' : '切换深色'}
+          </button>
+          <div className="cs-app-content">
+            <ComfyScratchWorkbench mode={isWide ? 'main-wide' : 'right-dock'} store={store} />
+          </div>
+        </>
+      ) : store ? (
         <ComfyScratchWorkbench mode={isWide ? 'main-wide' : 'right-dock'} store={store} />
       ) : (
         <div className="cs-agy-boot-state" role="status" data-agy-boot="true">

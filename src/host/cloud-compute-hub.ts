@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { ComfyClient, type ComfyClientOptions } from './comfy-client.js';
 import { validateComfyBaseUrl } from './env-security.js';
-import { readFileWithinRealRoot, withCrossProcessFileLock, writeFileAtomicallyWithinRealRoot } from './network-security.js';
+import { PathBoundaryViolationError, readFileWithinRealRoot, withCrossProcessFileLock, writeFileAtomicallyWithinRealRoot } from './network-security.js';
 import type { RemoteCompute } from '../shared/types.js';
 export { exportCloudComfyBundle } from './cloud-bundles.js';
 
@@ -30,7 +30,16 @@ export class CloudComputeHub {
     const rootDir = this.options.stateDir();
     const targetPath = path.join(rootDir,'remote-comfy-session.json');
     return withCrossProcessFileLock(rootDir,targetPath+'.lock',async()=>{
-      const stored = await readFileWithinRealRoot(rootDir,targetPath,{maxBytes:65536});
+      let stored: Awaited<ReturnType<typeof readFileWithinRealRoot>>;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          stored = await readFileWithinRealRoot(rootDir,targetPath,{maxBytes:65536});
+          break;
+        } catch (err) {
+          if (attempt >= 3 || !(err instanceof PathBoundaryViolationError) || !err.message.includes('父级目录发生并发重命名')) throw err;
+          await new Promise(r => setTimeout(r, 8 * (attempt + 1)));
+        }
+      }
       let prev;
       if (stored) {
         try { prev = JSON.parse(stored.bytes.toString()); }

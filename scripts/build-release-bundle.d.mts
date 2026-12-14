@@ -19,6 +19,8 @@ export interface BuildReleaseBundleResult {
   readonly stableTgzPath: string;
   readonly marketIndexPath: string;
   readonly installerZipPath: string;
+  readonly agyZipPath: string;
+  readonly standaloneZipPath: string;
   readonly sumsPath: string;
 }
 

@@ -120,9 +120,9 @@ export function buildInstallBatContent(tgzFilename) {
     '@echo off',
     'setlocal EnableDelayedExpansion',
     'chcp 65001 >nul',
-    'title Comfy Scratch Studio (Preview) - 一键安装或更新到 DSH NEXT',
+    'title Comfy Scratch Studio - 一键安装或更新到 DSH NEXT',
     'echo ================================================================',
-    'echo   Comfy 积木工坊 (内测预览版) · 免环境一键安装 / 覆盖更新向导',
+    'echo   Comfy 积木工坊 · 免环境一键安装 / 覆盖更新向导',
     'echo ================================================================',
     'echo.',
     'set "SCRIPT_DIR=%~dp0"',
@@ -237,11 +237,11 @@ export function buildUninstallBatContent() {
 
 function buildQuickStartTxt(version) {
   return [
-    `Comfy Scratch Studio · Comfy 积木工坊 (dsh-plugin-comfy-scratch) v${version} [内测预览版 / Preview]`,
+    `Comfy Scratch Studio · Comfy 积木工坊 (dsh-plugin-comfy-scratch) v${version}`,
     '========================================================================',
     'Required Notice: Copyright (c) 2026 KatouAkane (https://github.com/KatouAkane/comfy-scratch-studio). 本软件采用 PolyForm-Noncommercial-1.0.0 非商业协议免费发布，严禁任何闲鱼/淘宝售卖、付费整合包捆绑或收费代装。如您付费购得请立即退款举报！',
     '',
-    '⚠️ 版本说明：当前为早期内测预览版（0.x），功能与交互仍在持续完善迭代中。',
+    '这是 DSH NEXT 插件包。独立桌面版和通用 MCP 版请从同一发行页下载。',
     '',
     '【方式一：在 DSH NEXT 软件内直接安装 / 更新（推荐）】',
     '1. 在「DSH NEXT -> 设置 -> 插件 -> 安装」粘贴官方最新版直链（或直接选择本目录内的 `' +
@@ -382,7 +382,44 @@ export async function buildReleaseBundle(options = {}) {
   const installerZipPath = path.join(outDir, installerZipName);
   await writeFile(installerZipPath, zipBytes);
 
-  const artifactNames = [versionedTgzName, stableTgzName, marketIndexName, installerZipName];
+  // Package only the expected outputs, never a user-supplied portable runtime or profile.
+  async function entries(dir, names) {
+    return Promise.all(names.map(async name => {
+      const data = await readFile(path.join(pkgRoot, 'dist', dir, name));
+      if (!data.length || data.subarray(0, 3).equals(Buffer.from([239, 187, 191]))) {
+        throw new Error(`Empty or BOM-prefixed output: ${dir}/${name}`);
+      }
+      return { name, data };
+    }));
+  }
+  const agy = await entries('agy-plugin', [
+    'plugin.json', 'mcp_config.json', 'assets/logo.svg', 'rules/AGENTS.md', 'server/index.mjs', 'ui/app.html',
+  ]);
+  if (JSON.parse(agy[0].data.toString()).version !== version) throw new Error('Rebuild AGY for this version');
+  const standalone = await entries('standalone', [
+    'app/standalone.mjs', 'app/ui/app.html', 'app/icon.svg', 'LICENSE', '开始使用说明.txt',
+    'bootstrap.ps1', '启动 Comfy 积木工坊.vbs', '启动 Comfy 积木工坊.bat',
+  ]);
+  if (!standalone[1].data.equals(agy[5].data)) throw new Error('Inconsistent workbench builds');
+  const agyZipName = `comfy-scratch-v${version}-agy-plugin.zip`;
+  const standaloneZipName = `ComfyScratchStudio-v${version}-standalone-win.zip`;
+  const agyZipPath = path.join(outDir, agyZipName);
+  const standaloneZipPath = path.join(outDir, standaloneZipName);
+  const standaloneZip = createZipArchiveBuffer(standalone);
+  if (standaloneZip.length >= 8 * 1024 * 1024) throw new Error('Standalone ZIP must be under 8 MiB');
+  await writeFile(standaloneZipPath, standaloneZip);
+  await writeFile(agyZipPath, createZipArchiveBuffer([...agy, {
+    name: '通用 MCP 配置.txt',
+    data: toCrlfUtf8NoBom([
+      '完整解压。Antigravity 以含 plugin.json 的目录为插件根。其他客户端需 Node 22，请替换示例绝对路径。',
+      '{"mcpServers":{"studio":{"command":"node","args":["C:/ComfyScratch/server/index.mjs","--data-dir=C:/ComfyScratchData"]}}}',
+      'VS Code 的 mcp.json 将 mcpServers 改为 servers。重启连接后调用 open_comfy_scratch。',
+      '支持 MCP Apps 的客户端可内嵌显示，其他本地客户端自动打开伴随窗。仅后台使用可加 --no-open-window。',
+      '',
+    ].join('\n')),
+  }, { name: 'LICENSE', data: await readFile(path.join(pkgRoot, 'LICENSE')) }]));
+
+  const artifactNames = [versionedTgzName, stableTgzName, marketIndexName, installerZipName, agyZipName, standaloneZipName];
   const sumLines = [];
   for (const fname of artifactNames) {
     const digest = await sha256Hex(path.join(outDir, fname));
@@ -398,6 +435,8 @@ export async function buildReleaseBundle(options = {}) {
     stableTgzPath,
     marketIndexPath,
     installerZipPath,
+    agyZipPath,
+    standaloneZipPath,
     sumsPath,
   };
 }

@@ -97,10 +97,10 @@ describe('T021-B Post-Build AGY MCP App Bundle & Stdio E2E Verification', () => 
     const serverEntry = path.join(agyDistDir, 'server', 'index.mjs');
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [serverEntry, `--data-dir=${tmpData}`, '--no-auto-discover'],
+      args: [serverEntry, `--data-dir=${tmpData}`, '--no-auto-discover', '--no-open-window'],
       stderr: 'pipe',
     });
-    const client = new Client({ name: 'postbuild-smoke-client', version: '1.0.0' }, { capabilities: {} });
+    const client = new Client({ name: 'antigravity-postbuild-smoke-client', version: '1.0.0' }, { capabilities: {} });
 
     await client.connect(transport);
     try {

@@ -5,7 +5,7 @@ import { QUICK_STYLE_PRESETS, type StoryboardState, type StoryboardTab, type Scr
 import { estimatePromptMemoryFootprint } from '../simulator/rx9070xt-simulator.js';
 import type { BatchSweepManagerOptions } from './batch-sweep-manager.js';
 import { verifyPromptGgufAssetsOnDisk } from './queue-scheduler.js';
-import { readFileWithinRealRoot, withCrossProcessFileLock, writeFileAtomicallyWithinRealRoot } from './network-security.js';
+import { PathBoundaryViolationError, readFileWithinRealRoot, withCrossProcessFileLock, writeFileAtomicallyWithinRealRoot } from './network-security.js';
 import { exportProjectAsset, importCharacterCard } from './ecosystem-bridge.js';
 import { characterWorkspaces, composeCharacterSheet } from './character-sheet-compositor.js';
 import { alignShots, artworkIds, exportComic, selectShots } from './storyboard-workshop.js';
@@ -148,7 +148,16 @@ export class StoryboardManager {
     if (a.action === 'export_project_asset' || a.action === 'export_ecosystem_asset') return exportProjectAsset(a, o.galleryLibrary, signal);
     return withCrossProcessFileLock(o.root, this.file + '.lock', async () => {
       signal?.throwIfAborted();
-      const read = await readFileWithinRealRoot(o.root, this.file, { maxBytes: 64 * 1024 * 1024 });
+      let read: Awaited<ReturnType<typeof readFileWithinRealRoot>>;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          read = await readFileWithinRealRoot(o.root, this.file, { maxBytes: 64 * 1024 * 1024 });
+          break;
+        } catch (err) {
+          if (attempt >= 3 || !(err instanceof PathBoundaryViolationError) || !err.message.includes('父级目录发生并发重命名')) throw err;
+          await new Promise(r => setTimeout(r, 8 * (attempt + 1)));
+        }
+      }
       const s: StoryboardState = read ? JSON.parse(read.bytes.toString()) : structuredClone(this.state);
       const current = s.tabs.find(t => t.tabId === s.activeTabId);
       if (!current || s.tabs.length > MAX_STORYBOARD_TABS) throw Error('分镜状态无效');

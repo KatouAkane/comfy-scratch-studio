@@ -1,5 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import type { AgyInitialView, AgyLoadedRecipeNotice } from './mcp-server.js';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 import os from 'node:os';
@@ -38,6 +40,14 @@ const CONTROL_CHAR_RE = /[\r\n\0]/;
 const ALLOWED_CORS_METHODS = ['GET', 'POST', 'PUT', 'OPTIONS'];
 const STAGE_PATH = `${API_PREFIX}/stage`;
 const STAGE_COOKIE = 'comfy_scratch_stage_auth';
+const APP_COOKIE = 'comfy_scratch_app_auth';
+const APP_PATH = `${API_PREFIX}/app`;
+
+export interface LaunchOptions {
+  initialView?: AgyInitialView;
+  platform?: 'generic_mcp' | 'standalone_desktop';
+  loadedRecipe?: AgyLoadedRecipeNotice;
+}
 const STAGE_PATHS = new Set([STAGE_PATH, `${STAGE_PATH}/`]);
 const ALLOWED_CORS_HEADERS = `${COMFY_SCRATCH_AUTH_TOKEN_HEADER}, ${COMFY_SCRATCH_CLIENT_CSRF_HEADER}, Content-Type`;
 
@@ -156,6 +166,7 @@ export function extractValidatedTokenFromRequest(
 }
 
 export interface DiscoverSharedDirOptions {
+  readonly defaultSharedDir?: string;
   readonly dataDir: string;
   readonly autoDiscover?: boolean;
   readonly dshHome?: string;
@@ -173,7 +184,7 @@ export interface DiscoverSharedDirOptions {
 export async function resolveInitialAgySharedDir(
   options: DiscoverSharedDirOptions,
 ): Promise<string> {
-  const defaultLocalShared = path.join(options.dataDir, 'shared');
+  const defaultLocalShared = options.defaultSharedDir ?? path.join(options.dataDir, 'shared');
   if (options.autoDiscover === false) {
     return defaultLocalShared;
   }
@@ -208,6 +219,10 @@ export async function resolveInitialAgySharedDir(
 }
 
 export interface LocalStudioServerOptions {
+  readonly appHtmlPath?: string;
+  readonly onWindowsChanged?: (count: number) => void;
+  readonly onLaunch?: () => void;
+  readonly instanceKey?: string;
   /** Persistent AGY `${PLUGIN_DATA}` directory; host state is stored under `<dataDir>/state`. */
   readonly dataDir: string;
   /** Explicit fallback shared dir override (skips auto-discovery when provided). */
@@ -228,6 +243,10 @@ export interface LocalStudioServerOptions {
 }
 
 export interface LocalStudioServerInstance {
+  issueAppLaunchTicket(options?: LaunchOptions): string;
+  readonly pendingWrites: number;
+  readonly writeRevision: number;
+  stopAdmission(): void;
   readonly server: Server;
   readonly port: number;
   readonly origin: string;
@@ -296,6 +315,60 @@ export async function startLocalStudioServer(
   const activeSockets = new Set<Socket>();
 
   let boundPort = 0;
+  let windows = 0;
+  let pendingWrites = 0;
+  let writeRevision = 0;
+  let stopping = false;
+  const tickets = new Map<string, { expires: number; launch: LaunchOptions }>();
+  const sessionSecret = generateSessionAuthToken();
+  let currentLaunch: LaunchOptions = {};
+  function issueAppLaunchTicket(launch: LaunchOptions = {}) {
+    if (launch.platform === 'generic_mcp') {
+      Object.assign(capabilities, { platform: 'generic_mcp', supportsChatBridge: false });
+    }
+    const now = Date.now();
+    for (const [key, item] of tickets) if (item.expires <= now) tickets.delete(key);
+    const ticket = randomBytes(24).toString('hex');
+    tickets.set(ticket, { expires: now + 60_000, launch: { ...launch } });
+    options.onLaunch?.();
+    return `${origin}${APP_PATH}?ticket=${ticket}&view=${encodeURIComponent(launch.initialView ?? 'studio')}`;
+  }
+
+  async function serveApp(req: IncomingMessage, res: ServerResponse, url: URL) {
+    res.setHeader('cache-control', 'no-store');
+    res.setHeader('referrer-policy', 'no-referrer');
+    res.setHeader('content-security-policy', "frame-ancestors 'none'; base-uri 'none'; object-src 'none'");
+    const denied = () => writeJsonResponse(res, 401, { error: 'Unauthorized' });
+    const keys = url.searchParams.getAll('ticket');
+    if (keys.length) {
+      const key = keys[0]!;
+      const item = tickets.get(key);
+      if (keys.length !== 1 || !item || item.expires <= Date.now()) return denied();
+      tickets.delete(key);
+      currentLaunch = { platform: 'generic_mcp', ...item.launch };
+      options.onLaunch?.();
+      res.setHeader('set-cookie', `${APP_COOKIE}=${sessionSecret}; HttpOnly; SameSite=Strict; Path=${API_PREFIX}`);
+      res.writeHead(303, { location: `${APP_PATH}?view=${encodeURIComponent(currentLaunch.initialView ?? 'studio')}` });
+      res.end();
+      return;
+    }
+    const cookies = (req.headers.cookie ?? '').split(';').map(c => c.trim()).filter(c => c.startsWith(APP_COOKIE + '='));
+    if (cookies.length !== 1 || !isTimingSafeTokenEqual(cookies[0], APP_COOKIE + '=' + sessionSecret)) return denied();
+    const view = url.searchParams.get('view');
+    const payload = JSON.stringify({
+      apiBaseUrl, authToken,
+      initialView: view || currentLaunch.initialView || 'studio',
+      loadedRecipe: currentLaunch.loadedRecipe,
+      workspaceId: mounted.getHealthSnapshot().activeWorkspaceId,
+      capabilities: { ...capabilities, platform: currentLaunch.platform ?? 'generic_mcp', supportsChatBridge: false },
+    }).replaceAll('<', '\\u003c');
+    const html = await readFile(options.appHtmlPath ?? path.resolve('dist/agy-plugin/ui/app.html'), 'utf8');
+    const script = `<script>window.__COMFY_AGY_BOOTSTRAP__=${payload};</script>`;
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end(/<head\b/i.test(html)
+      ? html.replace(/<head\b[^>]*>/i, head => head + script)
+      : html.replace(/<html\b[^>]*>/i, tag => tag + '<head>' + script + '</head>'));
+  }
 
   const storage = createFileBackedHostStorageAdapter({
     stateDir,
@@ -362,13 +435,18 @@ export async function startLocalStudioServer(
     void (async () => {
       res.setHeader('cross-origin-resource-policy', 'same-origin');
       // 1. Strict loopback Host header check (DNS rebinding guard)
-      if (!isAllowedLoopbackHostHeader(req.headers.host, boundPort)) {
+      if (stopping) return writeJsonResponse(res, 503, { error: 'Closing' });
+      if (req.headersDistinct.host?.length !== 1 || !isAllowedLoopbackHostHeader(req.headers.host, boundPort)) {
         writeJsonResponse(res, 403, { ok: false, error: 'Forbidden Host header' });
         return;
       }
 
       const method = (req.method ?? 'GET').toUpperCase();
       const rawOrigin = req.headers.origin;
+      const localOnly = capabilities.platform !== 'agy_mcp' || currentLaunch.platform === 'generic_mcp';
+      const crossSite = (rawOrigin !== undefined && rawOrigin !== origin) ||
+        (req.headers['sec-fetch-site'] !== undefined && !['same-origin', 'none'].includes(String(req.headers['sec-fetch-site'])));
+      if (localOnly && crossSite) return writeJsonResponse(res, 403, { error: 'Forbidden origin' });
 
       // 2. Strict CORS preflight (NEVER Access-Control-Allow-Origin: *)
       if (method === 'OPTIONS') {
@@ -408,9 +486,24 @@ export async function startLocalStudioServer(
         return;
       }
 
+      if (pathname === APP_PATH && method === 'GET') {
+        if (crossSite) return writeJsonResponse(res, 403, { error: 'Forbidden origin' });
+        return serveApp(req, res, new URL(req.url!, origin));
+      }
+      if (options.instanceKey && pathname === APP_PATH + '/launch' && method === 'POST') {
+        if (crossSite || !isTimingSafeTokenEqual(req.headers[COMFY_SCRATCH_AUTH_TOKEN_HEADER] as string, options.instanceKey)) {
+          return writeJsonResponse(res, 401, { error: 'Unauthorized' });
+        }
+        return writeJsonResponse(res, 200, { pid: process.pid, appUrl: issueAppLaunchTicket({ platform: 'standalone_desktop' }) });
+      }
+
       // 3. Attach narrow origin-echo CORS headers ONLY AFTER timing-safe token validation passes
       const tokenCheck = extractValidatedTokenFromRequest(req, authToken);
       if (tokenCheck.ok) {
+        if (method === 'GET' && pathname === API_PREFIX + '/api/events') {
+          options.onWindowsChanged?.(++windows);
+          res.once('close', () => options.onWindowsChanged?.(--windows));
+        }
         if (rawOrigin !== undefined) {
           if (!isValidCorsOriginHeader(rawOrigin)) {
             writeJsonResponse(res, 403, { ok: false, error: 'Forbidden Origin header' });
@@ -428,6 +521,8 @@ export async function startLocalStudioServer(
         }
       }
 
+      const write = tokenCheck.ok && (method === 'POST' || method === 'PUT');
+      if (write) { pendingWrites++; writeRevision++; }
       try {
         await routeHandler(req, res);
       } catch (err) {
@@ -435,8 +530,10 @@ export async function startLocalStudioServer(
           ok: false,
           error: err instanceof Error ? err.message : 'Internal local bridge error',
         });
+      } finally {
+        if (write) pendingWrites--;
       }
-    })();
+    })().catch(() => writeJsonResponse(res, 500, { error: 'Local studio unavailable' }));
   });
 
   server.headersTimeout = 15_000;
@@ -464,6 +561,7 @@ export async function startLocalStudioServer(
   });
 
   const mounted = mountComfyScratchHost(adapter, {
+    ...(options.autoDiscoverSharedDir === false ? { distroScanner: async () => [] } : {}),
     ...options.runtimeDeps,
     executionTrustContext: {
       hostStateDir: stateDir,
@@ -477,6 +575,10 @@ export async function startLocalStudioServer(
 
   return {
     server,
+    issueAppLaunchTicket,
+    get pendingWrites() { return pendingWrites; },
+    get writeRevision() { return writeRevision; },
+    stopAdmission() { stopping = true; },
     port: boundPort,
     origin,
     apiBaseUrl,

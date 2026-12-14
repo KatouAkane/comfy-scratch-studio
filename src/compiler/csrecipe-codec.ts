@@ -83,7 +83,7 @@ export function exportCsrecipeJson(ast: ScratchWorkspaceAst, options: { thumbnai
   const { arch,tier,summaryZh } = checked(workspace);
   const json = JSON.stringify({ format:'comfy-scratch-recipe', schemaVersion:1,
     metadata:{recipeId:randomUUID(),titleZh:workspace.title,summaryZh,arch,recommendedTier:tier,
-      exportedAt:new Date().toISOString(),pluginVersion:'0.2.3'},
+      exportedAt:new Date().toISOString(),pluginVersion:'0.3.0'},
     workspace, macros:definitions(workspace), dependencies:recipeDependencies(workspace),
     thumbnailDataUrl:options.thumbnailDataUrl });
   assert(Buffer.byteLength(json) <= limit);

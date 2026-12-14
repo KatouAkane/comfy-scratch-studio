@@ -22,6 +22,27 @@ import {
   type LocalStudioServerOptions,
 } from './local-studio-server.js';
 
+import { createWindowLauncher, type WindowLauncher } from '../standalone/window.js';
+
+const UI_EXTENSION = 'io.modelcontextprotocol/ui';
+
+class StudioMcpServer extends McpServer {
+  uiDeclared = false;
+
+  // The pinned SDK strips unknown fields such as extensions from InitializeRequest.
+  override async connect(transport: Parameters<McpServer['connect']>[0]) {
+    const previous = transport.onmessage;
+    transport.onmessage = (message, extra) => {
+      if ('method' in message && message.method === 'initialize') {
+        const caps = asPlainObject(message.params?.capabilities);
+        this.uiDeclared = !!asPlainObject(caps?.extensions)?.[UI_EXTENSION];
+      }
+      previous?.(message, extra);
+    };
+    await super.connect(transport);
+  }
+}
+
 export const AGY_UI_RESOURCE_URI = 'ui://comfy-scratch/app.html';
 export const AGY_UI_MIME_TYPE = RESOURCE_MIME_TYPE;
 export const AGY_OPEN_TOOL_NAME = 'open_comfy_scratch';
@@ -71,6 +92,7 @@ export interface AgyOpenToolStructuredPayload {
 }
 
 export interface AgyMcpAppServerOptions extends LocalStudioServerOptions {
+  readonly launchCompanionWindow?: WindowLauncher;
   /** Absolute path to the built single-file `ui/app.html` (overridden by `COMFY_SCRATCH_APP_HTML` env). */
   readonly appHtmlPath: string;
   /** Optional pre-started `LocalStudioServerInstance` (primarily for tests). */
@@ -277,7 +299,9 @@ export async function createAgyMcpAppServer(
     return text;
   };
 
-  const mcpServer = new McpServer({
+  let resourceRead = false;
+  const launch = options.launchCompanionWindow ?? createWindowLauncher(options.dataDir);
+  const mcpServer = new StudioMcpServer({
     name: 'comfy-scratch',
     version: PLUGIN_VERSION,
   });
@@ -319,6 +343,7 @@ export async function createAgyMcpAppServer(
     },
     async () => {
       const html = await readAppHtml();
+      resourceRead = true;
       return {
         contents: [
           {
@@ -341,7 +366,7 @@ export async function createAgyMcpAppServer(
     {
       title: '打开 Comfy 积木工坊',
       description:
-        '打开 Comfy 积木工坊（Comfy Scratch Studio）侧栏或全屏工作台：支持类 Scratch 模块化拼装 Krea 2 Turbo / Illustrious (SDXL) 工作流、RX 9070 XT 16G 三条防崩红线拦截、实时去噪预览舞台、手绘局部重绘、持久化作品画廊与脱敏运行设置。可选传入 recipePath（.csrecipe.json 或 *_scratch_recipe.json）自动清洗载入画布并保持「先审积木再跑」门禁。',
+        '打开 Comfy 积木工坊的内嵌画布或独立伴随窗，拼装 Krea 2 Turbo、Illustrious SDXL 与 Flux 工作流。可用 recipePath 导入通用配方或 PNG，先审积木再跑。',
       inputSchema: {
         recipePath: z
           .string()
@@ -450,6 +475,17 @@ export async function createAgyMcpAppServer(
         textLines.push(loadedPreset.ok ? loadedPreset.summaryZh : `模板载入失败：${loadedPreset.summaryZh}`);
       }
 
+      const caps = mcpServer.server.getClientCapabilities();
+      const embedded = resourceRead || mcpServer.uiDeclared ||
+        asPlainObject(asPlainObject(caps)?.extensions)?.[UI_EXTENSION] ||
+        caps?.experimental?.[UI_EXTENSION] ||
+        /antigravity/i.test(mcpServer.server.getClientVersion()?.name ?? '');
+      if (!embedded) {
+        const url = localServer.issueAppLaunchTicket({ platform: 'generic_mcp', initialView, loadedRecipe });
+        const launched = await launch(url).then(result => result.launched, () => false);
+        textLines.push(launched ? '已请求打开本机伴随窗。' : '未打开伴随窗，请检查浏览器或启动选项。');
+      }
+
       // Preserve canonical recipe paths and workspace IDs unless the bootstrap exceeds its budget.
       const payload = Buffer.byteLength(JSON.stringify(structuredContent)) < 8192
         ? structuredContent
@@ -459,13 +495,17 @@ export async function createAgyMcpAppServer(
             ...(loadedRecipe ? { loadedRecipe: { ...loadedRecipe, recipePath: '' } } : {}),
           };
       return {
-        content: [{ type: 'text', text: redact(textLines.join('\n')) }],
-        structuredContent: payload as unknown as Record<string, unknown>,
+        content: [{ type: 'text', text: redact(textLines.join('\n')).replace(/[0-9a-f]{48,}/gi, '***') }],
+        structuredContent: embedded ? { ...payload } : {
+          initialView, workspaceSummary: payload.workspaceSummary, loadedRecipe: payload.loadedRecipe,
+          loadedPreset: payload.loadedPreset,
+          capabilities: { ...payload.capabilities, platform: 'generic_mcp', supportsChatBridge: false },
+        },
       };
     },
   );
 
-  // 2. Register all 11 host-agnostic Comfy Scratch Agent Tools as standard MCP tools
+  // 2. Register all 12 host-agnostic Comfy Scratch Agent Tools as standard MCP tools
   for (const toolDef of localServer.tools) {
     mcpServer.registerTool(
       toolDef.name,

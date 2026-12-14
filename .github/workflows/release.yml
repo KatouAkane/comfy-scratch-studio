@@ -1,4 +1,4 @@
-name: Release Preview Package
+name: Release Comfy Scratch Studio
 
 on:
   push:
@@ -32,7 +32,7 @@ jobs:
       - name: Run full single-command verification gate
         run: npm run check
 
-      - name: Build release artifacts (.tgz + dsh-index.json + Windows installer .zip)
+      - name: Pack desktop, MCP and DSH artifacts
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_SHA: ${{ github.sha }}
@@ -60,21 +60,20 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          name: Comfy Scratch Studio ${{ github.ref_name }} (Preview / 内测预览版)
+          name: Comfy Scratch Studio ${{ github.ref_name }}
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           body: |
-            > **⚠️ 内测预览版（Preview / Early Access）**：当前为 `0.x` 持续完善中的早期预览版本，升级插件不会影响已有画廊成图与自定义模板。
+            ### 选择使用方式
+            1. 独立桌面版（Windows x64）下载 *-standalone-win.zip，完整解压，双击「启动 Comfy 积木工坊.vbs」。首次缺少 Node 20+ 时自动下载校验便携版。
+            2. Antigravity 与 Claude Desktop、Cursor、VS Code 通用 MCP 版下载 *-agy-plugin.zip。使用插件根目录，或按「通用 MCP 配置.txt」配置 Node 22 服务并调用 open_comfy_scratch。
+            3. DSH NEXT 插件版在设置中安装 dsh-plugin-comfy-scratch.tgz，离线更新可退出宿主后解压 *-win-installer.zip 运行安装脚本。
 
-            ### 🚀 零门槛安装 / 更新方式
-            1. **DSH 内直链 / 本地 `.tgz` 一键安装（立即可用）**：打开 `DSH NEXT → 设置 → 插件 → 安装插件`，直接粘贴下方固定直链（或下载下方 `dsh-plugin-comfy-scratch.tgz` 选本地文件）：
-               `https://github.com/${{ github.repository }}/releases/latest/download/dsh-plugin-comfy-scratch.tgz`
-            2. **纯离线免环境双击安装 / 覆盖更新包**：下载下方附件 `*-win-installer.zip` 完整解压后，先退出 DSH NEXT 并双击 `一键安装或更新到DSH.bat`（无需电脑安装 Node.js / Git / Python）。
-            3. **DSH 内包名一键安装与更新（已同步发布 npm 后可用，国内自动走镜像免代理）**：在 `DSH NEXT → 设置 → 插件 → 安装插件` 输入 `dsh-plugin-comfy-scratch`；后续可在「已安装」页直接点 **「更新」**。
-            
-            > **🛡️ 防倒卖声明（`PolyForm-Noncommercial-1.0.0`）**：本插件在 `https://github.com/${{ github.repository }}` 永久免费公开供个人与非商业使用，严禁任何闲鱼/淘宝售卖、付费整合包捆绑或收费代装。
+            下载后请核对 SHA256SUMS.txt。依 PolyForm-Noncommercial-1.0.0 授权非商业使用，禁止倒卖。
           files: |
             release-artifacts/*.tgz
             release-artifacts/dsh-index.json
             release-artifacts/*-win-installer.zip
+            release-artifacts/*-agy-plugin.zip
+            release-artifacts/*-standalone-win.zip
             release-artifacts/SHA256SUMS.txt
