@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import type { AgyInitialView, AgyLoadedRecipeNotice } from './mcp-server.js';
@@ -18,7 +18,6 @@ import {
   mountComfyScratchHost,
   scanLocalComfyDistributions,
   type HostRuntimeDeps,
-  type MountedComfyScratchHost,
 } from '../../host/index.js';
 import {
   COMFY_SCRATCH_AUTH_TOKEN_HEADER,
@@ -257,7 +256,7 @@ export interface LocalStudioServerInstance {
   readonly fallbackSharedDir: string;
   readonly capabilities: HostCapabilities;
   readonly adapter: ComfyHostAdapter;
-  readonly mounted: MountedComfyScratchHost;
+  readonly mounted: ReturnType<typeof mountComfyScratchHost>;
   readonly tools: readonly ComfyAgentToolDefinition[];
   close(): Promise<void>;
 }
@@ -321,7 +320,11 @@ export async function startLocalStudioServer(
   let stopping = false;
   const tickets = new Map<string, { expires: number; launch: LaunchOptions }>();
   const sessionSecret = generateSessionAuthToken();
-  let currentLaunch: LaunchOptions = {};
+  const contexts = new Map<string, { expires: number; launch: LaunchOptions }>();
+  const pruneContexts = () => {
+    const now = Date.now();
+    for (const [id, item] of contexts) if (item.expires <= now) contexts.delete(id);
+  };
   function issueAppLaunchTicket(launch: LaunchOptions = {}) {
     if (launch.platform === 'generic_mcp') {
       Object.assign(capabilities, { platform: 'generic_mcp', supportsChatBridge: false });
@@ -345,22 +348,26 @@ export async function startLocalStudioServer(
       const item = tickets.get(key);
       if (keys.length !== 1 || !item || item.expires <= Date.now()) return denied();
       tickets.delete(key);
-      currentLaunch = { platform: 'generic_mcp', ...item.launch };
-      options.onLaunch?.();
+      pruneContexts();
+      if (contexts.size >= 64) contexts.delete(contexts.keys().next().value!);
+      const ctx = randomBytes(12).toString('hex');
+      contexts.set(ctx, {expires:Date.now()+300_000, launch:item.launch});
       res.setHeader('set-cookie', `${APP_COOKIE}=${sessionSecret}; HttpOnly; SameSite=Strict; Path=${API_PREFIX}`);
-      res.writeHead(303, { location: `${APP_PATH}?view=${encodeURIComponent(currentLaunch.initialView ?? 'studio')}` });
+      res.writeHead(303, { location: `${APP_PATH}?view=${encodeURIComponent(item.launch.initialView ?? 'studio')}&ctx=${ctx}` });
       res.end();
       return;
     }
     const cookies = (req.headers.cookie ?? '').split(';').map(c => c.trim()).filter(c => c.startsWith(APP_COOKIE + '='));
     if (cookies.length !== 1 || !isTimingSafeTokenEqual(cookies[0], APP_COOKIE + '=' + sessionSecret)) return denied();
+    pruneContexts();
+    const currentLaunch = contexts.get(url.searchParams.get('ctx') ?? '')?.launch ?? {};
     const view = url.searchParams.get('view');
     const payload = JSON.stringify({
       apiBaseUrl, authToken,
       initialView: view || currentLaunch.initialView || 'studio',
       loadedRecipe: currentLaunch.loadedRecipe,
       workspaceId: mounted.getHealthSnapshot().activeWorkspaceId,
-      capabilities: { ...capabilities, platform: currentLaunch.platform ?? 'generic_mcp', supportsChatBridge: false },
+      capabilities: { ...capabilities, platform: currentLaunch.platform ?? (options.instanceKey ? 'standalone_desktop' : 'generic_mcp'), supportsChatBridge: false },
     }).replaceAll('<', '\\u003c');
     const html = await readFile(options.appHtmlPath ?? path.resolve('dist/agy-plugin/ui/app.html'), 'utf8');
     const script = `<script>window.__COMFY_AGY_BOOTSTRAP__=${payload};</script>`;
@@ -435,7 +442,6 @@ export async function startLocalStudioServer(
     void (async () => {
       res.setHeader('cross-origin-resource-policy', 'same-origin');
       // 1. Strict loopback Host header check (DNS rebinding guard)
-      if (stopping) return writeJsonResponse(res, 503, { error: 'Closing' });
       if (req.headersDistinct.host?.length !== 1 || !isAllowedLoopbackHostHeader(req.headers.host, boundPort)) {
         writeJsonResponse(res, 403, { ok: false, error: 'Forbidden Host header' });
         return;
@@ -443,11 +449,21 @@ export async function startLocalStudioServer(
 
       const method = (req.method ?? 'GET').toUpperCase();
       const rawOrigin = req.headers.origin;
-      const localOnly = capabilities.platform !== 'agy_mcp' || currentLaunch.platform === 'generic_mcp';
+      const localOnly = capabilities.platform !== 'agy_mcp';
       const crossSite = (rawOrigin !== undefined && rawOrigin !== origin) ||
         (req.headers['sec-fetch-site'] !== undefined && !['same-origin', 'none'].includes(String(req.headers['sec-fetch-site'])));
       if (localOnly && crossSite) return writeJsonResponse(res, 403, { error: 'Forbidden origin' });
 
+      if (options.instanceKey && method === 'HEAD' && req.url === APP_PATH + '/launch') {
+        const nonce = req.headers['x-studio-challenge'];
+        if (!crossSite && typeof nonce === 'string' && /^[a-f0-9]{32}$/.test(nonce)) {
+          res.setHeader('x-studio-proof', createHmac('sha256', options.instanceKey)
+            .update(nonce + ':' + process.pid).digest('hex'));
+          res.writeHead(stopping ? 503 : 204);
+          return res.end();
+        }
+      }
+      if (stopping) return writeJsonResponse(res, 503, { error: 'Closing' });
       // 2. Strict CORS preflight (NEVER Access-Control-Allow-Origin: *)
       if (method === 'OPTIONS') {
         const requestedMethod = req.headers['access-control-request-method'];

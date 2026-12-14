@@ -129,8 +129,9 @@ export function parseBeatGridJson(raw:string) {
   return {bpm:tempo(grid.bpm),timeSignature,beatsPerBar,sections};
 }
 
+const frameCap=(tier:HardwareTierId)=>({safe_720p:33,balanced_864p:49,high_1080p:65}[tier]??33);
 export function safeFrameCount(seconds:number,fps:number,tier:HardwareTierId){
-  const cap={safe_720p:33,balanced_864p:49,high_1080p:65}[tier]??33;
+  const cap=frameCap(tier);
   return Math.max(9,Math.min(cap,4*Math.round((seconds*fps-1)/4)+1));
 }
 export interface Shot {tabId:string;titleZh:string;shotCode:string;notesZh:string;tier:HardwareTierId}
@@ -148,8 +149,11 @@ export function alignBpmTimeline(shots:Shot[],a:Args){
     const startSec=offset*60/grid.bpm;
     offset+=beats;
     const endSec=offset*60/grid.bpm,durationSec=beats*60/grid.bpm;
+    const frameCount=safeFrameCount(durationSec,fps,shot.tier);
+    const clampedByTier=durationSec*fps>frameCap(shot.tier);
+    const actualClipSec=frameCount/fps;
     return {...shot,bpm:grid.bpm,timeSignature:grid.timeSignature,fps,beats,startSec,endSec,durationSec,
-      frameCount:safeFrameCount(durationSec,fps,shot.tier),label:section?.label??'',
+      frameCount,actualClipSec,clampedByTier,label:section?.label??'',
       text:section?.lyricsLines.join('\n')||shot.notesZh||shot.titleZh||shot.shotCode};
   });
 }

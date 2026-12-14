@@ -64,6 +64,8 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           body: |
+            > 版本定位：0.x 公开抢先体验版（Early Access）——面向全体创作者开放并持续迭代演进，跨版本升级完整保留既有画廊作品、自定义模板与自制组合积木。
+
             ### 选择使用方式
             1. 独立桌面版（Windows x64）下载 *-standalone-win.zip，完整解压，双击「启动 Comfy 积木工坊.vbs」。首次缺少 Node 20+ 时自动下载校验便携版。
             2. Antigravity 与 Claude Desktop、Cursor、VS Code 通用 MCP 版下载 *-agy-plugin.zip。使用插件根目录，或按「通用 MCP 配置.txt」配置 Node 22 服务并调用 open_comfy_scratch。

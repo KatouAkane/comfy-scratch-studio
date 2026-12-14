@@ -144,7 +144,7 @@ export * from './dsh-host-adapter.js';
 export function mountComfyScratchHost(
   adapter: ComfyHostAdapter,
   runtimeDeps?: HostRuntimeDeps,
-): MountedComfyScratchHost {
+): MountedComfyScratchHost & { getActiveSweep: BatchSweepManager['getActiveSweep'] } {
   const stateStorageDir = adapter.storage.stateDir;
   const autoPersistentSharedDir = adapter.storage.fallbackSharedDir.trim()
     ? adapter.storage.fallbackSharedDir.trim()
@@ -348,6 +348,7 @@ export function mountComfyScratchHost(
         const ws = pendingWorkspace;
         const seq = pendingWorkspaceSeq;
         try {
+          await storyboard?.saveBoundWorkspace();
           await writeWorkspaceAtomicallyWithRetry(ws);
           lastWorkspacePersistError = null;
           if (pendingWorkspaceSeq === seq) {
@@ -1101,9 +1102,18 @@ export function mountComfyScratchHost(
     current:()=>activeWorkspace,gate:()=>authoritativeGateMode,revision:()=>workspaceRevision,
     publish:s=>broadcastSse('storyboard_updated',s),
     galleryUpdated:payload=>broadcastSse('gallery_updated',payload),
+    alignGate:setGateModeOnAst,
+    restore(ws) {
+      activeWorkspace = hydrateWorkspaceForInstalledKreaWeights(ws, settings.comfySharedDir, settings.simulatorMode);
+      authoritativeGateMode = activeWorkspace.gateMode;
+      workspaceRevision++;
+      gateModeEpoch++;
+      broadcastSse('workspace_updated', {workspace:activeWorkspace,workspaceRevision,
+        gateMode:authoritativeGateMode,compiled:compileWorkspaceAst(activeWorkspace)});
+    },
     activate(ws,review){
       if(review){authoritativeGateMode='review_first';gateModeEpoch++}
-      const revision=schedulePersistWorkspace(setGateModeOnAst(ws,authoritativeGateMode));
+      const revision=schedulePersistWorkspace(ws);
       broadcastSse('workspace_updated',{workspace:activeWorkspace,workspaceRevision:revision,
         gateMode:authoritativeGateMode,compiled:compileWorkspaceAst(activeWorkspace)});
     },
@@ -1227,7 +1237,13 @@ export function mountComfyScratchHost(
       return compiled;
     },
     broadcastSse,
-  });
+  }).map(tool => storyboardReady ? {
+    ...tool,
+    execute: async (...args: Parameters<ComfyAgentToolDefinition['execute']>) => {
+      await storyboardReady;
+      return tool.execute(...args);
+    },
+  } : tool);
   const unregisterTools = adapter.registerAgentTools(toolDefinitions);
 
   const unsubscribeExternalSettings = adapter.onExternalSettingsChange?.(() => {
@@ -1287,6 +1303,7 @@ export function mountComfyScratchHost(
       }
     }
 
+    if (storyboardReady) await storyboardReady;
     const urlObj = parseUrl(req);
     const pathname = urlObj.pathname;
 
@@ -3233,6 +3250,7 @@ export function mountComfyScratchHost(
     tools: toolDefinitions,
     getPublicSettings,
     getHealthSnapshot: buildHealthSnapshot,
+    getActiveSweep: () => batchSweepManager.getActiveSweep(),
     dispose,
   };
 }

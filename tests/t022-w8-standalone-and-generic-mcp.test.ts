@@ -41,7 +41,7 @@ it('exchanges a single expiring ticket for a refreshable page only, escaping scr
       expect((await fetch(ticket, { redirect, headers: { origin: 'https://invalid.example' } })).status).toBe(403);
       const res = await fetch(ticket, { redirect });
       expect(res.status).toBe(303);
-      expect(res.headers.get('location')).toBe('/comfy-scratch/app?view=gallery');
+      expect(res.headers.get('location')).toMatch(/^\/comfy-scratch\/app\?view=gallery&ctx=[a-f0-9]{24}$/);
       const cookie = res.headers.get('set-cookie')!;
       expect(cookie).toMatch(/^comfy_scratch_app_auth=[a-f0-9]{64}; HttpOnly; SameSite=Strict; Path=\/comfy-scratch$/);
       expect(cookie).not.toContain(server.authToken);

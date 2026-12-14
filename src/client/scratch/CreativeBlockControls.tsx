@@ -54,7 +54,8 @@ export function CreativeBlockControls({block,onUpdateParam,localModels,installed
   const custom = p.layoutMode==='custom_boxes';
   const vertical = p.layoutMode==='top_bottom';
   const env=coach?.snapshot.env;
-  const vram=env?.twinActiveProfileId==='mirror_host_gpu' || coach?.snapshot.health.simulatorMode==='disabled'
+  const remote=coach?.snapshot.health.remoteCompute;
+  const vram=remote?.connected ? remote.vramTotalBytes : env?.twinActiveProfileId==='mirror_host_gpu' || coach?.snapshot.health.simulatorMode==='disabled'
     ? env?.report?.detectedGpu.vramTotalBytes : env?.twinProfiles.find(t=>t.profileId===env.twinActiveProfileId)?.vramTotalBytes;
   const limit = frameLimit(vram && vram < 10*2**30 ? 'safe_720p' : coach?.snapshot.compiled.tier ?? 'balanced_864p');
   return <div className="cs-w4 cs-ctrl-stack cs-creative" data-creative-kind={kind}>

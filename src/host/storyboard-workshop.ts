@@ -47,9 +47,10 @@ function applyTiming(t:StoryboardTab,r:Timeline[number]){
   const hat=blocks[workspace.rootHatId]!;
   blocks[hat.id]={...hat,params:{...hat.params,gateMode:'review_first'}};
   for(const b of collectActiveWorkflowTopology(workspace).activeBlocks){
-    if(b.kind==='video_motion_i2v') blocks[b.id]={...b,params:{...b.params,frameCount:r.frameCount}};
+    if(b.kind==='video_motion_i2v') blocks[b.id]={...b,params:{...b.params,frameCount:r.frameCount,fps:r.fps}};
   }
-  t.notesZh=(`[BPM ${r.bpm} · ${r.timeSignature} · ${timecode(r.startSec)} --> ${timecode(r.endSec)} · ${r.durationSec.toFixed(3)} s · ${r.frameCount} F]\n`+r.notesZh).trimEnd();
+  const warning=r.clampedByTier?' · 已按档位截断，实际 '+r.actualClipSec.toFixed(3)+' s':'';
+  t.notesZh=(`[BPM ${r.bpm} · ${r.timeSignature} · ${timecode(r.startSec)} --> ${timecode(r.endSec)} · ${r.durationSec.toFixed(3)} s · ${r.frameCount} F${warning}]\n`+r.notesZh).trimEnd();
   t.updatedAt=new Date().toISOString();
   t.workspace={...workspace,blocks,gateMode:'review_first',updatedAt:t.updatedAt};
 }
@@ -65,7 +66,7 @@ export async function exportComic(tabs:StoryboardTab[],a:Args,gallery:GalleryLib
     const {entry,asset}=await gallery.sourceImage(id);
     const t=a.entryIds?tabs.find(s=>s.lastGalleryEntryId===id):tabs[i];
     const notes=t?.notesZh??'';
-    const timing=notes.match(/^\[BPM .*? · ([\d.]+) s · (\d+) F\]/);
+    const timing=notes.match(/^\[BPM .*? · ([\d.]+) s · (\d+) F(?: · [^\]]*)?\]/);
     const motion=collectActiveWorkflowTopology(t?.workspace??entry.workspaceSnapshot).activeBlocks.find(b=>b.kind==='video_motion_i2v');
     panels.push({image:'data:'+asset.mime+';base64,'+asset.bytes.toString('base64'),
       title:t?t.shotCode+' · '+t.titleZh:String(i+1)+' · '+entry.titleZh,notes:notes.replace(stamp,''),

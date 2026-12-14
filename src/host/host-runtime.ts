@@ -225,6 +225,8 @@ export function createHostRuntime(
     readonly job: import('../shared/index.js').QueueJobRecord;
     readonly workspaceSnapshot: ScratchWorkspaceAst;
     readonly outputImages: readonly import('./comfy-client.js').ComfyOutputImageRef[];
+    readonly measuredInputImages?: import('./queue-scheduler.js').SubmitWorkspaceParams['measuredInputImages'];
+    readonly measuredMasks?: import('./queue-scheduler.js').SubmitWorkspaceParams['measuredMasks'];
   }): Promise<void> => {
     const effectiveShared = path.resolve(resolveEffectiveSharedDir());
     const twinFallbackRoot = deps.runtimeTempDir
@@ -285,42 +287,60 @@ export function createHostRuntime(
     const expandedWorkspace=expandCustomMacroGroups(info.workspaceSnapshot).workspace;
     const active = collectActiveWorkflowTopology(expandedWorkspace).activeBlocks;
     const stage = active.find(b => b.kind === 'image_output_stage')?.params;
-    if (stage?.exportCleanCutout === true || stage?.exportMangaScreentone === true) {
-      for (const { bytes } of outBuffers.slice()) {
-        if (bytes.toString('ascii',1,4) !== 'PNG') continue;
-        if (stage.exportCleanCutout === true) outBuffers.push({ bytes: extractCleanCutoutPng(bytes) });
-        if (stage.exportMangaScreentone === true) outBuffers.push({ bytes: renderMangaScreentonePng(bytes,{lpi:Number(stage.screentoneLpi ?? 45)}) });
+    const frozenBytes = async (name?: string, digest?: string) => {
+      const root = processManager.activeFrozenInputDir;
+      const frozen = name && await readFileWithinRealRoot(root, path.resolve(root, name));
+      if (!frozen || 'sha256:' + createHash('sha256').update(frozen.bytes).digest('hex') !== digest) {
+        throw new Error('冻结底图缺失或指纹不一致');
       }
-    }
-    const motion = active
-      .find(b => b.kind === 'video_motion_i2v' && b.params.engineMode !== 'wan_i2v');
-    if (motion) {
-      let source = outBuffers[0]!.bytes;
-      if (motion.params.sourceImagePath) {
-        const root = processManager.activeFrozenInputDir;
-        const name = String(motion.params.imageFrozenPath ?? '');
-        const frozen = name && await readFileWithinRealRoot(root, path.resolve(root, name));
-        if (!frozen || 'sha256:' + createHash('sha256').update(frozen.bytes).digest('hex') !== motion.params.imageFingerprint) throw new Error('动效底图冻结快照缺失。');
-        source = frozen.bytes;
+      return frozen.bytes;
+    };
+    const derive = async (label: string, render: () => Buffer | Promise<Buffer>, first = false) => {
+      try {
+        const bytes = await render();
+        if (first) outBuffers.unshift({ bytes });
+        else outBuffers.push({ bytes });
+      } catch (error) {
+        console.warn(label + '生成失败，保留主成图归档', error);
       }
-      outBuffers.unshift({ bytes: renderParallaxWebP(source, motion.params) });
+    };
+    const primary = outBuffers[0]!.bytes;
+    for (const { bytes } of outBuffers.slice()) {
+      if (bytes.toString('ascii',1,4) !== 'PNG') continue;
+      if (stage?.exportCleanCutout === true) await derive('透明抠图', () => extractCleanCutoutPng(bytes));
+      if (stage?.exportMangaScreentone === true) await derive('漫画网点', () =>
+        renderMangaScreentonePng(bytes,{lpi:Number(stage.screentoneLpi ?? 45)}));
     }
+    const motion = active.find(b => b.kind === 'video_motion_i2v' && b.params.engineMode !== 'wan_i2v');
+    if (motion) await derive('视差动效', async () => {
+      const ref = info.measuredInputImages?.[motion.id];
+      const source = motion.params.sourceImagePath ? await frozenBytes(
+        ref?.frozenRelPath ?? String(motion.params.imageFrozenPath ?? ''),
+        ref?.fingerprint ?? String(motion.params.imageFingerprint ?? ''),
+      ) : primary;
+      return renderParallaxWebP(source, motion.params);
+    }, true);
 
-    // Persist before-reference input image alongside output when Img2Img / Inpaint / ControlNet / FaceDetailer used
     let beforeReferenceImage: { readonly bytes: Buffer } | null = null;
     const refInputPath = extractWorkspaceReferenceInputPath(expandedWorkspace);
     if (refInputPath) {
-      const inputDir = path.resolve(processManager.activeInputDir);
+      const ref = Object.values(info.measuredInputImages ?? {}).find(item => item.sourcePath === refInputPath);
+      const mask = active.find(b => b.kind === 'image_load_inpaint_mask' &&
+        (b.params.imagePath === refInputPath || b.params.maskPath === refInputPath));
+      const measured = mask && info.measuredMasks?.[mask.id];
       try {
-        const refRead = await readFileWithinRealRoot(
-          inputDir,
-          path.resolve(inputDir, refInputPath),
-        );
-        if (refRead) {
-          beforeReferenceImage = { bytes: refRead.bytes };
+        if (measured) {
+          beforeReferenceImage = { bytes: await frozenBytes(measured.frozenImageRelPath ?? measured.frozenRelPath,
+            measured.imageFingerprint ?? measured.fingerprint) };
+        } else if (ref) {
+          beforeReferenceImage = { bytes: await frozenBytes(ref.frozenRelPath, ref.fingerprint) };
+        } else {
+          const inputDir = processManager.activeInputDir;
+          const read = await readFileWithinRealRoot(inputDir,path.resolve(inputDir,refInputPath));
+          if (read) beforeReferenceImage = { bytes: read.bytes };
         }
-      } catch {
-        // Fallback to URL reference if unreadable from inputDir
+      } catch (error) {
+        console.warn('对照图读取失败，保留主成图归档', error);
       }
     }
 

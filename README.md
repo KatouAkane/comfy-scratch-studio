@@ -2,6 +2,8 @@
 
 把提示词、模型、采样和输出拼成一张可复用的画布。第一次用 ComfyUI，可以先在零显存仿真沙盒里走完一遍流程。要出真实作品，再接入本机或远程 ComfyUI 并准备相应模型。
 
+> 版本定位：当前处于 **0.x 公开抢先体验阶段（Early Access）**，面向全体创作者开放并持续演进迭代；跨版本升级完整保留既有画廊作品、自定义模板与自制组合积木。
+
 [下载发行包](https://github.com/KatouAkane/comfy-scratch-studio/releases/latest) · [反馈问题](https://github.com/KatouAkane/comfy-scratch-studio/issues) · [许可证](LICENSE)
 
 ## 选一个入口开始

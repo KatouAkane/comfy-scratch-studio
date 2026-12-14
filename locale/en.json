@@ -1,7 +1,7 @@
 {
-  "$description": "Scratch-style modular ComfyUI studio for DeepSeek Harness (Krea 2 Turbo & Illustrious)",
+  "$description": "Scratch-style modular ComfyUI studio for DeepSeek Harness (Krea 2 Turbo, Illustrious SDXL & Flux · Early Access)",
   "tabTitle": "Comfy Scratch",
-  "guideDesc": "Visual block studio for Krea 2 Turbo & Illustrious with hardware guardrails and live denoising stage",
+  "guideDesc": "Visual block studio for Krea 2, Illustrious & Flux with Director Board, hardware guardrails, and live denoising stage",
   "panelLabel": "Comfy Scratch",
   "modeReviewFirst": "Review Blocks First",
   "modeAutoRun": "Auto Run",

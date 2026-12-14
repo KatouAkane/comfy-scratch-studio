@@ -16,6 +16,8 @@ import {
   applyPresetWithDiffAndOptionalPreservation,
 } from './common.js';
 
+export const MCP_CONTENT_LIMIT = 512 * 1024;
+
 export function createPresetTools(controller: HostToolsController) {
   const serializeCustomPresetSummary = (item: CustomStylePresetRecord) => ({
     presetId: item.presetId,
@@ -201,9 +203,17 @@ export function createPresetTools(controller: HostToolsController) {
       try {
         if (controller.macroActions && ['list_macros','save_macro','unpack_macro','delete_macro','export_csrecipe','import_csrecipe'].includes(action)) {
           const result = await controller.macroActions(args,exec.signal);
-          return { ok:true,action, messageZh:'组合积木与配方操作完成', activePresetId:readActivePresetId(controller.getWorkspace()),
+          const response = { ok:true,action, messageZh:'组合积木与配方操作完成', activePresetId:readActivePresetId(controller.getWorkspace()),
             builtInPresets,customPresets:controller.presetLibrary.getCachedList().map(serializeCustomPresetSummary),
             savedPreset:null,deletedPresetId:null,submittedToQueue:false,...result };
+          if (action === 'export_csrecipe' && Buffer.byteLength(JSON.stringify(response)) > MCP_CONTENT_LIMIT) {
+            const saved = typeof args.outputPath === 'string' && !!args.outputPath;
+            return { ok:saved, action, activePresetId:null, builtInPresets:[], customPresets:[],
+              savedPreset:null, deletedPresetId:null, submittedToQueue:false,
+              messageZh:saved ? '配方已保存至 ' + args.outputPath :
+                '配方响应超过内联上限，请指定共享目录内的 outputPath（如 exports/work.csrecipe.json）重新导出。' };
+          }
+          return response;
         }
         if (action === 'list') {
           const list = await controller.presetLibrary.listPresets();

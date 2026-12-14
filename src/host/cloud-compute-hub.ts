@@ -65,20 +65,24 @@ export class CloudComputeHub {
       const client = new ComfyClient({...this.options.transport,getBaseUrl:()=>origin,
         getTrustedRemoteOrigins:()=>trusted,getAuthHeaders:():Record<string,string>=>authToken?{Authorization:'Bearer '+authToken}:{}});
       const stats = await client.getSystemStats(signal);
-      const gpu = stats.devices?.find(d=>d.type!=='cpu' && Number.isSafeInteger(d.vram_total) && d.vram_total>0);
+      const gpu = stats.devices?.find(d=>d.type!=='cpu');
       if (!gpu || typeof gpu.name !== 'string') throw Error('未读取到有效远程 GPU');
+      const total = gpu.vram_total;
+      const free = gpu.vram_free;
+      const verified = Number.isSafeInteger(total) && total >= 512 * 2**20 && total <= 512 * 2**30 &&
+        (free === undefined || (Number.isSafeInteger(free) && free >= 0 && free <= total));
       const desc = [gpu.name,gpu.type,stats.system?.pytorch_version].join(' ');
       const remoteCompute:RemoteCompute = {connected:true,provider:session.provider,baseUrlRedacted:origin,
         hasAuthToken:!!authToken,gpuName:gpu.name.slice(0,128).replace(/[\p{Extended_Pictographic}\p{Cc}]/gu,''),
         backend:/rocm|hip|gfx|radeon|amd/i.test(desc)?'rocm':/cuda|nvidia/i.test(desc)?'cuda':'unknown',
-        vramTotalBytes:gpu.vram_total,vramFreeBytes:Math.max(0,Math.min(gpu.vram_total,Number(gpu.vram_free)||0)) };
+        vramTotalBytes:verified ? total : 0, vramFreeBytes:verified ? free ?? 0 : 0 };
       signal?.throwIfAborted();
       await writeFileAtomicallyWithinRealRoot({rootDir,targetPath,data:JSON.stringify({...session,trustedRemoteOrigins:[...trusted]})});
       this.session=session;
       this.info=remoteCompute;
       this.pending=undefined;
       this.options.attach(origin);
-      return {started:true,autoRunExemptBlocked:false,summaryZh:'已连接远程算力',...this.status};
+      return {started:true,autoRunExemptBlocked:false,summaryZh:verified ? '已连接远程算力' : '已连接，显存容量未核实，请核对远端设备信息，高档风险告警保留',...this.status};
     });
   }
   async teardownRemoteComfy(client:ComfyClient,shutdown:boolean,signal?:AbortSignal) {

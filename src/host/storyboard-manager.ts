@@ -4,7 +4,8 @@ import { buildPresetWorkspaceAst, inspectAndSanitizeWildWorkflow } from '../comp
 import { QUICK_STYLE_PRESETS, type StoryboardState, type StoryboardTab, type ScratchWorkspaceAst, type ExecutionGateMode } from '../shared/index.js';
 import { estimatePromptMemoryFootprint } from '../simulator/rx9070xt-simulator.js';
 import type { BatchSweepManagerOptions } from './batch-sweep-manager.js';
-import { verifyPromptGgufAssetsOnDisk } from './queue-scheduler.js';
+import { isScratchWorkspaceCandidate } from './http-helpers.js';
+import { type PreparedSubmission, verifyPromptGgufAssetsOnDisk } from './queue-scheduler.js';
 import { PathBoundaryViolationError, readFileWithinRealRoot, withCrossProcessFileLock, writeFileAtomicallyWithinRealRoot } from './network-security.js';
 import { exportProjectAsset, importCharacterCard } from './ecosystem-bridge.js';
 import { characterWorkspaces, composeCharacterSheet } from './character-sheet-compositor.js';
@@ -16,6 +17,9 @@ type Origin = 'http_ui' | 'agent_tool';
 type Options = Required<Pick<BatchSweepManagerOptions, 'compileWorkspaceOnHost' | 'queueScheduler' | 'galleryLibrary'>> & {
   root: string; current: () => ScratchWorkspaceAst; gate: () => ExecutionGateMode; revision: () => number;
   activate: (ws: ScratchWorkspaceAst, review: boolean) => void; publish: (s: StoryboardState) => void;
+  alignGate?: (ws: ScratchWorkspaceAst, mode: ExecutionGateMode) => ScratchWorkspaceAst;
+  restore?: (ws: ScratchWorkspaceAst) => void;
+  persist?: typeof writeFileAtomicallyWithinRealRoot;
   galleryUpdated?:(payload:{entries:readonly import('../shared/types.js').GalleryArtworkRecord[];latestEntry:import('../shared/types.js').GalleryArtworkRecord})=>void;
 };
 const now = () => new Date().toISOString();
@@ -35,11 +39,15 @@ function meta(t: StoryboardTab, a: Args) {
 export class StoryboardManager {
   private state: StoryboardState;
   private readonly file: string;
+  // Disk version and local baseline are distinct when the host hydrates a canvas.
+  private binding?: { tabId: string; workspaceId: string; updatedAt: string; disk: string; local: string };
+  private readonly initialRevision: number;
   private readonly tracked = new Set<string>();
   private pending = Promise.resolve();
   private serial = Promise.resolve();
   private readonly unsubscribe: () => void;
   constructor(private readonly o: Options) {
+    this.initialRevision = o.revision();
     this.file = path.join(o.root, 'storyboard-tabs.json');
     const first = tab(o.current(), 1);
     this.state = { activeTabId: first.tabId, tabs: [first] };
@@ -50,6 +58,11 @@ export class StoryboardManager {
     });
   }
   snapshot() { return this.state; }
+  async saveBoundWorkspace() {
+    if (this.binding && JSON.stringify(this.o.current()) !== this.binding.local) {
+      await this.execute({ action: 'save_bound' }, 'http_ui');
+    }
+  }
   listTabs() { return this.execute({ action: 'list_tabs' }, 'http_ui'); }
   createTab(a: Args = {}) { return this.execute({ ...a, action: 'create_tab' }, 'http_ui'); }
   switchTab(tabId: string) { return this.execute({ action: 'switch_tab', tabId }, 'http_ui'); }
@@ -62,7 +75,7 @@ export class StoryboardManager {
   async dispose() { this.unsubscribe(); await this.pending; await this.serial; }
   refresh() {
     if (!this.tracked.size) return;
-    this.pending = this.pending.then(async () => { await this.execute({ action: 'list_tabs' }, 'http_ui'); })
+    this.pending = this.pending.then(async () => { if (this.tracked.size) await this.execute({ action: 'list_tabs' }, 'http_ui'); })
       .catch(e => console.error('分镜回填失败', e));
   }
   private reconcile(s: StoryboardState) {
@@ -84,7 +97,7 @@ export class StoryboardManager {
     }
   }
 
-  private async prepareBatch(s: StoryboardState, a: Args, origin: Origin, revision: number, signal?: AbortSignal) {
+  private async prepareBatch(s: StoryboardState, a: Args, origin: Origin, revision: number, batch: PreparedSubmission[], signal?: AbortSignal) {
     if (a.targetQueue !== undefined && !['normal', 'idle'].includes(String(a.targetQueue))) throw Error('无效队列');
     const ids = a.tabIds ?? s.tabs.map(t => t.tabId);
     if (!Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length) throw Error('分镜列表无效');
@@ -92,7 +105,7 @@ export class StoryboardManager {
     const scheduler = this.o.queueScheduler;
     const shared = scheduler.resolveEffectiveSharedDirSync();
     const preflightTabs = [];
-    const commits: Array<() => void> = [];
+    const prepared: { tab: StoryboardTab; submission: PreparedSubmission }[] = [];
     for (const t of tabs) {
       if (!t) throw Error('分镜不存在');
       signal?.throwIfAborted();
@@ -113,16 +126,12 @@ export class StoryboardManager {
           ...p, seedOverride: c.seed, targetQueue: a.targetQueue === 'idle' ? 'idle' : 'normal',
           userApproved: true, requireHostMaskMeasurement: true
         });
-        if (typeof commit !== 'function') {
+        if (!('entry' in commit)) {
           preflightTabs.push({ ...summary, ok: false, diagnostics: commit.compiled.diagnostics });
           continue;
         }
         preflightTabs.push({ ...summary, ok: true, diagnostics: c.diagnostics });
-        commits.push(() => {
-          const { job } = commit();
-          this.tracked.add(job.jobId);
-          Object.assign(t, { lastJobId: job.jobId, status: 'queued', updatedAt: now(), lastGalleryEntryId: null, latestOutputUrl: null });
-        });
+        prepared.push({ tab:t, submission:commit });
       } catch (e) { preflightTabs.push({ tabId: t.tabId, ok: false, errorZh: String(e) }); }
     }
     signal?.throwIfAborted();
@@ -130,9 +139,13 @@ export class StoryboardManager {
     const result = { ok: true, gateMode, accepted: false, preflightTabs };
     if (gateMode === 'review_first' && (origin === 'agent_tool' || a.userApproved !== true))
       return { ...result, status: 'awaiting_user_approval' };
-    if (commits.length !== tabs.length) return { ...result, ok: false, status: 'blocked_by_guardrails' };
+    if (prepared.length !== tabs.length) return { ...result, ok: false, status: 'blocked_by_guardrails' };
     if (this.o.revision() !== revision || shared !== scheduler.resolveEffectiveSharedDirSync()) throw Error('画布或环境已变化，请重新确认');
-    for (const commit of commits) commit();
+    for (const {tab,submission} of prepared) {
+      Object.assign(tab, { lastJobId:submission.entry.record.jobId, status:'queued', updatedAt:now(),
+        lastGalleryEntryId:null, latestOutputUrl:null });
+      batch.push(submission);
+    }
     return { ...result, status: 'enqueued', accepted: true };
   }
 
@@ -160,10 +173,28 @@ export class StoryboardManager {
       }
       const s: StoryboardState = read ? JSON.parse(read.bytes.toString()) : structuredClone(this.state);
       const current = s.tabs.find(t => t.tabId === s.activeTabId);
-      if (!current || s.tabs.length > MAX_STORYBOARD_TABS) throw Error('分镜状态无效');
+      if (!current || s.tabs.length > MAX_STORYBOARD_TABS || !isScratchWorkspaceCandidate(current.workspace))
+        throw Error('分镜状态无效');
       const rev = o.revision();
-      if (current.workspace.updatedAt !== o.current().updatedAt) current.updatedAt = now();
-      current.workspace = o.current();
+      const previous = read?.bytes.toString() ?? JSON.stringify(s);
+      const shared = a.action === 'run_batch' ? o.queueScheduler.resolveEffectiveSharedDirSync() : undefined;
+      const local = o.current();
+      const binding = this.binding;
+      const batch: PreparedSubmission[] = [];
+      const dirty = binding && JSON.stringify(local) !== binding.local;
+      let saved: StoryboardTab | undefined;
+      if (a.action !== 'list_tabs' && dirty) {
+        const bound = s.tabs.find(t => t.tabId === binding.tabId);
+        if (!bound || bound.workspace.workspaceId !== binding.workspaceId ||
+            bound.workspace.updatedAt !== binding.updatedAt || JSON.stringify(bound.workspace) !== binding.disk) {
+          throw new Error('分镜已由另一实例修改或关闭，本地编辑已保留，请备份后重新加载。');
+        }
+        bound.workspace = local;
+        bound.updatedAt = now();
+        saved = bound;
+      } else if (!read && !binding) {
+        current.workspace = local;
+      }
       this.reconcile(s);
       const target = s.tabs.find(t => t.tabId === (a.tabId ?? s.activeTabId));
       if (!target) throw Error('分镜不存在');
@@ -197,13 +228,20 @@ export class StoryboardManager {
           break;
         case 'align_bpm_timeline': {
           const shots=selectShots(s.tabs,a);
-          result=await alignShots(shots,a,o.queueScheduler.resolveEffectiveSharedDirSync(),signal);
+          const aligned=await alignShots(shots,a,o.queueScheduler.resolveEffectiveSharedDirSync(),signal);
+          // The closed agent schema exposes timing warnings via notes. HTTP and exports keep numeric fields.
+          result=origin==='agent_tool' ? {...aligned, timeline:aligned.timeline.map(
+            ({actualClipSec,clampedByTier,...row}) => clampedByTier
+              ? {...row,notesZh:'已按档位截断，实际 '+actualClipSec.toFixed(3)+' s · '+row.notesZh}
+              : row
+          )} : aligned;
           if(a.applyToTabs===true){
             review=true;
             activate=current;
           }
           break;
         }
+        case 'save_bound':
         case 'list_tabs': break;
         case 'update_tab_meta': meta(target, a); break;
         case 'close_tab':
@@ -238,19 +276,45 @@ export class StoryboardManager {
           review = true;
           break;
         }
-        case 'run_batch': result = await this.prepareBatch(s, a, origin, rev, signal); break;
+        case 'run_batch': result = await this.prepareBatch(s, a, origin, rev, batch, signal); break;
         default: throw Error('未知分镜操作');
       }
       if (activate) {
         signal?.throwIfAborted();
         if (rev !== o.revision()) throw Error('画布已更新，请重试');
         s.activeTabId = activate.tabId;
-        o.activate(activate.workspace, review);
-        activate.workspace = o.current();
+        if (o.alignGate) activate.workspace = o.alignGate(activate.workspace, review ? 'review_first' : o.gate());
       }
       this.reconcile(s);
       const data = JSON.stringify(s);
-      if (data !== read?.bytes.toString()) await writeFileAtomicallyWithinRealRoot({ rootDir: o.root, targetPath: this.file, data });
+      const persist = o.persist ?? writeFileAtomicallyWithinRealRoot;
+      if (data !== read?.bytes.toString()) {
+        await persist({rootDir:o.root,targetPath:this.file,data});
+        // Approval or environment may change while the file operation yields.
+        if ((activate || batch.length) && (o.revision() !== rev || signal?.aborted ||
+            (batch.length && (result.gateMode !== o.gate() || !o.queueScheduler.canPublishIn(shared!))))) {
+          await persist({rootDir:o.root,targetPath:this.file,data:previous});
+          signal?.throwIfAborted();
+          throw Error('画布或环境已变化，请重新确认');
+        }
+      }
+      // A failed write must never publish jobs or switch the host canvas.
+      if (batch.length) {
+        for (const item of batch) this.tracked.add(item.entry.record.jobId);
+        o.queueScheduler.publishPrepared(batch);
+      }
+      const restore = !binding && read && rev === this.initialRevision && o.revision() === rev;
+      if (activate) o.activate(activate.workspace, review);
+      else if (restore) {
+        if (o.restore) o.restore(current.workspace);
+        else o.activate(current.workspace, false);
+      }
+      const synced = activate ?? saved ?? (!binding ? current : undefined);
+      if (synced) {
+        const disk = synced.workspace;
+        this.binding = { tabId:synced.tabId, workspaceId:disk.workspaceId, updatedAt:disk.updatedAt,
+          disk:JSON.stringify(disk), local:JSON.stringify(activate || restore ? o.current() : local) };
+      }
       this.state = s;
       if (a.action !== 'list_tabs' || data !== read?.bytes.toString()) o.publish(s);
       return { ...result, ...s };

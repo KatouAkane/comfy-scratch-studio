@@ -5,7 +5,7 @@ import { referenceInputs } from '../compiler/creative-guards.js';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, readFileSync } from 'node:fs';
-import { lstat, readFile } from 'node:fs/promises';
+import { lstat, readFile, rename, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -65,6 +65,7 @@ import {
   PathBoundaryViolationError,
   type PinImmutableFileFsOps,
   readFileWithinRealRoot,
+  writeFileAtomicallyWithinRealRoot,
   resolveRealPathWithinRoot,
   runWithWeightCommitLock,
 } from './network-security.js';
@@ -156,6 +157,8 @@ export interface QueueJobLifecycleListener {
     readonly job: QueueJobRecord;
     readonly workspaceSnapshot: ScratchWorkspaceAst;
     readonly outputImages: readonly ComfyOutputImageRef[];
+    readonly measuredInputImages?: SubmitWorkspaceParams['measuredInputImages'];
+    readonly measuredMasks?: SubmitWorkspaceParams['measuredMasks'];
   }) => void;
   readonly onDeadlockTerminated?: (event: WatchdogDeadlockEventPayload) => void;
 }
@@ -233,6 +236,8 @@ export interface QueueSchedulerOptions {
     readonly job: QueueJobRecord;
     readonly workspaceSnapshot: ScratchWorkspaceAst;
     readonly outputImages: readonly ComfyOutputImageRef[];
+    readonly measuredInputImages?: SubmitWorkspaceParams['measuredInputImages'];
+    readonly measuredMasks?: SubmitWorkspaceParams['measuredMasks'];
   }) => void | Promise<void>;
   readonly onPreviewFrame?: (frame: PreviewFrameEventPayload) => void;
   readonly onDeadlockTerminated?: (event: WatchdogDeadlockEventPayload) => void;
@@ -268,6 +273,11 @@ interface InternalJobEntry {
   readonly boundMeasuredInputImages?: Readonly<Record<string, MeasuredInputImageInfo>>;
   /** T016 §12.1: Defer idle-timeout Auto-Purge when succeeding mid-batch on unchanged arch. */
   readonly deferAutoPurge: boolean;
+}
+
+export interface PreparedSubmission {
+  readonly entry: InternalJobEntry;
+  readonly compiled: CompileOutput;
 }
 
 interface ActiveRunControl {
@@ -645,6 +655,8 @@ export class QueueScheduler {
     readonly job: QueueJobRecord;
     readonly workspaceSnapshot: ScratchWorkspaceAst;
     readonly outputImages: readonly ComfyOutputImageRef[];
+    readonly measuredInputImages?: SubmitWorkspaceParams['measuredInputImages'];
+    readonly measuredMasks?: SubmitWorkspaceParams['measuredMasks'];
   }) => void | Promise<void>;
   private readonly onPreviewFrame?: (frame: PreviewFrameEventPayload) => void;
   private readonly onDeadlockTerminated?: (event: WatchdogDeadlockEventPayload) => void;
@@ -1717,10 +1729,12 @@ export class QueueScheduler {
 
   submitWorkspace(params: SubmitWorkspaceParams): SubmitWorkspaceResult {
     const result=this.prepareSubmission(params);
-    return typeof result==='function'?result():result;
+    if (!('entry' in result)) return result;
+    this.publishPrepared([result]);
+    return { accepted:true, status:'enqueued', job:result.entry.record, compiled:result.compiled };
   }
 
-  prepareSubmission(params: SubmitWorkspaceParams): Exclude<SubmitWorkspaceResult,{accepted:true}> | (()=>Extract<SubmitWorkspaceResult,{accepted:true}>) {
+  prepareSubmission(params: SubmitWorkspaceParams): Exclude<SubmitWorkspaceResult,{accepted:true}> | PreparedSubmission {
     if (this.isEnvSwitchInProgressFn?.()) {
       throw new EnvSecurityError(
         'E_ENV_BUSY_QUEUE',
@@ -1791,7 +1805,6 @@ export class QueueScheduler {
     }
 
     const prompt=compiled.comfyPrompt;
-    return () => {
     const nowIso = new Date(this.now()).toISOString();
     const totalSteps = computeTotalStepsFromPrompt(
       prompt,
@@ -1830,26 +1843,25 @@ export class QueueScheduler {
       deferAutoPurge: params.deferAutoPurge === true,
     };
 
-    this.jobsById.set(jobRecord.jobId, entry);
-    this.modelLoadGeneration += 1;
-    if (targetQueue === 'idle') {
-      this.idleQueue.push(entry);
-      this.ensureIdlePollTimer();
-    } else {
-      this.normalQueue.push(entry);
-      this.clearAutoPurgeTimer();
+    return { entry, compiled };
+  }
+
+  canPublishIn(shared: string) {
+    return !this.disposed && !this.isEnvSwitchInProgressFn?.() && shared === this.resolveEffectiveSharedDirSync();
+  }
+
+  // Publish the entire batch before notifying listeners or allowing pump to run.
+  publishPrepared(batch: readonly PreparedSubmission[]) {
+    if (!batch.length) return;
+    for (const {entry} of batch) {
+      this.jobsById.set(entry.record.jobId, entry);
+      this.modelLoadGeneration++;
+      (entry.lane === 'idle' ? this.idleQueue : this.normalQueue).push(entry);
     }
-
-    this.notifyJobUpdated(entry.record);
+    this.ensureIdlePollTimer();
+    if (this.normalQueue.length) this.clearAutoPurgeTimer();
+    for (const {entry} of batch) this.notifyJobUpdated(entry.record);
     void this.pump();
-
-    return {
-      accepted: true,
-      status: 'enqueued',
-      job: entry.record,
-      compiled,
-    };
-    };
   }
 
   /**
@@ -2563,7 +2575,86 @@ export class QueueScheduler {
     }
   }
 
+  get pausedIdleDepth() {
+    return this.isIdleQueueRunnable() ? 0 : this.idleQueue.length;
+  }
+
+  private idleSnapshot(entry: InternalJobEntry) {
+    // Persist no executable graph. Recompile and remeasure before accepting a restored job.
+    return {
+      jobId: entry.record.jobId, seed: entry.record.seed,
+      workspace: entry.originalWorkspace ?? entry.workspaceSnapshot,
+      fingerprints: [
+        ...Object.values(entry.boundMeasuredMasks ?? {}).flatMap(m => [m.fingerprint, m.imageFingerprint ?? '']),
+        ...Object.values(entry.boundMeasuredInputImages ?? {}).map(m => m.fingerprint),
+      ],
+    };
+  }
+
+  async parkIdleQueue(stateDir: string, waitingSweepJobId?: string) {
+    if (!this.pausedIdleDepth) return;
+    this.stopIdlePollTimer();
+    this.parkingIdle = true;
+    try {
+      const jobs = this.idleQueue.map(entry => this.idleSnapshot(entry));
+      const data = JSON.stringify({schemaVersion:1, jobs});
+      if (Buffer.byteLength(data) > 64 * 1024 * 1024) throw Error('闲时队列快照超过 64 MiB');
+      await writeFileAtomicallyWithinRealRoot({rootDir:stateDir,
+        targetPath:path.join(stateDir,'paused-idle-queue.json'), data});
+      for (const entry of this.idleQueue.splice(0)) {
+        this.jobsById.delete(entry.record.jobId);
+        // Release a sweep waiting on this cell without dispatching it.
+        if (entry.record.jobId === waitingSweepJobId) this.notifyJobUpdated({...entry.record, status:'cancelled'});
+      }
+    } finally {
+      this.parkingIdle = false;
+      this.ensureIdlePollTimer();
+    }
+  }
+
+  async restoreIdleQueue(stateDir: string) {
+    const file = path.join(stateDir,'paused-idle-queue.json');
+    const saved = await readFileWithinRealRoot(stateDir,file,{maxBytes:64*1024*1024});
+    if (!saved) return;
+    let batch: PreparedSubmission[];
+    try {
+      batch = this.prepareIdleRestore(saved.bytes.toString());
+    } catch (error) {
+      // Never silently discard a changed input or let a damaged snapshot block every launch.
+      const backup = path.join(stateDir, 'paused-idle-queue.' + randomUUID() + '.rejected.json');
+      await rename(file, backup);
+      console.warn('闲时队列未执行，原始快照已保留至 ' + backup, error);
+      return;
+    }
+    // The standalone instance lock is held throughout restoration.
+    await unlink(file);
+    this.publishPrepared(batch);
+  }
+
+  private prepareIdleRestore(data: string) {
+    const snapshot = JSON.parse(data);
+    if (snapshot?.schemaVersion !== 1 || !Array.isArray(snapshot.jobs)) throw Error('闲时队列快照损坏');
+    const ids = new Set<string>();
+    const batch: PreparedSubmission[] = [];
+    for (const job of snapshot.jobs) {
+      if (typeof job?.jobId !== 'string' || !/^job_[0-9a-f-]{36}$/.test(job.jobId) ||
+          ids.has(job.jobId) || !Number.isSafeInteger(job.seed)) throw Error('闲时任务记录无效');
+      ids.add(job.jobId);
+      const prepared = this.prepareSubmission({workspace:job.workspace, seedOverride:job.seed,
+        targetQueue:'idle', userApproved:true, requireHostMaskMeasurement:true});
+      if (!('entry' in prepared) ||
+          JSON.stringify(this.idleSnapshot(prepared.entry).fingerprints) !== JSON.stringify(job.fingerprints)) {
+        throw Error('闲时任务输入或硬件条件已变化，请核对后重新提交');
+      }
+      prepared.entry.record = {...prepared.entry.record,jobId:job.jobId};
+      batch.push(prepared);
+    }
+    return batch;
+  }
+
+  private parkingIdle = false;
   private isIdleQueueRunnable(): boolean {
+    if (this.parkingIdle) return false;
     if (this.pausedByReturn) return false;
     return this.awayModeEnabled || this.autoIdleActive;
   }
@@ -2769,6 +2860,8 @@ export class QueueScheduler {
                 listener.onJobSucceeded?.({
                   job: finalizedRecord,
                   workspaceSnapshot: entry.workspaceSnapshot,
+                  measuredInputImages: entry.boundMeasuredInputImages,
+                  measuredMasks: entry.boundMeasuredMasks,
                   outputImages: [...collectedImages],
                 });
               } catch {
@@ -2786,10 +2879,12 @@ export class QueueScheduler {
               this.onJobSucceeded({
                 job: finalizedRecord,
                 workspaceSnapshot: entry.originalWorkspace ?? entry.workspaceSnapshot,
+                measuredInputImages: entry.boundMeasuredInputImages,
+                measuredMasks: entry.boundMeasuredMasks,
                 outputImages: [...collectedImages],
               }),
             )
-              .catch(() => {})
+              .catch(error => console.warn('成图归档失败', error))
               .finally(finalizeSucceeded);
             return;
           }

@@ -15,6 +15,7 @@ import {
   PLUGIN_VERSION,
 } from '../../host/index.js';
 import type { HostCapabilities, WorkflowInspectionReport } from '../../shared/index.js';
+import { MCP_CONTENT_LIMIT } from '../../host/tools/presets.js';
 import { jsonSchemaObjectToZod } from './json-schema-to-zod.js';
 import {
   startLocalStudioServer,
@@ -47,7 +48,7 @@ export const AGY_UI_RESOURCE_URI = 'ui://comfy-scratch/app.html';
 export const AGY_UI_MIME_TYPE = RESOURCE_MIME_TYPE;
 export const AGY_OPEN_TOOL_NAME = 'open_comfy_scratch';
 export const MAX_AGY_APP_HTML_BYTES = 10 * 1024 * 1024;
-export const MAX_STRUCTURED_CONTENT_BYTES = 512 * 1024;
+export const MAX_STRUCTURED_CONTENT_BYTES = MCP_CONTENT_LIMIT;
 
 export const AGY_INITIAL_VIEW_VALUES = [
   'studio',
@@ -231,22 +232,20 @@ function asPlainObject(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
-function pickBoundedStructuredContent(value: unknown): Record<string, unknown> | undefined {
+export function pickBoundedStructuredContent(value: unknown): Record<string, unknown> | undefined {
   const obj = asPlainObject(value);
   if (!obj) return undefined;
-  try {
-    const serialized = JSON.stringify(obj);
-    if (Buffer.byteLength(serialized, 'utf8') <= MAX_STRUCTURED_CONTENT_BYTES) {
-      return obj;
-    }
-    return {
-      ok: Boolean(obj.ok),
-      truncatedForMcpBudget: true,
-      ...(typeof obj.summaryZh === 'string' ? { summaryZh: obj.summaryZh } : {}),
-    };
-  } catch {
-    return undefined;
+  if (Buffer.byteLength(JSON.stringify(obj)) <= MAX_STRUCTURED_CONTENT_BYTES) return obj;
+
+  // Keep the complete top-level shape. Tool outputs use arrays, nullable objects
+  // and scalars for required fields, even when their payload cannot fit inline.
+  const compact: Record<string, unknown> = { truncatedForMcpBudget: true };
+  for (const [key, item] of Object.entries(obj)) {
+    compact[key] = Array.isArray(item) ? [] :
+      item !== null && typeof item === 'object' ? {} :
+      typeof item === 'string' ? item.slice(0, 1024) : item;
   }
+  return compact;
 }
 
 function normalizeRenderedTextContent(

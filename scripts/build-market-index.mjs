@@ -115,11 +115,11 @@ export async function buildMarketIndexObject(options = {}) {
     format: 1,
     title: {
       en: 'Comfy Scratch Studio Plugin Source',
-      zh: 'Comfy 积木工坊插件源（内测预览）',
+      zh: 'Comfy 积木工坊插件源',
     },
     description: {
-      en: 'Modular Scratch-style ComfyUI studio for DeepSeek Harness (Preview releases with CUDA/ROCm guardrails & zero-VRAM GPU sandbox).',
-      zh: '面向 DeepSeek Harness 的类 Scratch 模块化 ComfyUI 出图与炼丹工坊（内测预览源，含显卡防崩护栏与零显存体验沙盒）。',
+      en: 'Modular Scratch-style ComfyUI studio for DeepSeek Harness (0.x Early Access: Krea 2 Turbo, Illustrious SDXL & Flux, CUDA/ROCm guardrails & zero-VRAM GPU sandbox).',
+      zh: '面向 DeepSeek Harness 的类 Scratch 模块化 ComfyUI 创作工坊（0.x 公开抢先体验源，支持 Krea 2 Turbo、Illustrious SDXL 与 Flux，内置显卡防崩护栏与零显存体验沙盒）。',
     },
     metadata: {
       categories: {
@@ -133,8 +133,8 @@ export async function buildMarketIndexObject(options = {}) {
       labels: {
         preview: {
           title: {
-            en: 'Preview',
-            zh: '内测预览',
+            en: 'Early Access',
+            zh: '抢先体验',
           },
         },
         comfyui: {
@@ -164,12 +164,12 @@ export async function buildMarketIndexObject(options = {}) {
       {
         name: String(pkg.name),
         title: {
-          en: 'Comfy Scratch Studio (Preview)',
-          zh: 'Comfy 积木工坊（内测版）',
+          en: 'Comfy Scratch Studio',
+          zh: 'Comfy 积木工坊',
         },
         description: {
-          en: 'Scratch-style block canvas for Krea 2 Turbo & Illustrious SDXL with live denoising stage, gallery, X/Y parameter sweeps, and zero-VRAM GPU sandbox.',
-          zh: '类 Scratch 模块化拼装 Krea 2 Turbo 与 Illustrious，内置实时去噪舞台、作品画廊、串行连抽/X-Y 对比网格与零显存体验沙盒（内测版）。',
+          en: 'Scratch-style block canvas for Krea 2 Turbo, Illustrious SDXL & Flux with Director Board, storyboard tabs, live denoising stage, gallery, X/Y sweeps, and zero-VRAM GPU sandbox (0.x Early Access).',
+          zh: '类 Scratch 模块化编排 Krea 2 Turbo、Illustrious SDXL 与 Flux，内置构图导演板、多分镜标签、实时去噪舞台、作品画廊与零显存体验沙盒（0.x 公开抢先体验版，升级保留资产）。',
         },
         icon: inlineIconDataUrl,
         author,

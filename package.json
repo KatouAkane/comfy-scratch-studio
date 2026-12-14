@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-comfy-scratch",
   "version": "0.3.0",
-  "description": "[Preview] Scratch-style modular ComfyUI studio for DeepSeek Harness (Krea 2 Turbo & Illustrious, CUDA/ROCm guardrails & zero-VRAM GPU sandbox)",
+  "description": "Scratch-style modular ComfyUI studio (Early Access v0.3.0: Krea 2 Turbo, Illustrious SDXL & Flux, hardware guardrails, zero-VRAM GPU sandbox, MCP & standalone desktop)",
   "type": "module",
   "license": "PolyForm-Noncommercial-1.0.0",
   "author": "KatouAkane",
@@ -24,6 +24,9 @@
     "krea2",
     "illustrious",
     "sdxl",
+    "flux",
+    "mcp",
+    "antigravity",
     "rocm",
     "cuda",
     "lora"

@@ -241,7 +241,7 @@ function buildQuickStartTxt(version) {
     '========================================================================',
     'Required Notice: Copyright (c) 2026 KatouAkane (https://github.com/KatouAkane/comfy-scratch-studio). 本软件采用 PolyForm-Noncommercial-1.0.0 非商业协议免费发布，严禁任何闲鱼/淘宝售卖、付费整合包捆绑或收费代装。如您付费购得请立即退款举报！',
     '',
-    '这是 DSH NEXT 插件包。独立桌面版和通用 MCP 版请从同一发行页下载。',
+    '版本定位：当前处于 0.x 公开抢先体验阶段（Early Access），面向全体创作者持续演进迭代，升级版本完整保留既有画廊作品、模板与自制积木。这是 DSH NEXT 插件包；独立桌面版和通用 MCP 版请从同一发行页下载。',
     '',
     '【方式一：在 DSH NEXT 软件内直接安装 / 更新（推荐）】',
     '1. 在「DSH NEXT -> 设置 -> 插件 -> 安装」粘贴官方最新版直链（或直接选择本目录内的 `' +
