@@ -87,7 +87,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --exclude tests/postbuild/**",
+    "test": "vitest run --exclude \"tests/postbuild/**\"",
     "build": "node scripts/build.mjs",
     "build:agy": "node scripts/build-agy.mjs",
     "build:standalone": "node scripts/build-standalone.mjs",
