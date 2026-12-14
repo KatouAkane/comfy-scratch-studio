@@ -58,7 +58,7 @@ import {
 } from './env-security.js';
 import { extractWorkspaceReferenceInputPath, GalleryLibrary } from './gallery-library.js';
 import { LoraHub, resolveSystemEnvProxyUrl, type LoraSourceEndpoints } from './lora-hub.js';
-import { readFileWithinRealRoot } from './network-security.js';
+import { canonicalTmpdir, readFileWithinRealRoot } from './network-security.js';
 import { PresetLibrary } from './preset-library.js';
 import { ProcessManager } from './process-manager.js';
 import { QueueScheduler } from './queue-scheduler.js';
@@ -200,7 +200,7 @@ export function createHostRuntime(
       return deps.runtimeTempDir
         ? path.join(deps.runtimeTempDir, 'ComfyUI-Shared-Twin')
         : path.join(
-            os.tmpdir(),
+            canonicalTmpdir(),
             process.env.VITEST
               ? `dsh-comfy-scratch-shared-twin-${process.pid}`
               : 'dsh-comfy-scratch-shared-twin',
@@ -232,7 +232,7 @@ export function createHostRuntime(
     const twinFallbackRoot = deps.runtimeTempDir
       ? path.resolve(deps.runtimeTempDir, 'ComfyUI-Shared-Twin')
       : path.resolve(
-          os.tmpdir(),
+          canonicalTmpdir(),
           process.env.VITEST
             ? `dsh-comfy-scratch-shared-twin-${process.pid}`
             : 'dsh-comfy-scratch-shared-twin',

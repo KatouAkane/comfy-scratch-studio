@@ -3,11 +3,12 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import dns from 'node:dns/promises';
-import { constants as fsConstants, createWriteStream, type Stats, type BigIntStats, type WriteStream } from 'node:fs';
+import { constants as fsConstants, createWriteStream, realpathSync, type Stats, type BigIntStats, type WriteStream } from 'node:fs';
 import { access, lstat, mkdir, open, realpath, rename, rm, stat, unlink, type FileHandle } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -26,6 +27,15 @@ export const DEFAULT_MAX_REDIRECTS = 5;
 export const MAX_RASTER_DIMENSION = 16_384;
 export const MAX_RASTER_PIXELS = 67_108_864; // 64 MP decode resource ceiling (R1-04)
 export const MAX_PNG_INFLATED_BYTES = 128 * 1024 * 1024;
+
+export function canonicalTmpdir(): string {
+  const raw = os.tmpdir();
+  try {
+    return realpathSync.native(raw);
+  } catch {
+    return raw;
+  }
+}
 
 export const SAFE_IMAGE_RESPONSE_HEADERS: Readonly<Record<string, string>> = {
   'x-content-type-options': 'nosniff',

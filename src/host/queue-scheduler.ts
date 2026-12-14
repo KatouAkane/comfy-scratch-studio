@@ -59,6 +59,7 @@ import {
   resolveIsolatedFrozenStagingRoot,
 } from './mask-inspector.js';
 import {
+  canonicalTmpdir,
   getCommittedWeightRecord,
   isPathInsideRoot,
   materializeImmutablePinnedFileWithinRealRoot,
@@ -1178,7 +1179,7 @@ export class QueueScheduler {
         return configured;
       } catch {
         return path.join(
-          os.tmpdir(),
+          canonicalTmpdir(),
           process.env.VITEST
             ? `dsh-comfy-scratch-shared-twin-${process.pid}`
             : 'dsh-comfy-scratch-shared-twin',

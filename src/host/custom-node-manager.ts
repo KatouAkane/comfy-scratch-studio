@@ -32,6 +32,7 @@ import {
   type BootstrapSubprocessRunner,
 } from './bootstrap-provisioner.js';
 import {
+  canonicalTmpdir,
   isPathInsideRoot,
   performSafeHttpRequest,
   readFileWithinRealRoot,
@@ -1435,7 +1436,7 @@ export class CustomNodeManager {
     const pypiIndex = this.opts.pypiIndexUrl ?? 'https://pypi.tuna.tsinghua.edu.cn/simple';
 
     const baseCustomNodesDir = path.resolve(ticket.customNodesDir);
-    const stagingParent = path.join(os.tmpdir(), `dsh-cnode-stage-${ticket.ticketId}`);
+    const stagingParent = path.join(canonicalTmpdir(), `dsh-cnode-stage-${ticket.ticketId}`);
 
     try {
       await mkdir(baseCustomNodesDir, { recursive: true });

@@ -67,6 +67,7 @@ import { verifyGgufFile } from './gguf-security.js';
 import { verifySafetensorsFile } from './lora-hub.js';
 import {
   atomicReplaceFileWithBackup,
+  canonicalTmpdir,
   isPathInsideRoot,
   performSafeHttpRequest,
   recordCommittedWeightFile,
@@ -2846,7 +2847,7 @@ export class BootstrapProvisioner {
                 '受管部署入口凭据缺少绑定到受信发行归档的依赖清单摘要（requirements.txt），已拒绝执行 pip 安装器。',
               );
             }
-            const reqStageDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-comfy-reqs-'));
+            const reqStageDir = await mkdtemp(path.join(canonicalTmpdir(), 'dsh-comfy-reqs-'));
             try {
               const { controlledRequirementsPath } = await verifyAndStageTrustedReleaseDependencyFiles({
                 comfyCodeDir: ticket.comfyCodeDir,

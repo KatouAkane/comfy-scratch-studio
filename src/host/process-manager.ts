@@ -18,6 +18,7 @@ import {
   resolveDistroLayout,
   type ParsedExtraModelPaths,
 } from './distro-detector.js';
+import { canonicalTmpdir } from './network-security.js';
 import {
   EnvSecurityError,
   type ExecutionTrustContext,
@@ -547,7 +548,7 @@ export class ProcessManager {
     this.dshHome = options.dshHome;
     this.trustContext = options.trustContext;
     this.runtimeTempDir =
-      options.runtimeTempDir ?? path.join(os.tmpdir(), 'comfy-scratch-runtime');
+      options.runtimeTempDir ?? path.join(canonicalTmpdir(), 'comfy-scratch-runtime');
     this.coldStartTimeoutMs = Math.max(200, options.coldStartTimeoutMs ?? 60_000);
     const defaultRestartTimeout =
       options.settings.hardwareProfile === 'cuda_nvidia' ? 30_000 : 8_000;

@@ -3,6 +3,7 @@ import { isVideo, safeVideoTile } from '../compiler/motion.js';
 import { creativeFootprint } from '../shared/twin-profiles.js';
 import { creativeNodes } from '../shared/creative-nodes.js';
 import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -389,7 +390,13 @@ export class Rx9070XtSimulator {
     }
 
     if (!this.sandboxSharedDir) {
-      this.sandboxSharedDir = await mkdtemp(path.join(os.tmpdir(), 'comfy-scratch-rx9070xt-'));
+      let baseTmp = os.tmpdir();
+      try {
+        baseTmp = realpathSync.native(baseTmp);
+      } catch {
+        // Fallback to raw os.tmpdir() if unavailable
+      }
+      this.sandboxSharedDir = await mkdtemp(path.join(baseTmp, 'comfy-scratch-rx9070xt-'));
       this.ownsSandboxDir = true;
     }
     await mkdir(this.outputDir, { recursive: true });

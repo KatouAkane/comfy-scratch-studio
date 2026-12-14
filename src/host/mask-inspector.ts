@@ -23,6 +23,7 @@ import type {
   ScratchWorkspaceAst,
 } from '../shared/index.js';
 import {
+  canonicalTmpdir,
   isPathInsideRoot,
   PathBoundaryViolationError,
   readFileWithinRealRoot,
@@ -297,7 +298,7 @@ export function resolveIsolatedFrozenStagingRoot(
     .update(process.platform === 'win32' ? resolvedSource.toLowerCase() : resolvedSource)
     .digest('hex')
     .slice(0, 16);
-  return path.join(os.tmpdir(), 'dsh-comfy-scratch-frozen-inputs', sourceBucket);
+  return path.join(canonicalTmpdir(), 'dsh-comfy-scratch-frozen-inputs', sourceBucket);
 }
 
 interface PersistedSnapshotLocation {
