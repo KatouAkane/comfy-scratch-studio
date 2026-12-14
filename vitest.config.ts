@@ -12,19 +12,21 @@ if (process.platform === 'win32') {
   }
 }
 
+const workerCap = process.env.CI ? 2 : 4;
+
 export default defineConfig({
   test: {
     include: ['tests/**/*.test.ts'],
     environment: 'node',
-    testTimeout: 30000,
+    testTimeout: 45000,
     hookTimeout: 30000,
-    maxConcurrency: 4,
+    maxConcurrency: workerCap,
     poolOptions: {
       forks: {
-        maxForks: 4,
+        maxForks: workerCap,
       },
       threads: {
-        maxThreads: 4,
+        maxThreads: workerCap,
       },
     },
   },

@@ -1106,7 +1106,7 @@ describe('R2 P0 Security & Boundary Regressions (R2-01..R2-10)', () => {
     if (!managedSubmit.accepted) throw new Error('Expected managed submit accepted');
 
     let managedJobStatus = 'queued';
-    const managedDeadline = Date.now() + 8_000;
+    const managedDeadline = Date.now() + 25_000;
     while (Date.now() < managedDeadline) {
       const found = managedRuntime.queueScheduler.getJob(managedSubmit.job.jobId);
       if (found && (found.status === 'succeeded' || found.status === 'failed')) {

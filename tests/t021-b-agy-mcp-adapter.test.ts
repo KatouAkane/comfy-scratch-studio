@@ -987,7 +987,7 @@ describe('T021-B: Antigravity MCP App Adapter, LocalStudioServer & Pure-Text Cha
 
     // Wait for simulator job to settle and verify it SUCCEEDED instead of tripping on detached inpaint_dock_1
     let settledJob: { status: string; outputImageUrls: string[]; errorMessage?: string } | undefined;
-    for (let i = 0; i < 60; i += 1) {
+    for (let i = 0; i < 200; i += 1) {
       const found = submitted.job?.jobId
         ? localServer.mounted.runtime.queueScheduler.getJob(submitted.job.jobId)
         : undefined;

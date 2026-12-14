@@ -288,6 +288,8 @@ describe('T021-D local bridge', () => {
     const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
     expect((await reader.read()).value).toContain('event: snapshot');
     await delay(150);
+    server.server.setTimeout(0);
+    server.server.requestTimeout = 60_000;
     expect((await request('settings', { belowNormalPriority: false })).ok).toBe(true);
     let updates = '';
     while (!updates.includes('event: settings_updated')) {
@@ -296,8 +298,6 @@ describe('T021-D local bridge', () => {
       updates += chunk.value;
     }
     expect(updates).toContain('event: settings_updated');
-    server.server.setTimeout(0);
-    server.server.requestTimeout = 60_000;
     const slots = await Promise.all(Array.from({ length: 31 }, open));
     expect(slots.every((response) => response.status === 200)).toBe(true);
     expect((await open()).status).toBe(429);
