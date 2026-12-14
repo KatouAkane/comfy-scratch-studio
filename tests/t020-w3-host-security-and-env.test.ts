@@ -615,7 +615,7 @@ describe('W3-08 [P1]: Bootstrap auto-heal preserves real, mixed, unreadable, or 
       process.platform === 'win32'
         ? path.join(targetDir, '.venv', 'Scripts', 'python.exe')
         : path.join(targetDir, '.venv', 'bin', 'python');
-    const preciousFile = path.join(targetDir, '.venv', 'Scripts', 'custom-user-note.txt');
+    const preciousFile = path.join(path.dirname(venvPy), 'custom-user-note.txt');
     // Create a directory at `python.exe` so opening it as a file yields an IO error / non-file!
     await mkdir(venvPy, { recursive: true });
     await writeFile(preciousFile, 'do not wipe', 'utf8');

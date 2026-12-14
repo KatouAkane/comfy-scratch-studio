@@ -13,7 +13,7 @@ permissions:
 jobs:
   build-and-release:
     name: Gate Check, Pack Installer & Publish Release
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -40,10 +40,10 @@ jobs:
 
       - name: Publish to npm registry (OIDC Trusted Publisher with provenance, or NPM_TOKEN fallback)
         if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
         env:
           LEGACY_NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          npm install -g npm@latest
           TAG_ARGS="--access public --provenance"
           if echo "${GITHUB_REF_NAME}" | grep -q '-'; then
             TAG_ARGS="${TAG_ARGS} --tag beta"
@@ -51,7 +51,7 @@ jobs:
           if [ -n "${LEGACY_NPM_TOKEN}" ]; then
             npm config set "//registry.npmjs.org/:_authToken" "${LEGACY_NPM_TOKEN}"
           fi
-          npm publish --registry https://registry.npmjs.org ${TAG_ARGS} || {
+          npx --yes npm@latest publish --registry https://registry.npmjs.org ${TAG_ARGS} || {
             echo "::warning::npm publish skipped or Trusted Publisher not bound yet; GitHub Release artifacts will still be published."
             exit 0
           }
