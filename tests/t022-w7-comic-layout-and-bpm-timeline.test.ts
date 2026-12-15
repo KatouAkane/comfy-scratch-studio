@@ -58,6 +58,29 @@ it('reads ID3v2 TBPM and estimates untagged Layer III side information',()=>{
 const shots=(['safe_720p','balanced_864p','high_1080p'] as const).map((tier,i)=>({
   tier,shotCode:'S'+i,tabId:String(i),titleZh:'镜头',notesZh:'对白'
 }));
+
+it('counts six eighths per 6/8 bar at quarter-note BPM without changing simple meters',()=>{
+  const heads=[0,250,500,750,1000,1250];
+  const ticks=heads.map(()=>shots[0]!);
+  const clock=alignBpmTimeline(ticks,{bpm:120,timeSignature:'6/8',beatsPerShot:1});
+  expect(clock.map(row=>row.startSec*1000)).toEqual(heads);
+  expect(clock[5]?.endSec).toBe(1.5);
+  expect(alignBpmTimeline(shots,{bpm:120,timeSignature:'4/4'})[0]?.durationSec).toBe(2);
+  expect(alignBpmTimeline(shots,{bpm:120,timeSignature:'3/4',beatsPerShot:3})[0]?.durationSec).toBe(1.5);
+  const grid={schema:'MuseWish/beat-grid/1',bpm:120,time_sig:'6/8',
+    beats:heads.map((ms,i)=>({bar:1,beat:i+1,ms})),bars:[{bar:1,ms:0}]};
+  for(const input of [grid,{...grid,sections:[{beats:grid.beats},{bars:1}]},
+      {...grid,section_cuts:[{start_ms:0,end_ms:1500},{start_ms:1500,end_ms:3000}]},
+      {blueprint:{time_signature:'6/8',beats_per_bar:6,bpm:120,sections:[{bars:1}]}}]){
+    const t=alignBpmTimeline(shots,{beatGridJson:JSON.stringify(input)});
+    expect(t.map(row=>row.startSec)).toEqual([0,1.5,3]);
+    expect(t[0]).toMatchObject({beats:6,durationSec:1.5,frameCount:25});
+    expect(timelineFiles(t).srt).toContain('00:00:01,500 --> 00:00:03,000');
+  }
+  const tail=alignBpmTimeline(Array.from({length:100},()=>shots[0]!),{bpm:137,timeSignature:'6/8'});
+  expect(tail[99]?.endSec).toBe(600*30/137);
+});
+
 it('keeps exact timestamps and clamps to each tier, including nested grids',()=>{
   const grid={bpm:90,timeSignature:'3/4',sections:[{bars:2,lyricsLines:['甲','乙']}]};
   const nested={blueprint:{bpm:90,time_sig:'3/4',sections:[{bars:2,lyrics_lines:['甲','乙']}]}};
