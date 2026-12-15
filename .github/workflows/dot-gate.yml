@@ -1,0 +1,31 @@
+name: Dot Gate (dsh-plugin-comfy-scratch)
+
+on:
+  push:
+    branches:
+      - "dot/**"
+  pull_request:
+    branches:
+      - "main"
+      - "dot/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dot-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci
+      - run: npm run check
