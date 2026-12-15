@@ -1,0 +1,48 @@
+#!/usr/bin/env sh
+# SE-Collab Pre-Push Safety Guard:
+# 1. Blocks pushes to 'main'/'master' on *-dot shadow repositories unless SE_ALLOW_DOT_MAIN_SYNC=1 (forces Dot cloud agents onto dot/* branches).
+# 2. Blocks accidental secret/PAT leaks (github_pat_, ghp_, gho_, sk-proj-) in pushed commits.
+
+set -eu
+
+remote_name="${1:-origin}"
+remote_url="${2:-}"
+zero_sha="0000000000000000000000000000000000000000"
+
+is_dot_shadow=0
+case "$remote_url" in
+  *-dot.git|*-dot|*-dot/*) is_dot_shadow=1 ;;
+esac
+if [ "${DOT_CLOUD_SANDBOX:-0}" = "1" ]; then
+  is_dot_shadow=1
+fi
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -z "${local_ref:-}" ] && continue
+
+  if [ "$is_dot_shadow" = "1" ] && [ "${SE_ALLOW_DOT_MAIN_SYNC:-0}" != "1" ]; then
+    case "$remote_ref" in
+      refs/heads/dot/*) ;;
+      *)
+        echo "[SE-GUARD BLOCKED] Direct push or delete to '$remote_ref' on Dot shadow repo ($remote_url) is FORBIDDEN." >&2
+        echo "Cloud Dot agents MUST push exclusively to checkpoint branches matching 'dot/<gate-slug>' (e.g. git push -u origin dot/g1-stage1-protocols)." >&2
+        exit 1
+        ;;
+    esac
+  fi
+
+  if [ "$local_sha" != "$zero_sha" ]; then
+    if [ "$remote_sha" = "$zero_sha" ]; then
+      base_rev=$(git rev-list --max-parents=0 "$local_sha" | tail -n 1)
+      range="${base_rev}..${local_sha}"
+    else
+      range="${remote_sha}..${local_sha}"
+    fi
+    if git log -p "$range" 2>/dev/null | grep -E '^\+.*(github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|sk-(proj|live)-[A-Za-z0-9_-]{20,})' >/dev/null 2>&1; then
+      echo "[SE-GUARD BLOCKED] Potential GitHub PAT or API secret detected in commits ($range). Scrub credentials before pushing." >&2
+      exit 1
+    fi
+  fi
+done
+
+exit 0
