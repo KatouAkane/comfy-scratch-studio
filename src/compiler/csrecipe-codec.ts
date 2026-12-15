@@ -1,3 +1,4 @@
+import { NOOB_IPA, usesMark1 } from '../shared/creative-nodes.js';
 import { randomUUID } from 'node:crypto';
 import { CURATED_BASE_MODEL_PACKS, isBootstrapModelPackId, isCuratedCustomNodeId,
   type CuratedCustomNodeId, type CustomMacroRecord, type ScratchWorkspaceAst } from '../shared/index.js';
@@ -25,6 +26,7 @@ export function recipeDependencies(ast: ScratchWorkspaceAst) {
   const result = expandCustomMacroGroups(ast);
   assert(!result.diagnostics.length);
   const topology = collectActiveWorkflowTopology(expandWorkspaceMacros(result.workspace));
+  const xl = topology.modelLoaders.find(b => b.kind === 'model_illustrious_loader');
   const nodes = new Set<CuratedCustomNodeId>();
   const weights = new Set<string>();
   const loras = new Set<string>();
@@ -37,7 +39,10 @@ export function recipeDependencies(ast: ScratchWorkspaceAst) {
     }
     if (kind === 'reference_character_lock' && topology.arch === 'illustrious' && p.engineMode!=='native_latent_guide') {
       nodes.add('comfyui_ipadapter_plus');
-      if (!p.ipadapterFile) weights.add('ip-adapter-plus-face_sdxl_vit-h.safetensors');
+      // Match the compiler's implicit projection. The generic ViT-H pack cannot
+      // satisfy a MARK1 + bigG reference; its files should not be recommended.
+      if (!p.ipadapterFile) weights.add(xl && usesMark1(xl.params, p)
+        ? NOOB_IPA.toLowerCase() : 'ip-adapter-plus-face_sdxl_vit-h.safetensors');
     }
     if (kind === 'detailer_face_refine' && p.engineMode === 'impact_pack_yolo') nodes.add('comfyui_impact_pack');
     if (kind === 'controlnet_guidance' && ['openpose_dw','depth_anything_v2','lineart_anime'].includes(String(p.preprocessor)))
