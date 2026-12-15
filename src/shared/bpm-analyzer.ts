@@ -116,17 +116,25 @@ export function estimateBpmFromMp3(b:Uint8Array) {
 type Args=Record<string,unknown>;
 export function parseBeatGridJson(raw:string) {
   const json=JSON.parse(raw);
-  const grid=json.blueprint??json, timeSignature=grid.timeSignature??grid.time_sig??'4/4';
+  const grid=json.blueprint??json, timeSignature=grid.timeSignature??grid.time_signature??grid.time_sig??'4/4';
   if(!['4/4','3/4','6/8'].includes(timeSignature)) throw Error('无效拍号');
-  const beatsPerBar=grid.beatsPerBar??parseInt(timeSignature,10);
+  const beatsPerBar=grid.beatsPerBar??grid.beats_per_bar??parseInt(timeSignature,10);
   if(!Number.isInteger(beatsPerBar)||beatsPerBar<1||beatsPerBar>32) throw Error('无效小节拍数');
-  const sections=(grid.sections??[]).map((s:Args)=>{
-    const beats=s.beats??Number(s.bars??1)*beatsPerBar;
+  const protocol=grid.schema==='MuseWish/beat-grid/1'||json.schema==='MuseWish/beat-grid/1';
+  const bpm=tempo(grid.bpm);
+  const unitMs=(timeSignature==='6/8'?30_000:60_000)/bpm;
+  const cuts=protocol&&Array.isArray(grid.section_cuts)?grid.section_cuts:[];
+  const sections=(grid.sections??cuts).map((s:Args)=>{
+    // Version 1 exports may contain beat heads instead of a scalar count, or cuts only.
+    const count=protocol&&Array.isArray(s.beats)?s.beats.length:s.beats;
+    const cutBeats=protocol&&typeof s.start_ms==='number'&&typeof s.end_ms==='number'
+      ?(s.end_ms-s.start_ms)/unitMs:undefined;
+    const beats=count??(s.bars===undefined?cutBeats:undefined)??Number(s.bars??1)*beatsPerBar;
     if(typeof beats!=='number'||!Number.isFinite(beats)||beats<=0) throw Error('无效段落拍数');
     const lyrics=s.lyricsLines??s.lyrics_lines;
     return {id:String(s.id??''),label:String(s.label??''),beats,lyricsLines:Array.isArray(lyrics)?lyrics.map(String):[]};
   }) as {id:string;label:string;beats:number;lyricsLines:string[]}[];
-  return {bpm:tempo(grid.bpm),timeSignature,beatsPerBar,sections};
+  return {bpm,timeSignature,beatsPerBar,sections};
 }
 
 const frameCap=(tier:HardwareTierId)=>({safe_720p:33,balanced_864p:49,high_1080p:65}[tier]??33);
@@ -141,14 +149,17 @@ export function alignBpmTimeline(shots:Shot[],a:Args){
   if(typeof fps!=='number'||![8,12,16,24].includes(fps)) throw Error('帧率无效');
   const list=a.shotBeats;
   if(list!==undefined&&(!Array.isArray(list)||list.length!==shots.length)) throw Error('每镜拍数列表与分镜数不一致');
+  // MuseWish/beat-grid/1 uses quarter-note BPM; the numerator counts written notes.
+  // Convert cumulative positions, never rounded per-shot frame or millisecond durations.
+  const secondsAt=(beat:number)=>beat*(grid.timeSignature==='6/8'?30:60)/grid.bpm;
   let offset=0;
   return shots.map((shot,i)=>{
     const section=grid.sections[i];
-    const beats=Array.isArray(list)?list[i]:a.beatsPerShot??section?.beats??4;
+    const beats=Array.isArray(list)?list[i]:a.beatsPerShot??section?.beats??(grid.timeSignature==='6/8'?grid.beatsPerBar:4);
     if(typeof beats!=='number'||!Number.isFinite(beats)||beats<.01||beats>4096) throw Error('每镜拍数无效');
-    const startSec=offset*60/grid.bpm;
+    const startSec=secondsAt(offset);
     offset+=beats;
-    const endSec=offset*60/grid.bpm,durationSec=beats*60/grid.bpm;
+    const endSec=secondsAt(offset),durationSec=secondsAt(beats);
     const frameCount=safeFrameCount(durationSec,fps,shot.tier);
     const clampedByTier=durationSec*fps>frameCap(shot.tier);
     const actualClipSec=frameCount/fps;
