@@ -114,6 +114,19 @@ export function estimateBpmFromMp3(b:Uint8Array) {
 }
 
 type Args=Record<string,unknown>;
+// Only carry timing and display fields from versioned grids. Never spread opaque
+// project metadata into the shot timeline or send it as a command.
+function gridRows(value:unknown, fields:readonly string[]):Args[] {
+  if(!Array.isArray(value)) return [];
+  return value.filter(v=>v && typeof v==='object' && !Array.isArray(v)).map(v=>{
+    const row:Args={};
+    for(const key of fields){
+      const x:unknown=v[key];
+      if(typeof x==='string'||typeof x==='boolean'||(typeof x==='number'&&Number.isFinite(x))) row[key]=x;
+    }
+    return row;
+  });
+}
 export function parseBeatGridJson(raw:string) {
   const json=JSON.parse(raw);
   const grid=json.blueprint??json, timeSignature=grid.timeSignature??grid.time_signature??grid.time_sig??'4/4';
@@ -123,18 +136,40 @@ export function parseBeatGridJson(raw:string) {
   const protocol=grid.schema==='MuseWish/beat-grid/1'||json.schema==='MuseWish/beat-grid/1';
   const bpm=tempo(grid.bpm);
   const unitMs=(timeSignature==='6/8'?30_000:60_000)/bpm;
-  const cuts=protocol&&Array.isArray(grid.section_cuts)?grid.section_cuts:[];
-  const sections=(grid.sections??cuts).map((s:Args)=>{
+  const beats=protocol?gridRows(grid.beats,['bar','beat','ms','accent']):[];
+  const cuts=protocol?gridRows(grid.section_cuts,['id','label','start_ms','end_ms','energy','motion','climax']):[];
+  const source=grid.sections??[];
+  if(!Array.isArray(source)) throw Error('无效段落列表');
+  const inferred=new Map<number,number>();
+  if(!source.length&&!cuts.length){
+    for(const head of beats){
+      if(typeof head.bar==='number'&&Number.isInteger(head.bar)&&head.bar>0)
+        inferred.set(head.bar,(inferred.get(head.bar)??0)+1);
+    }
+  }
+  const byBar=Array.from(inferred,([bar,n])=>({id:String(bar),beats:n}));
+  const sections=(source.length?source:cuts.length?grid.section_cuts:byBar).map((s:Args)=>{
     // Version 1 exports may contain beat heads instead of a scalar count, or cuts only.
     const count=protocol&&Array.isArray(s.beats)?s.beats.length:s.beats;
-    const cutBeats=protocol&&typeof s.start_ms==='number'&&typeof s.end_ms==='number'
+    const exact=protocol&&typeof s.start_ms==='number'&&typeof s.end_ms==='number'
       ?(s.end_ms-s.start_ms)/unitMs:undefined;
+    // Independently rounded millisecond endpoints can differ from the clock by up to 1 ms.
+    const cutBeats=exact!==undefined&&Math.abs(exact-Math.round(exact))*unitMs<=1
+      ?Math.round(exact):exact;
     const beats=count??(s.bars===undefined?cutBeats:undefined)??Number(s.bars??1)*beatsPerBar;
     if(typeof beats!=='number'||!Number.isFinite(beats)||beats<=0) throw Error('无效段落拍数');
     const lyrics=s.lyricsLines??s.lyrics_lines;
     return {id:String(s.id??''),label:String(s.label??''),beats,lyricsLines:Array.isArray(lyrics)?lyrics.map(String):[]};
   }) as {id:string;label:string;beats:number;lyricsLines:string[]}[];
-  return {bpm,timeSignature,beatsPerBar,sections};
+  return {bpm,timeSignature,beatsPerBar,sections,...(protocol?{
+    schema:'MuseWish/beat-grid/1',
+    beats, bars:gridRows(grid.bars,['bar','ms','chord']), section_cuts:cuts,
+    impact_peaks_ms:Array.isArray(grid.impact_peaks_ms)?grid.impact_peaks_ms.filter(
+      (ms:unknown)=>typeof ms==='number'&&Number.isFinite(ms)&&ms>=0):[],
+    words:gridRows(grid.words,['start_ms','end_ms','text','reading','pitch','line','lang','section']),
+    ...(typeof grid.duration_ms==='number'&&Number.isFinite(grid.duration_ms)&&grid.duration_ms>=0
+      ?{duration_ms:grid.duration_ms}:{}),
+  }:{})};
 }
 
 const frameCap=(tier:HardwareTierId)=>({safe_720p:33,balanced_864p:49,high_1080p:65}[tier]??33);
