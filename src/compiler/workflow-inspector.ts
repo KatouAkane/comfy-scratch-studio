@@ -1,4 +1,4 @@
-import { creativeNodes } from '../shared/creative-nodes.js';
+import { creativeNodes, frozenDenoiseNode, FROZEN_DENOISE_REASON } from '../shared/creative-nodes.js';
 import { isVideo, videoDiagnostics, videoLimits } from './motion.js';
 import { safeWeight } from './creative-guards.js';
 import {
@@ -82,6 +82,7 @@ export type WorkflowInspectErrorCode =
   | 'E_WORKFLOW_PNG_COMPRESSED_UNSUPPORTED'
   | 'E_WORKFLOW_PNG_META_BUDGET_EXCEEDED'
   | 'E_WORKFLOW_INVALID_JSON'
+  | 'E_WORKFLOW_FROZEN_DENOISE'
   | 'E_WORKFLOW_UNRECOGNIZED_SCHEMA';
 
 export class WorkflowInspectError extends Error {
@@ -731,6 +732,9 @@ function followPromptTextUpstream(
   if (node.class_type === 'CLIPTextEncode') {
     return typeof node.inputs.text === 'string' ? node.inputs.text.trim() : '';
   }
+  if (node.class_type === 'ConditioningConcat') {
+    return followPromptTextUpstream(graph, node.inputs.conditioning_to, visited);
+  }
   if (node.class_type === 'ConditioningZeroOut') {
     return '';
   }
@@ -1230,6 +1234,11 @@ export function inspectAndSanitizeWildWorkflow(
   }
 
   // Branch B: Full X-Ray Inspection & Automatic Redline Sanitization over Wild ComfyUI Graph
+  // Check API graphs and normalized LiteGraph widgets before any sanitization
+  // drops a node and hides the reason a recipe would freeze.
+  if (frozenDenoiseNode(rawGraph) !== undefined) {
+    throw new WorkflowInspectError('E_WORKFLOW_FROZEN_DENOISE', 422, FROZEN_DENOISE_REASON);
+  }
   const entries = Object.entries(rawGraph);
   const findings: WorkflowHealthFinding[] = [];
   const strippedUnsafeWeights: string[] = [];
@@ -1560,6 +1569,25 @@ export function inspectAndSanitizeWildWorkflow(
       ? primarySampler.inputs.scheduler.trim()
       : tierDefaults.scheduler;
 
+  // Follow only the active sampler branch, never an unrelated disconnected encode.
+  const secondChunk = (link: unknown): string => {
+    const seen = new Set<string>();
+    while (Array.isArray(link) && typeof link[0] === 'string' && !seen.has(link[0])) {
+      seen.add(link[0]);
+      const current: ComfyNodeSpec | undefined = rawGraph?.[link[0]];
+      if (!current) break;
+      if (current.class_type === 'ConditioningConcat') {
+        return followPromptTextUpstream(rawGraph!, current.inputs.conditioning_from) ?? '';
+      }
+      if (current.class_type === 'ConditioningCombine') link = current.inputs.conditioning_1;
+      else if (/^ControlNetApply(?:Advanced)?$/.test(current.class_type)) {
+        link = Number(link[1]) === 1 ? current.inputs.negative : current.inputs.positive;
+      } else break;
+    }
+    return '';
+  };
+  const positiveTail = secondChunk(primarySampler?.inputs.positive);
+  const negativeTail = secondChunk(primarySampler?.inputs.negative);
   let positivePrompt =
     (primarySampler ? followPromptTextUpstream(rawGraph, primarySampler.inputs.positive) : null) ?? '';
   let negativePrompt =
@@ -1751,6 +1779,11 @@ export function inspectAndSanitizeWildWorkflow(
       const nextParams: Record<string, BlockParamValue> = { ...block.params };
       if (detectedBaseModel) {
         nextParams.ckptName = detectedBaseModel;
+        if (entries.some(([, n]) => n.class_type === 'ModelSamplingDiscrete' &&
+            n.inputs.sampling === 'v_prediction' && n.inputs.zsnr === true)) {
+          nextParams.sampling = 'v_prediction';
+          nextParams.zsnr = true;
+        }
       }
       if (
         detectedVaeModel &&
@@ -1776,6 +1809,8 @@ export function inspectAndSanitizeWildWorkflow(
           params: {
             ...block.params,
             tags: parsedTags.slice(0, 48),
+            text: positivePrompt,
+            ...(positiveTail ? { text2: positiveTail } : {}),
             narrativeText: positivePrompt,
           },
         };
@@ -1783,7 +1818,8 @@ export function inspectAndSanitizeWildWorkflow(
     } else if (block.kind === 'prompt_negative' && negativePrompt) {
       patchedBlocks[bid] = {
         ...block,
-        params: { ...block.params, negativeText: negativePrompt },
+        params: { ...block.params, negativeText: negativePrompt,
+          ...(negativeTail ? { text: negativePrompt, text2: negativeTail, tags: [] } : {}) },
       };
     } else if (block.kind === 'latent_canvas_size') {
       patchedBlocks[bid] = {
