@@ -2,6 +2,14 @@
 export const creativeNodes: Record<string, {
   output: string[]; title: string; note: string; inputs: string;
 }> = {
+  ModelSamplingDiscrete: {
+    output: ['MODEL'], title: '离散采样模式', note: '为 V-Pred 底座启用零终端信噪比。',
+    inputs: 'model:MODEL sampling:COMBO zsnr:BOOLEAN',
+  },
+  ConditioningConcat: {
+    output: ['CONDITIONING'], title: '双段条件拼接', note: '顺序拼接两段独立的文本编码。',
+    inputs: 'conditioning_to:CONDITIONING conditioning_from:CONDITIONING',
+  },
   DualCLIPLoader: {
     output: ['CLIP'], title: '双编码器', note: '共同编码画面描述。',
     inputs: 'clip_name1:COMBO clip_name2:COMBO type:COMBO',
@@ -59,3 +67,27 @@ export const creativeNodes: Record<string, {
     inputs: 'images:IMAGE filename_prefix:STRING fps:FLOAT lossless:BOOLEAN quality:INT method:COMBO',
   },
 };
+
+/** Explicit recipe fields take priority; old recipes may only name the model. */
+type OpenParams = Readonly<Record<string, unknown>>;
+export function usesVPrediction(p: OpenParams): boolean {
+  if (p.sampling !== undefined && p.sampling !== 'auto') return p.sampling === 'v_prediction';
+  const file = String(p.ckptName ?? '').split(/[\\/]/).pop() ?? '';
+  return /noobai[-_ .]*xl[-_ .]*v[-_ .]*pred(?:iction)?(?:[-_ .]|$)/i.test(file);
+}
+
+export const NOOB_IPA = 'noobIPAMARK1_mark1.safetensors';
+export const BIG_G_VISION = 'CLIP-ViT-bigG-14-laion2B-39B-b160k.safetensors';
+export function usesMark1(loader: OpenParams, reference: OpenParams): boolean {
+  if (reference.ipadapterFile) return /(?:^|[\\/])noobipamark1(?:[_ .-]|$)/i.test(String(reference.ipadapterFile));
+  return usesVPrediction(loader) && /noobai/i.test(String(loader.ckptName));
+}
+
+/** The combination freezes denoising; check the actual graph, not only editor flags. */
+export function frozenDenoiseNode(graph: Readonly<Record<string, { class_type: string; inputs: OpenParams }>>) {
+  const nodes = Object.entries(graph);
+  if (!nodes.some(([, n]) => n.class_type === 'ModelSamplingDiscrete' &&
+      n.inputs.sampling === 'v_prediction' && [true, 1, 'true', '1'].includes(n.inputs.zsnr as boolean | number | string))) return;
+  return nodes.find(([, n]) => n.class_type === 'DifferentialDiffusion')?.[0];
+}
+export const FROZEN_DENOISE_REASON = 'V-Pred (ZSNR) 不能与 DifferentialDiffusion 共用，否则去噪可能停滞。';
