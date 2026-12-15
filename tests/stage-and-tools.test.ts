@@ -256,6 +256,22 @@ afterEach(async () => {
 });
 
 describe('T005: Preview Stage, Option B Pop-out, Deadlock Recovery & DeepSeek Agent Tools', () => {
+  it('limits federation to an authenticated, read-only health projection', async () => {
+    const harness = createHostTestHarness();
+    activeDisposers.push(() => harness.dispose());
+    const endpoint = '/comfy-scratch/api/health';
+    const probe = endpoint + '?federation=1';
+    expect((await harness.request('GET', probe, undefined, {})).res.statusCode).toBe(401);
+    const { res } = await harness.request('GET', probe);
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({
+      ok: true, service: 'comfy-scratch-studio', version: expect.any(String),
+      backendState: expect.any(String), queueDepth: 0, idleQueueDepth: 0, busy: false,
+    });
+    const full = (await harness.request('GET', endpoint)).res.json();
+    expect(full).toMatchObject({ ok: true, activeWorkspaceId: expect.any(String) });
+  });
+
   it('registers all 7 DeepSeek Agent Tools with dsh-tools JSON Schema compliance, pure-text render & clean disposal', async () => {
     const harness = createHostTestHarness();
     activeDisposers.push(() => harness.dispose());
