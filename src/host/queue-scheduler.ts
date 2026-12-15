@@ -1,3 +1,4 @@
+import { requestLoopbackRelease } from './loopback-federation.js';
 import { expandCustomMacroGroups } from '../compiler/macro-expander.js';
 import { isVideo, videoDiagnostics } from '../compiler/motion.js';
 import { safeWeight } from '../compiler/creative-guards.js';
@@ -3430,6 +3431,38 @@ export class QueueScheduler {
         );
       }
       entry.comfyPrompt = effectivePrompt;
+
+      // No peer traffic for previews, simulators, remote sessions or other ports.
+      // Check after local validation, before the first /prompt. Never auto-retry a busy peer.
+      if (this.settings.simulatorMode === 'disabled' && !this.processManager.remoteAttached) {
+        const courtesy = await requestLoopbackRelease({
+          local: this.getRemoteBackend?.() === undefined,
+          baseUrl: this.comfyClient.baseUrl,
+          vramGb: this.getVramGb?.(),
+          measureGb: async signal => {
+            const stats = await this.comfyClient.getSystemStats(signal);
+            return (stats.devices?.[0]?.vram_total ?? 0) / 2 ** 30;
+          },
+          cancelled: () => runControl.settled || runControl.cancelRequested || this.disposed
+            || runControl.deadlockOwned || runControl.wsClosedBeforeSubmit,
+        });
+        if (runControl.deadlockOwned) {
+          await donePromise;
+          return;
+        }
+        if (runControl.settled || runControl.cancelRequested || this.disposed) {
+          if (!runControl.settled) runControl.finish('cancelled');
+          return;
+        }
+        if (runControl.wsClosedBeforeSubmit) {
+          runControl.finish('failed', 'ComfyUI WebSocket 连接在提交任务前意外断开');
+          return;
+        }
+        if (courtesy === 'busy') {
+          runControl.finish('failed', 'MuseWish 正在使用显存，未向 ComfyUI 提交任务。请等音乐任务完成后重试。');
+          return;
+        }
+      }
 
       this.modelsPotentiallyLoaded = true;
       this.modelLoadGeneration += 1;
