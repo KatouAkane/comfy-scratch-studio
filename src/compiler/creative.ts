@@ -1,3 +1,4 @@
+import { BIG_G_VISION, NOOB_IPA, usesMark1 } from '../shared/creative-nodes.js';
 import { BLOCK_CATALOG, type ScratchBlockNode, type ModelArch } from '../shared/index.js';
 import { normalizeDanbooruTags } from './presets.js';
 import type { ValidateAstGuardrailsOptions } from './guardrails.js';
@@ -63,13 +64,17 @@ export function applyCreativeBlocks(blocks: readonly ScratchBlockNode[], arch: M
     const p = { ...BLOCK_CATALOG[block.kind].defaultParams, ...block.params };
     if (block.kind === 'reference_character_lock') {
       const image = load(block.id, p.imagePath);
+      const mark1 = usesMark1(loader.params, p);
       const ip = p.engineMode === 'ipadapter_plus' || (p.engineMode === 'auto' &&
-        options?.installedCustomNodeIds?.includes('comfyui_ipadapter_plus') !== false);
+        (mark1 || options?.installedCustomNodeIds?.includes('comfyui_ipadapter_plus') !== false));
       if (arch === 'illustrious' && ip) {
         const face = p.weightMode === 'face_and_style';
-        const clip_vision = node('CLIPVisionLoader', { clip_name: p.clipVisionName });
+        // Older presets persist the generic ViT-H name. MARK1 uses the bigG projection.
+        // Keep user-supplied bigG subdirectories and never download a missing weight.
+        const vision = mark1 && !/bigg[-_ ]?14/i.test(String(p.clipVisionName)) ? BIG_G_VISION : p.clipVisionName;
+        const clip_vision = node('CLIPVisionLoader', { clip_name: vision });
         const ipadapter = node('IPAdapterModelLoader', { ipadapter_file: p.ipadapterFile ||
-          (face ? 'ip-adapter-plus-face_sdxl_vit-h.safetensors' : 'ip-adapter-plus_sdxl_vit-h.safetensors') });
+          (mark1 ? NOOB_IPA : face ? 'ip-adapter-plus-face_sdxl_vit-h.safetensors' : 'ip-adapter-plus_sdxl_vit-h.safetensors') });
         model = node('IPAdapterAdvanced', { model, ipadapter, image, clip_vision, weight: p.weight,
           weight_type: face ? 'linear' : p.weightMode === 'composition' ? 'composition' : 'style transfer',
           combine_embeds: 'concat', start_at: p.startAt, end_at: p.endAt, embeds_scaling: 'V only' });
