@@ -695,6 +695,24 @@ describe('W3R-01 [P0]: Independent execution trust provenance across cold-start,
 
     // 2. Supported OS-registered ComfyUI Desktop distro + Authenticode-signed PSF CPython -> succeeds!
     const desktopRoot = path.join(tempRoot, 'comfy-desktop-distro');
+    // Authenticode is Windows-only. On POSIX keep the same OS-registered
+    // entrypoint assertion and use a separately pinned native interpreter.
+    if (process.platform !== 'win32') {
+      const native = await createMockTrustedComfyLayout(desktopRoot, { sourceKind: 'os_registered_distro' });
+      const verified = await verifyTrustedPythonInterpreter({
+        pythonExecPath: native.pythonExecPath,
+        comfyInstallDir: native.comfyCodeDir,
+        trustContext: {
+          disableOsDistroDiscovery: true,
+          osRegisteredDistroRoots: [desktopRoot],
+          trustRecords: [native.interpreterTrustRecord],
+        },
+      });
+      expect(verified.layout.entrypointTrustAnchor).toBe('os_registered_distro');
+      expect(verified.interpreterKind).toBe('posix_cpython');
+      expect(verified.trustAnchor).toBe('host_trust_record');
+      return;
+    }
     const desktopTree = await createAttackerControlledTree(desktopRoot, 'base');
     const signedDesktopTrust: ExecutionTrustContext = {
       disableOsDistroDiscovery: true,
