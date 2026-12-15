@@ -266,6 +266,8 @@ describe('Host QueueScheduler + Watchdog + Rx9070XtSimulator deadlock & Auto-Pur
     expect(stats.devices[0]!.vram_free).toBeGreaterThan(15 * 1024 * 1024 * 1024);
 
     // 5. Verify SSE emitted preview_frame, job_progress, and vram_purged events
+    // The simulator observes /free before the host reads post-purge stats and broadcasts.
+    await waitFor(() => parseSseEnvelopes(sse.res.text()).some(e => e.type === 'vram_purged'));
     const sseEvents = parseSseEnvelopes(sse.res.text());
     expect(sseEvents.some((e) => e.type === 'preview_frame')).toBe(true);
     expect(sseEvents.some((e) => e.type === 'job_progress')).toBe(true);
