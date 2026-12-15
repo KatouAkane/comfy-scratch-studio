@@ -17,17 +17,21 @@ export function releaseReply(status: number, payload: string): PeerReply {
 
 // Fixed numeric loopback, direct socket, no redirects, proxy, cookies, or forwarded tokens.
 // No job data leaves Comfy. A timeout is not an acknowledgement of eviction.
-function askMuseWish(): Promise<PeerReply> {
+type Route = '/health' | '/v1/free';
+type Reply = { status: number; body: string };
+function exchange(path: Route): Promise<Reply> {
   return new Promise(resolve => {
+    const release = path === '/v1/free';
+    const unavailable = () => resolve({ status: 0, body: '' });
     const req = request({
-      hostname: '127.0.0.1', port: 8019, path: '/v1/free', method: 'POST', agent: false,
-      headers: { 'Content-Type': 'application/json', 'Content-Length': 2 },
-      signal: AbortSignal.timeout(1200),
+      hostname: '127.0.0.1', port: 8019, path, method: release ? 'POST' : 'GET', agent: false,
+      headers: release ? { 'Content-Type': 'application/json', 'Content-Length': 2 } : {},
+      signal: AbortSignal.timeout(release ? 1200 : 500),
     }, res => {
       const status = res.statusCode ?? 0;
-      res.on('error', () => resolve('unavailable'));
+      res.on('error', unavailable);
       if (status !== 200) {
-        resolve(releaseReply(status, ''));
+        resolve({ status, body: '' });
         res.destroy();
         return;
       }
@@ -36,18 +40,35 @@ function askMuseWish(): Promise<PeerReply> {
       res.on('data', (chunk: Buffer) => {
         bytes += chunk.length;
         if (bytes > 4096) {
-          resolve('unavailable');
+          unavailable();
           res.destroy();
           return;
         }
         chunks.push(chunk);
       });
-      res.on('end', () => resolve(releaseReply(status, Buffer.concat(chunks).toString('utf8'))));
-      res.on('close', () => resolve('unavailable'));
+      res.on('end', () => resolve({ status, body: Buffer.concat(chunks).toString('utf8') }));
+      res.on('close', unavailable);
     });
-    req.on('error', () => resolve('unavailable'));
-    req.end('{}');
+    req.on('error', unavailable);
+    req.end(release ? '{}' : undefined);
   });
+}
+
+// Older workers wait on a render lock and may release after our timeout. Do not
+// call their endpoint. The compatible worker rechecks active + queued work atomically.
+export async function askMuseWish(cancelled: () => boolean, call = exchange): Promise<PeerReply> {
+  try {
+    const health = await call('/health');
+    if (health.status !== 200 || health.body.length > 4096 || cancelled()) return 'unavailable';
+    const worker: unknown = JSON.parse(health.body);
+    if (!worker || typeof worker !== 'object' || !('free_if_idle' in worker) || worker.free_if_idle !== true)
+      return 'unavailable';
+    if ('busy' in worker && worker.busy === true) return 'busy';
+    const result = await call('/v1/free');
+    return releaseReply(result.status, result.body);
+  } catch {
+    return 'unavailable';
+  }
 }
 
 export async function requestLoopbackRelease(options: {
@@ -56,13 +77,13 @@ export async function requestLoopbackRelease(options: {
   vramGb: number | undefined;
   measureGb: (signal: AbortSignal) => Promise<number>;
   cancelled: () => boolean;
-}, send: () => Promise<PeerReply> = askMuseWish): Promise<ReleaseResult> {
+}, send: (cancelled: () => boolean) => Promise<PeerReply> = askMuseWish): Promise<ReleaseResult> {
   if (!options.local || !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):8188\/?$/i.test(options.baseUrl)
       || options.cancelled()) return 'skipped';
   try {
     const gb = options.vramGb || await options.measureGb(AbortSignal.timeout(700));
     if (!Number.isFinite(gb) || gb <= 0 || gb > 8 || options.cancelled()) return 'skipped';
-    return await send();
+    return await send(options.cancelled);
   } catch {
     return 'unavailable';
   }
