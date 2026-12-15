@@ -39,7 +39,7 @@ chcp 65001 >nul
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0bootstrap.ps1" -Diagnostic
 if errorlevel 1 pause
 `),
-  emit('开始使用说明.txt', `Comfy 积木工坊 v0.3.1（0.x 公开抢先体验版 / Early Access）· Windows x64
+  emit('开始使用说明.txt', `Comfy 积木工坊 v0.3.2（0.x 公开抢先体验版 / Early Access）· Windows x64
 完整解压后双击「启动 Comfy 积木工坊.vbs」。若无法启动，双击同名 .bat 查看诊断。
 优先复用本机 Node 20+。首次缺少运行时会下载并校验便携版，离线可预放 runtime/node.exe。
 在环境设置中选择仿真练习或接入已有 ComfyUI。关闭全部窗口 15 秒后，工坊等待任务完成再退出。

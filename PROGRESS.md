@@ -1,9 +1,7 @@
 # PROGRESS — `dsh-plugin-comfy-scratch`
-
 > 交接铁律：新会话先读 `PROJECT_RULES.md` + 本文件；每完成一单跑绿 `npm run check` 后原子提交并更新状态。
 
 ## 里程碑总览
-
 - [x] **T000 & T001** 宿主实测勘探、架构/视觉契约冻结、双面工程脚手架与 RX 9070 XT 16G 高保真仿真器 — 冻结 `ARCHITECTURE.md` / `DESIGN_TOKENS.md` / `PROJECT_RULES.md §6`，交付双面构建纯度门禁、`src/shared/*` 契约及 `src/simulator/`
 - [x] **T002** 双架构（Krea 2 / Illustrious）编译器 + 三条崩溃红线静态拦截引擎（`Carbon High`）— 已交付 `src/compiler/*` 确定性编译器、AST 前置 + `comfyPrompt` 后置双重静态拦截及仿真器真出图回归测试
 - [x] **T003** Host 进程按需冷启、串行队列、10min 静默死锁 8s 重启 Watchdog、Auto-Purge 与闲时队列（`Carbon High`）— 已交付 `src/host/{comfy-client,process-manager,watchdog,queue-scheduler}.ts` 并接入 `src/host/index.ts` 与仿真器故障注入回归测试
@@ -34,7 +32,8 @@
 - [x] **T022-W8** `v0.3.0` Wave 8 免宿主轻量自举单机桌面版、`generic_mcp` 自动伴随窗与三端发行打包（`src/adapters/standalone/` `%APPDATA%\ComfyScratchStudio` 状态隔离 + 跨进程共享锁、单实例复用、关窗 15s 空闲且全链路在途排空后 `/free` 退出、`--tauri-sidecar` 协议口、锁定 Node `v22.23.1` SHA-256 零污染 `bootstrap.ps1` + `.vbs/.bat` `<1MB` ZIP；`LocalStudioServer` 一次性票据 → `HttpOnly` Cookie → `303` 无令牌顶层路由与 `generic_mcp` 伴随窗；全仓升版 `0.3.0`、三端 6 产物 `release:pack` + 公众版 `README.md`；冷态 57 套件 418 通过 + 浏览器真机 0 报错）
 - [x] **R3（R3-V1～R3-FIX） & v0.3.0 封版** `v0.3.0` 三端全仓异构红队终审收官（闭环 `R3-01`～`R3-11` 共 0 P0 + 8 P1 + 3 P2：`list_tabs` 零写污染与两阶段批跑原子落盘、含自制积木实测输入直达归档与衍生异常容错、单机 60s 宽限期/进程存活校验/零截断排空、远程显存合理性与 Wan 帧数同步、BPM `fps` 回写、`?ctx=` 5 分钟多窗隔离及 `export_csrecipe` Schema 合规；冷态 58 套件 437 通过 + 浏览器真机 0 报错；统一 `0.x Early Access` 三端品牌口径并发版 `v0.3.0`）
 - [x] **T022-CN-HOTFIX & v0.3.1 封版** 国内无代理一键部署与魔搭模型满速下载热修（17 权重接入魔搭 `cdn-lfs-cn-*.modelscope.cn` 第一顺位 + 诚实跨境源分级、`R2-11` 动态签名 URL 去敏 `206` 无损续传 + `15s/25s` 停滞秒切、PyTorch `cu128` 南大/上海交大轮子源、GitHub 归档多节点秒切池 + `publicOnlyOrigin` 自定义加速前缀、真国内源强制直连与海外跳自动复用系统代理、离线归档与本地权重校验入库；冷态 59 套件 450 通过 + 浏览器真机 0 报错并发版 `v0.3.1`）
+- [x] **v0.3.2 热修封版（DSH NEXT 2.0.27-next / `dsh 0.3.0-rc.1` 宿主适配）** `dsh-host-adapter.ts` 实现 0.2.x `ctx.connection.requestRejection` 与 0.3.0-rc.1 `WebServer` 第 3 参数 `peer && !peer.signal?.aborted` 双兼容鉴权（修复缺方法抛 `TypeError` 返空 `400`），`host-transport.ts` `checked()` 增加空响应/非 JSON 安全兜底，`package.json` 与 `build-market-index.mjs` 兼容范围扩至 `>=0.2.1-rc.1 <0.4.0`，补齐双宿主鉴权单测；冷态 `npm run check` 60 套件 455 通过
 
 ## 当前指针
-- **最新完成**：`T022-CN-HOTFIX` 双轨盲审 `PASS` 与 **`v0.3.1`（0.x Early Access 国内无代理下载增强版）** 三端正式封版发布（6 件发行包 + npm / `npmmirror` + 双宿主同步）。
+- **最新完成**：**`v0.3.2`（DSH NEXT 2.0.27-next / `dsh 0.3.0-rc.1` 双兼容热修版）** 全量冷态门禁通过并封版发布（6 件发行包 + npm / `npmmirror` + 双宿主同步）。
 - **下一阶段**：`v0.3.x` 完结待命；已冻结跨插件联动总蓝图 `../../docs/ECOSYSTEM_V030_LINKAGE_PLAN.md`（`#1`）与下一代总蓝图 `docs/T023_V040_MASTER_PLAN.md`（`#3` `v0.4.0`），按序先完成 `#1` 再启动 `T023-W1`。

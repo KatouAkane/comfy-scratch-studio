@@ -194,7 +194,7 @@ describe('T017: v0.2.0 Preview Zero-Config DSH In-App Storage, Format-1 Market I
         url: '/comfy-scratch/api/health',
       });
       expect(healthRes.statusCode).toBe(200);
-      expect(hostPlugin.PLUGIN_VERSION).toBe('0.3.1');
+      expect(hostPlugin.PLUGIN_VERSION).toBe('0.3.2');
       expect(healthRes.json<{ version: string }>().version).toBe(hostPlugin.PLUGIN_VERSION);
 
       const saveRes = await invokeRoute(capturedRoute!, {
@@ -248,6 +248,7 @@ describe('T017: v0.2.0 Preview Zero-Config DSH In-App Storage, Format-1 Market I
     expect(npmIndex.plugins).toHaveLength(1);
     expect(npmIndex.plugins[0]!.name).toBe('dsh-plugin-comfy-scratch');
     expect(npmIndex.plugins[0]!.versions[0]!.version).toBe(hostPlugin.PLUGIN_VERSION);
+    expect(npmIndex.plugins[0]!.versions[0]!.engines).toEqual({ dsh: '>=0.2.1-rc.1 <0.4.0' });
     expect(npmIndex.plugins[0]!.versions[0]!.source).toEqual({ type: 'npm' });
     expect(npmIndex.plugins[0]!.icon.startsWith('data:image/svg+xml;base64,')).toBe(true);
 

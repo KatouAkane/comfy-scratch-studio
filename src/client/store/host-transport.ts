@@ -65,10 +65,56 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
       body,
     });
 
+  async function readJsonSafely(response: Response): Promise<{
+    readonly data: Record<string, unknown> | null;
+    readonly rawText: string;
+  }> {
+    if (typeof response.text === 'function') {
+      const rawText = await response.text().catch(() => '');
+      if (!rawText.trim()) return { data: null, rawText };
+      try {
+        const parsed: unknown = JSON.parse(rawText);
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return { data: parsed as Record<string, unknown>, rawText };
+        }
+        return { data: null, rawText };
+      } catch {
+        return { data: null, rawText };
+      }
+    }
+    try {
+      const parsed: unknown = await response.json();
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { data: parsed as Record<string, unknown>, rawText: '' };
+      }
+      return { data: null, rawText: '' };
+    } catch {
+      return { data: null, rawText: '' };
+    }
+  }
+
   async function checked(response: Response) {
-    const data = await response.json();
-    if (!response.ok || !data.ok) throw new Error(data.error ?? data.status ?? '请求失败');
-    return data;
+    const { data, rawText } = await readJsonSafely(response);
+    if (!response.ok) {
+      const statusLabel = typeof response.status === 'number' ? `HTTP ${response.status}` : '请求失败';
+      const detail =
+        (typeof data?.error === 'string' && data.error.trim()) ||
+        (typeof data?.status === 'string' && data.status.trim()) ||
+        (rawText.trim() && !rawText.trimStart().startsWith('<') ? rawText.trim().slice(0, 200) : '');
+      throw new Error(detail || `请求失败 (${statusLabel})`);
+    }
+    if (!data) {
+      const statusLabel = typeof response.status === 'number' ? `HTTP ${response.status}` : '未知状态';
+      throw new Error(`服务端返回空响应或非 JSON 内容 (${statusLabel})`);
+    }
+    if (!data.ok) {
+      const detail =
+        (typeof data.error === 'string' && data.error.trim()) ||
+        (typeof data.status === 'string' && data.status.trim()) ||
+        '请求失败';
+      throw new Error(detail);
+    }
+    return data as any;
   }
 
   return {
@@ -89,7 +135,10 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
     },
     async renderParallax(body) {
       const res = await fetchWrite('api/motion/render-parallax','POST',JSON.stringify({...body, archive:true}));
-      if (!res.ok) throw new Error((await res.json()).error ?? '渲染失败');
+      if (!res.ok) {
+        const { data } = await readJsonSafely(res);
+        throw new Error((typeof data?.error === 'string' && data.error) || `渲染失败 (HTTP ${res.status})`);
+      }
       const id = res.headers.get('X-Gallery-Entry-Id');
       await res.blob();
       if (!id) throw new Error('动效未归档');

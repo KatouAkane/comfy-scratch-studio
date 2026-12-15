@@ -95,7 +95,7 @@ export async function buildMarketIndexObject(options = {}) {
     };
   }
 
-  const dshRange = String(pkg?.dsh?.compatibility?.dsh ?? pkg?.engines?.dsh ?? '>=0.2.1-rc.1 <0.3.0');
+  const dshRange = String(pkg?.dsh?.compatibility?.dsh ?? pkg?.engines?.dsh ?? '>=0.2.1-rc.1 <0.4.0');
   const homepage =
     options.homepage ?? (repoUrl ? `${repoUrl}#readme` : undefined);
   const author = String(options.author ?? pkg.author ?? 'KatouAkane');

@@ -382,7 +382,7 @@ function ComfyScratchAgyApp(): React.ReactElement {
     }
 
     let cancelled = false;
-    const app = new App({ name: 'Comfy 积木工坊', version: '0.3.1' }, {}, { autoResize: true });
+    const app = new App({ name: 'Comfy 积木工坊', version: '0.3.2' }, {}, { autoResize: true });
     appRef.current = app;
 
     // Register ALL handlers BEFORE app.connect() so no initial tool result or theme event is missed

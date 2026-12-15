@@ -1,7 +1,8 @@
+import type { IncomingMessage } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
-import type { LiveConfigValue } from '../dsh-ambient.js';
+import type { DshWebRequestPeer, LiveConfigValue } from '../dsh-ambient.js';
 import { DEFAULT_DSH_HOST_CAPABILITIES, type HostCapabilities } from '../shared/index.js';
 import {
   createFileBackedHostStorageAdapter,
@@ -84,6 +85,7 @@ export function createDshHostAdapter(
   });
 
   const capabilities: HostCapabilities = runtimeDeps?.hostCapabilities ?? DEFAULT_DSH_HOST_CAPABILITIES;
+  const requestPeers = new WeakMap<IncomingMessage, DshWebRequestPeer | undefined>();
 
   return {
     capabilities,
@@ -92,7 +94,14 @@ export function createDshHostAdapter(
       return ctx.webServer.register({
         kind: 'prefix',
         path: prefix,
-        handler,
+        handler: async (req, res, peer) => {
+          requestPeers.set(req, peer);
+          try {
+            await handler(req, res);
+          } finally {
+            requestPeers.delete(req);
+          }
+        },
       });
     },
     registerAgentTools(definitions) {
@@ -104,11 +113,20 @@ export function createDshHostAdapter(
       };
     },
     authorizeRequest(req) {
-      const rejection = ctx.connection.requestRejection({ headers: req.headers });
-      if (rejection !== undefined) {
-        return { ok: false, status: rejection, reason: 'Unauthorized' };
+      const legacyRequestRejection = ctx.connection?.requestRejection;
+      if (typeof legacyRequestRejection === 'function') {
+        const rejection = legacyRequestRejection.call(ctx.connection, { headers: req.headers });
+        if (rejection !== undefined) {
+          return { ok: false, status: rejection, reason: 'Unauthorized' };
+        }
+        return { ok: true };
       }
-      return { ok: true };
+
+      const peer = requestPeers.get(req);
+      if (peer && typeof peer === 'object' && !peer.signal?.aborted) {
+        return { ok: true };
+      }
+      return { ok: false, status: 401, reason: 'Unauthorized' };
     },
     buildPopoutStageUrl(req) {
       const payload = buildStagePopoutInfo(ctx, req);

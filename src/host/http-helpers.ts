@@ -92,7 +92,7 @@ export function buildStagePopoutInfo(ctx: Context, req: IncomingMessage): StageP
     };
   }
 
-  if (typeof ctx.connection.authenticatedUrl === 'function') {
+  if (typeof ctx.connection?.authenticatedUrl === 'function') {
     const stageUrl = ctx.connection.authenticatedUrl(rawStageUrl);
     const authEntryUrl = ctx.connection.authenticatedUrl(`${origin}/`);
     return {

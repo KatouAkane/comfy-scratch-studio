@@ -9,10 +9,19 @@ export type LiveConfigValue<T> = T | VolatileRef<T>;
 
 export type WebRouteKind = 'exact' | 'prefix';
 
+export interface DshWebRequestPeer {
+  readonly signal?: AbortSignal;
+  readonly [key: string]: unknown;
+}
+
 export interface WebRoute {
   kind: WebRouteKind;
   path: string;
-  handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
+  handler: (
+    req: IncomingMessage,
+    res: ServerResponse,
+    peer?: DshWebRequestPeer,
+  ) => void | Promise<void>;
 }
 
 export interface DshWebServer {
@@ -33,7 +42,7 @@ export interface ConnectionTrustRequest {
 export type ConnectionRequestRejection = 401 | 403 | undefined;
 
 export interface HostConnectionHandle {
-  requestRejection(request: ConnectionTrustRequest): ConnectionRequestRejection;
+  requestRejection?(request: ConnectionTrustRequest): ConnectionRequestRejection;
   authenticatedUrl?(pathOrUrl: string): string;
 }
 
@@ -211,7 +220,7 @@ declare module '@deepseek-ai/cordis' {
     get<K extends keyof Context>(name: K): Context[K] | undefined;
     webServer: DshWebServer;
     webApp?: DshWebApp;
-    connection: HostConnectionHandle;
+    connection?: HostConnectionHandle;
     tools: DshToolsService;
     slots: ClientSlotRegistry;
     locale: ClientLocaleService;

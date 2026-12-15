@@ -41,7 +41,7 @@ function buildLogoSvg() {
 }
 
 function buildPluginManifest(pkg) {
-  const version = typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.3.1';
+  const version = typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.3.2';
   const manifest = {
     name: 'comfy-scratch',
     displayName: 'Comfy 积木工坊',

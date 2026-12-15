@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-comfy-scratch",
-  "version": "0.3.1",
-  "description": "Scratch-style modular ComfyUI studio (Early Access v0.3.1: Krea 2 Turbo, Illustrious SDXL & Flux, hardware guardrails, zero-VRAM GPU sandbox, MCP & standalone desktop)",
+  "version": "0.3.2",
+  "description": "Scratch-style modular ComfyUI studio (Early Access v0.3.2: Krea 2 Turbo, Illustrious SDXL & Flux, hardware guardrails, zero-VRAM GPU sandbox, MCP & standalone desktop)",
   "type": "module",
   "license": "PolyForm-Noncommercial-1.0.0",
   "author": "KatouAkane",
@@ -60,7 +60,7 @@
   ],
   "engines": {
     "node": ">=20.0.0",
-    "dsh": ">=0.2.1-rc.1 <0.3.0"
+    "dsh": ">=0.2.1-rc.1 <0.4.0"
   },
   "dsh": {
     "bundle": {
@@ -78,7 +78,7 @@
       ]
     },
     "compatibility": {
-      "dsh": ">=0.2.1-rc.1 <0.3.0",
+      "dsh": ">=0.2.1-rc.1 <0.4.0",
       "profiles": [
         "desktop",
         "web"

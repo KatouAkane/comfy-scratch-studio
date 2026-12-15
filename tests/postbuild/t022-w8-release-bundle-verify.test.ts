@@ -32,7 +32,7 @@ it('verifies all six digests, portable contents and a real isolated sidecar from
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'cs-w8-release-'));
   try {
     const pack = await buildReleaseBundle({ outDir: path.join(tmp, 'out') });
-    expect(pack.version).toBe('0.3.1');
+    expect(pack.version).toBe('0.3.2');
     const sums = (await readFile(pack.sumsPath, 'utf8')).trim().split(/\r?\n/);
     expect(sums).toHaveLength(6);
     const names = (await readdir(pack.outDir)).filter(n => n !== 'SHA256SUMS.txt');
@@ -71,7 +71,7 @@ it('verifies all six digests, portable contents and a real isolated sidecar from
       const lines = createInterface({ input: child.stdout });
       const first = await Promise.race([once(lines, 'line'), exited.then(() => { throw new Error(error); })]);
       const ready = JSON.parse(first[0]);
-      expect(ready).toMatchObject({ pid: child.pid, version: '0.3.1', event: 'comfy_scratch_sidecar_ready' });
+      expect(ready).toMatchObject({ pid: child.pid, version: '0.3.2', event: 'comfy_scratch_sidecar_ready' });
       expect(new URL(ready.appUrl).origin).toBe(ready.origin);
       const page = await fetch(ready.appUrl, { redirect: 'manual' });
       expect(page.status).toBe(303);

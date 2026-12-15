@@ -74,7 +74,7 @@ export function createDefaultHealth(workspace: ScratchWorkspaceAst): HealthSnaps
   return {
     ok: true,
     plugin: 'dsh-plugin-comfy-scratch',
-    version: '0.3.1',
+    version: '0.3.2',
     simulatorMode: 'rx9070xt_twin',
     backendState: 'cold_stopped',
     defaultGateMode: workspace.gateMode,
