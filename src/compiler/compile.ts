@@ -1,3 +1,4 @@
+import { usesVPrediction } from '../shared/creative-nodes.js';
 import { expandCustomMacroGroups } from './macro-expander.js';
 import { controlWeight } from './creative-guards.js';
 import { applyCreativeBlocks } from './creative.js';
@@ -328,6 +329,11 @@ export function compileWorkspaceAst(
     });
 
     modelRef = [ckptNodeId, 0];
+    if (usesVPrediction(modelBlock.params)) {
+      modelRef = [emitFor(modelBlock)('ModelSamplingDiscrete', {
+        model: modelRef, sampling: 'v_prediction', zsnr: true,
+      }), 0];
+    }
     clipRef = [ckptNodeId, 1];
 
     if (externalVaeName.length > 0) {
@@ -426,11 +432,17 @@ export function compileWorkspaceAst(
     positiveText = avoid < 0 ? [positiveText, guide].filter(Boolean).join(', ')
       : positiveText.slice(0, avoid) + guide + '. ' + positiveText.slice(avoid);
   }
-  const posNodeId = emitFor(edit ?? boundPositiveBlock)('CLIPTextEncode', {
-    text: positiveText,
-    clip: [...clipRef],
-  });
-  let positiveCondRef: NodeLinkRef = [posNodeId, 0];
+  // Keep pooled metadata from the first chunk. Concatenation happens before
+  // regional, reference, and ControlNet conditioning, never after the sampler.
+  const encodeText = (owner: ScratchBlockNode, text: string): NodeLinkRef => {
+    const emit = emitFor(owner);
+    const first: NodeLinkRef = [emit('CLIPTextEncode', { text, clip: [...clipRef] }), 0];
+    const extra = owner.params.text2;
+    if (concreteArch !== 'illustrious' || typeof extra !== 'string' || !extra.trim()) return first;
+    const second = emit('CLIPTextEncode', { text: extra.trim(), clip: [...clipRef] });
+    return [emit('ConditioningConcat', { conditioning_to: first, conditioning_from: [second, 0] }), 0];
+  };
+  let positiveCondRef = encodeText(edit ?? boundPositiveBlock, positiveText);
 
   const creative = applyCreativeBlocks(topology.activeBlocks, concreteArch, modelBlock, canvasWidth,
     canvasHeight, clipRef, vaeRef, modelRef, positiveCondRef, positiveText, options, emitNode);
@@ -464,11 +476,7 @@ export function compileWorkspaceAst(
     negativeCondRef = [zeroOutNodeId, 0];
   } else {
     const negativeText = formatNegativePrompt(concreteArch, boundNegativeBlock);
-    const negNodeId = emitFor(boundNegativeBlock ?? primarySampler)('CLIPTextEncode', {
-      text: negativeText,
-      clip: [...clipRef],
-    });
-    negativeCondRef = [negNodeId, 0];
+    negativeCondRef = encodeText(boundNegativeBlock ?? primarySampler, negativeText);
   }
 
   // 3.5 Optional ControlNet Structure Guidance Chain
