@@ -1,0 +1,17 @@
+# SE-Collab Codex & Dot Cloud Sandbox Configuration — dsh-plugin-comfy-scratch
+# Unified Cross-Platform Gate (Windows & Linux): npm run check
+
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+model_reasoning_effort = "high"
+project_doc_max_bytes = 65536
+project_doc_fallback_filenames = ["PROJECT_RULES.md", "PROGRESS.md", "README.md"]
+
+[sandbox_workspace_write]
+network_access = false
+exclude_tmpdir_env_var = false
+exclude_slash_tmp = false
+
+[shell_environment_policy]
+inherit = "all"
+set = { PYTHONDONTWRITEBYTECODE = "1" }

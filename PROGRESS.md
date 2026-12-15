@@ -35,5 +35,5 @@
 - [x] **v0.3.2 热修封版（DSH NEXT 2.0.27-next / `dsh 0.3.0-rc.1` 宿主适配）** `dsh-host-adapter.ts` 实现 0.2.x `ctx.connection.requestRejection` 与 0.3.0-rc.1 `WebServer` 第 3 参数 `peer && !peer.signal?.aborted` 双兼容鉴权（修复缺方法抛 `TypeError` 返空 `400`），`host-transport.ts` `checked()` 增加空响应/非 JSON 安全兜底，`package.json` 与 `build-market-index.mjs` 兼容范围扩至 `>=0.2.1-rc.1 <0.4.0`，补齐双宿主鉴权单测；冷态 `npm run check` 60 套件 455 通过
 
 ## 当前指针
-- **最新完成**：**`v0.3.2`（DSH NEXT 2.0.27-next / `dsh 0.3.0-rc.1` 双兼容热修版）** 全量冷态门禁通过并封版发布（6 件发行包 + npm / `npmmirror` + 双宿主同步）。
-- **下一阶段**：`v0.3.x` 完结待命；已冻结 v2.0 跨插件联动总蓝图 `../../docs/ECOSYSTEM_V030_LINKAGE_PLAN.md`（`#1` 四大引擎开放协议桥）与 v2.0 六波次总蓝图 `docs/T023_V040_MASTER_PLAN.md`（`#3` `v0.4.0` `T023-W0`～`W5` + `R4`，本机每波即享、一步封版），按序先完成 `#1` 再启动 `T023-W0`。
+- **最新完成**：**`v0.3.2`（DSH NEXT 2.0.27-next / `dsh 0.3.0-rc.1` 双兼容热修版）+ `Stage 0` `.codex/config.toml` 上云净基线就绪**（冷态 `npm run check` 60 套件 455 通过 + 6 件发行包 + 双宿主同步）。
+- **下一阶段**：`Stage 1` 四大引擎开放协议桥（`../../docs/ECOSYSTEM_V030_LINKAGE_PLAN.md`）→ `Stage 2` `v0.4.0` 六波次重铸升级（`docs/T023_V040_MASTER_PLAN.md`）。
