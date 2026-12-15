@@ -1357,6 +1357,19 @@ export function mountComfyScratchHost(
       }
 
       if (method === 'GET' && pathname === `${API_PREFIX}/api/health`) {
+        // Keep the existing authorization fence above this route. Federation callers
+        // need availability only, never workspace IDs, file paths or remote configuration.
+        if (urlObj.searchParams.get('federation') === '1') {
+          const queueDepth = runtime.queueScheduler.getQueueDepth();
+          const idleQueueDepth = runtime.queueScheduler.getIdleQueueDepth();
+          sendJson(res, 200, {
+            ok: true, service: 'comfy-scratch-studio', version: PLUGIN_VERSION,
+            backendState: runtime.processManager.state,
+            busy: queueDepth + idleQueueDepth > 0,
+            queueDepth, idleQueueDepth,
+          });
+          return;
+        }
         sendJson(res, 200, buildHealthSnapshot());
         return;
       }
