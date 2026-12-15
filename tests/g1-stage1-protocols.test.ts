@@ -8,7 +8,7 @@ import { exportCsrecipeJson, importCsrecipeJson } from '../src/compiler/csrecipe
 import { validateComfyPromptGuardrails } from '../src/compiler/guardrails.js';
 import { inspectAndSanitizeWildWorkflow } from '../src/compiler/workflow-inspector.js';
 import { importCharacterCard } from '../src/host/ecosystem-bridge.js';
-import { releaseReply, requestLoopbackRelease } from '../src/host/loopback-federation.js';
+import { askMuseWish, releaseReply, requestLoopbackRelease } from '../src/host/loopback-federation.js';
 import { alignBpmTimeline, parseBeatGridJson } from '../src/shared/bpm-analyzer.js';
 import { buildPresetWorkspaceAst } from '../src/shared/catalog.js';
 import type { ScratchWorkspaceAst } from '../src/shared/types.js';
@@ -50,6 +50,18 @@ describe('G1: real protocol boundaries', () => {
   it('maps six written eighth notes at quarter BPM 120 to one 1.5 second shot', () => {
     const grid = parseBeatGridJson(irisGrid);
     expect(grid.sections[0]).toMatchObject({ id: 'A', beats: 6 });
+    expect(grid).toMatchObject({
+      duration_ms: 1500, impact_peaks_ms: [250, 750],
+      words: [{ text: '星', reading: 'ほし', start_ms: 250, end_ms: 750 }],
+      section_cuts: [{ id: 'A', start_ms: 0, end_ms: 1500, climax: true }],
+    });
+    const headsOnly = { ...JSON.parse(irisGrid), section_cuts: [] };
+    expect(parseBeatGridJson(JSON.stringify(headsOnly)).sections[0]?.beats).toBe(6);
+    const nonIntegral = parseBeatGridJson(JSON.stringify({
+      schema: 'MuseWish/beat-grid/1', time_sig: '6/8', bpm: 137,
+      section_cuts: [{ start_ms: 0, end_ms: 1314 }, { start_ms: 1314, end_ms: 2628 }],
+    }));
+    expect(nonIntegral.sections.map(s => s.beats)).toEqual([6, 6]);
     const [shot] = alignBpmTimeline([
       { tabId: 'iris', titleZh: 'Iris', shotCode: 'A', notesZh: '', tier: 'safe_720p' },
     ], { beatGridJson: irisGrid });
@@ -121,6 +133,22 @@ describe('G1: real protocol boundaries', () => {
       { id: 2, type: 'DifferentialDiffusion', inputs: [{ name: 'model', link: 1 }] },
     ], links: [[1, 1, 0, 2, 0, 'MODEL']] };
     expect(() => inspectAndSanitizeWildWorkflow({ kind: 'json_object', data: lite })).toThrow(/DifferentialDiffusion/);
+  });
+
+  it('does not release on older workers, auth failure or cancellation during discovery', async () => {
+    const requests: string[] = [];
+    const probe = (payload: string, status = 200) => async (route: string) => {
+      requests.push(route);
+      return route === '/health' ? { status, body: payload } : { status: 200, body: '{"freed":true}' };
+    };
+    const ready = '{"free_if_idle":true}';
+    expect(await askMuseWish(() => false, probe('{"ok":true}'))).toBe('unavailable');
+    expect(await askMuseWish(() => false, probe(ready, 401))).toBe('unavailable');
+    expect(await askMuseWish(() => true, probe(ready))).toBe('unavailable');
+    expect(await askMuseWish(() => false, probe('{"free_if_idle":true,"busy":true}'))).toBe('busy');
+    expect(requests).toEqual(['/health', '/health', '/health', '/health']);
+    expect(await askMuseWish(() => false, probe(ready))).toBe('released');
+    expect(requests.slice(-2)).toEqual(['/health', '/v1/free']);
   });
 
   it('contacts a peer only for confirmed local small cards; busy and missing are not an eviction', async () => {
