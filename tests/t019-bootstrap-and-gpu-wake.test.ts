@@ -255,8 +255,9 @@ describe('T019: Simulator-to-Real Bootstrap Auto-Heal, DSH Python 3.12 Discovery
           return;
         }
         if (args[0] === '-c') {
-          // Verify that at Stage 6 smoke test, `command` on disk is a real MZ PE binary, NOT the 23B stub!
-          expect(await isValidRealVenvPythonExecutable(command, 'win32')).toBe(true);
+          // The isolated fixture emits PE on Windows and ELF on POSIX. Neither may be a simulator stub.
+          expect(await isValidRealVenvPythonExecutable(command, process.platform)).toBe(true);
+          expect(await readFile(command)).toEqual(dshLauncherBytes);
           onLine('PyTorch: 2.11.0+cu128 GPU_Available: True');
         }
       },
