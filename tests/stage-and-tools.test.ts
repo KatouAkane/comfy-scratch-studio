@@ -239,7 +239,8 @@ function createHostTestHarness(options?: {
       return { req, res };
     },
     async dispose() {
-      for (const cleanup of effects) cleanup();
+      // Dispose is asynchronous: drain host WebSockets before stopping their server.
+      for (const cleanup of effects.splice(0)) await cleanup();
       await simulator.stop();
     },
   };
@@ -521,6 +522,13 @@ describe('T005: Preview Stage, Option B Pop-out, Deadlock Recovery & DeepSeek Ag
     expect(retryOk.retriedJob?.seed).toBe(66554433);
     expect(retryOk.retriedJob?.tier).toBe('balanced_864p');
     expect(retryOk.recoveryOffers.some((o) => o.jobId === deadJobId)).toBe(false);
+
+    // Retry only enqueues; do not race cold-start and simulator teardown.
+    await expect.poll(async () => {
+      const { res } = await harness.request('GET', '/comfy-scratch/api/queue');
+      const { jobs } = res.json<{ jobs: QueueJobRecord[] }>();
+      return jobs.find((job) => job.jobId === retryOk.retriedJob?.jobId)?.status;
+    }, { timeout: 5000, interval: 40 }).toBe('succeeded');
   });
 
   it('enforces auth fence on Option B popout-info & /stage HTML routes and resolves BrowserAuth vs native float', async () => {
