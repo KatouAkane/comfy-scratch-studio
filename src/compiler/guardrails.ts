@@ -1,3 +1,4 @@
+import { frozenDenoiseNode, FROZEN_DENOISE_REASON, usesMark1, usesVPrediction } from '../shared/creative-nodes.js';
 import { expandCustomMacroGroups } from './macro-expander.js';
 import { creativeChecks, assetMismatch, safeWeight } from './creative-guards.js';
 import { videoDiagnostics } from './motion.js';
@@ -517,6 +518,30 @@ export function validateAstGuardrails(
   }
 
   diagnostics.push(...creativeChecks(topology, options));
+  const xl = topology.modelLoaders.find(b => b.kind === 'model_illustrious_loader');
+  if (xl && usesVPrediction(xl.params)) {
+    if (xl.params.zsnr !== undefined && xl.params.zsnr !== true) {
+      diagnostics.push({ code: 'E_SLOT_TYPE_MISMATCH', severity: 'BLOCK', blockId: xl.id,
+        messageZh: 'V-Pred 配方要求开启 ZSNR。', remediationZh: '请设为布尔值 true，或使用匹配的其他底座。' });
+    }
+    const differential = topology.activeBlocks.find(b =>
+      b.params.differentialDiffusion === true || b.params.differential_diffusion === true);
+    if (differential) diagnostics.push({ code: 'E_SLOT_TYPE_MISMATCH', severity: 'BLOCK', blockId: differential.id,
+      messageZh: FROZEN_DENOISE_REASON, remediationZh: '请移除 DifferentialDiffusion 并保留普通采样。' });
+  }
+  if (xl) for (const block of topology.activeBlocks) {
+    const p = block.params;
+    if ((block.kind === 'prompt_positive' || block.kind === 'prompt_negative') &&
+        p.text2 !== undefined && (typeof p.text2 !== 'string' || p.text2.length > 16384)) {
+      diagnostics.push({ code: 'E_SLOT_TYPE_MISMATCH', severity: 'BLOCK', blockId: block.id,
+        messageZh: '第二段提示词格式或长度无效。', remediationZh: '请提供不超过 16384 字符的文本。' });
+    }
+    if (block.kind === 'reference_character_lock' && p.engineMode !== 'native_latent_guide' &&
+        usesMark1(xl.params, p) && options?.installedCustomNodeIds?.includes('comfyui_ipadapter_plus') === false) {
+      diagnostics.push({ code: 'E_SLOT_TYPE_MISMATCH', severity: 'BLOCK', blockId: block.id,
+        messageZh: 'MARK1 参考锁需要 IPAdapter Plus。', remediationZh: '请先确认扩展和权重，或显式选择免插件引导。' });
+    }
+  }
   // Cross-architecture asset filename checks (VAE, LoRA, .safetensors + GGUF UNet/CLIP whitelist)
   for (const loader of topology.modelLoaders) {
     if (loader.kind === 'model_krea2_loader') {
@@ -1338,6 +1363,11 @@ export function validateComfyPromptGuardrails(
     return diagnostics;
   }
 
+  const frozen = frozenDenoiseNode(prompt);
+  if (frozen !== undefined) diagnostics.push({
+    code: 'E_SLOT_TYPE_MISMATCH', severity: 'BLOCK', blockId: frozen,
+    messageZh: FROZEN_DENOISE_REASON, remediationZh: '请移除 DifferentialDiffusion 后重新编译。',
+  });
   const graphProblems = detectPromptGraphProblems(prompt);
   if (graphProblems.danglingFromNodeId) {
     diagnostics.push({
