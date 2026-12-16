@@ -58,6 +58,7 @@ import type {
   WorkflowInspectionReport,
 } from '../../shared/index.js';
 import type { ClientRuntimeBridge } from '../runtime-bridge.js';
+import type { EpDescriptorFormat, EpOffset } from '../../shared/ep-visual-plan.js';
 
 export interface UndoHistoryEntry {
   readonly workspace: ScratchWorkspaceAst;
@@ -390,7 +391,38 @@ export type AnimaticTextRequest = AnimaticTextOptions & {
   readonly workspaceRevision: number;
 };
 
+export interface EpDraftBaseline {
+  readonly workspaceId: string;
+  readonly workspaceRevision: number;
+  readonly activeTabId: string;
+}
+export interface EpDraftPrepareRequest extends EpDraftBaseline {
+  readonly format: EpDescriptorFormat;
+  readonly descriptorBase64: string;
+}
+export interface EpDraftReviewRow {
+  readonly slot: string;
+  readonly role: 'ep_cover' | 'single_cover';
+  readonly title: string;
+  readonly aspect: '1:1';
+  readonly offset: EpOffset | null;
+}
+export interface EpDraftReview {
+  readonly ticket: string;
+  readonly expiresAt: number;
+  readonly scope: EpDraftBaseline & { readonly boardRevision: string; readonly existingTabs: number };
+  readonly count: number;
+  readonly remaining: number;
+  readonly rows: readonly EpDraftReviewRow[];
+}
+export interface EpDraftReceipt {
+  readonly activeTabId: string;
+  readonly createdTabIds: readonly string[];
+}
+
 export interface StudioTransport {
+  readonly prepareEpDrafts?: (request: EpDraftPrepareRequest, signal: AbortSignal) => Promise<EpDraftReview>;
+  readonly confirmEpDrafts?: (ticket: string) => Promise<EpDraftReceipt>;
   readonly exportAnimaticText?: (request: AnimaticTextRequest, signal: AbortSignal) => Promise<AnimaticTextFiles>;
   readonly configureLiveSketch?: (request: ConfigureLiveSketchRequest) => Promise<LiveSketchResult>;
   readonly offerLiveSketchFrame?: (request: OfferLiveSketchFrameRequest) => Promise<OfferLiveSketchFrameResult>;
