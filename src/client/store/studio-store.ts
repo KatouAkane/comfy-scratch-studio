@@ -28,6 +28,10 @@ import {
   type TwinGpuProfileSpec,
   type WorkflowInspectionReport,
 } from '../../shared/index.js';
+import type {
+  ConfigureLiveSketchRequest, LiveSketchMode, LiveSketchResult, LiveSketchState,
+  OfferLiveSketchFrameRequest, OfferLiveSketchFrameResult,
+} from '../../shared/live-sketch-types.js';
 import type { IdlePolicyView } from './studio-types.js';
 import * as workspaceOps from './workspace-ops.js';
 import { GalleryStore } from './gallery-store.js';
@@ -54,6 +58,62 @@ export class StudioStore extends GalleryStore {
   private workflowDoctorApplying = false;
   private workflowDoctorDisposed = false;
   private readonly recipes = new Map<string,Promise<GalleryArtworkRecord>>();
+  private readonly sketchListeners = new Set<(state: LiveSketchState | null) => void>();
+
+  get hasLiveSketchTransport(): boolean {
+    return !!this.transport.configureLiveSketch && !!this.transport.offerLiveSketchFrame;
+  }
+
+  subscribeLiveSketch(listener: (state: LiveSketchState | null) => void): () => void {
+    this.sketchListeners.add(listener);
+    return () => { this.sketchListeners.delete(listener); };
+  }
+
+  private notifyLiveSketch(state: LiveSketchState | null): void {
+    for (const listener of this.sketchListeners) listener(state);
+  }
+
+  async openLiveSketch(mode: LiveSketchMode, explicitConsent = false): Promise<LiveSketchResult> {
+    const send = this.transport.configureLiveSketch;
+    if (!send || !this.hasLiveSketchTransport) return { ok: false, state: null, code: 'NOT_AVAILABLE' };
+    const workspace = this.workspace;
+    try { await this.awaitCanvasSync(); } catch { return { ok: false, state: null, code: 'STALE_REVISION' }; }
+    if (this.workspace !== workspace || this.syncedBaselineRevision < 1 ||
+        this.syncedBaselineRevision !== this.hostWorkspaceRevision) {
+      return { ok: false, state: null, code: 'STALE_REVISION' };
+    }
+    if (this.health.remoteCompute?.connected) return { ok: false, state: null, code: 'LOCAL_ONLY' };
+    if (!this.compiled.ok) return { ok: false, state: null, code: 'NOT_AVAILABLE' };
+    if (mode === 'live' && (!explicitConsent || workspace.gateMode !== 'auto_run')) {
+      return { ok: false, state: null, code: 'REVIEW_REQUIRED' };
+    }
+    return send.call(this.transport, { action: 'configure_live_sketch', op: 'open', mode, baseRevision: this.syncedBaselineRevision,
+      ...(mode === 'live' && explicitConsent ? { consent: true as const } : {}) });
+  }
+
+  async readLiveSketchState(): Promise<LiveSketchResult> {
+    const res = await this.transport.configureLiveSketch?.({ action: 'configure_live_sketch', op: 'status' });
+    return res ?? { ok: false, state: null, code: 'NOT_AVAILABLE' };
+  }
+
+  async closeLiveSketch(sessionId: string): Promise<LiveSketchResult> {
+    const request: ConfigureLiveSketchRequest = { action: 'configure_live_sketch', op: 'close', sessionId };
+    const res = await this.transport.configureLiveSketch?.(request);
+    return res ?? { ok: false, state: null, code: 'NOT_AVAILABLE' };
+  }
+
+  async offerLiveSketchFrame(request: OfferLiveSketchFrameRequest): Promise<OfferLiveSketchFrameResult> {
+    const send = this.transport.offerLiveSketchFrame;
+    if (!send) return { ok: false, state: null, code: 'NOT_AVAILABLE' };
+    const gate = this.workspace.gateMode;
+    if ((request.trigger === 'edit' && (gate !== 'auto_run' || request.userApproved !== undefined)) ||
+        (gate === 'review_first' && request.userApproved !== true)) {
+      return { ok: false, state: null, code: 'REVIEW_REQUIRED' };
+    }
+    if (this.health.remoteCompute?.connected) return { ok: false, state: null, code: 'LOCAL_ONLY' };
+    if (!this.compiled.ok) return { ok: false, state: null, code: 'NOT_AVAILABLE' };
+    return send.call(this.transport, request);
+  }
   fetchGalleryRecipe(id: string) {
     const cached = this.recipes.get(id);
     if (cached) return cached;
@@ -761,6 +821,11 @@ export class StudioStore extends GalleryStore {
     const payload = envelope.payload as Record<string, unknown> | null;
     if (!payload) return;
 
+    if (envelope.type === 'sketch_state') {
+      if ('state' in payload) this.notifyLiveSketch(payload.state as LiveSketchState | null);
+      return;
+    }
+
     if (envelope.type === 'snapshot') {
       if (payload.health && typeof payload.health === 'object') {
         const nextHealth = payload.health as HealthSnapshotPayload;
@@ -895,6 +960,7 @@ export class StudioStore extends GalleryStore {
         this.reconcileIncomingAuthoritativeWorkspace(incoming, incomingRev, 'snapshot');
       }
       this.emit();
+      if ('sketchState' in payload) this.notifyLiveSketch(payload.sketchState as LiveSketchState | null);
       return;
     }
 
@@ -1510,6 +1576,7 @@ export class StudioStore extends GalleryStore {
   }
 
   dispose(): void {
+    this.sketchListeners.clear();
     this.workflowDoctorDisposed = true;
     this.invalidateWorkflowDoctorIntake();
     this.closeEventStream?.();
