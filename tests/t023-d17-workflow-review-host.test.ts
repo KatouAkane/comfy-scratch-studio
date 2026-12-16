@@ -79,6 +79,20 @@ it('D17 HTTP and registered tool reviews stay inert; unresolved source output ne
     const unknown = graph(true);
     const recognized = graph(false);
 
+    const original = { filename: 'mounted-study.json', jsonText: JSON.stringify(recognized) };
+    const beforeReview = await post('', original);
+    expect(beforeReview.status).toBe(200);
+    expect((await beforeReview.json()).report.decompileReview).toBeUndefined();
+    const mountedReview = await post('', { ...original, includeDecompileReview: true });
+    expect(mountedReview.status).toBe(200);
+    const mounted = await mountedReview.json();
+    expect(mounted).toMatchObject({ ok: true, appliedToWorkspace: false, report: {
+      compileVerifiedOk: true, decompileReview: { execution: 'inert', hasOpaqueOutputDependency: false },
+    } });
+    expect(mounted.workspace).toBeUndefined();
+    expect(mounted.workspaceRevision).toBeUndefined();
+    expect((await get('/api/workspace')).workspaceRevision).toBe(baseline.workspaceRevision);
+
     const recognizedResponse = await post('?action=decompile_to_blocks', { workflowJson: recognized });
     expect(recognizedResponse.status).toBe(200);
     const recognizedBody = await recognizedResponse.json();
@@ -124,9 +138,12 @@ it('D17 HTTP and registered tool reviews stay inert; unresolved source output ne
     expect((await get('/api/workspace')).workspaceRevision).toBe(baseline.workspaceRevision);
     expect((await get('/api/queue')).jobs).toEqual(initialQueue.jobs);
 
-    const accepted = await post('?apply=true', { workflowJson: recognized });
+    const accepted = await post('', { ...original, applyToWorkspace: true });
     expect(accepted.status).toBe(200);
-    expect(await accepted.json()).toMatchObject({ appliedToWorkspace: true, workspace: { gateMode: 'review_first' } });
+    const applied = await accepted.json();
+    expect(applied).toMatchObject({ appliedToWorkspace: true, workspace: { gateMode: 'review_first' } });
+    expect(applied.workspaceRevision).toBeGreaterThan(baseline.workspaceRevision);
+    expect((await get('/api/workspace')).workspaceRevision).toBe(applied.workspaceRevision);
     expect((await get('/api/queue')).jobs).toEqual(initialQueue.jobs);
   } finally {
     server.closeAllConnections();
