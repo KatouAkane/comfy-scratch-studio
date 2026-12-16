@@ -131,6 +131,36 @@ describe('D17 bounded inert workflow decompile review', () => {
     expect(JSON.stringify(throughPng).includes('display caption')).toBe(false);
   });
 
+  it('recognizes only the bounded built-in Krea legacy remediation and blocks an opaque dependency', () => {
+    const graph: ComfyPromptGraph = {
+      model: { class_type: 'UNETLoader', inputs: { unet_name: 'krea2_turbo_fp8_scaled.safetensors' } },
+      lora: { class_type: 'LoraLoader', inputs: { lora_name: 'placeholder.ckpt', model: ['model', 0] } },
+      sampler: { class_type: 'KSampler', inputs: { model: ['lora', 0], seed: 31, steps: 15, cfg: 3 } },
+      second: { class_type: 'KSampler', inputs: { latent_image: ['sampler', 0], steps: 8, cfg: 3 } },
+      decode: { class_type: 'VAEDecode', inputs: { samples: ['second', 0] } },
+      output: { class_type: 'SaveImage', inputs: { images: ['decode', 0] } },
+    };
+    const reviewed = inspect(graph);
+    expect(reviewed.redlineInterceptCount).toBe(3);
+    expect(reviewed.securityInterceptCount).toBe(1);
+    expect(reviewed.decompileReview?.status).toBe('recognized');
+    expect(reviewed.decompileReview?.execution).toBe('inert');
+    expect(reviewed.decompileReview?.hasOpaqueOutputDependency).toBe(false);
+    expect(reviewed.decompileReview?.auxiliaryNodes.map(n => n.role)).toEqual([
+      'legacy_removed_lora', 'legacy_collapsed_sampler',
+    ]);
+    expect(JSON.stringify(reviewed.decompileReview).includes('placeholder.ckpt')).toBe(false);
+    const compiled = compileWorkspaceAst(reviewed.sanitizedWorkspace);
+    expect(canApplySanitizedWorkflow(reviewed, compiled).allowed).toBe(true);
+    expect(canApplySanitizedWorkflow({ ...reviewed, compileVerifiedOk: false }, compiled).allowed).toBe(false);
+
+    graph.second = { class_type: 'ExampleToneControl', inputs: { source: ['sampler', 0], strength: .25 } };
+    const unresolved = inspect(graph);
+    expect(unresolved.decompileReview?.hasOpaqueOutputDependency).toBe(true);
+    expect(unresolved.decompileReview?.status).toBe('opaque');
+    expect(canApplySanitizedWorkflow(unresolved, compileWorkspaceAst(unresolved.sanitizedWorkspace)).allowed).toBe(false);
+  });
+
   it('keeps cyclic and over-budget review summaries inert and bounded', () => {
     const cycle = inspect({
       a: { class_type: 'ExampleToneControl', inputs: { source: ['b', 0] } },
