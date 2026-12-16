@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PanelProps } from '../scratch/LearningCoach.js';
+import type { AnimaticTextFilename } from '../store/studio-types.js';
 import { ComicEditor, download } from './ComicEditor.js';
 import { alignBpmTimeline, estimateBpmFromMp3, estimateBpmFromPcmMono, estimateBpmFromWav,
   parseBeatGridJson, timelineFiles, type Timeline } from '../../shared/bpm-analyzer.js';
@@ -27,6 +28,7 @@ async function measure(file:File){
 
 export function StorySheetWorkshopModal({store,snapshot,close}:PanelProps & {close:()=>void}){
   const dialog=useRef<HTMLDialogElement>(null);
+  const animaticExport=useRef<AbortController|null>(null);
   const [page,go]=useState(0);
   const [busy,setBusy]=useState(false);
   const [status,report]=useState('');
@@ -49,7 +51,7 @@ export function StorySheetWorkshopModal({store,snapshot,close}:PanelProps & {clo
     const el=dialog.current!;
     el.showModal();
     el.querySelector<HTMLButtonElement>('nav button')?.focus();
-    return ()=>el.close();
+    return ()=>{animaticExport.current?.abort();el.close();};
   },[]);
   async function run(fn:()=>Promise<void>){
     setBusy(true);report('');
@@ -88,6 +90,29 @@ export function StorySheetWorkshopModal({store,snapshot,close}:PanelProps & {clo
       shotCode,titleZh,tabId,notesZh:notesZh.replace(/^\[BPM .*?\]\n?/,''),
       tier:resolveHardwareTierId(workspace.blocks[workspace.rootHatId]?.params.tier,'balanced_864p')
     })),timing);
+  }
+  const canExport=store.hasAnimaticTextExport && selected.length>0 && selected.every(t=>t.status==='succeeded' && !!t.lastGalleryEntryId);
+  function downloadAnimatic(file:AnimaticTextFilename){
+    if(!canExport || animaticExport.current) return;
+    const pending=new AbortController();
+    animaticExport.current=pending;
+    void run(async()=>{
+      try {
+        if(sig!=='4/4'&&sig!=='3/4'&&sig!=='6/8') throw new Error('分镜拍号无效。');
+        // The Host will not accept a beat-grid and a manual clock in one request.
+        const clock=grid?{beatGridJson:grid}:{bpm,timeSignature:sig} as const;
+        const counts=values.length>1?{shotBeats:values}:values.length===1?{beatsPerShot:values[0]}:{};
+        const files=await store.requestAnimaticText({tabIds:selected.map(tab=>tab.tabId),fps,...clock,...counts},pending.signal);
+        if(pending.signal.aborted||animaticExport.current!==pending) return;
+        const mime=file.endsWith('.json')?'application/json':file.endsWith('.csv')?'text/csv':'text/plain';
+        download(file,files[file],mime);
+        report('已下载 '+file);
+      }catch(error){
+        if(!pending.signal.aborted) throw error;
+      }finally{
+        if(animaticExport.current===pending) animaticExport.current=null;
+      }
+    });
   }
   return <dialog ref={dialog} aria-label="设定卡与漫格卡点" className="cs-w4 cs-workshop" onCancel={close}>
     <header className="cs-sheet-row"><strong>设定卡与漫格卡点</strong><button onClick={close}>关闭</button></header>
@@ -147,6 +172,20 @@ export function StorySheetWorkshopModal({store,snapshot,close}:PanelProps & {clo
             <button className="cs-primary" disabled={!selected.length} onClick={()=>execute('align-bpm-timeline',
               {...timing,tabIds:selected.map(t=>t.tabId),applyToTabs:true})}>回写待审分镜并导出</button>
           </div>
+          <div className="cs-sheet-row" aria-label="Animatic 文本导出">
+            <button type="button" data-animatic-file="animatic.json" disabled={!canExport}
+              onClick={()=>downloadAnimatic('animatic.json')}>下载 Animatic JSON</button>
+            <details>
+              <summary>其他文本格式</summary>
+              <button type="button" data-animatic-file="timeline.json" disabled={!canExport}
+                onClick={()=>downloadAnimatic('timeline.json')}>时间轴 JSON</button>
+              <button type="button" data-animatic-file="timeline.srt" disabled={!canExport}
+                onClick={()=>downloadAnimatic('timeline.srt')}>SRT</button>
+              <button type="button" data-animatic-file="timeline.csv" disabled={!canExport}
+                onClick={()=>downloadAnimatic('timeline.csv')}>CSV</button>
+            </details>
+          </div>
+          <p>仅导出文本；不录制影片。请选择已有完成成图的分镜。</p>
         </section>
         <section><h3>剪辑场记 · 4k+1 帧</h3>
           {timeline.map(t=><p key={t.tabId} className="cs-mono">{t.shotCode} · {t.startSec.toFixed(3)} – {t.endSec.toFixed(3)} s · {t.frameCount} 帧</p>)}
