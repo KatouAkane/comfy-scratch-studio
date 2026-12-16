@@ -40,6 +40,7 @@ import { createDshHostAdapter } from './dsh-host-adapter.js';
 import { handleAssetRoute } from './asset-routes.js';
 import { actions } from './tools/storyboard.js';
 import { serveStoryboardAnimatic } from './storyboard-animatic.js';
+import { createStoryboardEpDraftRoutes } from './storyboard-ep-drafts.js';
 
 export * from './cloud-compute-hub.js';
 export * from './macro-library.js';
@@ -143,6 +144,7 @@ export function mountComfyScratchHost(
 ): MountedComfyScratchHost & { getActiveSweep: BatchSweepManager['getActiveSweep'] } {
   const state = createHostFoundation(adapter, runtimeDeps);
   const session = createHostServices(state);
+  const serveEpDraft = createStoryboardEpDraftRoutes(state.storyboard!);
   const {
     settings,
     schedulePersistWorkspace,
@@ -227,6 +229,9 @@ export function mountComfyScratchHost(
       const prefix=API_PREFIX+'/api/storyboard/';
       if(pathname.startsWith(prefix)){
         const route=pathname.slice(prefix.length);
+        if (route === 'album-drafts/prepare' || route === 'album-drafts/confirm') {
+          return await serveEpDraft(route, req, res, method, urlObj.searchParams);
+        }
         if (route === 'export-animatic') {
           return await serveStoryboardAnimatic(req, res, method, urlObj.searchParams, {
             workspace: () => ({
