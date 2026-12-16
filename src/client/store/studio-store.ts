@@ -107,7 +107,7 @@ export class StudioStore extends GalleryStore {
     if (!send) return { ok: false, state: null, code: 'NOT_AVAILABLE' };
     const gate = this.workspace.gateMode;
     if ((request.trigger === 'edit' && (gate !== 'auto_run' || request.userApproved !== undefined)) ||
-        (gate === 'review_first' && request.userApproved !== true)) {
+        (request.trigger === 'manual' && request.userApproved !== true)) {
       return { ok: false, state: null, code: 'REVIEW_REQUIRED' };
     }
     if (this.health.remoteCompute?.connected) return { ok: false, state: null, code: 'LOCAL_ONLY' };
