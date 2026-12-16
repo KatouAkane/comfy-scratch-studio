@@ -8,3 +8,4 @@ export * from './pose-skeleton.js';
 export * from './regional-aligner.js';
 export * from './camera-lighting-compass.js';
 export type * from './workflow-review-types.js';
+export type * from './live-sketch-types.js';
