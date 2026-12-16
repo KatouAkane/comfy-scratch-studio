@@ -24,6 +24,8 @@ import { normalizeDeterministicSeed, resolveArchSamplingDefaults, resolveHardwar
 import { asRecord, convertLiteGraphToPromptGraph, isScratchWorkspaceRecord, tryExtractApiPromptGraph } from './workflow-inspector/graph-format.js';
 import { decodeUtf8, extractComfyMetadataFromPng, PNG_MAGIC } from './workflow-inspector/png-metadata.js';
 import { inspectApiGraph } from './workflow-inspector/inspect-api-graph.js';
+import { buildWorkflowDecompileReview } from './workflow-inspector/decompile-review.js';
+import { captureLiteGraphReview, type CapturedLiteGraphReview } from './workflow-inspector/review-litegraph-capture.js';
 import { WorkflowInspectError, type InspectWildWorkflowOptions } from './workflow-inspector/types.js';
 
 export { convertLiteGraphToPromptGraph };
@@ -52,6 +54,15 @@ export function canApplySanitizedWorkflow(
     ? recompiled.diagnostics.filter((d) => d.severity === 'BLOCK')
     : [];
   const remainingBlocks = recompiled ? recompiledBlocks : reportBlocks;
+  const review = report.decompileReview;
+  if (review && review.provenance.selected !== 'native_workspace' &&
+      (review.hasOpaqueOutputDependency || review.status === 'invalid_topology' || review.status === 'budget_exceeded')) {
+    return {
+      allowed: false,
+      remainingBlocks: remainingBlocks.length > 0 ? remainingBlocks : reportBlocks,
+      reasonZh: '安全拦截：外部工作流输出仍有未验证依赖或无法完整审查，已保留原画布未替换。',
+    };
+  }
   const allowed =
     report.compileVerifiedOk === true &&
     reportBlocks.length === 0 &&
@@ -96,6 +107,16 @@ export function inspectAndSanitizeWildWorkflow(
   let pngChunkSource: 'prompt_and_workflow' | 'prompt_only' | 'workflow_only' | undefined;
   let rawGraph: ComfyPromptGraph | null = null;
   let importedScratchWs: ScratchWorkspaceAst | null = null;
+  let litegraphCapture: CapturedLiteGraphReview | undefined;
+  let selectedLiteGraph = false;
+
+  const normalizeLiteGraph = (graph: Record<string, unknown>): ComfyPromptGraph => {
+    if (options.includeDecompileReview) {
+      selectedLiteGraph = true;
+      litegraphCapture = captureLiteGraphReview(graph);
+    }
+    return convertLiteGraphToPromptGraph(graph);
+  };
 
   const parseJsonString = (raw: string, label: string): Record<string, unknown> => {
     let parsed: unknown;
@@ -163,7 +184,7 @@ export function inspectAndSanitizeWildWorkflow(
         if (isScratchWorkspaceRecord(wfObj)) {
           importedScratchWs = wfObj as unknown as ScratchWorkspaceAst;
         } else if (Array.isArray(wfObj.nodes)) {
-          rawGraph = convertLiteGraphToPromptGraph(wfObj);
+          rawGraph = normalizeLiteGraph(wfObj);
         } else {
           rawGraph = tryExtractApiPromptGraph(wfObj);
         }
@@ -189,7 +210,7 @@ export function inspectAndSanitizeWildWorkflow(
       importedScratchWs = rootObj as unknown as ScratchWorkspaceAst;
     } else if (Array.isArray(rootObj.nodes)) {
       sourceFormat = 'ui_litegraph_json';
-      rawGraph = convertLiteGraphToPromptGraph(rootObj);
+      rawGraph = normalizeLiteGraph(rootObj);
     } else {
       const extractedApi = tryExtractApiPromptGraph(rootObj);
       if (extractedApi) {
@@ -479,6 +500,12 @@ export function inspectAndSanitizeWildWorkflow(
       sanitizedWorkspace: sanitizedWs,
       compileVerifiedOk: verified.ok && remainingBlockDiags.length === 0,
       compileDiagnostics: verified.diagnostics,
+      ...(options.includeDecompileReview ? {
+        decompileReview: buildWorkflowDecompileReview(null, {
+          selected: 'native_workspace', container: sourceFormat === 'png_embedded' ? 'png' : 'json',
+          otherPngView: pngChunkSource ? 'not_examined' : 'not_present',
+        }),
+      } : {}),
     };
   }
 
@@ -490,5 +517,17 @@ export function inspectAndSanitizeWildWorkflow(
     );
   }
 
-  return inspectApiGraph(rawGraph, options, { inspectionId, inspectedAt, sourceFilename, sourceFormat, pngChunkSource });
+  const report = inspectApiGraph(rawGraph, options, { inspectionId, inspectedAt, sourceFilename, sourceFormat, pngChunkSource });
+  if (!options.includeDecompileReview) return report;
+  return {
+    ...report,
+    decompileReview: buildWorkflowDecompileReview(rawGraph, {
+      selected: selectedLiteGraph ? 'litegraph' : 'api_prompt',
+      container: sourceFormat === 'png_embedded' ? 'png' : 'json',
+      otherPngView: pngChunkSource === 'prompt_and_workflow' ? 'not_examined' : 'not_present',
+      ...(litegraphCapture ? { litegraph: litegraphCapture } : {}),
+      validatedIllustriousProjection: report.compileVerifiedOk && report.extracted.inferredArch === 'illustrious' &&
+        report.extracted.archConfidence === 'exact',
+    }),
+  };
 }
