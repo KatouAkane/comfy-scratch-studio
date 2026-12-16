@@ -181,12 +181,16 @@ class LiveSketchHost {
   }
 }
 
-const controllers = new WeakMap<HostFoundation, LiveSketchHost>();
+const controllers = new WeakMap<HostFoundation['runtime'], LiveSketchHost>();
 export function getLiveSketchHost(host: HostFoundation): LiveSketchHost {
-  let controller = controllers.get(host);
+  let controller = controllers.get(host.runtime);
   if (!controller) {
     controller = new LiveSketchHost(host);
-    controllers.set(host, controller);
+    controllers.set(host.runtime, controller);
   }
   return controller;
+}
+
+export function getCurrentSketchState(runtime: HostFoundation['runtime']): LiveSketchState | null {
+  return controllers.get(runtime)?.snapshot() ?? null;
 }
