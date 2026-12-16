@@ -1,9 +1,8 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { Readable, Writable } from 'node:stream';
 import { buildSync } from 'esbuild';
 import { describe, expect, it } from 'vitest';
 import { inspectSketchReference, SKETCH_REFERENCE_MAX_BYTES } from '../src/client/sketch/sketch-canvas.js';
@@ -141,61 +140,88 @@ describe('D18 sketch local boundary and presentation guards', () => {
   });
 });
 
-/** An installed real browser on its inherited local pipe, no driver, package download, or network. */
+/** Real Chromium through a dynamic localhost socket in a disposable test-only profile. */
 const chrome = ['/usr/bin/google-chrome','/usr/bin/chromium','/usr/bin/chromium-browser',
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(path => existsSync(path));
 type PipeResult = Record<string, unknown>;
-function chromePipe(dir: string) {
+const browserDelay = (ms: number) => new Promise<void>(done => setTimeout(done, ms));
+
+async function chromeSocket(dir: string) {
+  const profile = join(dir, 'profile');
   const child = spawn(chrome!, ['--headless','--disable-background-networking','--disable-component-update',
-    '--disable-sync','--disable-dev-shm-usage','--no-first-run','--remote-debugging-pipe',
-    '--window-size=1440,1100','--user-data-dir='+join(dir,'profile')], {
-    stdio: ['ignore','ignore','ignore','pipe','pipe'],
+    '--disable-sync','--disable-dev-shm-usage','--no-first-run','--remote-debugging-address=127.0.0.1',
+    '--remote-debugging-port=0','--window-size=1440,1100','--user-data-dir='+profile,'about:blank'], {
+    stdio: 'ignore',
   });
-  const input = child.stdio[3] as Writable, output = child.stdio[4] as Readable;
-  let next = 0, buffered = '';
-  const pending = new Map<number, { resolve: (v: PipeResult) => void; reject: (error: Error) => void }>();
-  function fail() {
-    for (const waiter of pending.values()) waiter.reject(new Error('Chromium inspection pipe closed'));
-    pending.clear();
+  let exited = false;
+  const ended = new Promise<void>(done => {
+    const finish = () => { exited = true; done(); };
+    child.once('exit', finish);
+    child.once('error', finish);
+  });
+  async function terminate(): Promise<void> {
+    if (exited || !child.pid) return;
+    child.kill();
+    const fallback = setTimeout(() => child.kill('SIGKILL'), 1500);
+    try { await ended; } finally { clearTimeout(fallback); }
   }
-  child.once('error', fail);
-  child.once('exit', fail);
-  input.on('error', fail);
-  output.on('error', fail);
-  output.setEncoding('utf8').on('data', (chunk: string) => {
-    buffered += chunk;
-    for (let boundary = buffered.indexOf('\0'); boundary !== -1; boundary = buffered.indexOf('\0')) {
-      const frame = buffered.slice(0,boundary);
-      buffered = buffered.slice(boundary+1);
-      let parsed: { id?: number; error?: { code?: number }; result?: PipeResult };
-      try { parsed = JSON.parse(frame) as typeof parsed; } catch { continue; }
-      if (parsed.id === undefined) continue;
+  try {
+    let endpoint: string | undefined;
+    const readyBy = Date.now() + 20_000;
+    // Chrome publishes its own randomized private endpoint only once DevTools is listening.
+    while (Date.now() < readyBy && !exited) {
+      try {
+        const [port, pathname] = readFileSync(join(profile,'DevToolsActivePort'),'utf8').trim().split(/\r?\n/);
+        if (port && /^\d{1,5}$/.test(port) && Number(port)>=1024 && Number(port)<=65535 &&
+            pathname && /^\/devtools\/browser\/[0-9a-f-]+$/i.test(pathname)) {
+          endpoint = 'ws://127.0.0.1:'+port+pathname;
+          break;
+        }
+      } catch { /* Profile is not ready. No request until Chrome publishes the endpoint. */ }
+      await browserDelay(75);
+    }
+    if (!endpoint) throw new Error('Chromium did not publish its local inspection endpoint');
+    const socket = new WebSocket(endpoint);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Chromium local socket did not open')), 8_000);
+      socket.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once:true });
+      socket.addEventListener('error', () => { clearTimeout(timer); reject(new Error('Chromium local socket failed')); }, { once:true });
+    });
+    let next = 0;
+    const pending = new Map<number, { resolve:(v:PipeResult)=>void; reject:(e:Error)=>void }>();
+    const fail = () => {
+      for (const waiter of pending.values()) waiter.reject(new Error('Chromium inspection socket closed'));
+      pending.clear();
+    };
+    socket.addEventListener('close', fail);
+    socket.addEventListener('error', fail);
+    socket.addEventListener('message', event => {
+      if (typeof event.data !== 'string') return;
+      let parsed: { id?:number; error?:{code?:number}; result?:PipeResult };
+      try { parsed = JSON.parse(event.data) as typeof parsed; } catch { return; }
+      if (parsed.id === undefined) return;
       const waiter = pending.get(parsed.id);
       pending.delete(parsed.id);
-      if (!waiter) continue;
+      if (!waiter) return;
       if (parsed.error) waiter.reject(new Error('Chromium protocol error '+parsed.error.code));
       else waiter.resolve(parsed.result ?? {});
-    }
-  });
-  function send(method: string, params: Record<string, unknown> = {}, sessionId?: unknown): Promise<PipeResult> {
-    const id = ++next;
-    return new Promise<PipeResult>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        reject(new Error('Chromium did not respond to '+method));
-      }, 10_000);
-      pending.set(id, { resolve: v => { clearTimeout(timer); resolve(v); },
-        reject: e => { clearTimeout(timer); reject(e); } });
-      input.write(JSON.stringify({ id, method, params, sessionId })+'\0');
     });
+    function send(method:string,params:Record<string,unknown>={},sessionId?:unknown):Promise<PipeResult> {
+      const id = ++next;
+      return new Promise<PipeResult>((resolve,reject)=>{
+        if (socket.readyState !== WebSocket.OPEN) return reject(new Error('Chromium inspection socket not open'));
+        const timer=setTimeout(()=>{
+          pending.delete(id);reject(new Error('Chromium did not respond to '+method));
+        },12_000);
+        pending.set(id,{resolve:v=>{clearTimeout(timer);resolve(v);},reject:e=>{clearTimeout(timer);reject(e);}});
+        socket.send(JSON.stringify({id,method,params,sessionId}));
+      });
+    }
+    return { send, close:async()=>{ socket.close(); await terminate(); } };
+  } catch (e) {
+    await terminate();
+    throw e;
   }
-  return { send, close: async () => {
-    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
-    const exited = new Promise<void>(done => { child.once('exit', () => done()); });
-    child.kill();
-    const deadline = setTimeout(() => child.kill('SIGKILL'), 1500);
-    try { await exited; } finally { clearTimeout(deadline); }
-  } };
 }
 
 const fixture = String.raw`import React from 'react';
@@ -495,13 +521,14 @@ it.skipIf(!chrome)('mounts D18 and D17 in real Chromium without a network or GPU
     bundle: true, write: false, format: 'iife', platform: 'browser', logLevel: 'error',
     define: { 'process.env.NODE_ENV': '"production"' } }).outputFiles[0]!.text;
   const dir = mkdtempSync(join(tmpdir(),'comfy-sketch-ui-'));
-  const browser = chromePipe(dir);
+  let browser: Awaited<ReturnType<typeof chromeSocket>> | undefined;
   try {
     const page=join(dir,'index.html');
     writeFileSync(page, '<!doctype html><meta charset="utf-8">'+
       '<meta http-equiv="Content-Security-Policy" content="connect-src \'none\'; img-src data:">'+
       '<body style="margin:0"><div id="host" style="height:840px"></div><pre id="status">before fixture</pre>'+
       '<script>'+output.replace(/<\/script/gi,'<\\/script')+'</script>');
+    browser = await chromeSocket(dir);
     const { targetId } = await browser.send('Target.createTarget', {url:'about:blank'});
     const { sessionId } = await browser.send('Target.attachToTarget',{targetId,flatten:true});
     await browser.send('Page.navigate',{url:pathToFileURL(page).href},sessionId);
@@ -535,7 +562,7 @@ it.skipIf(!chrome)('mounts D18 and D17 in real Chromium without a network or GPU
     expect(outcome).toMatch(/^PASS /);
     expect([...shots]).toEqual([460,1200]);
   } finally {
-    await browser.close();
+    await browser?.close();
     rmSync(dir,{recursive:true,force:true,maxRetries:3});
   }
 }, 85_000);
