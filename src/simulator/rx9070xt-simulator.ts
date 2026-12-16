@@ -81,7 +81,7 @@ interface QueuedPromptEntry {
 interface HistoryImageEntry {
   readonly filename: string;
   readonly subfolder: string;
-  readonly type: 'output';
+  readonly type: 'output' | 'temp';
 }
 
 interface PromptHistoryEntry {
@@ -327,6 +327,8 @@ export class Rx9070XtSimulator {
   private readonly pendingQueue: QueuedPromptEntry[] = [];
   private runningEntry: QueuedPromptEntry | null = null;
   private readonly history = new Map<string, PromptHistoryEntry>();
+  private temporaryPreview: { filename: string; bytes: Buffer } | null = null;
+  private previewHistory: { promptId: string; entry: PromptHistoryEntry } | null = null;
   private promptCounter = 0;
 
   private modelsLoaded: Exclude<ModelArch, 'universal'> | null = null;
@@ -464,6 +466,8 @@ export class Rx9070XtSimulator {
     this.clients.clear();
     this.pendingQueue.length = 0;
     this.runningEntry = null;
+    this.temporaryPreview = null;
+    this.previewHistory = null;
 
     if (this.server) {
       const toClose = this.server;
@@ -499,6 +503,8 @@ export class Rx9070XtSimulator {
     this.clients.clear();
     this.pendingQueue.length = 0;
     this.runningEntry = null;
+    this.temporaryPreview = null;
+    this.previewHistory = null;
 
     if (this.server) {
       const toClose = this.server;
@@ -973,6 +979,12 @@ export class Rx9070XtSimulator {
         },
         output: ['CONDITIONING', 'CONDITIONING'],
       },
+      PreviewImage: {
+        name: 'PreviewImage',
+        category: 'image',
+        input: { required: { images: ['IMAGE'] } },
+        output: [],
+      },
       SaveImage: {
         name: 'SaveImage',
         category: 'image',
@@ -1143,7 +1155,8 @@ export class Rx9070XtSimulator {
 
       if (method === 'GET' && pathname.startsWith('/history/')) {
         const promptId = decodeURIComponent(pathname.slice('/history/'.length));
-        const entry = this.history.get(promptId);
+        const entry = this.history.get(promptId) ??
+          (this.previewHistory?.promptId === promptId ? this.previewHistory.entry : undefined);
         sendJson(res, 200, entry ? { [promptId]: entry } : {});
         return;
       }
@@ -1153,6 +1166,20 @@ export class Rx9070XtSimulator {
         const subfolder = parsedUrl.searchParams.get('subfolder') ?? '';
         if (!filename || filename.includes('..') || subfolder.includes('..')) {
           sendJson(res, 400, { error: 'Invalid filename' });
+          return;
+        }
+        if (parsedUrl.searchParams.get('type') === 'temp') {
+          const preview = this.temporaryPreview;
+          if (!preview || subfolder !== '' || preview.filename !== filename) {
+            sendJson(res, 404, { error: 'Temporary preview not found' });
+            return;
+          }
+          res.statusCode = 200;
+          res.setHeader('content-type', 'image/png');
+          res.setHeader('content-length', preview.bytes.length);
+          res.setHeader('cache-control', 'no-store');
+          res.setHeader('x-content-type-options', 'nosniff');
+          res.end(preview.bytes);
           return;
         }
         const resolved = path.resolve(this.outputDir, subfolder, filename);
@@ -1343,6 +1370,18 @@ export class Rx9070XtSimulator {
     void this.executePrompt(next, generation);
   }
 
+  private recordPromptHistory(entry: QueuedPromptEntry, snapshot: PromptHistoryEntry, previewOnly: boolean): void {
+    if (!previewOnly) {
+      this.history.set(entry.promptId, snapshot);
+      return;
+    }
+    // Keep one redacted receipt for the ordinary history polling path only.
+    this.previewHistory = {
+      promptId: entry.promptId,
+      entry: { ...snapshot, prompt: [entry.number, entry.promptId, {}, {}, []] },
+    };
+  }
+
   private async executePrompt(entry: QueuedPromptEntry, generation: number): Promise<void> {
     const footprint = estimatePromptMemoryFootprint(entry.prompt);
     const arch = footprint.arch;
@@ -1352,6 +1391,8 @@ export class Rx9070XtSimulator {
     this.activePromptSpilled = footprint.totalBytes > residentLimit;
     const throughputIdx = this.resolveThroughputIndex();
     const nodes = Object.values(entry.prompt);
+    const previewOnly = nodes.some(n => n.class_type === 'PreviewImage') &&
+      !nodes.some(n => n.class_type === 'SaveImage' || n.class_type === 'SaveAnimatedWEBP');
     const wan = nodes.find(n => n.class_type === 'WanImageToVideo');
     if (this.hipTileCrashEnabled && isVideo(entry.prompt)) {
       const unsafe = Object.entries(entry.prompt).find(([,n]) =>
@@ -1405,7 +1446,7 @@ export class Rx9070XtSimulator {
         if (node.class_type === 'VAEDecodeTiled') {
           const tileSize = Number(node.inputs.tile_size ?? 0);
           const overlap = Number(node.inputs.overlap ?? 0);
-          this.tiledVaeDecodeInvocations.push({
+          if (!previewOnly) this.tiledVaeDecodeInvocations.push({
             promptId: entry.promptId,
             nodeId,
             nodeClass: 'VAEDecodeTiled',
@@ -1440,7 +1481,7 @@ export class Rx9070XtSimulator {
             );
             return;
           }
-          this.tiledVaeDecodeInvocations.push({
+          if (!previewOnly) this.tiledVaeDecodeInvocations.push({
             promptId: entry.promptId,
             nodeId,
             nodeClass: 'FaceDetailer',
@@ -1459,7 +1500,7 @@ export class Rx9070XtSimulator {
         const extractedSeed = extractSeedFromNode(node);
         if (extractedSeed !== null) {
           activeSeed = extractedSeed;
-          this.executedSeeds.push(extractedSeed);
+          if (!previewOnly) this.executedSeeds.push(extractedSeed);
         }
 
         for (let step = 1; step <= steps; step += 1) {
@@ -1484,7 +1525,7 @@ export class Rx9070XtSimulator {
                 traceback: ['RuntimeError: ' + errMsg],
               },
             });
-            this.history.set(entry.promptId, {
+            this.recordPromptHistory(entry, {
               prompt: [entry.number, entry.promptId, entry.prompt, entry.extraData, orderedNodeIds],
               outputs,
               status: {
@@ -1492,7 +1533,7 @@ export class Rx9070XtSimulator {
                 completed: false,
                 messages: [['execution_error', { node_id: nodeId, exception_message: errMsg }]],
               },
-            });
+            }, previewOnly);
             this.runningEntry = null;
             this.broadcastJson({
               type: 'executing',
@@ -1537,8 +1578,10 @@ export class Rx9070XtSimulator {
         }
       } else if (node.class_type === 'SaveAnimatedWEBP' || node.class_type === 'SaveImage' || node.class_type === 'PreviewImage') {
         const animated = node.class_type === 'SaveAnimatedWEBP';
+        const ephemeral = node.class_type === 'PreviewImage';
         const prefix = String(node.inputs.filename_prefix ?? 'ComfyScratch').replace(/[^a-zA-Z0-9_-]/g, '_');
-        const filename = `${prefix}_${String(entry.number).padStart(5, '0')}_${activeSeed}.${animated ? 'webp' : 'png'}`;
+        const filename = ephemeral ? `sketch-${randomUUID()}.png` :
+          `${prefix}_${String(entry.number).padStart(5, '0')}_${activeSeed}.${animated ? 'webp' : 'png'}`;
         const finalPng = encodeDeterministicPng({
           width: 128,
           height: 72,
@@ -1546,16 +1589,15 @@ export class Rx9070XtSimulator {
           totalSteps: 12,
           seed: activeSeed,
           arch,
-          textChunks: {
-            prompt: JSON.stringify(entry.prompt),
-          },
+          ...(ephemeral ? {} : { textChunks: { prompt: JSON.stringify(entry.prompt) } }),
         });
         const output = animated ? renderParallaxWebP(finalPng, {
           frameCount: Math.min(65, Math.max(9, 1 + 4 * Math.floor((Number(wan?.inputs.length) || 33) / 4))),
           fps: Math.max(1,Math.min(60,Number(node.inputs.fps) || 16)), motionPreset: 'cinematic_drift',
         }) : finalPng;
-        await writeFile(path.join(this.outputDir, filename), output);
-        const images: HistoryImageEntry[] = [{ filename, subfolder: '', type: 'output' }];
+        if (ephemeral) this.temporaryPreview = { filename, bytes: output };
+        else await writeFile(path.join(this.outputDir, filename), output);
+        const images: HistoryImageEntry[] = [{ filename, subfolder: '', type: ephemeral ? 'temp' : 'output' }];
         outputs[nodeId] = { images };
         this.broadcastJson({
           type: 'executed',
@@ -1570,7 +1612,7 @@ export class Rx9070XtSimulator {
 
     if (this.runGeneration !== generation || this.deadlocked) return;
 
-    this.history.set(entry.promptId, {
+    this.recordPromptHistory(entry, {
       prompt: [entry.number, entry.promptId, entry.prompt, entry.extraData, orderedNodeIds],
       outputs,
       status: {
@@ -1578,7 +1620,7 @@ export class Rx9070XtSimulator {
         completed: true,
         messages: [['execution_success', { prompt_id: entry.promptId }]],
       },
-    });
+    }, previewOnly);
 
     this.runningEntry = null;
     this.broadcastJson({
