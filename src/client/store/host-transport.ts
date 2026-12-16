@@ -633,8 +633,10 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
       const resp = await fetchWrite('api/workflow/inspect', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
         readonly ok: boolean;
-        readonly report?: WorkflowInspectionReport;
+        readonly report?: WorkflowInspectionReport | null;
+        readonly appliedToWorkspace?: boolean;
         readonly workspace?: ScratchWorkspaceAst;
+        readonly workspaceRevision?: number;
         readonly compiled?: CompileOutput;
         readonly error?: string;
       };
