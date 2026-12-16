@@ -1018,3 +1018,150 @@ it.skipIf(!chrome)('mounts the D20 EP preview with no network or writes in actua
     try{await browser?.close();}finally{await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:175});}
   }
 },40_000);
+
+const animaticStageFixture = String.raw`import React, { useState, useSyncExternalStore } from 'react';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
+import { StudioStore } from './src/client/store/studio-store.ts';
+import { StorySheetWorkshopModal } from './src/client/workshop/StorySheetWorkshopModal.tsx';
+import { buildPresetWorkspaceAst } from './src/shared/catalog.ts';
+
+const host=document.getElementById('host'), out=document.getElementById('result');
+const assert=(condition,label)=>{if(!condition)throw Error(label);};
+const pause=()=>new Promise(resolve=>setTimeout(resolve,20));
+async function until(test,label){for(let n=0;n<250;n++){if(test())return;await pause();}throw Error(label);}
+const pick=(el,selector)=>{const node=el?.querySelector(selector);assert(node,'missing '+selector);return node;};
+const named=(el,text)=>{const node=Array.from(el?.querySelectorAll('button')??[]).find(button=>button.textContent.trim()===text);assert(node,'missing '+text);return node;};
+const click=(button)=>{assert(!button.matches(':disabled'),'disabled '+button.textContent);flushSync(()=>button.click());};
+const workspace=id=>({...buildPresetWorkspaceAst('break_dimension_cinema_lighting',{gateMode:'review_first'}),workspaceId:id});
+const first=workspace('stage-workspace-a'), second=workspace('stage-workspace-b');
+const now='2026-01-01T00:00:00Z';
+const makeTab=(id,code,title,ws)=>({tabId:id,shotCode:code,titleZh:title,notesZh:'never draw notes',
+  workspace:ws,status:'draft',lastJobId:null,lastGalleryEntryId:null,latestOutputUrl:null,updatedAt:now});
+const tabs=[makeTab('stage-a','S01','第一镜',first),makeTab('stage-b','S02','第二镜',second)];
+const store=new StudioStore();
+const send=(ws,tab,revision)=>store.applyServerEnvelope({type:'snapshot',
+  payload:{workspace:ws,workspaceRevision:revision,storyboard:{activeTabId:tab,tabs}},seq:revision,timestamp:now});
+send(first,'stage-a',7);
+const stage=()=>host.querySelector('[aria-label="Animatic 线框舞台"]');
+const button=label=>named(stage(),label);
+const mode=()=>stage()?.querySelector('[role=status]')?.textContent??'';
+const tracks=[], paints=[], downloads=[], blobs=new Map();
+let network=0, devices=0, audio=0;
+window.fetch=()=>{network++;throw Error('wireframe must not fetch');};
+Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{
+  getUserMedia(){devices++;throw Error('not allowed');},getDisplayMedia(){devices++;throw Error('not allowed');},
+}});
+window.AudioContext=class {constructor(){audio++;throw Error('not allowed');}};
+const originalPaint=CanvasRenderingContext2D.prototype.fillText;
+CanvasRenderingContext2D.prototype.fillText=function(text,...args){
+  if(this.canvas.getAttribute('aria-label')==='线框舞台画面') paints.push(String(text));
+  return originalPaint.call(this,text,...args);
+};
+const originalStream=HTMLCanvasElement.prototype.captureStream;
+HTMLCanvasElement.prototype.captureStream=function(rate){
+  assert(this===pick(stage(),'canvas')&&this.isConnected&&this.width===480&&this.height===270&&rate===0,'wrong native capture source');
+  const stream=originalStream.call(this,rate);
+  const list=stream.getTracks();
+  assert(list.length===1&&list[0].kind==='video'&&stream.getAudioTracks().length===0,'unexpected track');
+  tracks.push(list[0]);return stream;
+};
+const oldUrl=URL.createObjectURL.bind(URL);
+URL.createObjectURL=blob=>{const url=oldUrl(blob);blobs.set(url,blob);return url;};
+HTMLAnchorElement.prototype.click=function(){
+  assert(blobs.has(this.href),'not a bounded local Blob');
+  downloads.push({filename:this.download,blob:blobs.get(this.href)});
+};
+const play='播放线框预览', record='录制无声线框 WebM', stop='停止并舍弃', save='下载无声线框 WebM';
+function Harness(){
+  const [open,setOpen]=useState(true);
+  const snapshot=useSyncExternalStore(store.subscribe,store.getSnapshot,store.getSnapshot);
+  return open?<StorySheetWorkshopModal store={store} snapshot={snapshot} close={()=>setOpen(false)}/>:null;
+}
+const root=createRoot(host);
+async function run(){
+  flushSync(()=>root.render(<Harness/>));
+  assert(!stage()&&!tracks.length,'stage mounted or captured before BPM pane');
+  click(named(pick(host,'nav'),'BPM 卡点'));
+  assert(stage()&&button(save).disabled&&!tracks.length,'unexpected activation');
+  const grid={schema:'MuseWish/beat-grid/1',bpm:120,time_sig:'6/8',duration_ms:3000,
+    beats:Array.from({length:8},(_,n)=>({bar:Math.floor(n/6)+1,beat:n%6+1,ms:n*250})),
+    section_cuts:[{start_ms:0,end_ms:1500,label:'起',motion:'慢推'},{start_ms:1500,end_ms:3000,label:'落'}],
+    impact_peaks_ms:[250,1500],words:[{start_ms:250,end_ms:850,text:'星',reading:'ほし'}]};
+  const drop=new DataTransfer();
+  drop.items.add(new File([JSON.stringify(grid)],'stage-grid.json',{type:'application/json'}));
+  const input=pick(host,'input[accept=".wav,.mp3,.json"]');input.files=drop.files;
+  flushSync(()=>input.dispatchEvent(new Event('change',{bubbles:true})));
+  await until(()=>pick(host,'output').textContent.includes('stage-grid.json'),'fixture grid not loaded');
+
+  click(button(play));
+  await until(()=>mode().includes('预览结束'),'visible play did not finish');
+  assert(paints.includes('镜头 1 · S01')&&paints.includes('镜头 2 · S02')&&!tracks.length&&!downloads.length,'preview did not draw or started capture');
+
+  click(button(record));
+  assert(tracks.length===1&&button(save).disabled&&button(record).disabled,'capture did not require/rate-limit the explicit click');
+  click(button(stop));
+  await until(()=>tracks[0].readyState==='ended'&&mode().includes('舍弃'),'stop did not release track and discard');
+  assert(!downloads.length&&button(save).disabled,'stop exposed a partial clip');
+
+  paints.length=0;
+  click(button(record));
+  await until(()=>mode().includes('尚未下载')&&tracks[1]?.readyState==='ended','native recorded clip never reached ready state');
+  for(const cue of ['6/8 · 第 1 小节 · 第 2 拍','250 ms','6/8 · 第 2 小节 · 第 1 拍','1500 ms',
+    '镜头 1 · S01','镜头 2 · S02','星 · ほし','重拍峰','起 · 慢推','落']){
+    assert(paints.includes(cue),'missing drawn cue: '+cue);
+  }
+  assert(!paints.includes('never draw notes')&&!downloads.length&&!button(save).disabled,'clip leaked or downloaded before confirmation');
+  const downloadButton=button(save);
+  flushSync(()=>{downloadButton.click();downloadButton.click();});
+  assert(downloads.length===1&&button(save).disabled,'one finished clip downloaded more than once');
+  const item=downloads[0], bytes=new Uint8Array(await item.blob.arrayBuffer());
+  assert(item.filename==='animatic-preview.webm'&&/^video\/webm/i.test(item.blob.type),'wrong fixed file name or MIME');
+  assert(bytes.length>=256&&bytes.length<=4*1024*1024&&[26,69,223,163].every((byte,i)=>bytes[i]===byte),'missing actual browser EBML');
+
+  click(button(record));
+  assert(tracks.length===3,'scope-race capture did not start');
+  flushSync(()=>send(second,'stage-b',8));
+  await until(()=>tracks[2].readyState==='ended'&&!button(record).disabled,'current project change did not abort');
+  assert(button(save).disabled&&downloads.length===1,'stale project leaked partial result');
+  click(button(record));
+  assert(tracks.length===4,'close-race capture did not start');
+  click(named(pick(host,'header'),'关闭'));
+  await until(()=>!stage()&&tracks[3].readyState==='ended','close did not release its capture');
+  assert(downloads.length===1&&!network&&!devices&&!audio,'unexpected media access or download');
+  root.unmount();store.dispose();
+  out.textContent='PASS D19 stage: native video Blob, 6/8 cues, no ambient capture, stop/workspace/close';
+}
+void run().catch(error=>{out.textContent='FAIL '+String(error?.message??error);});
+`;
+
+it.skipIf(!chrome)('mounts D19 wireframe Stage playback and explicit native WebM download in real Chromium', async () => {
+  const code = buildSync({ stdin: { contents: animaticStageFixture, resolveDir: process.cwd(), loader: 'tsx' },
+    bundle: true, write: false, format: 'iife', platform: 'browser', logLevel: 'error',
+    define: { 'process.env.NODE_ENV': '"production"' } }).outputFiles[0]!.text;
+  const dir = mkdtempSync(join(tmpdir(), 'comfy-animatic-wireframe-'));
+  let browser: Awaited<ReturnType<typeof chromeSocket>> | undefined;
+  try {
+    const page = join(dir, 'index.html');
+    writeFileSync(page, '<!doctype html><meta charset="utf-8">'+
+      '<meta http-equiv="Content-Security-Policy" content="connect-src \'none\'; img-src \'none\'; media-src blob:">'+
+      '<body><div id="host"></div><pre id="result">before Stage</pre>'+
+      '<script>'+code.replace(/<\/script/gi,'<\\/script')+'</script>');
+    browser = await chromeSocket(dir);
+    const { targetId } = await browser.send('Target.createTarget', { url:'about:blank' });
+    const { sessionId } = await browser.send('Target.attachToTarget', { targetId,flatten:true });
+    await browser.send('Page.navigate', { url:pathToFileURL(page).href }, sessionId);
+    let outcome = '';
+    for (let attempts = 0; attempts < 500; attempts++) {
+      const data = await browser.send('Runtime.evaluate', { expression:"document.getElementById('result')?.textContent", returnByValue:true }, sessionId);
+      const value = (data.result as { value?: unknown } | undefined)?.value;
+      if (typeof value === 'string') outcome = value;
+      if (/^(PASS |FAIL )/.test(outcome)) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    expect(outcome).toMatch(/^PASS D19 stage:/);
+  } finally {
+    try { await browser?.close(); }
+    finally { await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:175}); }
+  }
+}, 35_000);
