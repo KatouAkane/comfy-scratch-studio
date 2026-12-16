@@ -964,6 +964,22 @@ export class GalleryLibrary {
     return this.entries.map(summary);
   }
 
+  /** Use only the already-bound cache if its configured root and index identity still agree.
+   *  Never load, migrate, scan, lock on disk or create files for a metadata-only export. */
+  async getVerifiedCachedList(): Promise<readonly GalleryArtworkRecord[] | null> {
+    return this.runExclusive(async () => {
+      const loaded = this.loadedIdentity;
+      if (!loaded || loaded.fileIno === null || !loaded.assetsDirRealPath) return null;
+      const location = await this.getStorageLocation();
+      if (location.indexPath !== loaded.indexPath) return null;
+      const current = await this.inspectAndVerifyStorageIdentity(location);
+      const latest = await this.getStorageLocation();
+      if (latest.indexPath !== location.indexPath || this.loadedIdentity !== loaded ||
+          !sameGalleryStorageIdentity(loaded, current)) return null;
+      return this.getCachedList();
+    });
+  }
+
   async listEntries(filter?: GalleryFilterQuery & { includeSnapshots?: boolean }): Promise<readonly GalleryArtworkRecord[]> {
     if (filter?.includeSnapshots) {
       return this.withLockedIndex(async location => {
