@@ -1374,3 +1374,211 @@ for (const lost of [false, true]) {
     }
   },45_000);
 }
+
+const cspackBrowserFixture = String.raw`
+import React, {useSyncExternalStore} from 'react';
+import {createRoot} from 'react-dom/client';
+import {flushSync} from 'react-dom';
+import { StudioStore, createHostTransport } from './src/client/store/studio-store.ts';
+import { DEFAULT_DSH_CLIENT_BRIDGE } from './src/client/runtime-bridge.ts';
+import { StorySheetWorkshopModal } from './src/client/workshop/StorySheetWorkshopModal.tsx';
+const host=document.getElementById('host'), result=document.getElementById('result');
+const real=window.fetch.bind(window), get=p=>real('/comfy-scratch/api/'+p).then(r=>r.json());
+const find=q=>host.querySelector(q), phase=()=>find('[data-cspack-action]')?.dataset.cspackAction;
+function check(value,message){if(!value)throw Error(message);}
+function pick(q){const el=find(q);check(el,'missing '+q);return el;}
+function click(el,twice=false){check(!el.matches(':disabled'),'button disabled');flushSync(()=>{el.click();if(twice)el.click();});}
+const pause=()=>new Promise(ok=>setTimeout(ok,20));
+async function until(ok,label){for(let i=0;i<200;i++){if(ok())return;await pause();}throw Error(label+' / '+phase());}
+
+async function run(){
+  const stored=await get('storyboard/list'), start=await get('workspace');
+  const board={activeTabId:stored.activeTabId,tabs:stored.tabs};
+  const store=new StudioStore({initialWorkspace:start.workspace});
+  const offOrigin=createHostTransport({...DEFAULT_DSH_CLIENT_BRIDGE,apiBaseUrl:'https://other.invalid/comfy-scratch',authToken:'synthetic'});
+  check(!offOrigin.prepareCspackExport&&!offOrigin.confirmCspackExport,'cross-origin transport exposed archive');
+  const envelope=(type,payload,seq)=>store.applyServerEnvelope({type,payload,seq,timestamp:'2026-01-12T00:00:00.000Z'});
+  envelope('snapshot',{workspace:start.workspace,workspaceRevision:start.workspaceRevision,storyboard:board},1);
+  const original=store.getSnapshot().workspace;
+  const prohibited=()=>{throw Error('unexpected side effect');};
+  const blobs=[], names=[];
+  const createObjectURL=URL.createObjectURL.bind(URL);
+  URL.createObjectURL=blob=>{const href=createObjectURL(blob);blobs.push({blob,href});return href;};
+  HTMLAnchorElement.prototype.click=function(){names.push({filename:this.download, href:this.href});};
+  Storage.prototype.setItem=prohibited;
+  store.manageStoryboard=prohibited;
+  let prepares=0, confirms=0, activeFetches=0, hold='', release, wrongHash=false, finalHash='';
+  window.fetch=async(input,options={})=>{
+    const target=new URL(input,document.baseURI), prefix='/comfy-scratch/api/storyboard/recipe-pack/';
+    check(target.origin===location.origin&&target.pathname.startsWith(prefix)&&!target.search&&!target.hash&&
+      options.method==='POST'&&options.mode==='same-origin'&&options.credentials==='same-origin'&&
+      options.redirect==='error'&&options.cache==='no-store'&&new Headers(options.headers).get('x-comfy-scratch-client')==='1',
+      'unexpected host request');
+    const op=target.pathname.slice(prefix.length), body=JSON.parse(options.body);
+    if(op==='prepare') {
+      prepares++;
+      check(Object.keys(body).sort().join(',')==='activeTabId,workspaceId,workspaceRevision'&&
+        body.activeTabId===board.activeTabId&&body.workspaceId===original.workspaceId&&
+        body.workspaceRevision===start.workspaceRevision,'incorrect current scope');
+    } else if(op==='confirm') {
+      confirms++;
+      check(Object.keys(body).sort().join(',')==='confirmed,ticket'&&body.confirmed===true&&body.ticket&&
+        !host.textContent.includes(body.ticket)&&!JSON.stringify(store.getSnapshot()).includes(body.ticket),'ticket escaped UI');
+    } else { return prohibited(); }
+    activeFetches++;
+    try {
+      const response=await real(input,options);
+      check(response.status===200,'host refused '+op+' '+response.status);
+      if(hold===op){hold='';await new Promise(done=>{release=done;});}
+      if(op==='confirm') {
+        finalHash=response.headers.get('x-cspack-sha256');
+        if(wrongHash) {
+          wrongHash=false;
+          const headers=new Headers(response.headers);
+          headers.set('x-cspack-sha256','0'.repeat(64));
+          const marked=new Response(await response.arrayBuffer(),{status:200,headers});
+          Object.defineProperty(marked,'url',{value:response.url});
+          return marked;
+        }
+      }
+      return response;
+    } finally { activeFetches--; }
+  };
+  let root;
+  function View(){const snapshot=useSyncExternalStore(store.subscribe,store.getSnapshot,store.getSnapshot);
+    return <StorySheetWorkshopModal store={store} snapshot={snapshot} close={()=>root.unmount()}/>;}
+  function mount(){root=createRoot(host);flushSync(()=>root.render(<View/>));}
+  const review=async()=>{const before=prepares;click(pick('[data-cspack-prepare]'),true);await until(()=>phase()==='review','not reviewed');
+    check(prepares===before+1&&pick('[data-cspack-scope]').textContent.includes('画布版本 '+start.workspaceRevision),'wrong review scope');};
+  const nothing=()=>check(!find('[data-cspack-confirm]')&&!blobs.length&&!names.length,'unexpected download or confirmation');
+  mount();
+  check(phase()==='idle'&&!prepares&&!confirms,'contact without explicit review');nothing();
+  await review();click(pick('[data-cspack-cancel]'));nothing();
+
+  hold='prepare';click(pick('[data-cspack-prepare]'));await until(()=>!!release,'not holding review');
+  click(pick('[data-cspack-cancel]'));release();release=undefined;
+  await until(()=>activeFetches===0,'held prepare not settled');await pause();nothing();
+
+  await review();
+  flushSync(()=>envelope('storyboard_updated',structuredClone(board),2));
+  await until(()=>phase()==='idle','same revision board change did not invalidate');nothing();
+  check(confirms===0,'sent confirmation without the second click');
+
+  await review();wrongHash=true;click(pick('[data-cspack-confirm]'),true);
+  await until(()=>phase()==='failed','different digest accepted');nothing();
+
+  await review();hold='confirm';click(pick('[data-cspack-confirm]'),true);
+  await until(()=>!!release,'not holding confirmation');
+  click(pick('dialog > header button'));release();release=undefined;
+  await until(()=>activeFetches===0,'held confirm not settled');await pause();nothing();
+
+  mount();await review();click(pick('[data-cspack-confirm]'),true);
+  await until(()=>phase()==='sent','verified zip not offered');
+  check(prepares===6&&confirms===3&&blobs.length===1&&names.length===1&&!find('[data-cspack-confirm]'),'extra request or blob');
+  check(names[0].filename==='workspace.cspack.zip'&&names[0].href===blobs[0].href&&blobs[0].blob.type==='application/zip',
+    'wrong archive name/type');
+  const bytes=new Uint8Array(await blobs[0].blob.arrayBuffer());
+  check(bytes.length>22&&bytes.length<2*1024*1024&&new DataView(bytes.buffer).getUint32(0,true)===0x04034b50,'not real ZIP bytes');
+  const snapshot=store.getSnapshot();
+  check(snapshot.workspace===original&&snapshot.workspace.gateMode==='auto_run'&&snapshot.hostWorkspaceRevision===start.workspaceRevision&&
+    snapshot.storyboard.activeTabId===board.activeTabId&&snapshot.storyboard.tabs.length===1,'changed editor or board');
+  result.dataset.bytes=btoa(String.fromCharCode(...bytes));result.dataset.hash=finalHash;
+  root.unmount();store.dispose();
+  result.textContent='PASS D20 cspack real Host + Chromium: 6 reviews, 3 confirms, exactly 1 verified ZIP offered';
+}
+void run().catch(error=>{result.textContent='FAIL '+String(error?.message??error);});
+`;
+
+it.skipIf(!chrome)('mounts D20 cspack confirmation and real authenticated ZIP in Chromium', async () => {
+  const { createServer } = await import('node:http');
+  const { mkdir, readdir } = await import('node:fs/promises');
+  const { createHash } = await import('node:crypto');
+  const { createDshHostAdapter, mountComfyScratchHost } = await import('../src/host/index.js');
+  const { buildPresetWorkspaceAst } = await import('../src/compiler/index.js');
+  const { importCsrecipeJson } = await import('../src/compiler/csrecipe-codec.js');
+  const code = buildSync({ stdin:{contents:cspackBrowserFixture,resolveDir:process.cwd(),loader:'tsx'},bundle:true,write:false,
+    format:'iife',platform:'browser',logLevel:'error',define:{'process.env.NODE_ENV':'"production"'} }).outputFiles[0]!.text;
+  const dir = mkdtempSync(join(tmpdir(),'comfy-cspack-real-'));
+  const stateDir = join(dir,'plugin-state'), shared = join(dir,'shared'), file = join(stateDir,'storyboard-tabs.json');
+  const cookie = 'cspack_fixture=synthetic', headers = { cookie };
+  let route: import('../src/dsh-ambient.js').WebRoute | undefined;
+  const ctx = {
+    webServer: { protocol:'http:', register(next:import('../src/dsh-ambient.js').WebRoute) { route=next;return ()=>{route=undefined;}; },getOrigin(){return null;} },
+    connection: { requestRejection({headers}: {headers:Record<string,unknown>}) {return headers.cookie===cookie?undefined:401;} },
+    tools: { register() {return ()=>{};} }, get(){return undefined;}, on(){return ()=>{};},
+    effect(fn:()=>void|(()=>void|Promise<void>)){return fn()??(()=>{});},
+  } as unknown as import('@deepseek-ai/cordis').Context;
+  const requests: string[] = [];
+  const server = createServer((req,res)=>{
+    if (req.url === '/index.html') {
+      res.writeHead(200,{'content-type':'text/html; charset=utf-8','set-cookie':cookie+'; HttpOnly; SameSite=Strict; Path=/',
+        'content-security-policy':"default-src 'none'; connect-src 'self'; script-src 'self'; style-src 'unsafe-inline'"});
+      res.end('<!doctype html><meta charset="utf-8"><div id="host"></div><pre id="result">starting</pre><script src="/fixture.js"></script>');return;
+    }
+    if(req.url==='/fixture.js'){res.writeHead(200,{'content-type':'text/javascript; charset=utf-8'}).end(code);return;}
+    if(req.url?.startsWith('/comfy-scratch/api/') && route){
+      requests.push(req.method+' '+req.url.slice('/comfy-scratch/api/'.length));
+      void route.handler(req,res);return;
+    }
+    res.writeHead(404).end();
+  });
+  let browser: Awaited<ReturnType<typeof chromeSocket>> | undefined;
+  let mounted: ReturnType<typeof mountComfyScratchHost> | undefined;
+  try {
+    await Promise.all([mkdir(stateDir),mkdir(shared)]);
+    const workspace = buildPresetWorkspaceAst('break_dimension_cinema_lighting',{
+      workspaceId:'cspack-canvas',gateMode:'auto_run',subjectPrompt:'合成纸船',
+    });
+    const original = {tabId:'cspack-shot',shotCode:'Test shot',titleZh:'合成镜头',notesZh:'never in package',workspace,status:'draft',
+      lastJobId:null,lastGalleryEntryId:null,latestOutputUrl:null,updatedAt:'2026-01-12T00:00:00.000Z'} as const;
+    writeFileSync(file,JSON.stringify({activeTabId:original.tabId,tabs:[original]}));
+    mounted = mountComfyScratchHost(createDshHostAdapter(ctx,{
+      simulatorMode:'rx9070xt_twin',comfySharedDir:shared,defaultGateMode:'auto_run',
+    },{runtimeTempDir:dir}),{runtimeTempDir:dir});
+    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    const base = 'http://127.0.0.1:'+(server.address() as import('node:net').AddressInfo).port;
+    const get = async (path:string)=>(await fetch(base+'/comfy-scratch/api/'+path,{headers})).json();
+    const oldCanvas = await get('workspace'), oldQueue = await get('queue');
+    const boardBytes=readFileSync(file);
+    requests.length=0;
+    browser=await chromeSocket(dir);
+    const {targetId}=await browser.send('Target.createTarget',{url:'about:blank'});
+    const {sessionId}=await browser.send('Target.attachToTarget',{targetId,flatten:true});
+    await browser.send('Page.navigate',{url:base+'/index.html'},sessionId);
+    let outcome='';
+    for(let attempt=0;attempt<400;attempt++){
+      const data=await browser.send('Runtime.evaluate',{expression:"document.getElementById('result')?.textContent",returnByValue:true},sessionId);
+      const value=(data.result as {value?:unknown}|undefined)?.value;
+      if(typeof value==='string')outcome=value;
+      if(/^(PASS |FAIL )/.test(outcome))break;
+      await browserDelay(50);
+    }
+    console.info(outcome);
+    expect(outcome).toBe('PASS D20 cspack real Host + Chromium: 6 reviews, 3 confirms, exactly 1 verified ZIP offered');
+    const binary=await browser.send('Runtime.evaluate',{
+      expression:"[document.getElementById('result').dataset.bytes, document.getElementById('result').dataset.hash]",returnByValue:true,
+    },sessionId);
+    const pair=(binary.result as {value:[string,string]}).value;
+    const archive=Buffer.from(pair[0],'base64');
+    expect(createHash('sha256').update(archive).digest('hex')).toBe(pair[1]);
+    const manifestEnd=30+archive.readUInt16LE(26)+archive.readUInt32LE(22);
+    const recipeLength=archive.readUInt32LE(manifestEnd+22), start=manifestEnd+30+archive.readUInt16LE(manifestEnd+26);
+    const member=importCsrecipeJson(archive.toString('utf8',start,start+recipeLength));
+    expect(member.workspace).toMatchObject({workspaceId:workspace.workspaceId,gateMode:'review_first'});
+    expect(member.workspace.blocks.prompt_pos_1!.params.text).toContain('合成纸船');
+    const p='POST storyboard/recipe-pack/prepare', c='POST storyboard/recipe-pack/confirm';
+    expect(requests).toEqual(['GET storyboard/list','GET workspace',p,p,p,p,c,p,c,p,c]);
+    expect(await get('workspace')).toEqual(oldCanvas);
+    expect((await get('queue')).jobs).toEqual(oldQueue.jobs);
+    expect(readFileSync(file).equals(boardBytes)).toBe(true);
+    expect(await readdir(shared)).not.toContain('exports');
+  } finally {
+    try { await browser?.close(); }
+    finally {
+      server.closeAllConnections();
+      if(server.listening)await new Promise<void>(resolve=>server.close(()=>resolve()));
+      await mounted?.dispose();
+      await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:175});
+    }
+  }
+},45_000);
