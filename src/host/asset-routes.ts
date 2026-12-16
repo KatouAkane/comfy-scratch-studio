@@ -48,6 +48,10 @@ import {
   WORKFLOW_REVIEW_ERROR_ZH,
 } from './workflow-review-actions.js';
 
+import { getCurrentSketchState, isLocalSketchRequest } from './mount/live-sketch-host.js';
+
+const isEphemeralSketchName = (filename: string): boolean => /^sketch-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.png$/i.test(filename);
+
 interface AssetRouteContext {
   readonly runtime: HostRuntimeInstance;
   readonly runtimeDeps?: HostRuntimeDeps;
@@ -546,6 +550,10 @@ export async function handleAssetRoute(
       });
       return;
     }
+    if (type === 'temp' && isEphemeralSketchName(filename)) {
+      sendJson(res, 404, { ok: false, error: 'Temporary preview has no exported path' });
+      return;
+    }
     if (type === 'gallery') {
       if (subfolder.trim().length > 0) {
         sendJson(res, 400, { ok: false, error: 'Gallery media does not accept subfolder paths' });
@@ -616,6 +624,32 @@ export async function handleAssetRoute(
       return;
     }
 
+    if (type === 'temp' && isEphemeralSketchName(filename)) {
+      const ref = isLocalSketchRequest(req) ? getCurrentSketchState(runtime)?.resultRef : undefined;
+      const query = new URLSearchParams(ref?.split('?')[1]);
+      if (!ref || query.get('type') !== 'temp' || query.get('filename') !== filename ||
+          (query.get('subfolder') ?? '') !== subfolder || subfolder !== '') {
+        sendJson(res, 404, { ok: false, error: 'Temporary preview not found' });
+        return;
+      }
+      try {
+        const fetched = await runtime.comfyClient.fetchOutputImage({ filename, subfolder, type });
+        const sniffed = sniffSafeRasterImage(fetched.bytes);
+        if (sniffed?.mime !== 'image/png' || getCurrentSketchState(runtime)?.resultRef !== ref) {
+          sendJson(res, 404, { ok: false, error: 'Temporary preview not found' });
+          return;
+        }
+        res.statusCode = 200;
+        res.setHeader('content-type', 'image/png');
+        res.setHeader('content-length', fetched.bytes.length);
+        res.setHeader('cache-control', 'no-store');
+        for (const [k, v] of Object.entries(SAFE_IMAGE_RESPONSE_HEADERS)) res.setHeader(k, v);
+        res.end(fetched.bytes);
+      } catch {
+        sendJson(res, 404, { ok: false, error: 'Temporary preview not found' });
+      }
+      return;
+    }
     if (type === 'gallery') {
       if (subfolder.trim().length > 0) {
         sendJson(res, 400, { ok: false, error: 'Gallery media does not accept subfolder paths' });
