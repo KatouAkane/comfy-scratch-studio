@@ -2,12 +2,13 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PanelProps } from '../scratch/LearningCoach.js';
 import type { AnimaticTextFilename } from '../store/studio-types.js';
 import { ComicEditor, download } from './ComicEditor.js';
+import { AlbumVisualPlanner } from './AlbumVisualPlanner.js';
 import { alignBpmTimeline, estimateBpmFromMp3, estimateBpmFromPcmMono, estimateBpmFromWav,
   parseBeatGridJson, timelineFiles, type Timeline } from '../../shared/bpm-analyzer.js';
 import { resolveHardwareTierId } from '../../compiler/presets.js';
 
 const split=(s:string)=>s.split(/[,，\n]/).map(t=>t.trim()).filter(Boolean);
-const pages=['角色原画设定卡','漫格对白','BPM 卡点'];
+const pages=['角色原画设定卡','漫格对白','BPM 卡点','专辑套图预览'];
 async function measure(file:File){
   const bytes=await file.arrayBuffer();
   if(typeof AudioContext!=='undefined'){
@@ -118,7 +119,7 @@ export function StorySheetWorkshopModal({store,snapshot,close}:PanelProps & {clo
     <header className="cs-sheet-row"><strong>设定卡与漫格卡点</strong><button onClick={close}>关闭</button></header>
     <nav className="cs-sheet-row">{pages.map((label,i)=><button key={i} ref={el=>el?.toggleAttribute('autofocus',i===0)}
       aria-pressed={page===i} onClick={()=>{go(i);report('');}}>{label}</button>)}</nav>
-    <fieldset disabled={busy}>
+    <fieldset disabled={busy||page===3} hidden={page===3} style={page===3?{display:'none'}:undefined}>
       <details><summary>已选 {selected.length} 镜 · 可用成图 {finished.length} 张</summary>
         {tabs?.map(t=><label key={t.tabId}><input type="checkbox" checked={ids.includes(t.tabId)}
           onChange={e=>select(e.target.checked?[...ids,t.tabId]:ids.filter(id=>id!==t.tabId))}/>
@@ -192,6 +193,6 @@ export function StorySheetWorkshopModal({store,snapshot,close}:PanelProps & {clo
         </section>
       </div>}
     </fieldset>
-    <output aria-live="polite">{busy?'处理中…':status||snapshot.statusMessageZh}</output>
+    {page===3?<AlbumVisualPlanner existingTabs={tabs?.length} openedBeatGrid={grid}/>:<output aria-live="polite">{busy?'处理中…':status||snapshot.statusMessageZh}</output>}
   </dialog>;
 }
