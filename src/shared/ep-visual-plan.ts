@@ -4,7 +4,6 @@ export const EP_DESCRIPTOR_MAX_BYTES = 256 * 1024;
 export const EP_TAB_LIMIT = 24;
 const MAX_TRACKS = 12;
 const MAX_MS = 12 * 60 * 60 * 1000;
-const encoder = new TextEncoder();
 const ctl = /[\u0000-\u001f\u007f]/u;
 
 type Obj = Record<string, unknown>;
@@ -164,7 +163,7 @@ export function planEpVisualTabs(input: EpDescriptor, existingTabs: number) {
 
 /** Optional in-memory score clock is separate from the album/continuous-audio track offsets. */
 export function readEpBeatGridEvidence(raw: string) {
-  if (!raw || raw.length > EP_DESCRIPTOR_MAX_BYTES || encoder.encode(raw).byteLength > EP_DESCRIPTOR_MAX_BYTES) {
+  if (!raw || raw.length > EP_DESCRIPTOR_MAX_BYTES || new TextEncoder().encode(raw).byteLength > EP_DESCRIPTOR_MAX_BYTES) {
     reject('独立节拍网格超过容量上限。');
   }
   const source = obj(JSON.parse(raw)), grid = source.blueprint === undefined ? source : obj(source.blueprint);
