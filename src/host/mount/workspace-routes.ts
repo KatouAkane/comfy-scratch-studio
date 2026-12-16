@@ -1,4 +1,5 @@
 import type { HostServices } from './host-services.js';
+import { getLiveSketchHost } from './live-sketch-host.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { buildPresetWorkspaceAst, isHardwareTierId, QUICK_STYLE_PRESETS } from '../../compiler/index.js';
 import { type QuickStylePresetId, type ScratchWorkspaceAst } from '../../shared/index.js';
@@ -183,6 +184,10 @@ export async function serveWorkspaceRoutes(
 
   if (method === 'PUT' && pathname === `${API_PREFIX}/api/workspace`) {
     const body = await readJsonBody(req);
+    if (body.action === 'configure_live_sketch') {
+      getLiveSketchHost(state).configure(req, res, body);
+      return;
+    }
     const candidate = body.workspace;
     if (!isScratchWorkspaceCandidate(candidate)) {
       sendJson(res, 400, { ok: false, error: 'Invalid ScratchWorkspaceAst payload' });
