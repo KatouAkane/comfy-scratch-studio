@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -10,6 +10,7 @@ import type { WebRoute } from '../src/dsh-ambient.js';
 import { GalleryLibrary } from '../src/host/gallery-library.js';
 import { createDshHostAdapter, mountComfyScratchHost } from '../src/host/index.js';
 import { encodeDeterministicPng } from '../src/simulator/png-generator.js';
+import { exportAnimaticText } from '../src/shared/animatic-manifest.js';
 import type { ScratchWorkspaceAst, StoryboardState, StoryboardTab } from '../src/shared/types.js';
 
 const opened = '2026-01-10T12:00:00.000Z';
@@ -49,6 +50,10 @@ it('mounts D19 text export with owned galleries, exact clock, read-only outputs 
   let free = () => {};
   try {
     if (await gallery.getVerifiedCachedList() !== null) throw new Error('unloaded gallery must deny');
+    expect(await gallery.getVerifiedAnimaticFrames([
+      { entryId: 'cold-frame', jobId: 'cold-job', workspaceId: 'cold-canvas' },
+    ])).toBeNull();
+    expect(await readdir(sharedA)).toEqual([]);
     const makeWorkspace = (workspaceId: string) => ({
       ...buildPresetWorkspaceAst('break_dimension_cinema_lighting', { gateMode: 'review_first', tier: 'safe_720p' }),
       workspaceId,
@@ -69,6 +74,7 @@ it('mounts D19 text export with owned galleries, exact clock, read-only outputs 
     };
     const a = await makeShot('shot-first', first, 1, '岸边');
     const b = await makeShot('shot-second', second, 2, '潮水');
+    const unselected = await makeShot('shot-unselected', makeWorkspace('workspace-unselected'), 3, '未选合成图');
     const foreignShot = { ...a, tabId: 'shot-unowned', workspace: makeWorkspace('workspace-unowned') };
     const board: StoryboardState = { activeTabId: a.tabId, tabs: [a, b, foreignShot] };
     await writeFile(storyboardPath, JSON.stringify(board), 'utf8');
@@ -118,11 +124,47 @@ it('mounts D19 text export with owned galleries, exact clock, read-only outputs 
     expect((await post(url, { ...request, workspaceId: second.workspaceId })).status).toBe(409);
     expect((await post(url, { ...request, tabIds: ['shot-absent'] })).status).toBe(409);
     expect((await post(url, { ...request, tabIds: [foreignShot.tabId] })).status).toBe(409);
+    expect((await post(url, { ...request, tabIds: [a.tabId, foreignShot.tabId] })).status).toBe(409);
+    // Old full verified-cache selection is the exact-byte reference for the same request.
+    const oldGallery = (await gallery.getVerifiedCachedList())!;
+    expect(oldGallery.some(e => e.entryId === unselected.lastGalleryEntryId)).toBe(true);
+    const selected = [b, a];
+    const expected = selected.map(tab => ({
+      entryId: tab.lastGalleryEntryId!, jobId: tab.lastJobId!, workspaceId: tab.workspace.workspaceId,
+    }));
+    const oldFiles = exportAnimaticText({
+      projectId: request.workspaceId,
+      shots: selected.map(tab => {
+        const rows = oldGallery.filter(e => e.entryId === tab.lastGalleryEntryId);
+        expect(rows).toHaveLength(1);
+        const frame = rows[0]!;
+        return { tabId: tab.tabId, frameId: frame.entryId, tier: frame.tier, titleZh: tab.titleZh, shotCode: tab.shotCode };
+      }),
+    }, { projectId: request.workspaceId, tabIds: request.tabIds,
+      fps: request.fps, shotBeats: request.shotBeats, beatGridJson: request.beatGridJson });
+    const scopedRead = vi.spyOn(gallery, 'getVerifiedAnimaticFrames');
+    const fullRead = vi.spyOn(gallery, 'getVerifiedCachedList');
+    const fullCopy = vi.spyOn(gallery, 'getCachedList');
     const exported = await post(url, request);
+    expect(scopedRead).toHaveBeenCalledTimes(1);
+    expect(scopedRead).toHaveBeenCalledWith(expected);
+    expect(fullRead).not.toHaveBeenCalled();
+    expect(fullCopy).not.toHaveBeenCalled();
+    const picked = await scopedRead.mock.results[0]!.value;
+    expect(picked?.size).toBe(2);
+    expect(picked?.has(unselected.lastGalleryEntryId!)).toBe(false);
+    for (const binding of expected) {
+      expect(picked?.get(binding.entryId)).toEqual({ ...binding, tier: 'safe_720p',
+        previewUrl: oldGallery.find(e => e.entryId === binding.entryId)?.imageUrls[0] });
+    }
+    fullCopy.mockRestore();
+    fullRead.mockRestore();
+    scopedRead.mockRestore();
     expect(exported.status).toBe(200);
     expect(exported.headers.get('cache-control')).toBe('no-store');
     expect(exported.headers.get('x-content-type-options')).toBe('nosniff');
     const raw = await exported.text();
+    expect(raw).toBe(JSON.stringify({ ok: true, files: oldFiles }));
     const envelope = JSON.parse(raw);
     expect(Object.keys(envelope).sort()).toEqual(['files', 'ok']);
     expect(Object.keys(envelope.files)).toEqual(['animatic.json', 'timeline.json', 'timeline.srt', 'timeline.csv']);
@@ -146,16 +188,16 @@ it('mounts D19 text export with owned galleries, exact clock, read-only outputs 
     expect((await post(url, request)).status).toBe(409);
     expect(await readdir(sharedB)).toEqual([]);
     galleryRoot = sharedA;
-    expect((await post(url, request)).status).toBe(200);
+    expect(await (await post(url, request)).text()).toBe(raw);
 
-    const readGallery = gallery.getVerifiedCachedList.bind(gallery);
+    const readGallery = gallery.getVerifiedAnimaticFrames.bind(gallery);
     let entered!: () => void;
     const enteredRead = new Promise<void>(resolve => { entered = resolve; });
     const waitForSwitch = new Promise<void>(resolve => { free = resolve; });
-    const gate = vi.spyOn(gallery, 'getVerifiedCachedList').mockImplementationOnce(async () => {
+    const gate = vi.spyOn(gallery, 'getVerifiedAnimaticFrames').mockImplementationOnce(async scope => {
       entered();
       await waitForSwitch;
-      return readGallery();
+      return readGallery(scope);
     });
     const during = post(url, request);
     await Promise.race([enteredRead, during.then(() => { throw new Error('export did not wait for the gallery proof'); })]);
@@ -166,6 +208,23 @@ it('mounts D19 text export with owned galleries, exact clock, read-only outputs 
     expect(stale.status).toBe(409);
     expect(await stale.json()).toMatchObject({ ok: false, code: 'E_ANIMATIC_STALE' });
     expect((await get('/queue')).jobs).toEqual(queue.jobs);
+
+    // Ordinary index timestamp drift must not warm the cache, reload the index or rewrite it.
+    const fresh = await get('/workspace');
+    const indexPath = path.join(sharedA, 'gallery', 'gallery-index.json');
+    const indexBytes = await readFile(indexPath);
+    const indexBefore = await stat(indexPath);
+    const mtime = new Date(indexBefore.mtimeMs + 4000);
+    await utimes(indexPath, indexBefore.atime, mtime);
+    const changedTime = (await stat(indexPath)).mtimeMs;
+    expect(changedTime).not.toBe(indexBefore.mtimeMs);
+    const declined = await post(url, {
+      ...request, workspaceId: fresh.workspace.workspaceId, workspaceRevision: fresh.workspaceRevision,
+    });
+    expect(declined.status).toBe(409);
+    expect(await declined.json()).toMatchObject({ ok: false, code: 'E_ANIMATIC_FRAME_UNAVAILABLE' });
+    expect(await readFile(indexPath)).toEqual(indexBytes);
+    expect((await stat(indexPath)).mtimeMs).toBe(changedTime);
   } finally {
     free();
     server.closeAllConnections();
