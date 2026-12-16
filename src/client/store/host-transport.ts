@@ -45,7 +45,9 @@ import {
 const animaticBodyMax = 512 * 1024;
 const animaticTextMax = 1024 * 1024;
 const animaticEnvelopeMax = 2 * animaticTextMax;
-const animaticEncoder = new TextEncoder();
+function animaticByteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
 
 function animaticObject(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -99,7 +101,7 @@ async function readAnimaticText(response: Response, request: AnimaticTextRequest
     for (const filename of ANIMATIC_TEXT_FILENAMES) {
       const value = files[filename];
       if (!Object.hasOwn(files, filename) || typeof value !== 'string' || !value) throw new Error(invalid);
-      fileBytes += animaticEncoder.encode(value).length;
+      fileBytes += animaticByteLength(value);
       if (fileBytes > animaticTextMax) throw new Error(invalid);
     }
     const bounded = files as AnimaticTextFiles;
@@ -735,7 +737,7 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
     async exportAnimaticText(request, signal) {
       signal.throwIfAborted();
       const body = JSON.stringify(request);
-      if (body.length > animaticBodyMax || animaticEncoder.encode(body).length > animaticBodyMax) {
+      if (body.length > animaticBodyMax || animaticByteLength(body) > animaticBodyMax) {
         throw new Error('分镜导出请求超过容量上限。');
       }
       const response = await fetch(buildRuntimeApiUrl(resolvedBridge, 'api/storyboard/export-animatic'), {
