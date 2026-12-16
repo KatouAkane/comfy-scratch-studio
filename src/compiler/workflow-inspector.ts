@@ -519,6 +519,10 @@ export function inspectAndSanitizeWildWorkflow(
 
   const report = inspectApiGraph(rawGraph, options, { inspectionId, inspectedAt, sourceFilename, sourceFormat, pngChunkSource });
   if (!options.includeDecompileReview) return report;
+  const kreaRemediated = report.compileVerifiedOk && report.extracted.inferredArch === 'krea2' &&
+    report.extracted.archConfidence === 'exact' && report.sanitizedWorkspace.gateMode === 'review_first';
+  const retainedLoraNames = kreaRemediated ? new Set(Object.values(report.sanitizedWorkspace.blocks)
+    .filter(block => block.kind === 'lora_stack_item').map(block => block.params.loraName)) : null;
   return {
     ...report,
     decompileReview: buildWorkflowDecompileReview(rawGraph, {
@@ -526,6 +530,11 @@ export function inspectAndSanitizeWildWorkflow(
       container: sourceFormat === 'png_embedded' ? 'png' : 'json',
       otherPngView: pngChunkSource === 'prompt_and_workflow' ? 'not_examined' : 'not_present',
       ...(litegraphCapture ? { litegraph: litegraphCapture } : {}),
+      ...(retainedLoraNames ? {
+        legacyKreaRemediation: {
+          removedLoraNames: new Set(report.extracted.strippedUnsafeWeights.filter(name => !retainedLoraNames.has(name))),
+        },
+      } : {}),
       validatedIllustriousProjection: report.compileVerifiedOk && report.extracted.inferredArch === 'illustrious' &&
         report.extracted.archConfidence === 'exact',
     }),
