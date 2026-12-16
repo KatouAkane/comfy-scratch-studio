@@ -97,6 +97,37 @@ function formatBackendStateZh(
   }
 }
 
+// Keep drawer forms alive after first use, but let the close render disarm listeners.
+// Closed drawers do not pay for telemetry or unrelated workspace updates.
+type DeferredPanelProps = { open: boolean; children: React.ReactElement };
+function DeferredPanel({ open, children }: DeferredPanelProps): React.ReactElement | null {
+  const [visited, setVisited] = useState(open);
+  useEffect(() => { if (open) setVisited(true); }, [open]);
+  return open || visited ? children : null;
+}
+
+function CompactPrompt({ value, tags, onEdit }: {
+  value: string; tags: boolean; onEdit: (text: string) => void;
+}) {
+  // Keep trailing commas / IME preedit locally until a different value arrives from the canvas.
+  const [draft, setDraft] = useState(value);
+  const echo = useRef(value);
+  useEffect(() => {
+    if (value !== echo.current) { echo.current = value; setDraft(value); }
+  }, [value]);
+  return <label className="cs-compact-prompt" style={{display:'flex', gap:6, alignItems:'center', padding:'4px 8px', flexShrink:0}}>
+    <span style={{whiteSpace:'nowrap', fontSize:12}}>{tags ? '正向标签' : '正向提示词'}</span>
+    <textarea rows={2} aria-label="侧栏正向提示词" className="cs-well-textarea"
+      style={{minWidth:0, minHeight:38, height:44, flex:1, resize:'none'}} value={draft}
+      onChange={event => {
+        const raw = event.currentTarget.value;
+        setDraft(raw);
+        echo.current = tags ? raw.split(/[,，\n]+/).map(s => s.trim()).filter(Boolean).join(', ') : raw;
+        onEdit(raw);
+      }} />
+  </label>;
+}
+
 export function ComfyScratchWorkbench({
   mode,
   store: injectedStore,
@@ -128,6 +159,7 @@ export function ComfyScratchWorkbench({
   const [director,setDirector]=useState<DirectorTab>();
   const [dialog,setDialog] = useState<'search'|'doctor'|'workshop'>();
   const [peek,setPeek] = useState(false);
+  const Drawer = useMemo(() => React.memo(DeferredPanel, (before, after) => !before.open && !after.open), []);
   const Coach = getCoachContext();
   const coach = useCoachValue({store,snapshot});
   const hasModalDrawerOpen =
@@ -331,6 +363,9 @@ export function ComfyScratchWorkbench({
     [workspace],
   );
   const activeChainArch = useMemo(() => inferWorkspaceChainArch(workspace), [workspace]);
+  const prompt = useMemo(() => mode !== 'right-dock' ? undefined : getActiveChainIds(workspace)
+    .map(id => workspace.blocks[id]).find(block => block?.kind === 'prompt_positive'), [mode, workspace]);
+  const promptTags = activeChainArch === 'illustrious' || prompt?.arch === 'illustrious';
   const blockErrorCount = useMemo(
     () => compiled.diagnostics.filter((d) => d.severity === 'BLOCK').length,
     [compiled.diagnostics],
@@ -923,6 +958,12 @@ export function ComfyScratchWorkbench({
           </div>
         </div>
       </header>
+      {prompt && <CompactPrompt key={workspace.workspaceId + ':' + prompt.id + ':' + promptTags}
+        tags={promptTags} value={promptTags && Array.isArray(prompt.params.tags)
+          ? prompt.params.tags.join(', ') : String(prompt.params.text ?? '')}
+        onEdit={raw => promptTags
+          ? store.updateBlockParam(prompt.id, 'tags', raw.split(/[,，\n]+/).map(s => s.trim()).filter(Boolean))
+          : store.updateBlockParam(prompt.id, 'text', raw)} />}
       <StoryboardTabsBar store={store} snapshot={snapshot} search={()=>setDialog('search')} workshop={()=>setDialog('workshop')}/>
       {dialog==='workshop' && <StorySheetWorkshopModal store={store} snapshot={snapshot} close={()=>setDialog(undefined)}/>}
       {snapshot.learningMode && <LearningQuestsPanel store={store} snapshot={snapshot} onDoctor={()=>setDialog('doctor')}/>}
@@ -1259,25 +1300,25 @@ export function ComfyScratchWorkbench({
       />
 
       {/* T006: Multi-Source LoRA Discovery & Manual Confirmation Drawer */}
-      <LoraSearchDrawer store={store} snapshot={snapshot} />
+      <Drawer open={snapshot.lora.open}><LoraSearchDrawer store={store} snapshot={snapshot} /></Drawer>
 
       {/* T007: Cloud-First ai-toolkit LoRA Training Curation & Approval Drawer */}
-      <TrainingStudioDrawer store={store} snapshot={snapshot} />
+      <Drawer open={snapshot.training.open}><TrainingStudioDrawer store={store} snapshot={snapshot} /></Drawer>
 
       {/* T011: Distro Compatibility, Peaceful Attach & Auto-Adaptive Bootstrap Drawer */}
-      <EnvironmentSetupDrawer store={store} snapshot={snapshot} />
+      <Drawer open={snapshot.env.open}><EnvironmentSetupDrawer store={store} snapshot={snapshot} /></Drawer>
 
       {/* T013: Wild .png / .json Workflow Doctor & Redline Sanitizer Drawer */}
-      <WorkflowDoctorDrawer store={store} snapshot={snapshot} />
+      <Drawer open={snapshot.workflowDoctor.open}><WorkflowDoctorDrawer store={store} snapshot={snapshot} /></Drawer>
 
       {/* T015: Persistent Artwork Gallery Drawer */}
-      <GalleryDrawer store={store} snapshot={snapshot} />
+      <Drawer open={snapshot.gallery.open}><GalleryDrawer store={store} snapshot={snapshot} /></Drawer>
 
       {/* T016: Serial Safe Seed N-Draw & X/Y Parameter Grid Studio Drawer */}
-      <BatchSweepDrawer store={store} snapshot={snapshot} />
+      <Drawer open={snapshot.sweep.open}><BatchSweepDrawer store={store} snapshot={snapshot} /></Drawer>
 
       {/* T015: Non-Destructive RGBA Canvas Inpaint Mask Painter Modal */}
-      <InpaintMaskModal store={store} snapshot={snapshot} />
+      <Drawer open={snapshot.inpaintModal.open}><InpaintMaskModal store={store} snapshot={snapshot} /></Drawer>
     </div>
     </Coach.Provider>
     </LearningModeContext.Provider>
