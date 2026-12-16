@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -217,7 +218,21 @@ async function chromeSocket(dir: string) {
         socket.send(JSON.stringify({id,method,params,sessionId}));
       });
     }
-    return { send, close:async()=>{ socket.close(); await terminate(); } };
+    async function close(): Promise<void> {
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      try {
+        if (!exited && socket.readyState === WebSocket.OPEN) {
+          // Let Chrome drain and stop its profile-writing workers before removing the profile.
+          socket.send(JSON.stringify({ id: ++next, method: 'Browser.close' }));
+          await Promise.race([ended, new Promise<void>(done => { deadline = setTimeout(done, 4000); })]);
+        }
+      } finally {
+        if (deadline) clearTimeout(deadline);
+        socket.close();
+        await terminate();
+      }
+    }
+    return { send, close };
   } catch (e) {
     await terminate();
     throw e;
@@ -562,7 +577,7 @@ it.skipIf(!chrome)('mounts D18 and D17 in real Chromium without a network or GPU
     expect(outcome).toMatch(/^PASS /);
     expect([...shots]).toEqual([460,1200]);
   } finally {
-    await browser?.close();
-    rmSync(dir,{recursive:true,force:true,maxRetries:3});
+    try { await browser?.close(); }
+    finally { await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:175}); }
   }
 }, 85_000);
