@@ -1,3 +1,5 @@
+import { compileLiveSketchPreviewOnHost } from '../../compiler/compile.js';
+import { SKETCH_PREVIEW_COMPILATION } from './contracts.js';
 import { requestLoopbackRelease } from '../loopback-federation.js';
 import { expandCustomMacroGroups } from '../../compiler/macro-expander.js';
 import { isVideo, videoDiagnostics } from '../../compiler/motion.js';
@@ -678,7 +680,8 @@ export abstract class QueueSchedulerPreflight extends QueueSchedulerReconciliati
     return { accepted:true, status:'enqueued', job:result.entry.record, compiled:result.compiled };
   }
 
-  override prepareSubmission(params: SubmitWorkspaceParams): Exclude<SubmitWorkspaceResult,{accepted:true}> | PreparedSubmission {
+  override prepareSubmission(params: SubmitWorkspaceParams, preview?: typeof SKETCH_PREVIEW_COMPILATION):
+    Exclude<SubmitWorkspaceResult,{accepted:true}> | PreparedSubmission {
     if (this.isEnvSwitchInProgressFn?.()) {
       throw new EnvSecurityError(
         'E_ENV_BUSY_QUEUE',
@@ -693,7 +696,8 @@ export abstract class QueueSchedulerPreflight extends QueueSchedulerReconciliati
       params.measuredMasks,
       params.measuredInputImages,
     );
-    const compiled = compileWorkspaceAst(Object.keys(expanded.expandedBlockOwnerMap).length ? params.workspace : maskCheck.workspace, {
+    const compile = preview === SKETCH_PREVIEW_COMPILATION ? compileLiveSketchPreviewOnHost : compileWorkspaceAst;
+    const compiled = compile(Object.keys(expanded.expandedBlockOwnerMap).length ? params.workspace : maskCheck.workspace, {
       vramGb: this.getVramGb?.(), backend:this.getRemoteBackend?.(),
       ...(params.seedOverride !== undefined ? { seedOverride: params.seedOverride } : {}),
       ...(maskCheck.measuredMasks ? { measuredMasks: maskCheck.measuredMasks } : {}),
