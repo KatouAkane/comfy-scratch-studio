@@ -6,6 +6,7 @@ import {
   canApplySanitizedWorkflow,
   compileWorkspaceAst,
   inspectAndSanitizeWildWorkflow,
+  WorkflowInspectError,
 } from '../compiler/index.js';
 import type { ModelArch, ScratchWorkspaceAst, SseEventType } from '../shared/index.js';
 import { assertSafeGgufFilename, verifyGgufFileWithinRealRoot } from './gguf-security.js';
@@ -38,6 +39,14 @@ import {
   readJsonBody,
   hydrateWorkspaceForInstalledKreaWeights,
 } from './http-helpers.js';
+
+import {
+  readWorkflowPublicReview,
+  readWorkflowReviewAction,
+  workflowSourceCanApply,
+  WORKFLOW_REVIEW_APPLY_BLOCKED_ZH,
+  WORKFLOW_REVIEW_ERROR_ZH,
+} from './workflow-review-actions.js';
 
 interface AssetRouteContext {
   readonly runtime: HostRuntimeInstance;
@@ -827,6 +836,12 @@ export async function handleAssetRoute(
     const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
     let requestedName = urlObj.searchParams.get('filename') ?? 'imported-workflow.json';
     let applyToWorkspace = urlObj.searchParams.get('apply') === 'true';
+    const requestedActions = urlObj.searchParams.getAll('action');
+    let reviewAction = readWorkflowReviewAction(requestedActions[0]);
+    if (requestedActions.length > 1 || (requestedActions.length === 1 && !reviewAction)) {
+      sendJson(res, 400, { ok: false, error: 'Unsupported workflow review action' });
+      return;
+    }
 
     const installedCustomNodeIds = await runtime.customNodeManager
       .getEnabledNodeIds()
@@ -842,15 +857,48 @@ export async function handleAssetRoute(
       runtimeDeps?.maxWorkflowImportBytes ?? MAX_WORKFLOW_IMPORT_BYTES,
     );
     const inspectWorkflowFn = runtimeDeps?.inspectWorkflow ?? inspectAndSanitizeWildWorkflow;
+    const inspectInput = (input: Parameters<typeof inspectAndSanitizeWildWorkflow>[0]) => {
+      try {
+        return inspectWorkflowFn(input, {
+          installedCustomNodeIds,
+          inflateZlibBytes,
+          decodeRecipe: importCsrecipeJson,
+          ...(reviewAction || applyToWorkspace ? { includeDecompileReview: true } : {}),
+        });
+      } catch (err) {
+        if (!reviewAction) throw err;
+        if (err instanceof WorkflowInspectError) {
+          throw new WorkflowInspectError(err.code, err.httpStatus, WORKFLOW_REVIEW_ERROR_ZH);
+        }
+        throw new WorkflowInspectError('E_WORKFLOW_UNRECOGNIZED_SCHEMA', 422, WORKFLOW_REVIEW_ERROR_ZH);
+      }
+    };
 
     let report;
     if (contentType.includes('application/json')) {
-      const body = await readJsonBody(req, 30 * 1024 * 1024);
+      const body = await readJsonBody(req, 30 * 1024 * 1024).catch((err: unknown) => {
+        if (!reviewAction) throw err;
+        const status = typeof err === 'object' && err !== null && 'status' in err &&
+          typeof err.status === 'number' ? err.status : 400;
+        throw new WorkflowInspectError('E_WORKFLOW_INVALID_JSON', status, WORKFLOW_REVIEW_ERROR_ZH);
+      });
+      if ('action' in body) {
+        const bodyAction = readWorkflowReviewAction(body.action);
+        if (!bodyAction || (reviewAction && bodyAction !== reviewAction)) {
+          sendJson(res, 400, { ok: false, error: 'Unsupported or conflicting workflow review action' });
+          return;
+        }
+        reviewAction = bodyAction;
+      }
       if (typeof body.filename === 'string' && body.filename.trim()) {
         requestedName = body.filename.trim();
       }
       if (body.applyToWorkspace === true) {
         applyToWorkspace = true;
+      }
+      if (reviewAction && applyToWorkspace) {
+        sendJson(res, 400, { ok: false, error: 'Workflow review cannot apply to the workspace' });
+        return;
       }
 
       const rawB64 =
@@ -882,9 +930,8 @@ export async function handleAssetRoute(
           });
           return;
         }
-        report = inspectWorkflowFn(
+        report = inspectInput(
           { kind: 'bytes', bytes: rawBytes, filename: requestedName },
-          { installedCustomNodeIds, inflateZlibBytes, decodeRecipe:importCsrecipeJson },
         );
       } else if (typeof body.jsonText === 'string' && body.jsonText.trim()) {
         const utf8Bytes = Buffer.byteLength(body.jsonText, 'utf8');
@@ -895,9 +942,8 @@ export async function handleAssetRoute(
           });
           return;
         }
-        report = inspectWorkflowFn(
+        report = inspectInput(
           { kind: 'json_text', jsonText: body.jsonText, filename: requestedName },
-          { installedCustomNodeIds, inflateZlibBytes, decodeRecipe:importCsrecipeJson },
         );
       } else if (
         body.workflowJson !== null &&
@@ -915,13 +961,12 @@ export async function handleAssetRoute(
           });
           return;
         }
-        report = inspectWorkflowFn(
+        report = inspectInput(
           {
             kind: 'json_object',
             data: body.workflowJson as Record<string, unknown>,
             filename: requestedName,
           },
-          { installedCustomNodeIds, inflateZlibBytes, decodeRecipe:importCsrecipeJson },
         );
       } else {
         sendJson(res, 400, {
@@ -931,6 +976,10 @@ export async function handleAssetRoute(
         return;
       }
     } else {
+      if (reviewAction && applyToWorkspace) {
+        sendJson(res, 400, { ok: false, error: 'Workflow review cannot apply to the workspace' });
+        return;
+      }
       const chunks: Buffer[] = [];
       let total = 0;
       for await (const chunk of req) {
@@ -950,14 +999,32 @@ export async function handleAssetRoute(
         sendJson(res, 400, { ok: false, error: 'Workflow binary payload is empty' });
         return;
       }
-      report = inspectWorkflowFn(
-        { kind: 'bytes', bytes: rawBytes, filename: requestedName },
-        { installedCustomNodeIds, inflateZlibBytes, decodeRecipe:importCsrecipeJson },
-      );
+      report = inspectInput({ kind: 'bytes', bytes: rawBytes, filename: requestedName });
+    }
+
+    if (reviewAction) {
+      const review = readWorkflowPublicReview(report);
+      if (!review) {
+        sendJson(res, 422, { ok: false, error: WORKFLOW_REVIEW_ERROR_ZH });
+        return;
+      }
+      sendJson(res, 200, { ok: true, action: reviewAction, appliedToWorkspace: false, review });
+      return;
     }
 
     let compiled = null;
     if (applyToWorkspace) {
+      if (!workflowSourceCanApply(report)) {
+        sendJson(res, 422, {
+          ok: false,
+          code: 'E_WORKFLOW_SANITIZE_INCOMPLETE',
+          error: WORKFLOW_REVIEW_APPLY_BLOCKED_ZH,
+          appliedToWorkspace: false,
+          report: null,
+          review: readWorkflowPublicReview(report),
+        });
+        return;
+      }
       const effShared = runtime.queueScheduler.resolveEffectiveSharedDirSync();
       const candidateWorkspace = hydrateWorkspaceForInstalledKreaWeights(
         { ...report.sanitizedWorkspace, gateMode: 'review_first' },
