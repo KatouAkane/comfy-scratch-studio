@@ -249,7 +249,7 @@ export function mountComfyScratchHost(
               workspaceRevision: state.workspaceRevision,
               board: state.storyboard?.snapshot(),
             }),
-            gallery: () => runtime.galleryLibrary.getVerifiedCachedList(),
+            gallery: scope => runtime.galleryLibrary.getVerifiedAnimaticFrames(scope),
           });
         }
         if(!Object.hasOwn(actions,route)||method!==(route==='list'?'GET':'POST')){
