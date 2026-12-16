@@ -118,6 +118,7 @@ async function run() {
   const store = getSharedStudioStore();
   Object.assign(store, {transport: {fetchGallery: async () => ({ok:true, entries})}});
   store.setLearningMode(false);
+  note('registering slots');
   const view = createRoot(shell);
   const capture = Number(new URL(location.href).searchParams.get('capture'));
   if (capture) {
@@ -128,9 +129,11 @@ async function run() {
     return;
   }
   // Read back actual PNG pixels for each host; no viewport emulation or component CSS overrides.
-  for (const [width,src] of window.captures) {
-    const img = new Image();
-    img.src=src; await img.decode();
+  const captures = Array.from(document.querySelectorAll('img[data-capture]'));
+  check(captures.length===2, 'missing frame');
+  for (const img of captures) {
+    const width = Number(img.dataset.capture);
+    note('reading '+width+' pixels');
     check(img.naturalWidth>=width && img.naturalHeight>=840, 'incomplete screenshot');
     const canvas=document.createElement('canvas');
     canvas.width=width; canvas.height=840;
@@ -144,6 +147,7 @@ async function run() {
     const compact = width === 460;
     const Slot = slots.get(compact ? 'sidebar.right.pane.tab' : 'main');
     shell.style.width = width + 'px';
+    note('mount '+width);
     flushSync(() => view.render(<Slot />));
     await wait();
     const root = must(compact ? '.cs-studio-root--right-dock' : '.cs-studio-root--main-wide');
@@ -152,6 +156,7 @@ async function run() {
       document.body.toggleAttribute('data-ds-dark-theme', dark);
       await wait();
       phase = width + 'x840 ' + (dark ? 'dark' : 'light');
+      note('geometry '+phase);
       check(root.scrollWidth <= root.clientWidth, 'horizontal overflow ' + root.scrollWidth);
       check(!root.querySelector(modal), 'a drawer is open at rest');
       hit('.cs-stage-host');
@@ -171,6 +176,7 @@ async function run() {
         ['.cs-gallery-drawer', () => hit('[data-action="open-gallery-drawer"]').click()],
       ]) {
         phase = width + ' ' + (dark ? 'dark ' : 'light ') + panel;
+        note('enter '+phase);
         flushSync(open);
         await wait();
         const drawer = hit(panel);
@@ -206,7 +212,8 @@ async function run() {
   check(!document.querySelector('style[data-plugin="dsh-plugin-comfy-scratch"]'), 'stylesheet survived disposal');
   document.getElementById('status').textContent = 'PASS ' + JSON.stringify(metrics);
 }
-run().catch(error => {document.getElementById('status').textContent = 'FAIL ' + phase + ': ' + error.message;});
+function note(text) { document.getElementById('status').textContent=text; }
+window.addEventListener('load',()=>run().catch(error=>note('FAIL '+phase+': '+error.message)), {once:true});
 `;
 
 it.skipIf(!chrome)('mounts actual client slots at 460x840 and 1200x840 in both DSH themes (requires Chrome)', () => {
@@ -221,7 +228,8 @@ it.skipIf(!chrome)('mounts actual client slots at 460x840 and 1200x840 in both D
     // Size the DSH host, not the component. No app styles or browser metrics are overridden.
     const html = '<!doctype html><meta charset="utf-8">' +
       '<meta http-equiv="Content-Security-Policy" content="connect-src \'none\'; img-src data:">' +
-      '<body style="margin:0"><div id="host" style="height:840px"></div><pre id="status">pending</pre>' +
+      '<body style="margin:0"><div id="host" style="height:840px"></div><pre id="status">before bundle</pre>' +
+      '<script>window.addEventListener("error",e=>{document.getElementById("status").textContent="SCRIPT "+e.message+" line "+e.lineno});</script>' +
       '<script>' + bundle.replace(/<\/script/gi,'<\\/script') + '</script>';
     writeFileSync(file,html);
     const args=['--headless','--disable-background-networking','--disable-dev-shm-usage','--no-first-run',
@@ -238,7 +246,8 @@ it.skipIf(!chrome)('mounts actual client slots at 460x840 and 1200x840 in both D
       captures.push([width, 'data:image/png;base64,'+bytes.toString('base64')]);
     }
     // Keep only short diagnostics in CI; both profile and screenshots are disposable.
-    writeFileSync(file,html.replace('<script>',()=>'<script>window.captures='+JSON.stringify(captures)+';</script><script>'));
+    const images = captures.map(([w,src])=>'<img hidden data-capture="'+w+'" src="'+src+'">').join('');
+    writeFileSync(file,html.replace('<script>',()=>images+'<script>'));
     const result = spawnSync(chrome!, [...args,'--virtual-time-budget=12000',
       '--dump-dom',pathToFileURL(file).href], {encoding:'utf8',timeout:35000,maxBuffer:16*1024*1024});
     if (result.error) throw result.error;
