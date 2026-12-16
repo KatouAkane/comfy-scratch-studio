@@ -1251,7 +1251,7 @@ export const CURATED_CUSTOM_NODE_PACKS: readonly CuratedCustomNodePackSpec[] = [
   {
     nodeId: 'comfyui_ipadapter_plus',
     dirName: 'ComfyUI_IPAdapter_plus',
-    licenseSpdx: 'MIT',
+    licenseSpdx: 'GPL-3.0 (External)',
     pinnedTag: 'commit-a0f451a5',
     pinnedCommit: 'a0f451a5113cf9becb0847b92884cb10cbdec0ef',
     trustedArchiveSha256: 'c6c49c82aa65cb96b93bdf9f9b547f9c95310a2668a7a9aaa0285cccf4590347',
