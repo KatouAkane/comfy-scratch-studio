@@ -207,7 +207,11 @@ async function run() {
       const ratios = [contrast('.cs-tier-btn--active'), contrast('.cs-run-btn')];
       if (compact) {
         ratios.push(contrast('.cs-compact-prompt textarea'));
-        check(must('.cs-compact-prompt textarea').value.trim(), 'prompt is empty');
+        const active = must('.cs-compact-prompt textarea');
+        check(active.value.trim(), 'prompt is empty');
+        const placeholder = getComputedStyle(active,'::placeholder');
+        check(placeholder.color===getComputedStyle(active).color && placeholder.opacity==='1',
+          'placeholder does not use the measured prompt ink');
       }
       metrics.push([phase, getComputedStyle(root).backgroundColor, ratios]);
       // Use actual drawer entry points and Escape listeners. No approval, run, or download is submitted.
@@ -226,10 +230,14 @@ async function run() {
         const drawer = hit(panel);
         luminance(getComputedStyle(drawer).backgroundColor);
         if (panel === '.cs-env-drawer' && compact) {
+          const scans = () => calls.filter(([r])=>r==='env/storage/scan');
+          check(scans().length===Number(dark), 'automatic storage request before inspection');
           await click(must('[data-env-tab="inspect"]'));
           await click(must('[data-storage-ledger] summary'));
           const ledger = must('[data-storage-ledger]');
+          check(scans().length===Number(dark), 'automatic scan on expand');
           await click(button(ledger,'重新盘点'));
+          check(scans().length===Number(dark)+1 && JSON.stringify(scans().at(-1)[1])==='{}', 'explicit POST scan');
           check(ledger.querySelector('meter')?.value===34 && ledger.textContent.includes('部分结果'), 'partial totals');
           check(ledger.textContent.includes('仅供参考') && ledger.querySelectorAll('button').length===2, 'advisory action');
           await click(button(ledger,'预览清理'));
@@ -282,7 +290,10 @@ async function run() {
   flushSync(()=>view.render(<Editors/>));
   await wait();
   const shelf = must('[data-snippet-library="tags"]');
+  const lists = () => calls.filter(([r])=>r==='presets/snippets/list');
+  check(!lists().length, 'automatic favorites load');
   await click(shelf.querySelector('summary'));
+  check(lists().length===1 && JSON.stringify(lists()[0][1])==='{}', 'explicit POST list');
   await click(button(shelf,'前置英文'));
   check(must('#tags-value').textContent==='from above, from below, (portrait:1.25)', 'tag prefix or weight loss');
   await click(button(must('[data-snippet-warning="view"]'),'移除 from below'));
@@ -291,8 +302,10 @@ async function run() {
   await click(natural.querySelector('summary'));
   await click(button(natural,'前置中文'));
   check(must('#natural-value').textContent==='俯拍, soft light, studio', 'Chinese template was not prepended');
-  await click(natural.querySelector('details summary'));
+  phase = 'save bilingual snippet';
+  await click(natural.querySelector(':scope details > summary'));
   const input = natural.querySelector('fieldset input');
+  check(input instanceof HTMLInputElement, 'missing save label');
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'样例');
   flushSync(()=>input.dispatchEvent(new Event('input',{bubbles:true})));
   await click(button(natural,'用当前提示词填中文'));
