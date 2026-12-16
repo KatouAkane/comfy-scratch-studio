@@ -74,6 +74,9 @@ import {
 import type { ProcessManager } from '../process-manager.js';
 import type { SilentDeadlockWatchdog } from '../watchdog.js';
 
+/** Internal non-serializable capability; only the reserved D18 consumer passes it. */
+export const SKETCH_PREVIEW_COMPILATION = Symbol('d18-compile-preview');
+
 export type QueueLane = 'normal' | 'idle';
 
 export type VramPurgeReason = 'idle_timeout' | 'manual' | 'idle_queue_paused_on_return';
@@ -265,6 +268,8 @@ export type BackendSubmitPhase = 'not_submitted' | 'submitting' | 'unknown_submi
 
 export interface InternalJobEntry {
   record: QueueJobRecord;
+  /** Internal only; never read from an untrusted route, workspace or prompt. */
+  readonly ephemeralSketch?: true;
   readonly lane: QueueLane;
   readonly originalWorkspace?:ScratchWorkspaceAst;
   readonly workspaceSnapshot: ScratchWorkspaceAst;
