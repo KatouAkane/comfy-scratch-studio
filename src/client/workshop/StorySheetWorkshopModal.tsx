@@ -195,6 +195,8 @@ export function StorySheetWorkshopModal({store,snapshot,close}:PanelProps & {clo
         </section>
       </div>}
     </fieldset>
-    {page===3?<AlbumVisualPlanner existingTabs={tabs?.length} openedBeatGrid={grid}/>:<output aria-live="polite">{busy?'处理中…':status||snapshot.statusMessageZh}</output>}
+    {page===3?<AlbumVisualPlanner
+      key={JSON.stringify([snapshot.workspace.workspaceId, snapshot.storyboard?.activeTabId])}
+      store={store} snapshot={snapshot} existingTabs={tabs?.length} openedBeatGrid={grid}/>:<output aria-live="polite">{busy?'处理中…':status||snapshot.statusMessageZh}</output>}
   </dialog>;
 }
