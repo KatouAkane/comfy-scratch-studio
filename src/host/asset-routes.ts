@@ -836,6 +836,7 @@ export async function handleAssetRoute(
     const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
     let requestedName = urlObj.searchParams.get('filename') ?? 'imported-workflow.json';
     let applyToWorkspace = urlObj.searchParams.get('apply') === 'true';
+    let includeDecompileReview = false;
     const requestedActions = urlObj.searchParams.getAll('action');
     let reviewAction = readWorkflowReviewAction(requestedActions[0]);
     if (requestedActions.length > 1 || (requestedActions.length === 1 && !reviewAction)) {
@@ -863,7 +864,7 @@ export async function handleAssetRoute(
           installedCustomNodeIds,
           inflateZlibBytes,
           decodeRecipe: importCsrecipeJson,
-          ...(reviewAction || applyToWorkspace ? { includeDecompileReview: true } : {}),
+          ...(reviewAction || applyToWorkspace || includeDecompileReview ? { includeDecompileReview: true } : {}),
         });
       } catch (err) {
         if (!reviewAction) throw err;
@@ -896,6 +897,7 @@ export async function handleAssetRoute(
       if (body.applyToWorkspace === true) {
         applyToWorkspace = true;
       }
+      includeDecompileReview = body.includeDecompileReview === true;
       if (reviewAction && applyToWorkspace) {
         sendJson(res, 400, { ok: false, error: 'Workflow review cannot apply to the workspace' });
         return;
