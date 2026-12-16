@@ -25,6 +25,7 @@ export function createQueueTools(controller: HostToolsController) {
     parameters: {
       type: 'object',
       properties: {
+        action: { type: 'string', enum: ['submit_sketch_frame'], description: 'Suggest that the user approves a local sketch preview; never submits a frame.' },
         targetQueue: {
           type: 'string',
           enum: ['normal', 'idle'],
@@ -97,6 +98,10 @@ export function createQueueTools(controller: HostToolsController) {
       throwIfAborted(exec.signal);
       const args = asRecord(rawArgs);
       const workspace = controller.getWorkspace();
+      if (args.action !== undefined) {
+        return { ok: args.action === 'submit_sketch_frame', accepted: false, status: 'awaiting_user_approval',
+          gateMode: workspace.gateMode, messageZh: '草图帧须由用户在本机工作台确认，不由代理入队。', job: null, diagnostics: [] };
+      }
       const targetQueue: QueueLane = args.targetQueue === 'idle' ? 'idle' : 'normal';
       const seedOverride =
         typeof args.seedOverride === 'number' && Number.isFinite(args.seedOverride)
