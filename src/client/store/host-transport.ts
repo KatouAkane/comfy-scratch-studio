@@ -37,7 +37,85 @@ import {
   getDefaultClientRuntimeBridge,
   type ClientRuntimeBridge,
 } from '../runtime-bridge.js';
-import type { IdlePolicyView, InstalledModelsMap, StudioTransport } from './studio-types.js';
+import {
+  ANIMATIC_TEXT_FILENAMES, type AnimaticTextFiles, type AnimaticTextRequest,
+  type IdlePolicyView, type InstalledModelsMap, type StudioTransport,
+} from './studio-types.js';
+
+const animaticBodyMax = 512 * 1024;
+const animaticTextMax = 1024 * 1024;
+const animaticEnvelopeMax = 2 * animaticTextMax;
+const animaticEncoder = new TextEncoder();
+
+function animaticObject(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+function matchesAnimaticShots(shots: unknown, ids: readonly string[]): boolean {
+  return Array.isArray(shots) && shots.length === ids.length &&
+    shots.every((shot, index) => animaticObject(shot)?.tabId === ids[index]);
+}
+async function readAnimaticText(response: Response, request: AnimaticTextRequest, signal: AbortSignal): Promise<AnimaticTextFiles> {
+  const invalid = '宿主没有返回可下载的分镜文本。';
+  if (!response.ok) {
+    void response.body?.cancel().catch(() => {});
+    if (response.status === 409) throw new Error('分镜或成图已变化，请重新选择后再导出。');
+    throw new Error('宿主拒绝了分镜导出；未下载文件。');
+  }
+  const mime = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase();
+  const length = response.headers.get('content-length');
+  if (mime !== 'application/json' || (length !== null &&
+      (!/^[0-9]+$/.test(length) || Number(length) > animaticEnvelopeMax))) {
+    void response.body?.cancel().catch(() => {});
+    throw new Error(invalid);
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error(invalid);
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let bytes = 0, text = '', complete = false;
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const chunk = await reader.read();
+      signal.throwIfAborted();
+      if (chunk.done) break;
+      bytes += chunk.value.byteLength;
+      if (bytes > animaticEnvelopeMax) throw new Error(invalid);
+      text += decoder.decode(chunk.value, { stream: true });
+    }
+    text += decoder.decode();
+    complete = true;
+  } catch {
+    throw new Error(invalid);
+  } finally {
+    if (!complete) void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  try {
+    const outer = animaticObject(JSON.parse(text));
+    const files = animaticObject(outer?.files);
+    if (outer?.ok !== true || Object.keys(outer).length !== 2 || !files ||
+        Object.keys(files).length !== ANIMATIC_TEXT_FILENAMES.length) throw new Error(invalid);
+    let fileBytes = 0;
+    for (const filename of ANIMATIC_TEXT_FILENAMES) {
+      const value = files[filename];
+      if (!Object.hasOwn(files, filename) || typeof value !== 'string' || !value) throw new Error(invalid);
+      fileBytes += animaticEncoder.encode(value).length;
+      if (fileBytes > animaticTextMax) throw new Error(invalid);
+    }
+    const bounded = files as AnimaticTextFiles;
+    const manifest = animaticObject(JSON.parse(bounded['animatic.json']));
+    if (manifest?.schema !== 'ComfyScratch/animatic/1' || manifest.projectId !== request.workspaceId ||
+        !matchesAnimaticShots(manifest.shots, request.tabIds) ||
+        !matchesAnimaticShots(JSON.parse(bounded['timeline.json']), request.tabIds) ||
+        !/^1\r?\n[0-9]{2}:[0-9]{2}:[0-9]{2},[0-9]{3} --> /.test(bounded['timeline.srt']) ||
+        !bounded['timeline.csv'].startsWith('\ufeff') || !bounded['timeline.csv'].includes('\n')) {
+      throw new Error(invalid);
+    }
+    return bounded;
+  } catch {
+    throw new Error(invalid);
+  }
+}
 
 /**
  * Creates the host-agnostic browser transport driven by `ClientRuntimeBridge` (T021-A).
@@ -653,6 +731,17 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
     },
     async studioAction(route,body){
       return checked(await (body ? fetchWrite('api/'+route,'POST',JSON.stringify(body)) : fetchGet('api/'+route)));
+    },
+    async exportAnimaticText(request, signal) {
+      signal.throwIfAborted();
+      const body = JSON.stringify(request);
+      if (body.length > animaticBodyMax || animaticEncoder.encode(body).length > animaticBodyMax) {
+        throw new Error('分镜导出请求超过容量上限。');
+      }
+      const response = await fetch(buildRuntimeApiUrl(resolvedBridge, 'api/storyboard/export-animatic'), {
+        method: 'POST', headers: writeHeaders, body, signal, cache: 'no-store', redirect: 'error',
+      });
+      return readAnimaticText(response, request, signal);
     },
     async storyboard(route,body={}){
       const url='api/storyboard/'+route;
