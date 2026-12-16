@@ -581,3 +581,177 @@ it.skipIf(!chrome)('mounts D18 and D17 in real Chromium without a network or GPU
     finally { await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:175}); }
   }
 }, 85_000);
+
+const animaticExportFixture = String.raw`import React, { useState, useSyncExternalStore } from 'react';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
+import { createHostTransport, StudioStore } from './src/client/store/studio-store.ts';
+import { DEFAULT_DSH_CLIENT_BRIDGE } from './src/client/runtime-bridge.ts';
+import { StorySheetWorkshopModal } from './src/client/workshop/StorySheetWorkshopModal.tsx';
+import { buildPresetWorkspaceAst } from './src/shared/catalog.ts';
+import { exportAnimaticText } from './src/shared/animatic-manifest.ts';
+
+const host=document.getElementById('host'), status=document.getElementById('status');
+const when='2026-01-01T00:00:00Z';
+const check=(ok,message)=>{if(!ok)throw Error(message);};
+const tick=()=>new Promise(resolve=>setTimeout(resolve,20));
+async function waitFor(predicate,label){for(let i=0;i<220;i++){if(predicate())return;await tick();}check(false,label);}
+const selectNode=selector=>{const v=host.querySelector(selector);check(v,'missing '+selector);return v;};
+const click=node=>{check(!node.disabled,'disabled '+node.textContent);flushSync(()=>node.click());};
+const makeWorkspace=id=>({...buildPresetWorkspaceAst('break_dimension_cinema_lighting',{gateMode:'review_first'}),workspaceId:id});
+const workspace=makeWorkspace('animatic-workspace-a'), second=makeWorkspace('animatic-workspace-b');
+const tab=(tabId,ws,entry)=>({
+  tabId,workspace:ws,shotCode:tabId,titleZh:'镜头 '+tabId,notesZh:'',
+  status:entry?'succeeded':'draft',lastJobId:entry?'job-'+tabId:null,lastGalleryEntryId:entry,
+  latestOutputUrl:null,updatedAt:when,
+});
+const storyboard={activeTabId:'shot-a',tabs:[
+  tab('shot-a',workspace,'frame-a'),tab('shot-b',second,'frame-b'),tab('shot-incomplete',workspace,null),
+]};
+const source={projectId:workspace.workspaceId,shots:storyboard.tabs.slice(0,2).map(t=>({
+  tabId:t.tabId,frameId:t.lastGalleryEntryId,shotCode:t.shotCode,titleZh:t.titleZh,tier:'safe_720p',
+}))};
+const grid={
+  schema:'MuseWish/beat-grid/1',bpm:120,time_sig:'6/8',duration_ms:3000,
+  section_cuts:[{start_ms:0,end_ms:1500,id:'A'},{start_ms:1500,end_ms:3000,id:'B'}],
+  impact_peaks_ms:[250,1500],words:[{text:'星',reading:'ほし',start_ms:250,end_ms:750}],
+};
+const requests=[],downloads=[],blobs=new Map();
+window.fetch=(url,init)=>{
+  check(url==='comfy-scratch/api/storyboard/export-animatic','unexpected API '+String(url));
+  check(init.method==='POST'&&init.headers['content-type']==='application/json'&&
+    init.headers['x-comfy-scratch-client']==='1'&&init.redirect==='error','wrong transport fence');
+  const request=JSON.parse(init.body);
+  check(request.workspaceId===workspace.workspaceId&&request.workspaceRevision===7,'wrong authority anchor');
+  check(JSON.stringify(request.tabIds)==='["shot-a","shot-b"]','selected order or unfinished shot leaked');
+  check(!('targetProjectDir' in request)&&!('audioPath' in request),'unsafe transport field');
+  return new Promise(resolve=>requests.push({request,signal:init.signal,resolve}));
+};
+const oldBlob=URL.createObjectURL.bind(URL);
+URL.createObjectURL=blob=>{const url=oldBlob(blob);blobs.set(url,blob);return url;};
+const oldClick=HTMLAnchorElement.prototype.click;
+HTMLAnchorElement.prototype.click=function(){
+  const blob=blobs.get(this.href);
+  if(!blob)return oldClick.call(this);
+  downloads.push({name:this.download,blob});
+};
+const transport=createHostTransport(DEFAULT_DSH_CLIENT_BRIDGE);
+const store=new StudioStore();
+Object.assign(store,{transport});
+store.applyServerEnvelope({type:'snapshot',payload:{workspace,workspaceRevision:7,storyboard},seq:1,timestamp:when});
+function Harness(){
+  const [open,setOpen]=useState(true);
+  const snapshot=useSyncExternalStore(store.subscribe,store.getSnapshot,store.getSnapshot);
+  return open?<StorySheetWorkshopModal store={store} snapshot={snapshot} close={()=>setOpen(false)}/>:<p>closed</p>;
+}
+const mounted=createRoot(host);
+const byText=(selector,text)=>{
+  const node=Array.from(host.querySelectorAll(selector)).find(el=>el.textContent.trim()===text);
+  check(node,'missing '+text);return node;
+};
+const byFile=name=>selectNode('[data-animatic-file="'+name+'"]');
+function okResponse(index, extra=false){
+  const {request,resolve}=requests[index];
+  const {workspaceId:_id,workspaceRevision:_rev,...timing}=request;
+  const files=exportAnimaticText(source,{projectId:source.projectId,...timing});
+  if(extra)resolve(new Response(JSON.stringify({ok:true,files:{...files,'other.txt':'not authorized'}}),
+    {status:200,headers:{'content-type':'application/json'}}));
+  else resolve(new Response(JSON.stringify({ok:true,files}),{status:200,headers:{'content-type':'application/json'}}));
+  return files;
+}
+async function run(){
+  flushSync(()=>mounted.render(<Harness/>));
+  click(byText('nav button','BPM 卡点'));
+  const firstButton=byFile('animatic.json');
+  check(firstButton.disabled,'unfinished shot was omitted silently');
+  const unfinished=Array.from(host.querySelectorAll('details label')).find(label=>label.textContent.includes('shot-incomplete'));
+  check(unfinished,'missing unfinished shot selection');
+  click(unfinished.querySelector('input'));
+  check(!firstButton.disabled,'owned completed selection still disabled');
+  click(firstButton);
+  await waitFor(()=>requests.length===1,'missing explicit request');
+  check(requests[0].request.bpm===120&&requests[0].request.timeSignature==='4/4'&&
+    !('beatGridJson' in requests[0].request),'manual clock not isolated');
+  check(firstButton.matches(':disabled'),'pending does not disable');
+  firstButton.click();
+  await tick();
+  check(requests.length===1&&downloads.length===0,'pending duplicate or download');
+  requests[0].resolve(new Response('synthetic deny',{status:409}));
+  await waitFor(()=>!firstButton.matches(':disabled'),'denial did not settle');
+  check(downloads.length===0&&selectNode('output').textContent.includes('重新选择'),'denial downloaded or gave no action');
+
+  const input=selectNode('input[accept=".wav,.mp3,.json"]');
+  const transfer=new DataTransfer();
+  transfer.items.add(new File([JSON.stringify(grid)],'synthetic-grid.json',{type:'application/json'}));
+  input.files=transfer.files;
+  flushSync(()=>input.dispatchEvent(new Event('change',{bubbles:true})));
+  await waitFor(()=>selectNode('output').textContent.includes('synthetic-grid.json'),'file fixture not read');
+  click(firstButton);
+  await waitFor(()=>requests.length===2,'missing grid-clock request');
+  check(!!requests[1].request.beatGridJson&&!('bpm' in requests[1].request)&&!('timeSignature' in requests[1].request),
+    'grid and manual clock conflated');
+  okResponse(1,true);
+  await waitFor(()=>!firstButton.matches(':disabled'),'wrong envelope did not settle');
+  check(downloads.length===0,'unexpected filename accepted');
+
+  click(firstButton);
+  await waitFor(()=>requests.length===3,'missing retry');
+  const expected=okResponse(2);
+  await waitFor(()=>downloads.length===1,'expected a single manifest download');
+  check(downloads[0].name==='animatic.json'&&downloads[0].blob.type==='application/json;charset=utf-8'&&
+    await downloads[0].blob.text()===expected['animatic.json'],'manifest Blob mismatch');
+  check(JSON.parse(expected['animatic.json']).clock.beatUnitMs===250,'fixture lost MuseWish 6/8');
+  click(byText('summary','其他文本格式'));
+  for(const filename of ['timeline.json','timeline.srt','timeline.csv']){
+    const previous=downloads.length;
+    click(byFile(filename));
+    await waitFor(()=>requests.length===previous+3,'missing scoped single-file request');
+    okResponse(previous+2);
+    await waitFor(()=>downloads.length===previous+1,'missing or duplicate text download');
+    const item=downloads.at(-1);
+    check(item.name===filename&&await item.blob.text()===expected[filename],'wrong single-file text');
+  }
+  click(firstButton);
+  await waitFor(()=>requests.length===7,'missing cancellation request');
+  click(byText('header button','关闭'));
+  await waitFor(()=>requests[6].signal.aborted&&!host.querySelector('dialog'),'modal did not abort');
+  okResponse(6); // Deliberately late despite abort; ensure no stale Blob.
+  await tick();await tick();
+  check(downloads.length===4,'late reply downloaded after close');
+  mounted.unmount();store.dispose();URL.createObjectURL=oldBlob;HTMLAnchorElement.prototype.click=oldClick;
+  status.textContent='PASS D19 browser: pending, denial, fixed UTF-8 Blobs and cancel';
+}
+void run().catch(error=>{status.textContent='FAIL '+String(error?.message??error);});
+`;
+
+it.skipIf(!chrome)('mounts D19 Animatic workshop and records only explicit bounded text downloads in real Chromium', async () => {
+  const code = buildSync({ stdin: { contents: animaticExportFixture, resolveDir: process.cwd(), loader: 'tsx' },
+    bundle: true, write: false, format: 'iife', platform: 'browser', logLevel: 'error',
+    define: { 'process.env.NODE_ENV': '"production"' } }).outputFiles[0]!.text;
+  const dir = mkdtempSync(join(tmpdir(), 'comfy-animatic-ui-'));
+  let browser: Awaited<ReturnType<typeof chromeSocket>> | undefined;
+  try {
+    const page = join(dir, 'index.html');
+    writeFileSync(page, '<!doctype html><meta charset="utf-8">'+
+      '<meta http-equiv="Content-Security-Policy" content="connect-src \'none\'; img-src data:">'+
+      '<body><div id="host"></div><pre id="status">before D19 fixture</pre>'+
+      '<script>'+code.replace(/<\/script/gi,'<\\/script')+'</script>');
+    browser = await chromeSocket(dir);
+    const { targetId } = await browser.send('Target.createTarget', { url:'about:blank' });
+    const { sessionId } = await browser.send('Target.attachToTarget', { targetId,flatten:true });
+    await browser.send('Page.navigate', { url:pathToFileURL(page).href }, sessionId);
+    let outcome='';
+    for(let attempts=0;attempts<350;attempts++){
+      const data=await browser.send('Runtime.evaluate',{expression:"document.getElementById('status')?.textContent",returnByValue:true},sessionId);
+      const value=(data.result as {value?:unknown}|undefined)?.value;
+      if(typeof value==='string')outcome=value;
+      if(/^(PASS |FAIL )/.test(outcome))break;
+      await browserDelay(50);
+    }
+    console.info(outcome);
+    expect(outcome).toBe('PASS D19 browser: pending, denial, fixed UTF-8 Blobs and cancel');
+  } finally {
+    try { await browser?.close(); }
+    finally { await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:175}); }
+  }
+}, 40_000);
