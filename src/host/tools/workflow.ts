@@ -22,6 +22,15 @@ import {
   sanitizeAngleBracketsForToolText,
 } from './common.js';
 
+import {
+  readWorkflowPublicReview,
+  readWorkflowReviewAction,
+  workflowSourceCanApply,
+  WORKFLOW_REVIEW_ACTIONS,
+  WORKFLOW_REVIEW_APPLY_BLOCKED_ZH,
+  WORKFLOW_REVIEW_ERROR_ZH,
+} from '../workflow-review-actions.js';
+
 export function createWorkflowTools(controller: HostToolsController) {
   const workflowImportTool: ToolDefinition = {
     name: 'comfy_workflow_import',
@@ -32,9 +41,9 @@ export function createWorkflowTools(controller: HostToolsController) {
       properties: {
         action: {
           type: 'string',
-          enum: ['inspect', 'apply_sanitized'],
+          enum: ['inspect', 'apply_sanitized', ...WORKFLOW_REVIEW_ACTIONS],
           description:
-            'inspect=只读体检并推送报告至工作台抽屉；apply_sanitized=执行红线清洗并将安全积木链加载到画布（不自动出图）。',
+            'inspect=只读体检并推送报告至工作台抽屉；apply_sanitized=执行红线清洗并将安全积木链加载到画布（不自动出图）；decompile_to_blocks / inspect_capsule_nodes=只读审查视图，不加载画布或提交生成。',
         },
         workflowJson: {
           type: 'string',
@@ -54,7 +63,7 @@ export function createWorkflowTools(controller: HostToolsController) {
     },
     isConcurrencySafe(rawArgs: unknown): boolean {
       const a = asRecord(rawArgs);
-      return (typeof a.action === 'string' ? a.action.trim() : 'inspect') === 'inspect';
+      return a.action === undefined || a.action === 'inspect' || !!readWorkflowReviewAction(a.action);
     },
     output: {
       schema: {
@@ -68,6 +77,7 @@ export function createWorkflowTools(controller: HostToolsController) {
           report: {
             oneOf: [{ type: 'object' }, { type: 'null' }],
           },
+          review: { oneOf: [{ type: 'object' }, { type: 'null' }] },
         },
         required: [
           'ok',
@@ -103,7 +113,20 @@ export function createWorkflowTools(controller: HostToolsController) {
     async execute(rawArgs: unknown, runCtx: ToolRunContext): Promise<unknown> {
       throwIfAborted(runCtx.signal);
       const args = asRecord(rawArgs);
-      const action = args.action === 'apply_sanitized' ? 'apply_sanitized' : 'inspect';
+      const reviewAction = readWorkflowReviewAction(args.action);
+      const action = reviewAction ?? (args.action === 'apply_sanitized' ? 'apply_sanitized' : 'inspect');
+      const reviewFailure = () => ({
+        ok: false,
+        action,
+        appliedToCanvas: false,
+        autoRunExemptBlocked: true,
+        summaryZh: WORKFLOW_REVIEW_ERROR_ZH,
+        report: null,
+      });
+      if ((args.action !== undefined && args.action !== action) ||
+          (reviewAction && (args.apply === true || args.applyToWorkspace === true))) {
+        return reviewFailure();
+      }
       const rawWorkflowJson = typeof args.workflowJson === 'string' ? args.workflowJson : '';
       const workflowJson = rawWorkflowJson.trim();
       // Only in-process callers can supply a Buffer. The public DSH/MCP schema stays JSON-only.
@@ -118,6 +141,12 @@ export function createWorkflowTools(controller: HostToolsController) {
         const inflateZlibBytes = (compressed: Uint8Array, maxOutputBytes: number): Uint8Array =>
           inflateSync(Buffer.from(compressed), { maxOutputLength: maxOutputBytes });
         const inspectWorkflowFn = controller.inspectWorkflow ?? inspectAndSanitizeWildWorkflow;
+        const options = {
+          installedCustomNodeIds,
+          inflateZlibBytes,
+          decodeRecipe: importCsrecipeJson,
+          ...(reviewAction || action === 'apply_sanitized' ? { includeDecompileReview: true } : {}),
+        };
 
         const maxWorkflowBytes = Math.max(
           1,
@@ -140,7 +169,7 @@ export function createWorkflowTools(controller: HostToolsController) {
             workflowBytes
               ? { kind: 'bytes', bytes: workflowBytes, filename: explicitName }
               : { kind: 'json_text', jsonText: rawWorkflowJson, filename: explicitName || 'agent-workflow.json' },
-            { installedCustomNodeIds, inflateZlibBytes, decodeRecipe:importCsrecipeJson },
+            options,
           );
         } else if (rawFilePath) {
           // R2-17: Validate allowed extension (.png/.json) BEFORE opening or reading any file on disk!
@@ -153,7 +182,7 @@ export function createWorkflowTools(controller: HostToolsController) {
               action,
               appliedToCanvas: false,
               autoRunExemptBlocked: true,
-              summaryZh: `格式校验拦截：工作流体检仅允许读取 .png / .json 文件，已拒绝「${path.basename(rawFilePath)}」（不支持格式 ${candidateExt || '无后缀'}）。`,
+              summaryZh: reviewAction ? WORKFLOW_REVIEW_ERROR_ZH : `格式校验拦截：工作流体检仅允许读取 .png / .json 文件，已拒绝「${path.basename(rawFilePath)}」（不支持格式 ${candidateExt || '无后缀'}）。`,
               report: null,
             };
           }
@@ -198,7 +227,7 @@ export function createWorkflowTools(controller: HostToolsController) {
                   action,
                   appliedToCanvas: false,
                   autoRunExemptBlocked: true,
-                  summaryZh: `安全拦截（大小/格式超限）：${err.message}`,
+                  summaryZh: reviewAction ? WORKFLOW_REVIEW_ERROR_ZH : `安全拦截（大小/格式超限）：${err.message}`,
                   report: null,
                 };
               }
@@ -211,13 +240,13 @@ export function createWorkflowTools(controller: HostToolsController) {
               action,
               appliedToCanvas: false,
               autoRunExemptBlocked: true,
-              summaryZh: `安全边界或文件不存在：仅允许读取 ComfyUI-Shared 目录内的 .png/.json 文件（未找到 ${rawFilePath}）。`,
+              summaryZh: reviewAction ? WORKFLOW_REVIEW_ERROR_ZH : `安全边界或文件不存在：仅允许读取 ComfyUI-Shared 目录内的 .png/.json 文件（未找到 ${rawFilePath}）。`,
               report: null,
             };
           }
           report = inspectWorkflowFn(
             { kind: 'bytes', bytes: loadedBytes, filename: resolvedName },
-            { installedCustomNodeIds, inflateZlibBytes, decodeRecipe:importCsrecipeJson },
+            options,
           );
         } else {
           return {
@@ -232,8 +261,33 @@ export function createWorkflowTools(controller: HostToolsController) {
 
         throwIfAborted(runCtx.signal);
 
+        if (reviewAction) {
+          const review = readWorkflowPublicReview(report);
+          if (!review) return reviewFailure();
+          return {
+            ok: true,
+            action: reviewAction,
+            appliedToCanvas: false,
+            autoRunExemptBlocked: true,
+            summaryZh: '只读审查完成。仅供核对归一化结果，未修改画布或触发生成。',
+            report: null,
+            review,
+          };
+        }
+
         let appliedToCanvas = false;
         if (action === 'apply_sanitized') {
+          if (!workflowSourceCanApply(report)) {
+            return {
+              ok: false,
+              action,
+              appliedToCanvas: false,
+              autoRunExemptBlocked: true,
+              summaryZh: WORKFLOW_REVIEW_APPLY_BLOCKED_ZH,
+              report: null,
+              review: readWorkflowPublicReview(report),
+            };
+          }
           const candidateWs = { ...report.sanitizedWorkspace, gateMode: 'review_first' as const };
           const candidateCompiled = compileWorkspaceAst(candidateWs, { installedCustomNodeIds });
           const applyDecision = canApplySanitizedWorkflow(report, candidateCompiled);
@@ -286,6 +340,7 @@ export function createWorkflowTools(controller: HostToolsController) {
         if (runCtx.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
           throw err;
         }
+        if (reviewAction) return reviewFailure();
         return {
           ok: false,
           action,
