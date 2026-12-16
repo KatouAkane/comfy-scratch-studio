@@ -373,7 +373,25 @@ export interface StudioStoreSnapshot {
   readonly hostSettings: HostSettingsDrawerState;
 }
 
+export const ANIMATIC_TEXT_FILENAMES = ['animatic.json', 'timeline.json', 'timeline.srt', 'timeline.csv'] as const;
+export type AnimaticTextFilename = typeof ANIMATIC_TEXT_FILENAMES[number];
+export type AnimaticTextFiles = Readonly<Record<AnimaticTextFilename, string>>;
+type AnimaticTextClock =
+  | { readonly beatGridJson: string; readonly bpm?: never; readonly timeSignature?: never }
+  | { readonly beatGridJson?: never; readonly bpm: number; readonly timeSignature: '4/4' | '3/4' | '6/8' };
+export type AnimaticTextOptions = AnimaticTextClock & {
+  readonly tabIds: readonly string[];
+  readonly fps: number;
+  readonly beatsPerShot?: number;
+  readonly shotBeats?: readonly number[];
+};
+export type AnimaticTextRequest = AnimaticTextOptions & {
+  readonly workspaceId: string;
+  readonly workspaceRevision: number;
+};
+
 export interface StudioTransport {
+  readonly exportAnimaticText?: (request: AnimaticTextRequest, signal: AbortSignal) => Promise<AnimaticTextFiles>;
   readonly configureLiveSketch?: (request: ConfigureLiveSketchRequest) => Promise<LiveSketchResult>;
   readonly offerLiveSketchFrame?: (request: OfferLiveSketchFrameRequest) => Promise<OfferLiveSketchFrameResult>;
   readonly studioAction?:(route:string,body?:Record<string,unknown>)=>Promise<{
