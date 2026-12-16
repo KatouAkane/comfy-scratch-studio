@@ -188,6 +188,22 @@ export function compileWorkspaceAst(
   ast: ScratchWorkspaceAst,
   options?: CompileWorkspaceOptions,
 ): CompileOutput {
+  return compileWithOutputDisposition(ast, options, 'save');
+}
+
+/** Host-only, direct import in the trusted sketch slot. Never selected by an AST or API option. */
+export function compileLiveSketchPreviewOnHost(
+  ast: ScratchWorkspaceAst,
+  options?: CompileWorkspaceOptions,
+): CompileOutput {
+  return compileWithOutputDisposition(ast, options, 'preview');
+}
+
+function compileWithOutputDisposition(
+  ast: ScratchWorkspaceAst,
+  options: CompileWorkspaceOptions | undefined,
+  disposition: 'save' | 'preview',
+): CompileOutput {
   const custom = expandCustomMacroGroups(ast);
   const expandedAst = expandWorkspaceMacros(custom.workspace);
   const preCheck = validateAstGuardrails(expandedAst, options);
@@ -237,6 +253,17 @@ export function compileWorkspaceAst(
 
   const motion = topology.activeBlocks.find(b => b.kind === 'video_motion_i2v' && b.params.engineMode === 'wan_i2v');
   if (motion) {
+    if (disposition === 'preview') {
+      const diagnostics: CompileDiagnostic[] = [...preCheck.diagnostics, {
+        code: 'E_SLOT_TYPE_MISMATCH',
+        severity: 'BLOCK',
+        blockId: motion.id,
+        messageZh: '草图预览只允许临时静态图像，不能提交视频输出。',
+        remediationZh: '请切换到本地静态图像工作流，再预览草图。',
+      }];
+      return { ok: false, arch: concreteArch, tier: topology.tier, seed, diagnostics,
+        summaryZh: buildCompileSummaryZh(false, concreteArch, topology.tier, seed, diagnostics) };
+    }
     emitWan(topology, motion, seed, sanitizeFilenamePrefix(topology.outputBlocks[0]?.params.filenamePrefix), emitFor(motion), options);
     const diagnostics = deduplicateDiagnostics([...preCheck.diagnostics, ...validateComfyPromptGuardrails(
       promptGraph, { ...options, tier: topology.tier, arch: concreteArch })]);
@@ -1048,11 +1075,15 @@ export function compileWorkspaceAst(
     }
   }
 
-  // 8. SaveImage Stage Output
-  emitFor(outputBlock)('SaveImage', {
-    images: [...currentImageRef],
-    filename_prefix: sanitizeFilenamePrefix(outputBlock.params.filenamePrefix),
-  });
+  // 8. Each trusted disposition goes through the same post-check below.
+  if (disposition === 'preview') {
+    emitFor(outputBlock)('PreviewImage', { images: [...currentImageRef] });
+  } else {
+    emitFor(outputBlock)('SaveImage', {
+      images: [...currentImageRef],
+      filename_prefix: sanitizeFilenamePrefix(outputBlock.params.filenamePrefix),
+    });
+  }
 
   // 9. Stage 2 Post-Check over the synthesized ComfyPromptGraph
   const firstInpaint = topology.inpaintBlocks[0];
