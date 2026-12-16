@@ -40,12 +40,14 @@ const AXES = [
 
 const DELIMITER = /[,，;；、\n]/u;
 
-function tokenize(text: string): PromptConflictToken[] {
+function tokenize(text: string, truncated = false): PromptConflictToken[] {
   const tokens: PromptConflictToken[] = [];
   let start = 0;
   const closers: string[] = [];
   const brackets: Record<string, string> = { '(': ')', '[': ']', '{': '}', '（': '）' };
   for (let i = 0; i <= text.length; i++) {
+    // An unfinished final tag cannot safely be highlighted or removed.
+    if (truncated && i === text.length) break;
     const c = text[i];
     if (c === '\\') { i++; continue; }
     if (i === text.length || (!closers.length && c !== undefined && DELIMITER.test(c))) {
@@ -77,7 +79,7 @@ function normalizeTag(value: string): string {
 
 /** Deliberately soft: exact offline labels only, never blocks or rewrites a prompt. */
 export function findPromptConflicts(text: string): PromptConflict[] {
-  const normalized = tokenize(text.slice(0, 32_768)).map(token => ({ token, tag: normalizeTag(token.text) }));
+  const normalized = tokenize(text.slice(0, 32_768), text.length > 32_768).map(token => ({ token, tag: normalizeTag(token.text) }));
   const result: PromptConflict[] = [];
   for (const axis of AXES) {
     const matches = normalized.flatMap(({ token, tag }) => {
