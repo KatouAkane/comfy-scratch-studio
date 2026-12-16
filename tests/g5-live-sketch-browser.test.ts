@@ -1,0 +1,541 @@
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import type { Readable, Writable } from 'node:stream';
+import { buildSync } from 'esbuild';
+import { describe, expect, it } from 'vitest';
+import { inspectSketchReference, SKETCH_REFERENCE_MAX_BYTES } from '../src/client/sketch/sketch-canvas.js';
+import { LatestSketchFrames, SketchPresentationGate } from '../src/client/sketch/sketch-client.js';
+import { guardedSketchMediaRef } from '../src/client/sketch/use-live-sketch.js';
+
+function pngHeader(width: number, height: number, animated = false): Uint8Array {
+  const bytes = new Uint8Array(33 + (animated ? 20 : 0) + 13);
+  bytes.set([137, 80, 78, 71, 13, 10, 26, 10]);
+  const data = new DataView(bytes.buffer);
+  data.setUint32(8, 13);
+  data.setUint32(12, 0x49484452);
+  data.setUint32(16, width);
+  data.setUint32(20, height);
+  bytes[24] = 8;
+  bytes[25] = 2;
+  if (animated) {
+    data.setUint32(33, 8);
+    data.setUint32(37, 0x6163544c);
+  }
+  const at = animated ? 53 : 33;
+  data.setUint32(at, 1);
+  data.setUint32(at + 4, 0x49444154);
+  return bytes; // Signature/SOF/IHDR preflight only; browser decode has its own validity check.
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+}
+
+describe('D18 sketch local boundary and presentation guards', () => {
+  it('rejects oversize, corrupt and animated references before browser decode', () => {
+    expect(inspectSketchReference(pngHeader(512, 384))).toEqual({ mime:'image/png', width:512, height:384 });
+    expect(inspectSketchReference(pngHeader(2049, 1))).toBeNull();
+    expect(inspectSketchReference(pngHeader(2, 2, true))).toBeNull();
+    expect(inspectSketchReference(pngHeader(2, 2).subarray(0, 35))).toBeNull();
+    expect(inspectSketchReference(new Uint8Array(SKETCH_REFERENCE_MAX_BYTES + 1))).toBeNull();
+    expect(inspectSketchReference(new TextEncoder().encode('<svg xmlns="urn:x"/>'))).toBeNull();
+    const jpeg = new Uint8Array([0xff,0xd8,0xff,0xc0,0,11,8,0,12,0,16,1,1,0x11,0,0xff,0xd9]);
+    expect(inspectSketchReference(jpeg)).toEqual({ mime:'image/jpeg', width:16, height:12 });
+    jpeg[5] = 0;
+    expect(inspectSketchReference(jpeg)).toBeNull();
+  });
+
+  it('posts a running offer and only the most recent unposted snapshot', async () => {
+    const first = deferred<string>(), last = deferred<string>();
+    const encoded: number[] = [], posted: number[] = [], shown: string[] = [];
+    const browser = new LatestSketchFrames<number, string>(
+      async (aim, payload) => {
+        expect(payload).toBe(aim.sequence);
+        posted.push(aim.sequence);
+        return posted.length === 1 ? first.promise : last.promise;
+      },
+      reply => shown.push(reply),
+      error => { throw error; },
+    );
+    async function draw(sequence: number): Promise<void> {
+      const tag = { sessionId:'test-session', sequence };
+      browser.invalidate(tag);
+      expect(browser.submit({ ...tag, trigger:'edit', encode:async () => { encoded.push(sequence); return sequence; } })).toBe(true);
+    }
+    await draw(1);
+    await settle();
+    for (let i = 2; i <= 96; i++) await draw(i);
+    expect(posted).toEqual([1]);
+    expect(encoded).toEqual([1]);
+    first.resolve('stale');
+    await settle();
+    expect(posted).toEqual([1,96]);
+    expect(encoded).toEqual([1,96]);
+    expect(shown).toEqual([]);
+    last.resolve('current');
+    await settle();
+    expect(shown).toEqual(['current']);
+    browser.dispose();
+    expect(browser.submit({ sessionId:'test-session', sequence:97, trigger:'edit', encode:async () => 97 })).toBe(false);
+  });
+
+  it('does not fork a second browser pump while an old encode drains', async () => {
+    const held = deferred<number>();
+    const encoded: number[] = [], transmitted: number[] = [];
+    const browser = new LatestSketchFrames<number, boolean>(
+      async (_aim, value) => { transmitted.push(value); return true; },
+      () => {}, error => { throw error; },
+    );
+    const first = { sessionId: 'old', sequence: 1 };
+    browser.invalidate(first);
+    browser.submit({ ...first, trigger: 'edit', encode: () => { encoded.push(1); return held.promise; } });
+    await settle();
+    browser.reset();
+    for (const sequence of [3, 4, 5]) {
+      const newer = { sessionId: 'reopened', sequence };
+      browser.invalidate(newer);
+      browser.submit({ ...newer, trigger: 'edit', encode: async () => { encoded.push(sequence); return sequence; } });
+    }
+    expect(encoded).toEqual([1]);
+    expect(transmitted).toEqual([]);
+    held.resolve(1);
+    await settle();
+    expect(encoded).toEqual([1, 5]);
+    expect(transmitted).toEqual([5]);
+  });
+
+  it('accepts only the existing guarded temporary media shape', () => {
+    const ok = 'comfy-scratch/api/media/view?filename=synthetic.png&type=temp';
+    expect(guardedSketchMediaRef(ok)).toBe(ok);
+    for (const bad of [
+      'https://outside.invalid/' + ok, '/' + ok, ok + '#x', ok + '&token=never',
+      ok + '&type=temp', ok + '&filename=shadow.png', ok.replace('synthetic','..%2Ffile'),
+      ok.replace('synthetic','hi%00'), ok.replace('temp','output'), ok + '&subfolder=..',
+    ]) expect(guardedSketchMediaRef(bad)).toBeNull();
+  });
+
+  it('renders only the acknowledged authoritative generation for the latest desired sequence', () => {
+    const stage = new SketchPresentationGate<string>();
+    const a = { sessionId:'s', sequence:1, generation:14 };
+    const b = { sessionId:'s', sequence:2, generation:15 };
+    stage.seek(a);
+    expect(stage.acceptPreview({ tag:a, value:'early' })).toBeNull();
+    expect(stage.acknowledge(a)?.value).toBe('early');
+    stage.seek(b);
+    expect(stage.acceptPreview({ tag:a, value:'stale' })).toBeNull();
+    expect(stage.acceptPreview({ tag:{...b, generation:99}, value:'wrong-result' })).toBeNull();
+    expect(stage.acknowledge(b)).toBeNull();
+    expect(stage.acceptPreview({ tag:b, value:'correct' })?.value).toBe('correct');
+    expect(stage.acceptPreview({ tag:{...b, sessionId:'other'}, value:'another session' })).toBeNull();
+    stage.seek(null);
+    expect(stage.acceptPreview({ tag:b, value:'closed' })).toBeNull();
+  });
+});
+
+/** An installed real browser on its inherited local pipe, no driver, package download, or network. */
+const chrome = ['/usr/bin/google-chrome','/usr/bin/chromium','/usr/bin/chromium-browser',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(path => existsSync(path));
+type PipeResult = Record<string, unknown>;
+function chromePipe(dir: string) {
+  const child = spawn(chrome!, ['--headless','--disable-background-networking','--disable-component-update',
+    '--disable-sync','--disable-dev-shm-usage','--no-first-run','--remote-debugging-pipe',
+    '--window-size=1440,1100','--user-data-dir='+join(dir,'profile')], {
+    stdio: ['ignore','ignore','ignore','pipe','pipe'],
+  });
+  const input = child.stdio[3] as Writable, output = child.stdio[4] as Readable;
+  let next = 0, buffered = '';
+  const pending = new Map<number, { resolve: (v: PipeResult) => void; reject: (error: Error) => void }>();
+  function fail() {
+    for (const waiter of pending.values()) waiter.reject(new Error('Chromium inspection pipe closed'));
+    pending.clear();
+  }
+  child.once('error', fail);
+  child.once('exit', fail);
+  input.on('error', fail);
+  output.on('error', fail);
+  output.setEncoding('utf8').on('data', (chunk: string) => {
+    buffered += chunk;
+    for (let boundary = buffered.indexOf('\0'); boundary !== -1; boundary = buffered.indexOf('\0')) {
+      const frame = buffered.slice(0,boundary);
+      buffered = buffered.slice(boundary+1);
+      let parsed: { id?: number; error?: { code?: number }; result?: PipeResult };
+      try { parsed = JSON.parse(frame) as typeof parsed; } catch { continue; }
+      if (parsed.id === undefined) continue;
+      const waiter = pending.get(parsed.id);
+      pending.delete(parsed.id);
+      if (!waiter) continue;
+      if (parsed.error) waiter.reject(new Error('Chromium protocol error '+parsed.error.code));
+      else waiter.resolve(parsed.result ?? {});
+    }
+  });
+  function send(method: string, params: Record<string, unknown> = {}, sessionId?: unknown): Promise<PipeResult> {
+    const id = ++next;
+    return new Promise<PipeResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error('Chromium did not respond to '+method));
+      }, 10_000);
+      pending.set(id, { resolve: v => { clearTimeout(timer); resolve(v); },
+        reject: e => { clearTimeout(timer); reject(e); } });
+      input.write(JSON.stringify({ id, method, params, sessionId })+'\0');
+    });
+  }
+  return { send, close: async () => {
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+    const exited = new Promise<void>(done => { child.once('exit', () => done()); });
+    child.kill();
+    const deadline = setTimeout(() => child.kill('SIGKILL'), 1500);
+    try { await exited; } finally { clearTimeout(deadline); }
+  } };
+}
+
+const fixture = String.raw`import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
+import { apply } from './src/client/index.tsx';
+import { getSharedStudioStore, resetSharedStudioStoreForTest } from './src/client/store/studio-store.ts';
+import { compileWorkspaceAst, inspectAndSanitizeWildWorkflow } from './src/compiler/index.ts';
+import { buildPresetWorkspaceAst } from './src/shared/index.ts';
+
+const host=document.getElementById('host'), status=document.getElementById('status');
+const when='2026-01-01T00:00:00Z', metrics=[];
+let step='startup';
+const tick=()=>new Promise(done=>setTimeout(done,20));
+function check(ok,label){if(!ok)throw Error(step+': '+label);}
+function note(label){step=label;status.textContent='RUN '+label;}
+async function until(predicate,label){
+  for(let i=0;i<190;i++){if(predicate())return;await tick();}
+  check(false,label);
+}
+function must(selector){const node=host.querySelector(selector);check(node,'missing '+selector);return node;}
+async function click(selector){
+  const node=must(selector);check(!node.disabled,'disabled '+selector);
+  flushSync(()=>node.click());await tick();
+}
+function visible(node){
+  const a=host.getBoundingClientRect(), b=node.getBoundingClientRect(), hit=document.elementFromPoint(b.x+b.width/2,b.y+b.height/2);
+  return b.width>0&&b.height>0&&b.left>=a.left-.5&&b.right<=a.right+.5&&b.top>=a.top-.5&&b.bottom<=a.bottom+.5&&node.contains(hit);
+}
+function contrast(node){
+  check(visible(node),'obstructed control');
+  const luminance=color=>{
+    const rgb=color.match(/^rgb\((\d+), (\d+), (\d+)\)$/);
+    check(rgb,'expected opaque control color');
+    const [r,g,b]=rgb.slice(1).map(n=>Number(n)/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4);
+    return .2126*r+.7152*g+.0722*b;
+  };
+  const style=getComputedStyle(node),a=luminance(style.color),b=luminance(style.backgroundColor);
+  const ratio=(Math.max(a,b)+.05)/(Math.min(a,b)+.05);
+  check(ratio>=4.5,'contrast <4.5');return ratio.toFixed(2);
+}
+const positions={A:[54,61],B:[153,134],Z:[365,250],between:[441,280]};
+const pen='[data-sketch-canvas]', live='[data-sketch-live]', preview='[data-sketch-preview-image]', openButton='[data-action="open-run-menu"]';
+function alpha(label){return must(pen).getContext('2d').getImageData(...positions[label],1,1).data[3];}
+function stroke(label){
+  const el=must(pen), [x,y]=positions[label], rect=el.getBoundingClientRect();
+  flushSync(()=>{
+    const event=(kind,end)=>new PointerEvent(kind,{pointerId:37,pointerType:'mouse',isPrimary:true,
+      bubbles:true,cancelable:true,button:0,buttons:end?0:1,
+      clientX:rect.x+(x+(end?3:0))*rect.width/512,clientY:rect.y+y*rect.height/384});
+    el.dispatchEvent(event('pointerdown',false));el.dispatchEvent(event('pointerup',true));
+  });
+  check(alpha(label)>200,'stroke did not change actual canvas pixels');
+}
+function key(key,code,ctrlKey=false){
+  flushSync(()=>must(pen).dispatchEvent(new KeyboardEvent('keydown',{key,code,ctrlKey,bubbles:true,cancelable:true})));
+}
+async function pixels(body){
+  check(typeof body.pngBase64==='string'&&!body.pngBase64.includes(':')&&body.pngBase64.length<1750000,'unbounded/non-raw PNG');
+  const bytes=Uint8Array.from(atob(body.pngBase64),c=>c.charCodeAt(0));
+  const view=new DataView(bytes.buffer);
+  check(view.getUint32(16)===512&&view.getUint32(20)===384,'different PNG dimensions');
+  const img=await createImageBitmap(new Blob([bytes],{type:'image/png'}));
+  const canvas=document.createElement('canvas');canvas.width=512;canvas.height=384;
+  const ctx=canvas.getContext('2d');ctx.drawImage(img,0,0);img.close();
+  return Object.fromEntries(Object.entries(positions).map(([label,at])=>[label,ctx.getImageData(...at,1,1).data[0]<80]));
+}
+function source(opaque){
+  const graph={
+    model:{class_type:'CheckpointLoaderSimple',inputs:{ckpt_name:'Illustrious-example.safetensors'}},
+    positive:{class_type:'CLIPTextEncode',inputs:{clip:['model',1],text:'watercolor study'}},
+    negative:{class_type:'CLIPTextEncode',inputs:{clip:['model',1],text:'blurry'}},
+    latent:{class_type:'EmptyLatentImage',inputs:{width:768,height:1024,batch_size:1}},
+    sampler:{class_type:'KSampler',inputs:{model:['model',0],positive:['positive',0],negative:['negative',0],
+      latent_image:['latent',0],seed:10,steps:20,cfg:5.5,sampler_name:'euler',scheduler:'normal',denoise:1}},
+    decode:{class_type:'VAEDecode',inputs:{samples:['sampler',0],vae:['model',2]}},
+    output:{class_type:'SaveImage',inputs:{images:[opaque?'tone':'decode',0]}},
+  };
+  if(opaque)graph.tone={class_type:'ExampleToneControl',inputs:{source:['decode',0],strength:.25}};
+  return JSON.stringify(graph);
+}
+async function run(){
+  // Actual DSH registration, React, store, compiler and CSS; only Host I/O and media are synthetic.
+  window.fetch=async()=>{throw Error('network disabled');};
+  const slots=new Map(), dispose=[];
+  apply({
+    effect:fn=>{const off=fn();if(typeof off==='function')dispose.push(off);},
+    locale:{register(){},bind:()=>key=>key},sidebarRightTabs:{register(){}},
+    slots:{inject:(_,fn)=>fn(),register:({name},component)=>{slots.set(name,component);}},inject(){},
+  });
+  const store=getSharedStudioStore();
+  const log={config:[],offers:[],doctor:[],put:[],normal:[],resolved:[],held:[]};
+  let workspace=buildPresetWorkspaceAst('break_dimension_cinema_lighting',{gateMode:'review_first'}),
+    rev=7, id=0, gen=100, eventId=0, owner=null, push=null, hold=false;
+  const emit=(type,payload)=>{
+    const e={type,payload,seq:++eventId,timestamp:when};
+    if(push)push(e);else store.applyServerEnvelope(e);
+  };
+  const state=(session,phase='idle',tag=null)=>({sessionId:session.id,mode:session.mode,
+    tag,pending:null,active:null,pendingCount:0,phase});
+  const sendState=s=>flushSync(()=>emit('sketch_state',{state:s}));
+  const finish=(e,offset=0)=>sendState({...state(e.owner,'succeeded',{...e.tag,generation:e.tag.generation+offset}),
+    resultRef:'comfy-scratch/api/media/view?type=temp&filename='+e.tag.sessionId+'-'+e.tag.sequence+'.png'});
+  const asset=document.createElement('canvas');asset.width=4;asset.height=4;
+  const assetCtx=asset.getContext('2d');assetCtx.fillStyle='#204080';assetCtx.fillRect(0,0,4,4);
+  const assetUrl=asset.toDataURL('image/png');
+  const resolveNative=store.resolveAssetUrl.bind(store);
+  store.resolveAssetUrl=raw=>{
+    if(typeof raw!=='string'||!raw.includes('/api/media/view?'))return resolveNative(raw);
+    const url=new URL(raw,'https://fixture.invalid/');
+    check(url.origin==='https://fixture.invalid'&&url.pathname==='/comfy-scratch/api/media/view'&&url.searchParams.get('type')==='temp',
+      'did not use guarded media reference');
+    log.resolved.push(url.searchParams.get('filename'));return assetUrl;
+  };
+  Object.assign(store,{transport:{
+    fetchWorkspace:async()=>({workspace,workspaceRevision:rev}),
+    putWorkspace:async(next,opts)=>{
+      check(opts?.baseRevision===rev,'invalid revision in ordinary PUT');
+      log.put.push(next.gateMode);workspace=next;return {ok:true,workspace,workspaceRevision:++rev};
+    },
+    openEventStream:(fn,health)=>{push=fn;health('connected');return()=>{push=null;};},
+    configureLiveSketch:async request=>{
+      log.config.push(request);check(request.action==='configure_live_sketch','wrong configure authority');
+      if(request.op==='status')return {ok:true,state:owner?state(owner):null,available:true};
+      if(request.op==='close'){
+        if(owner?.id===request.sessionId){const closed=owner;owner=null;sendState(state(closed,'closed'));}
+        return {ok:true,state:null};
+      }
+      check(!owner&&request.baseRevision===rev,'overlapping or stale configured session');
+      check(request.mode==='live'?request.consent===true&&workspace.gateMode==='auto_run':!('consent' in request),
+        'live consent missing or leaked into manual request');
+      owner={mode:request.mode,id:'session-'+(++id),sequence:0};
+      return {ok:true,state:state(owner)};
+    },
+    offerLiveSketchFrame:async body=>{
+      check(body.action==='submit_sketch_frame'&&body.sessionId===owner?.id,'wrong frame session');
+      check(Number.isSafeInteger(body.sequence)&&body.sequence>owner.sequence&&!('generation' in body),'wrong sequence authority');
+      check(Number.isInteger(body.guidePct)&&body.guidePct>=0&&body.guidePct<=100,'invalid guidance');
+      if(body.trigger==='manual')check(body.userApproved===true,'manual frame lacked fresh click');
+      if(body.trigger==='edit')check(!('userApproved' in body)&&owner.mode==='live'&&workspace.gateMode==='auto_run',
+        'edit minted manual approval');
+      owner.sequence=body.sequence;
+      const entry={body,owner,tag:{sessionId:owner.id,sequence:body.sequence,generation:++gen}};
+      log.offers.push(entry);
+      const ack={ok:true,tag:entry.tag,state:state(owner,'pending',entry.tag),readyAt:Date.now()};
+      if(hold)return new Promise(resolve=>log.held.push({entry,release:()=>resolve(ack)}));
+      finish(entry);
+      return ack;
+    },
+    inspectWorkflow:async args=>{
+      log.doctor.push(args);
+      const report=inspectAndSanitizeWildWorkflow({kind:'json_text',jsonText:args.jsonText,filename:args.filename},
+        {nowIso:when,includeDecompileReview:true});
+      if(!args.applyToWorkspace)return {ok:true,appliedToWorkspace:false,report};
+      check(!report.decompileReview.hasOpaqueOutputDependency,'opaque source reached Host apply');
+      workspace={...report.sanitizedWorkspace,title:'Synthetic Host-confirmed graph',gateMode:'review_first'};
+      return {ok:true,appliedToWorkspace:true,workspace,workspaceRevision:++rev,compiled:compileWorkspaceAst(workspace),report};
+    },
+    submitQueue:async request=>{log.normal.push(request);return {ok:true};},
+  }});
+  store.setLearningMode(false);
+  emit('snapshot',{workspace,workspaceRevision:rev});
+  const mounted=createRoot(host);
+  async function openPad(){
+    await click(openButton);await click('[data-action="open-live-sketch"]');
+    check(document.activeElement===must(pen),'canvas focus not transferred');
+  }
+  async function closePad(){
+    await click('[data-sketch-close]');
+    check(!host.querySelector('[data-sketch-panel], [data-live-sketch-stage]'),'sketch not dismissed');
+    check(document.activeElement===must(openButton),'focus not restored');
+    check(must('.cs-stage-host .cs-stage-panel'),'original stage not restored');
+  }
+  async function doctor(){
+    note('D17 mounted known and opaque');
+    await click('[data-action="open-workflow-doctor"]');await click('[data-action="toggle-paste-workflow-json"]');
+    const set=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;
+    const old=store.getSnapshot().workspace, writes=log.put.length;
+    async function paste(opaque){
+      const json=source(opaque), el=must('.cs-wf-paste-textarea');
+      set.call(el,json);flushSync(()=>el.dispatchEvent(new Event('input',{bubbles:true})));
+      await click('[data-action="submit-pasted-workflow"]');
+      await until(()=>log.doctor.some(x=>x.jsonText===json),'review source missing');return json;
+    }
+    await paste(true);
+    const apply='[data-action="apply-sanitized-workflow"]';
+    check(must(apply).disabled&&!log.doctor.some(x=>x.applyToWorkspace),'opaque output enabled or dispatched apply');
+    const known=await paste(false);
+    check(store.getSnapshot().workspace===old,'canvas changed on inspection');
+    await click(apply);
+    await until(()=>!host.querySelector('[data-drawer="workflow-doctor"]'),'authority result not adopted');
+    const actions=log.doctor.filter(x=>x.applyToWorkspace);
+    check(actions.length===1&&actions[0].jsonText===known,'applied from unmatched source');
+    check(store.getSnapshot().workspace.title===workspace.title&&store.getSnapshot().workspace.gateMode==='review_first',
+      'wrong Host workspace or gate');
+    check(log.put.length===writes&&!log.normal.length,'workflow inspection or apply implicitly wrote or ran');
+  }
+  async function journey(){
+    note('D18 one current manual frame');
+    check(!host.querySelector(live)&&!log.config.length&&!log.offers.length,'review-only canvas opened a host session');
+    stroke('A');
+    await click('[data-sketch-submit]');
+    await until(()=>host.querySelector(preview)&&log.offers.length===1,'approved manual preview missing');
+    const manual=log.offers[0];
+    const a=await pixels(manual.body);
+    check(manual.body.userApproved===true&&manual.body.guidePct===55&&a.A&&!a.B&&!a.Z,'manual approval or pixels changed');
+    const guide=must('[data-sketch-guide]');
+    const set=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
+    set.call(guide,'73');flushSync(()=>guide.dispatchEvent(new Event('input',{bubbles:true})));
+    await click('[data-gate-mode="auto_run"]');
+    await until(()=>log.put.at(-1)==='auto_run'&&store.getSnapshot().hostWorkspaceRevision===rev,'auto_run not synchronized');
+    await tick();
+    await click(live);await until(()=>must(live).getAttribute('aria-pressed')==='true','consent not installed');
+    check(log.offers.length===1,'turning on Live submitted an old drawing');
+    hold=true;
+    note('D18 held B and only newest Z');
+    stroke('B');await until(()=>log.held.length===1,'held B request missing');
+    const b=log.held[0], bPixels=await pixels(b.entry.body);
+    check(bPixels.A&&bPixels.B&&!bPixels.Z&&b.entry.body.guidePct===73,'B used different input pixels or guide');
+    for(let i=0;i<12;i++)stroke('between');
+    stroke('Z');check(log.offers.length===2,'busy browser started extra frame requests');
+    finish(b.entry);b.release();
+    await until(()=>log.held.length===2,'latest pending Z did not post');
+    const z=log.held[1], zPixels=await pixels(z.entry.body);
+    check(z.entry.tag.sequence>b.entry.tag.sequence+1&&zPixels.A&&zPixels.B&&zPixels.Z&&zPixels.between,
+      'pending frames were queued or Z carried stale pixels');
+    finish(z.entry,1);finish(z.entry);
+    check(!host.querySelector(preview),'unacknowledged/stale image displayed');
+    z.release();
+    await until(()=>Number(host.querySelector(preview)?.dataset.sketchGeneration)===z.entry.tag.generation,'latest acknowledged generation not shown');
+    check(log.resolved.length===2,'stale media unexpectedly resolved');
+    await until(()=>must(preview).naturalWidth===4,'synthetic preview image did not load');
+
+    note('D18 held reply across close and reopen');
+    stroke('B');await until(()=>log.held.length===3,'second held B request missing');
+    const prior=log.held[2];
+    await closePad();check(!owner,'Host close not called');
+    await openPad();await click(live);await until(()=>must(live).getAttribute('aria-pressed')==='true','no fresh live owner');
+    check(owner.id!==prior.entry.owner.id,'reused old session ID');
+    stroke('Z');await tick();
+    check(log.held.length===3,'browser forked a second active frame during reopen');
+    finish(prior.entry);prior.release();
+    await until(()=>log.held.length===4,'reopened view did not send newest frame');
+    const newest=log.held[3], newPixels=await pixels(newest.entry.body);
+    check(newPixels.Z&&!newPixels.A&&!newPixels.B&&!newPixels.between,'reopened view leaked previous draft');
+    check(!host.querySelector(preview),'late old frame painted on reopened stage');
+    newest.release();finish(newest.entry);
+    await until(()=>host.querySelector(preview)&&log.resolved.length===3,'new owner preview not shown');
+    check(log.resolved.at(-1).startsWith(owner.id+'-'),'wrong session resolved');
+    hold=false;
+    await click('[data-sketch-submit]');
+    await until(()=>log.resolved.length===4,'explicit Live refresh missing');
+    const confirmed=log.offers.at(-1).body;
+    check(confirmed.trigger==='manual'&&confirmed.userApproved===true&&confirmed.sessionId===owner.id,
+      'explicit Refresh while Live failed to carry its own approval');
+    await closePad();await click('[data-action="run-generate"]');
+    check(log.normal.length===1&&log.normal[0].targetQueue==='normal','ordinary generate no longer works');
+  }
+  for(const width of [460,1200]){
+    host.style.width=width+'px';
+    const Slot=slots.get(width===460?'sidebar.right.pane.tab':'main');
+    flushSync(()=>mounted.render(<Slot/>));
+    for(const dark of [false,true]){
+      note(width+'x840 '+(dark?'dark':'light'));
+      document.body.toggleAttribute('data-ds-dark-theme',dark);
+      await openPad();
+      const root=must('.cs-studio-root');
+      check(root.clientWidth===width&&root.clientHeight===840&&root.scrollWidth<=root.clientWidth,'overflow');
+      check(visible(must(pen)),'canvas obstructed');
+      if((width===460&&!dark)||(width===1200&&dark)){
+        status.textContent='SHOT '+width;
+        await until(()=>window.__g5Screenshot===width,'Chromium screenshot receipt missing');
+      }
+      metrics.push(width+(dark?'D':'L')+':'+[contrast(must('[data-live-sketch-stage] [role="status"]')),
+        contrast(must('[data-sketch-tool="pen"]')),contrast(must('[data-sketch-close]'))].join('/'));
+      const version=store.getSnapshot().localWorkspaceVersion;
+      key('ArrowRight','ArrowRight');key(' ','Space');
+      check(!must('[data-sketch-undo]').disabled,'keyboard paint failed');
+      key('z','KeyZ',true);check(must('[data-sketch-undo]').disabled,'focus-scoped undo failed');
+      stroke('A');await click('[data-sketch-undo]');check(alpha('A')===0,'pointer undo did not restore pixel');
+      key('Enter','Enter',true);
+      check(store.getSnapshot().localWorkspaceVersion===version&&!log.normal.length&&!log.offers.length,'local keys executed global action');
+      await closePad();
+      if(width===1200&&dark){await doctor();await openPad();await journey();}
+    }
+  }
+  flushSync(()=>mounted.unmount());
+  resetSharedStudioStoreForTest();
+  for(const cleanup of dispose.reverse())cleanup();
+  status.textContent='PASS '+metrics.join(',')+'; D18 manual/latest/reopened; D17 known/opaque';
+}
+void run().catch(error=>{status.textContent='FAIL '+String(error?.message??error);});
+`;
+
+it.skipIf(!chrome)('mounts D18 and D17 in real Chromium without a network or GPU backend', async () => {
+  const output = buildSync({ stdin: { contents: fixture, resolveDir: process.cwd(), loader: 'tsx' },
+    bundle: true, write: false, format: 'iife', platform: 'browser', logLevel: 'error',
+    define: { 'process.env.NODE_ENV': '"production"' } }).outputFiles[0]!.text;
+  const dir = mkdtempSync(join(tmpdir(),'comfy-sketch-ui-'));
+  const browser = chromePipe(dir);
+  try {
+    const page=join(dir,'index.html');
+    writeFileSync(page, '<!doctype html><meta charset="utf-8">'+
+      '<meta http-equiv="Content-Security-Policy" content="connect-src \'none\'; img-src data:">'+
+      '<body style="margin:0"><div id="host" style="height:840px"></div><pre id="status">before fixture</pre>'+
+      '<script>'+output.replace(/<\/script/gi,'<\\/script')+'</script>');
+    const { targetId } = await browser.send('Target.createTarget', {url:'about:blank'});
+    const { sessionId } = await browser.send('Target.attachToTarget',{targetId,flatten:true});
+    await browser.send('Page.navigate',{url:pathToFileURL(page).href},sessionId);
+    let outcome='';
+    const shots = new Set<number>();
+    for (let attempts=0; attempts<720; attempts++) {
+      const response = await browser.send('Runtime.evaluate',{
+        expression:"document.getElementById('status')?.textContent",returnByValue:true,
+      },sessionId);
+      const result = response.result as { value?: unknown } | undefined;
+      if (typeof result?.value === 'string') outcome=result.value;
+      const shot=/^SHOT (460|1200)$/.exec(outcome);
+      if (shot) {
+        const width = Number(shot[1]);
+        if (!shots.has(width)) {
+          const screenshot = await browser.send('Page.captureScreenshot',{
+            format:'png',captureBeyondViewport:false,clip:{x:0,y:0,width,height:840,scale:1},
+          },sessionId);
+          const frame=Buffer.from(String(screenshot.data ?? ''),'base64');
+          expect(frame.subarray(1,4).toString()).toBe('PNG');
+          expect([frame.readUInt32BE(16),frame.readUInt32BE(20)]).toEqual([width,840]);
+          expect(frame.byteLength).toBeGreaterThan(12_000);
+          shots.add(width);
+          await browser.send('Runtime.evaluate',{expression:'window.__g5Screenshot='+width},sessionId);
+        }
+      }
+      if (/^(PASS |FAIL )/.test(outcome)) break;
+      await new Promise(done=>setTimeout(done,50));
+    }
+    console.info('rendered D18/D17 geometry, contrast, screenshots and interaction:',outcome);
+    expect(outcome).toMatch(/^PASS /);
+    expect([...shots]).toEqual([460,1200]);
+  } finally {
+    await browser.close();
+    rmSync(dir,{recursive:true,force:true,maxRetries:3});
+  }
+}, 85_000);
