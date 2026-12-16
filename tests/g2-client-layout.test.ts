@@ -1,0 +1,252 @@
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { buildSync } from 'esbuild';
+import { expect, it } from 'vitest';
+import { COMFY_SCRATCH_BASE_CSS } from '../src/client/styles.js';
+import { companionPrompt } from '../src/client/scratch/ComfyScratchWorkbench.js';
+import { insertBlockAfter, updateBlockParam } from '../src/client/store/workspace-ops.js';
+import { buildPresetWorkspaceAst } from '../src/shared/index.js';
+
+it('keeps the entire inline stylesheet at least 40% below G2 baseline', () => {
+  // Measured COMFY_SCRATCH_BASE_CSS (including all late patches), not just the facade's source size.
+  const baseline = 238805;
+  const bytes = Buffer.byteLength(COMFY_SCRATCH_BASE_CSS, 'utf8');
+  console.info('initial and total inline CSS bytes', {baseline, bytes});
+  expect(bytes).toBeLessThanOrEqual(Math.floor(baseline * .6));
+  expect(COMFY_SCRATCH_BASE_CSS).toContain('body[data-ds-dark-theme] .cs-studio-root');
+  expect(COMFY_SCRATCH_BASE_CSS).not.toMatch(/@import|\p{Extended_Pictographic}/u);
+});
+
+it('uses the active prompt, specialized instruction or Wan motion field', () => {
+  const base = buildPresetWorkspaceAst('break_dimension_cinema_lighting');
+  expect(companionPrompt(base)).toMatchObject({key:'text', id:'prompt_pos_1', editable:true});
+  const anime = structuredClone(buildPresetWorkspaceAst('delicate_brush_anime_wallpaper'));
+  const primary = Object.values(anime.blocks).find(b=>b.kind==='prompt_positive')!;
+  Object.assign(primary.params,{tags:['quality'], text:'quality, unique subject'});
+  const binding = companionPrompt(anime)!;
+  expect(binding).toMatchObject({key:'tags',value:'quality, unique subject'});
+  const updated = updateBlockParam(anime,binding.id,binding.key,[...binding.value.split(', '),'sunlight']);
+  expect(companionPrompt(updated)?.value).toBe('quality, unique subject, sunlight');
+  const edit = insertBlockAfter(base,'image_instruction_edit','prompt_pos_1',{params:{instructionText:'blue hat'}});
+  if (!edit.ok) throw Error(edit.check.reasonZh);
+  expect(companionPrompt(edit.ast)).toMatchObject({key:'instructionText', value:'blue hat', tags:false});
+  const motion = insertBlockAfter(base,'video_motion_i2v','vae_1',{params:{engineMode:'wan_i2v',motionPrompt:'clouds'}});
+  if (!motion.ok) throw Error(motion.check.reasonZh);
+  expect(companionPrompt(motion.ast)).toMatchObject({key:'motionPrompt', value:'clouds', tags:false});
+});
+
+
+it('follows explicit conditioning inputs before a fallback prompt block', () => {
+  const base = buildPresetWorkspaceAst('break_dimension_cinema_lighting');
+  const sampler = base.blocks.sampler_1!;
+  const alt = {...base.blocks.prompt_pos_1!,id:'alternate',params:{text:'alternate text'}};
+  const routed = {...base, blocks:{...base.blocks,alternate:alt,
+    sampler_1:{...sampler,inputs:{...sampler.inputs,positive_in:alt.id}}}};
+  expect(companionPrompt(routed)).toMatchObject({id:'alternate',key:'text',value:'alternate text'});
+  const control = {...alt,kind:'controlnet_guidance' as const,id:'control',inputs:{positive_in:alt.id}};
+  const conditioned = {...routed, blocks:{...routed.blocks,control,
+    sampler_1:{...sampler,inputs:{...sampler.inputs,positive_in:control.id}}}};
+  expect(companionPrompt(conditioned)).toMatchObject({id:'alternate',key:'text',value:'alternate text'});
+});
+
+// No package download, remote driver or sandbox override. The test reports SKIP if no browser is installed.
+const chrome = ['/usr/bin/google-chrome','/usr/bin/chromium','/usr/bin/chromium-browser',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(path => existsSync(path));
+const fixture = String.raw`
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
+import { apply } from './src/client/index.tsx';
+import { getSharedStudioStore, resetSharedStudioStoreForTest } from './src/client/store/studio-store.ts';
+
+const slots = new Map(), dispose = [], metrics = [];
+const shell = document.getElementById('host');
+const wait = () => new Promise(done => setTimeout(done, 60));
+const modal = '.cs-drawer-panel,.cs-lora-drawer,.cs-train-drawer';
+let phase = 'startup';
+function check(ok, message) { if (!ok) throw Error(phase + ': ' + message); }
+function must(selector) {
+  const node = shell.querySelector(selector);
+  check(node, 'missing ' + selector);
+  return node;
+}
+function hit(selector) {
+  const node = must(selector);
+  const box = node.getBoundingClientRect(), frame = shell.getBoundingClientRect();
+  const visible = box.width > 0 && box.height > 0 && box.top >= frame.top - .5 && box.left >= frame.left - .5 &&
+    box.right <= frame.right + .5 && box.bottom <= frame.bottom + .5 && getComputedStyle(node).visibility === 'visible';
+  check(visible, selector + ' out of bounds ' + JSON.stringify(box));
+  const front = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+  check(node.contains(front), selector + ' obstructed by ' + front?.className);
+  return node;
+}
+function luminance(color) {
+  check(/^rgb\(/.test(color), 'expected opaque foreground/background: ' + color);
+  const [r,g,b] = color.match(/[\d.]+/g).map(n => Number(n) / 255)
+    .map(v => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4);
+  return .2126*r + .7152*g + .0722*b;
+}
+function contrast(selector) {
+  const css = getComputedStyle(hit(selector));
+  check(css.backgroundImage === 'none' && css.opacity === '1', 'non-solid control ' + selector);
+  const a = luminance(css.color), b = luminance(css.backgroundColor);
+  const ratio = (Math.max(a,b) + .05) / (Math.min(a,b) + .05);
+  check(ratio >= 4.5, selector + ' contrast ' + ratio);
+  return ratio.toFixed(2);
+}
+async function escape() {
+  flushSync(() => window.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',cancelable:true,bubbles:true})));
+  await wait();
+  check(!shell.querySelector(modal), 'Escape did not close panel');
+}
+async function run() {
+  // Real client registration, styles, selectors and store; only the host and its I/O are fixtures.
+  apply({
+    effect: fn => { const off = fn(); if (typeof off === 'function') dispose.push(off); },
+    locale: { register() {}, bind: () => key => key }, sidebarRightTabs: { register() {} },
+    slots: { inject: (_, fn) => fn(), register: ({name}, component) => {slots.set(name, component);} },
+    inject() {},
+  });
+  const entries = Array.from({length: 33}, (_, i) => ({
+    entryId:'art_'+i, jobId:'job_'+i, workspaceId:'ws', tier:'balanced_864p', arch:'krea2',
+    titleZh:'作品 '+i, starred:false, seed:i, imageUrls:[], loraNames:[], totalSteps:12,
+    createdAt:'2025-12-01T12:00:00.000Z', positivePromptPreview:'studio lighting', baseModelName:'fixture',
+  }));
+  const store = getSharedStudioStore();
+  Object.assign(store, {transport: {fetchGallery: async () => ({ok:true, entries})}});
+  store.setLearningMode(false);
+  const view = createRoot(shell);
+  const capture = Number(new URL(location.href).searchParams.get('capture'));
+  if (capture) {
+    document.body.toggleAttribute('data-ds-dark-theme', capture===1200);
+    shell.style.width = capture+'px';
+    const Slot=slots.get(capture===460?'sidebar.right.pane.tab':'main');
+    flushSync(()=>view.render(<Slot/>));
+    return;
+  }
+  // Read back actual PNG pixels for each host; no viewport emulation or component CSS overrides.
+  for (const [width,src] of window.captures) {
+    const img = new Image();
+    img.src=src; await img.decode();
+    check(img.naturalWidth>=width && img.naturalHeight>=840, 'incomplete screenshot');
+    const canvas=document.createElement('canvas');
+    canvas.width=width; canvas.height=840;
+    const ctx=canvas.getContext('2d');
+    ctx.drawImage(img,0,0);
+    const pixels=new Uint32Array(ctx.getImageData(0,0,width,840).data.buffer);
+    const colors=(from,to)=>new Set(pixels.subarray(from*width,to*width)).size;
+    check(colors(0,165)>25 && colors(165,840)>25, 'empty screenshot for '+width);
+  }
+  for (const width of [460,1200]) {
+    const compact = width === 460;
+    const Slot = slots.get(compact ? 'sidebar.right.pane.tab' : 'main');
+    shell.style.width = width + 'px';
+    flushSync(() => view.render(<Slot />));
+    await wait();
+    const root = must(compact ? '.cs-studio-root--right-dock' : '.cs-studio-root--main-wide');
+    check(root.clientWidth === width && root.clientHeight === 840, 'incorrect host geometry');
+    for (const dark of [false,true]) {
+      document.body.toggleAttribute('data-ds-dark-theme', dark);
+      await wait();
+      phase = width + 'x840 ' + (dark ? 'dark' : 'light');
+      check(root.scrollWidth <= root.clientWidth, 'horizontal overflow ' + root.scrollWidth);
+      check(!root.querySelector(modal), 'a drawer is open at rest');
+      hit('.cs-stage-host');
+      const ratios = [contrast('.cs-tier-btn--active'), contrast('.cs-run-btn')];
+      if (compact) {
+        ratios.push(contrast('.cs-compact-prompt textarea'));
+        check(must('.cs-compact-prompt textarea').value.trim(), 'prompt is empty');
+      }
+      metrics.push([phase, getComputedStyle(root).backgroundColor, ratios]);
+      // Use actual drawer entry points and Escape listeners. No approval, run, or download is submitted.
+      for (const [panel, open] of [
+        ['.cs-env-drawer', () => store.openEnvDrawer()],
+        ['.cs-lora-drawer', () => store.openLoraDrawer({autoProbe:false})],
+        ['.cs-train-drawer', () => store.openTrainingDrawer()],
+        ['.cs-wf-drawer', () => store.openWorkflowDoctorDrawer()],
+        ['.cs-sweep-drawer', () => store.openSweepDrawer()],
+        ['.cs-gallery-drawer', () => hit('[data-action="open-gallery-drawer"]').click()],
+      ]) {
+        phase = width + ' ' + (dark ? 'dark ' : 'light ') + panel;
+        flushSync(open);
+        await wait();
+        const drawer = hit(panel);
+        luminance(getComputedStyle(drawer).backgroundColor);
+        if (panel === '.cs-lora-drawer') {
+          check(drawer.querySelector('.cs-lora-lock-pill')?.textContent.includes('人工确认'), 'lost confirmation cue');
+        }
+        if (panel === '.cs-gallery-drawer') {
+          const count = () => drawer.querySelectorAll('[data-gallery-entry]').length;
+          check(count() >= 8 && count() < entries.length, 'windowing failed: ' + count());
+          const lastPage = drawer.querySelectorAll('.cs-gallery-grid[role="group"]')[4];
+          lastPage.focus();
+          await wait();
+          check(lastPage.querySelector('[data-gallery-entry="art_32"]'), 'focus did not mount last page');
+          const toggle = [...drawer.querySelectorAll('button')].find(b => b.textContent === '显示全部作品');
+          flushSync(() => toggle.click());
+          check(count() === entries.length, 'show-all fallback');
+          await escape();
+          flushSync(() => store.openGalleryDrawer());
+          await wait();
+          check(must('.cs-gallery-drawer').querySelectorAll('[data-gallery-entry]').length === entries.length,
+            'gallery controls reset on close');
+          flushSync(() => [...must('.cs-gallery-drawer').querySelectorAll('button')]
+            .find(b => b.textContent === '按需显示作品').click());
+        }
+        await escape();
+      }
+    }
+  }
+  check(metrics[0][1] !== metrics[1][1], 'host theme did not switch');
+  view.unmount(); resetSharedStudioStoreForTest();
+  for (const off of dispose.reverse()) off();
+  check(!document.querySelector('style[data-plugin="dsh-plugin-comfy-scratch"]'), 'stylesheet survived disposal');
+  document.getElementById('status').textContent = 'PASS ' + JSON.stringify(metrics);
+}
+run().catch(error => {document.getElementById('status').textContent = 'FAIL ' + phase + ': ' + error.message;});
+`;
+
+it.skipIf(!chrome)('mounts actual client slots at 460x840 and 1200x840 in both DSH themes (requires Chrome)', () => {
+  const bundle = buildSync({
+    stdin: {contents:fixture, resolveDir:process.cwd(), loader:'tsx'}, bundle:true, write:false,
+    format:'iife', platform:'browser', jsx:'automatic', target:'chrome124',
+    define:{'process.env.NODE_ENV':'"production"'},
+  }).outputFiles[0]!.text;
+  const dir = mkdtempSync(join(tmpdir(),'comfy-dock-'));
+  try {
+    const file = join(dir,'index.html');
+    // Size the DSH host, not the component. No app styles or browser metrics are overridden.
+    const html = '<!doctype html><meta charset="utf-8">' +
+      '<meta http-equiv="Content-Security-Policy" content="connect-src \'none\'; img-src data:">' +
+      '<body style="margin:0"><div id="host" style="height:840px"></div><pre id="status">pending</pre>' +
+      '<script>' + bundle.replace(/<\/script/gi,'<\\/script') + '</script>';
+    writeFileSync(file,html);
+    const args=['--headless','--disable-background-networking','--disable-dev-shm-usage','--no-first-run',
+      '--user-data-dir='+join(dir,'profile'),'--window-size=1440,1100'];
+    const captures:[number,string][]=[];
+    for (const width of [460,1200]) {
+      const png=join(dir,'studio-'+width+'.png');
+      const shot=spawnSync(chrome!,[...args,'--virtual-time-budget=1250','--screenshot='+png,
+        pathToFileURL(file).href+'?capture='+width],{encoding:'utf8',timeout:18000});
+      if (shot.error) throw shot.error;
+      expect(shot.status,shot.stderr.slice(-900)).toBe(0);
+      const bytes=readFileSync(png);
+      expect(bytes.subarray(1,4).toString()).toBe('PNG');
+      captures.push([width, 'data:image/png;base64,'+bytes.toString('base64')]);
+    }
+    // Keep only short diagnostics in CI; both profile and screenshots are disposable.
+    writeFileSync(file,html.replace('<script>',()=>'<script>window.captures='+JSON.stringify(captures)+';</script><script>'));
+    const result = spawnSync(chrome!, [...args,'--virtual-time-budget=12000',
+      '--dump-dom',pathToFileURL(file).href], {encoding:'utf8',timeout:35000,maxBuffer:16*1024*1024});
+    if (result.error) throw result.error;
+    expect(result.status, result.stderr.slice(-900)).toBe(0);
+    const outcome = result.stdout.match(/<pre id="status">([^<]+)<\/pre>/)?.[1];
+    console.info('rendered studio: theme and contrast',outcome);
+    expect(outcome, result.stderr.slice(-600)).toMatch(/^PASS /);
+  } finally {
+    rmSync(dir,{recursive:true,force:true,maxRetries:3});
+  }
+}, 85000);
