@@ -1,6 +1,7 @@
 import { EP_DESCRIPTOR_MAX_BYTES, type EpDescriptorFormat } from '../../shared/ep-visual-plan.js';
 import type { StoryboardState } from '../../shared/types.js';
-import type { EpDraftReceipt, EpDraftReview } from './studio-types.js';
+import type { CspackExportReview, EpDraftReceipt, EpDraftReview } from './studio-types.js';
+import { cspackEndpoint } from './cspack-transport.js';
 import { epEndpoint } from './ep-draft-transport.js';
 import { macroInstance, unpackMacroGroupInWorkspace } from '../../compiler/macro-expander.js';
 import { canApplySanitizedWorkflow, inspectAndSanitizeWildWorkflow } from '../../compiler/index.js';
@@ -49,6 +50,7 @@ export { applyInpaintRefineIntentHints } from './refine-hints.js';
 export { reconcileWorkspaceEditsFromBaseline } from './workspace-reconcile.js';
 
 export type EpDraftPreview = Omit<EpDraftReview, 'ticket'>;
+export type CspackPreview = Omit<CspackExportReview, 'ticket'>;
 
 interface WorkflowDoctorOrigin {
   readonly epoch: number;
@@ -328,6 +330,62 @@ export class StudioStore extends GalleryStore {
     signal.throwIfAborted();
     if (!stable()) throw new Error('导出期间分镜已变化，请重新选择；未下载文件。');
     return files;
+  }
+
+  // This is independent of the existing EP draft and single-recipe actions.
+  private cspackBusy = false;
+  private readonly cspackReviews = new WeakMap<CspackPreview, { ticket: string; valid(): boolean }>();
+
+  get hasCspackExport(): boolean {
+    return !this.epClosed && !!cspackEndpoint(this.getRuntimeBridge()) &&
+      !!this.transport.prepareCspackExport && !!this.transport.confirmCspackExport;
+  }
+
+  async reviewCspackExport(signal: AbortSignal): Promise<CspackPreview> {
+    const send = this.transport.prepareCspackExport;
+    const { workspace, storyboard: board, syncedBaselineRevision: workspaceRevision,
+      localWorkspaceVersion: version, localUserEditSeq: edit } = this;
+    const valid = () => !signal.aborted && this.hasCspackExport && this.workspace === workspace &&
+      this.storyboard === board && this.localWorkspaceVersion === version && this.localUserEditSeq === edit &&
+      workspaceRevision > 0 && this.syncedBaselineRevision === workspaceRevision &&
+      this.hostWorkspaceRevision === workspaceRevision && !this.conflictDraft && !this.syncTimer &&
+      !this.pendingWorkspaceSyncCount && !this.hasUncommittedLocalWorkspaceEdits();
+    const stale = '画布或分镜未同步，请重新核对。';
+    if (!send || !board || !valid() || this.storyboardBusy || this.cspackBusy) throw new Error(stale);
+    const active = board.tabs.filter(t => t.tabId === board.activeTabId);
+    const owned = board.tabs.filter(t => t.workspace.workspaceId === workspace.workspaceId);
+    if (active.length !== 1 || owned.length !== 1 || active[0] !== owned[0]) throw new Error(stale);
+    const scope = { workspaceId: workspace.workspaceId, workspaceRevision, activeTabId: board.activeTabId };
+    const issued = this.now();
+    this.cspackBusy = true;
+    try {
+      const r = await send.call(this.transport, scope, signal);
+      const now = this.now();
+      if (!valid() || now < issued || now >= r.expiresAt || r.expiresAt > now + 60_000 ||
+          r.count !== 1 || r.scope.workspaceId !== scope.workspaceId || r.scope.workspaceRevision !== workspaceRevision ||
+          r.scope.activeTabId !== scope.activeTabId) throw new Error(stale);
+      const preview = Object.freeze({ count: 1, scope: Object.freeze(scope), expiresAt: r.expiresAt }) satisfies CspackPreview;
+      this.cspackReviews.set(preview, { ticket: r.ticket,
+        valid: () => valid() && this.now() >= issued && this.now() < preview.expiresAt });
+      signal.addEventListener('abort', () => this.cspackReviews.delete(preview), { once: true });
+      return preview;
+    } finally { this.cspackBusy = false; }
+  }
+
+  async confirmCspackDownload(preview: CspackPreview, confirmed: true, signal: AbortSignal) {
+    const send = this.transport.confirmCspackExport;
+    const proof = this.cspackReviews.get(preview);
+    this.cspackReviews.delete(preview); // No retry, even if the response disappears.
+    const stale = '配方包核对已失效，未下载文件。';
+    if (confirmed !== true || !proof?.valid() || !send || signal.aborted || this.storyboardBusy || this.cspackBusy) {
+      throw new Error(stale);
+    }
+    this.cspackBusy = true;
+    try {
+      const data = await send.call(this.transport, proof.ticket, signal);
+      if (!proof.valid() || signal.aborted) throw new Error(stale);
+      return data;
+    } finally { this.cspackBusy = false; }
   }
 
   private storyboardBusy = false;
