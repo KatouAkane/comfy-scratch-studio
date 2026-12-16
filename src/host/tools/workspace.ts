@@ -235,6 +235,7 @@ export function createWorkspaceTools(controller: HostToolsController) {
       type: 'object',
       properties: {
         ...directorParameters,
+        action: { ...directorParameters.action, enum: [...directorParameters.action.enum, 'configure_live_sketch'] },
         presetId: {
           type: 'string',
           description:
@@ -483,6 +484,10 @@ export function createWorkspaceTools(controller: HostToolsController) {
       throwIfAborted(exec.signal);
       const args = asRecord(rawArgs);
       let working: ScratchWorkspaceAst = controller.getWorkspace();
+      if (args.action === 'configure_live_sketch') {
+        return { ok: true, applied: false, actionSummaryZh: '草图预览须由用户在本机工作台开启和确认。',
+          changedBlockIds: [], rejectedReasonZh: null, summary: { gateMode: working.gateMode }, submittedToQueue: false };
+      }
       if (args.action!==undefined && args.action!=='patch_blocks') {
         try {
           if (!controller.applyDirector) throw new Error('当前宿主未启用构图导演板。');
