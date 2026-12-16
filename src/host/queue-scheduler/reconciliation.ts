@@ -115,7 +115,7 @@ export abstract class QueueSchedulerReconciliation extends QueueSchedulerState {
     this.lastCompletedJobDeferredAutoPurge = false;
     const entry = this.jobsById.get(params.jobId);
     if (entry) {
-      this.recoveryOffers.set(params.jobId, params.offer);
+      if (!entry.ephemeralSketch) this.recoveryOffers.set(params.jobId, params.offer);
       this.updateJobRecord(
         entry,
         {
@@ -131,16 +131,18 @@ export abstract class QueueSchedulerReconciliation extends QueueSchedulerState {
         this.activeRun.finish('deadlock');
       }
       this.notifyJobUpdated(entry.record);
-      const deadlockEvent: WatchdogDeadlockEventPayload = {
-        job: entry.record,
-        recoveryOffer: params.offer,
-      };
-      this.onDeadlockTerminated?.(deadlockEvent);
-      for (const listener of this.jobLifecycleListeners) {
-        try {
-          listener.onDeadlockTerminated?.(deadlockEvent);
-        } catch {
-          // isolate listener errors
+      if (!entry.ephemeralSketch) {
+        const deadlockEvent: WatchdogDeadlockEventPayload = {
+          job: entry.record,
+          recoveryOffer: params.offer,
+        };
+        this.onDeadlockTerminated?.(deadlockEvent);
+        for (const listener of this.jobLifecycleListeners) {
+          try {
+            listener.onDeadlockTerminated?.(deadlockEvent);
+          } catch {
+            // isolate listener errors
+          }
         }
       }
     }
