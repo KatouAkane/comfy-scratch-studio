@@ -39,6 +39,7 @@ import { WRITE_METHODS, sendJson, readJsonBody, parseUrl } from './http-helpers.
 import { createDshHostAdapter } from './dsh-host-adapter.js';
 import { handleAssetRoute } from './asset-routes.js';
 import { actions } from './tools/storyboard.js';
+import { serveStoryboardAnimatic } from './storyboard-animatic.js';
 
 export * from './cloud-compute-hub.js';
 export * from './macro-library.js';
@@ -226,6 +227,16 @@ export function mountComfyScratchHost(
       const prefix=API_PREFIX+'/api/storyboard/';
       if(pathname.startsWith(prefix)){
         const route=pathname.slice(prefix.length);
+        if (route === 'export-animatic') {
+          return await serveStoryboardAnimatic(req, res, method, urlObj.searchParams, {
+            workspace: () => ({
+              workspaceId: state.activeWorkspace.workspaceId,
+              workspaceRevision: state.workspaceRevision,
+              board: state.storyboard?.snapshot(),
+            }),
+            gallery: () => runtime.galleryLibrary.getVerifiedCachedList(),
+          });
+        }
         if(!Object.hasOwn(actions,route)||method!==(route==='list'?'GET':'POST')){
           sendJson(res,404,{ok:false});return;
         }
