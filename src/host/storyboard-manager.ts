@@ -1,7 +1,7 @@
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { buildPresetWorkspaceAst, inspectAndSanitizeWildWorkflow } from '../compiler/index.js';
-import { QUICK_STYLE_PRESETS, type StoryboardState, type StoryboardTab, type ScratchWorkspaceAst, type ExecutionGateMode } from '../shared/index.js';
+import { BLOCK_CATALOG, QUICK_STYLE_PRESETS, type StoryboardState, type StoryboardTab, type ScratchWorkspaceAst, type ExecutionGateMode } from '../shared/index.js';
 import { estimatePromptMemoryFootprint } from '../simulator/rx9070xt-simulator.js';
 import type { BatchSweepManagerOptions } from './batch-sweep-manager.js';
 import { isScratchWorkspaceCandidate } from './http-helpers.js';
@@ -34,6 +34,47 @@ function meta(t: StoryboardTab, a: Args) {
   for (const k of ['shotCode', 'titleZh', 'notesZh'] as const)
     if (typeof a[k] === 'string') t[k] = a[k].slice(0, 4096);
   t.updatedAt = now();
+}
+
+
+export interface EpDraftBaseline {
+  readonly workspaceId: string;
+  readonly workspaceRevision: number;
+  readonly activeTabId: string;
+}
+export interface EpDraftScope extends EpDraftBaseline {
+  readonly boardRevision: string;
+  readonly existingTabs: number;
+}
+export interface EpDraftRow {
+  readonly slot: string;
+  readonly role: 'ep_cover' | 'single_cover';
+  readonly title: string;
+}
+export class StoryboardEpDraftError extends Error {
+  constructor(readonly code: 'E_EP_STALE' | 'E_EP_CAPACITY' | 'E_EP_TICKET', message: string) {
+    super(message);
+  }
+}
+type BoardFile = Awaited<ReturnType<typeof readFileWithinRealRoot>>;
+function epStale(): never {
+  throw new StoryboardEpDraftError('E_EP_STALE', '工作区或分镜已变化，请重新核对。');
+}
+function epTicketExpired(): never {
+  throw new StoryboardEpDraftError('E_EP_TICKET', '确认已失效，请重新核对。');
+}
+
+/** The descriptor contributes display titles only. Never clone the active graph or its gate. */
+function newEpWorkspace(row: EpDraftRow): ScratchWorkspaceAst {
+  const hatId = 'hat_1', gateMode = 'review_first';
+  return {
+    schemaVersion: 1, workspaceId: randomUUID(), title: row.title, gateMode, rootHatId: hatId,
+    blocks: { [hatId]: {
+      id: hatId, kind: 'hat_workflow_entry', category: 'preset_hat', arch: 'universal',
+      params: { ...BLOCK_CATALOG.hat_workflow_entry.defaultParams, gateMode }, inputs: {},
+    } },
+    detachedRootIds: [], updatedAt: now(),
+  };
 }
 
 export class StoryboardManager {
@@ -149,11 +190,103 @@ export class StoryboardManager {
     return { ...result, status: 'enqueued', accepted: true };
   }
 
-  execute(a: Args, origin: Origin, signal?: AbortSignal) {
+
+  private serialize<R>(work: () => Promise<R>): Promise<R> {
     // A local reader must not compete for the file lock with its own job callback.
-    const operation = this.serial.then(() => this.transaction(a, origin, signal));
+    const operation = this.serial.then(work);
     this.serial = operation.then(() => undefined, () => undefined);
     return operation;
+  }
+
+  private async readBoardFile(): Promise<BoardFile> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await readFileWithinRealRoot(this.o.root, this.file, { maxBytes: 64 * 1024 * 1024 });
+      } catch (err) {
+        if (attempt >= 3 || !(err instanceof PathBoundaryViolationError) || !err.message.includes('父级目录发生并发重命名')) throw err;
+        await new Promise(r => setTimeout(r, 8 * (attempt + 1)));
+      }
+    }
+  }
+
+  private scopeEpBoard(read: BoardFile, baseline: EpDraftBaseline) {
+    const o = this.o, local = o.current(), revision = o.revision();
+    if (local.workspaceId !== baseline.workspaceId || revision !== baseline.workspaceRevision) epStale();
+    const board: StoryboardState = read ? JSON.parse(read.bytes.toString()) : structuredClone(this.state);
+    if (!Array.isArray(board.tabs) || board.tabs.length < 1 || board.tabs.length > MAX_STORYBOARD_TABS ||
+        board.activeTabId !== baseline.activeTabId) epStale();
+    const active = board.tabs.find(item => item.tabId === board.activeTabId);
+    if (!active || !isScratchWorkspaceCandidate(active.workspace) || active.workspace.workspaceId !== local.workspaceId) epStale();
+    const binding = this.binding;
+    if (binding) {
+      if (!read || binding.tabId !== active.tabId || binding.workspaceId !== local.workspaceId ||
+          binding.disk !== JSON.stringify(active.workspace) || binding.local !== JSON.stringify(local)) epStale();
+    } else if (read) {
+      if (JSON.stringify(active.workspace) !== JSON.stringify(local)) epStale();
+    } else {
+      // A first board need not have a disk file yet; its authoritative active canvas is the baseline.
+      active.workspace = local;
+    }
+    const previous = read?.bytes ?? Buffer.from(JSON.stringify(board));
+    const boardRevision = createHash('sha256').update(read ? 'persisted\0' : 'initial\0').update(previous).digest('hex');
+    return { board, active, local, previous, scope: {
+      workspaceId: local.workspaceId, workspaceRevision: revision, activeTabId: board.activeTabId,
+      boardRevision, existingTabs: board.tabs.length,
+    } satisfies EpDraftScope };
+  }
+
+  /** Pure board preflight; unlike legacy list_tabs this never reconciles or persists. */
+  prepareEpDraftScope(baseline: EpDraftBaseline): Promise<EpDraftScope> {
+    return this.serialize(async () => this.scopeEpBoard(await this.readBoardFile(), baseline).scope);
+  }
+
+  /** Dedicated HTTP confirmation port. Deliberately absent from the generic action switch and tools. */
+  appendEpDrafts(scope: EpDraftScope, rows: readonly EpDraftRow[], expiresAt: number, signal?: AbortSignal) {
+    return this.serialize(() => withCrossProcessFileLock(this.o.root, this.file + '.lock', async () => {
+      signal?.throwIfAborted();
+      if (!(Date.now() < expiresAt)) epTicketExpired();
+      const { board, active, local, previous, scope: current } = this.scopeEpBoard(await this.readBoardFile(), scope);
+      if (current.boardRevision !== scope.boardRevision || current.existingTabs !== scope.existingTabs) epStale();
+      if (rows.length < 3 || rows.length > 13 || rows.some((row, index) =>
+        row.slot !== String(index).padStart(2, '0') || row.role !== (index === 0 ? 'ep_cover' : 'single_cover'))) {
+        throw new StoryboardEpDraftError('E_EP_TICKET', '确认清单已失效，请重新核对。');
+      }
+      if (board.tabs.length + rows.length > MAX_STORYBOARD_TABS) {
+        throw new StoryboardEpDraftError('E_EP_CAPACITY', '分镜容量不足，未创建任何分镜。');
+      }
+
+      const added = rows.map((row, index) => {
+        const entry = tab(newEpWorkspace(row), board.tabs.length + index + 1);
+        entry.shotCode = 'Tab ' + row.slot;
+        entry.notesZh = (row.role === 'ep_cover' ? '专辑主封面' : '单曲封面') + ' · 1:1 待审占位';
+        return entry;
+      });
+      board.tabs.push(...added);
+      const persist = this.o.persist ?? writeFileAtomicallyWithinRealRoot;
+      signal?.throwIfAborted();
+      if (!(Date.now() < expiresAt)) epTicketExpired();
+      await persist({ rootDir: this.o.root, targetPath: this.file, data: JSON.stringify(board) });
+      if (this.o.revision() !== scope.workspaceRevision || this.o.current() !== local ||
+          signal?.aborted || !(Date.now() < expiresAt)) {
+        // One atomic replace or rollback under the same lock; never publish an intermediate board.
+        await persist({ rootDir: this.o.root, targetPath: this.file, data: previous });
+        signal?.throwIfAborted();
+        if (!(Date.now() < expiresAt)) epTicketExpired();
+        epStale();
+      }
+      if (!this.binding) this.binding = {
+        tabId: active.tabId, workspaceId: active.workspace.workspaceId, updatedAt: active.workspace.updatedAt,
+        disk: JSON.stringify(active.workspace), local: JSON.stringify(local),
+      };
+      // No activation, current workspace/gate writes, scheduler access or reconciliation.
+      this.state = board;
+      this.o.publish(board);
+      return { activeTabId: board.activeTabId, createdTabIds: added.map(item => item.tabId) };
+    }));
+  }
+
+  execute(a: Args, origin: Origin, signal?: AbortSignal) {
+    return this.serialize(() => this.transaction(a, origin, signal));
   }
 
   private async transaction(a: Args, origin: Origin, signal?: AbortSignal) {
@@ -161,16 +294,7 @@ export class StoryboardManager {
     if (a.action === 'export_project_asset' || a.action === 'export_ecosystem_asset') return exportProjectAsset(a, o.galleryLibrary, signal);
     return withCrossProcessFileLock(o.root, this.file + '.lock', async () => {
       signal?.throwIfAborted();
-      let read: Awaited<ReturnType<typeof readFileWithinRealRoot>>;
-      for (let attempt = 0; ; attempt++) {
-        try {
-          read = await readFileWithinRealRoot(o.root, this.file, { maxBytes: 64 * 1024 * 1024 });
-          break;
-        } catch (err) {
-          if (attempt >= 3 || !(err instanceof PathBoundaryViolationError) || !err.message.includes('父级目录发生并发重命名')) throw err;
-          await new Promise(r => setTimeout(r, 8 * (attempt + 1)));
-        }
-      }
+      const read = await this.readBoardFile();
       const s: StoryboardState = read ? JSON.parse(read.bytes.toString()) : structuredClone(this.state);
       const current = s.tabs.find(t => t.tabId === s.activeTabId);
       if (!current || s.tabs.length > MAX_STORYBOARD_TABS || !isScratchWorkspaceCandidate(current.workspace))
