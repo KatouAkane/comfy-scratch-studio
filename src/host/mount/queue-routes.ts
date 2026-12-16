@@ -1,4 +1,5 @@
 import type { HostServices } from './host-services.js';
+import { getLiveSketchHost, isLocalSketchRequest } from './live-sketch-host.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isHardwareTierId } from '../../compiler/index.js';
 import { EnvSecurityError } from '../env-security.js';
@@ -23,6 +24,7 @@ export async function serveQueueRoutes(
     setGateModeOnAst,
     schedulePersistWorkspace,
     sseClients,
+    sketchSseClients,
     recentAlertFrames,
     formatSseFrame,
     broadcastSse,
@@ -58,6 +60,10 @@ export async function serveQueueRoutes(
       );
     }
     const body = await readJsonBody(req);
+    if (body.action === 'submit_sketch_frame') {
+      getLiveSketchHost(state).offer(req, res, body);
+      return;
+    }
     const workspace = isScratchWorkspaceCandidate(body.workspace)
       ? body.workspace
       : state.activeWorkspace;
@@ -160,6 +166,10 @@ export async function serveQueueRoutes(
   }
 
   if (method === 'POST' && pathname === `${API_PREFIX}/api/queue/free`) {
+    if (runtime.queueScheduler.hasSketchBackendWork()) {
+      sendJson(res, 409, { ok: false, error: '草图预览正在占用本机队列，暂不能手动释放。' });
+      return;
+    }
     const purge = await runtime.queueScheduler.purgeNow('manual');
     sendJson(res, 200, { ok: true, purge });
     return;
@@ -360,7 +370,9 @@ export async function serveQueueRoutes(
     res.flushHeaders?.();
 
     sseClients.add(res);
-    const removeClient = () => sseClients.delete(res);
+    const localSketchClient = isLocalSketchRequest(req);
+    if (localSketchClient) sketchSseClients.add(res);
+    const removeClient = () => { sseClients.delete(res); sketchSseClients.delete(res); };
     if (res.once) res.once('close', removeClient);
     else req.on('close', removeClient);
     const lastEventIdHeader = req.headers['last-event-id'];
@@ -371,6 +383,10 @@ export async function serveQueueRoutes(
 
     const { frame: snapshotFrame } = formatSseFrame('snapshot', buildSnapshotPayload());
     res.write(snapshotFrame);
+    if (localSketchClient) {
+      const sketch = getLiveSketchHost(state).snapshot();
+      if (sketch) res.write(formatSseFrame('sketch_state', { state: sketch }).frame);
+    }
 
     if (Number.isFinite(lastSeq) && lastSeq >= 0) {
       for (const entry of recentAlertFrames) {
