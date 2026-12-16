@@ -760,3 +760,157 @@ it.skipIf(!chrome)('mounts D19 Animatic workshop and records only explicit bound
     finally { await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:175}); }
   }
 }, 40_000);
+
+const animaticCanvasFixture=String.raw`import { recordAnimaticCanvasWebM } from './src/client/workshop/animatic-canvas-recording.ts';
+
+const status=document.getElementById('status');
+const canvas=document.createElement('canvas');
+canvas.width=96;canvas.height=64;document.getElementById('host').append(canvas);
+const ctx=canvas.getContext('2d');
+const check=(ok,label)=>{if(!ok)throw Error(label);};
+const shapes=['#f46b43','#7388ef','#30a37a','#ffc570','#7652bc','#ed5d89'];
+const draws=[];
+function paint(frame){
+  draws.push(frame);
+  ctx.fillStyle=shapes[frame%shapes.length];ctx.fillRect(0,0,96,64);
+  ctx.fillStyle='#292838';ctx.fillRect(6+frame*7,8+frame,18,17);
+}
+ctx.fillStyle='#0d121a';ctx.fillRect(0,0,96,64);
+
+const nativeCapture=canvas.captureStream.bind(canvas);
+const streams=[];
+canvas.captureStream=fps=>{
+  check(fps===0,'capture requested automatic frames');
+  const stream=nativeCapture(fps);
+  streams.push({stream,tracks:stream.getTracks()});
+  check(stream.getAudioTracks().length===0&&stream.getVideoTracks().length===1,'native capture had non-video tracks');
+  return stream;
+};
+async function rejects(action,name,label){
+  let failure;
+  try{await action();}catch(e){failure=e;}
+  check(failure?.name===name,label+': '+String(failure?.name));
+}
+
+// Test-only bounded header walk, not a decoder or a production parser.
+function vint(bytes,offset,limit,keepMarker=false){
+  check(offset<limit,'truncated EBML vint');
+  const first=bytes[offset];
+  let width=1,mask=128;
+  while(width<=8&&!(first&mask)){mask>>=1;width++;}
+  check(width<=8&&offset+width<=limit&&(!keepMarker||width<=4),'invalid EBML vint');
+  let value=BigInt(keepMarker?first:first&(mask-1));
+  for(let i=1;i<width;i++)value=(value<<8n)+BigInt(bytes[offset+i]);
+  const unknown=!keepMarker&&value===(1n<<BigInt(7*width))-1n;
+  return {width,value,unknown};
+}
+function elements(bytes,start,end){
+  const result=[];
+  while(start<end){
+    check(result.length<1024,'too many EBML elements for a short clip');
+    const id=vint(bytes,start,end,true);
+    const sizeAt=start+id.width, size=vint(bytes,sizeAt,end);
+    const payload=sizeAt+size.width, type=Number(id.value);
+    if(size.unknown)check(type===0x18538067||type===0x1f43b675,'unexpected unknown EBML size');
+    else check(size.value<=BigInt(end-payload),'EBML element exceeds file');
+    const stop=size.unknown?end:payload+Number(size.value);
+    result.push({type,start:payload,end:stop});
+    start=stop;
+  }
+  return result;
+}
+const list=(bytes,e)=>{check(e,'missing EBML element');return elements(bytes,e.start,e.end);};
+const find=(bytes,e,id)=>list(bytes,e).find(child=>child.type===id);
+function number(bytes,e){
+  check(e&&e.end-e.start>0&&e.end-e.start<=4,'missing or invalid EBML track number');
+  let n=0;for(let a=e.start;a<e.end;a++)n=256*n+bytes[a];return n;
+}
+function text(bytes,e){check(e,'missing EBML text');return new TextDecoder().decode(bytes.subarray(e.start,e.end));}
+async function verifyWebM(blob){
+  check(blob.type==='video/webm'&&blob.size>32&&blob.size<=4*1024*1024,'invalid bounded video Blob');
+  const bytes=new Uint8Array(await blob.arrayBuffer());
+  check(bytes[0]===0x1a&&bytes[1]===0x45&&bytes[2]===0xdf&&bytes[3]===0xa3,'missing EBML signature');
+  const root=elements(bytes,0,bytes.length);
+  const header=root[0], segment=root.find(x=>x.type===0x18538067);
+  check(header.type===0x1a45dfa3&&text(bytes,find(bytes,header,0x4282))==='webm','WebM DocType mismatch');
+  const entries=list(bytes,find(bytes,segment,0x1654ae6b)).filter(e=>e.type===0xae);
+  check(entries.length===1,'recorded WebM was not video-only');
+  const video=entries[0];
+  check(number(bytes,find(bytes,video,0x83))===1&&text(bytes,find(bytes,video,0x86))==='V_VP8','unexpected WebM track type or codec');
+  const videoGeometry=find(bytes,video,0xe0);
+  check(number(bytes,find(bytes,videoGeometry,0xb0))===96&&number(bytes,find(bytes,videoGeometry,0xba))===64,
+    'recorded dimensions not equal to approved canvas');
+  const track=BigInt(number(bytes,find(bytes,video,0xd7)));
+  const blocks=list(bytes,segment).filter(e=>e.type===0x1f43b675).flatMap(cluster=>
+    list(bytes,cluster).flatMap(item=>item.type===0xa3?[item]:item.type===0xa0?list(bytes,item).filter(e=>e.type===0xa1):[]));
+  const validBlocks=blocks.filter(block=>{
+    const blockTrack=vint(bytes,block.start,block.end);
+    return blockTrack.value===track&&block.end>block.start+blockTrack.width+3;
+  });
+  check(validBlocks.length>=2,'expected at least two nonempty video blocks');
+}
+const opts={confirmed:true,frameCount:6,fps:12};
+async function run(){
+  check(typeof MediaRecorder==='function'&&MediaRecorder.isTypeSupported('video/webm;codecs=vp8'),'Chromium lacks native VP8 recording');
+  await rejects(()=>recordAnimaticCanvasWebM(canvas,paint,{...opts,confirmed:false}),'Error','unconfirmed recording accepted');
+  await rejects(()=>recordAnimaticCanvasWebM(canvas,paint,{...opts,frameCount:49}),'RangeError','out-of-bound frame count');
+  const pre=new AbortController();pre.abort();
+  await rejects(()=>recordAnimaticCanvasWebM(canvas,paint,{...opts,signal:pre.signal}),'AbortError','pre-canceled recording accepted');
+  check(streams.length===0&&draws.length===0,'invalid request opened native stream');
+
+  const pending=recordAnimaticCanvasWebM(canvas,paint,opts);
+  await rejects(()=>recordAnimaticCanvasWebM(canvas,paint,opts),'Error','concurrent capture opened');
+  const result=await pending;
+  check(result.requestedFrames===6&&draws.join(',')==='0,1,2,3,4,5','unbounded or skipped draw requests');
+  check(result.width===96&&result.height===64&&result.codec==='vp8','incorrect capture metadata');
+  check(streams.length===1&&streams[0].tracks.every(track=>track.readyState==='ended'),'native track leaked after success');
+  await verifyWebM(result.blob);
+
+  const abort=new AbortController();
+  await rejects(()=>recordAnimaticCanvasWebM(canvas,i=>{paint(i);if(i===1)abort.abort();},{...opts,signal:abort.signal}),
+    'AbortError','running cancellation did not discard recording');
+  const countAfterAbort=draws.length;
+  await new Promise(r=>setTimeout(r,140));
+  check(draws.length===countAfterAbort,'late drawing after cancel');
+  check(streams.length===2&&streams[1].tracks.every(track=>track.readyState==='ended'),'native track leaked after cancel');
+
+  await rejects(()=>recordAnimaticCanvasWebM(canvas,paint,{...opts,byteLimit:32}),'RangeError','oversize WebM returned bytes');
+  check(streams.length===3&&streams[2].tracks.every(track=>track.readyState==='ended'),'native track leaked on byte limit');
+  await rejects(()=>recordAnimaticCanvasWebM(canvas,i=>{paint(i);if(i===0)canvas.width=128;},opts),
+    'Error','resized canvas returned partial clip');
+  check(streams.length===4&&streams[3].tracks.every(track=>track.readyState==='ended'),'native track leaked after source change');
+  status.textContent='PASS D19 video-only: VP8 WebM, one video track, EBML, cancel and cleanup';
+}
+void run().catch(error=>{status.textContent='FAIL '+String(error?.message??error);});
+`;
+
+it.skipIf(!chrome)('records a bounded synthetic canvas as actual video-only VP8 WebM in Chromium', async () => {
+  const code=buildSync({stdin:{contents:animaticCanvasFixture,resolveDir:process.cwd(),loader:'ts'},
+    bundle:true,write:false,format:'iife',platform:'browser',logLevel:'error'}).outputFiles[0]!.text;
+  const dir=mkdtempSync(join(tmpdir(),'comfy-animatic-video-'));
+  let browser: Awaited<ReturnType<typeof chromeSocket>>|undefined;
+  try {
+    const page=join(dir,'index.html');
+    writeFileSync(page,'<!doctype html><meta charset="utf-8">'+
+      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'">'+
+      '<body><div id="host"></div><pre id="status">before video fixture</pre>'+
+      '<script>'+code.replace(/<\/script/gi,'<\\/script')+'</script>');
+    browser=await chromeSocket(dir);
+    const {targetId}=await browser.send('Target.createTarget',{url:'about:blank'});
+    const {sessionId}=await browser.send('Target.attachToTarget',{targetId,flatten:true});
+    await browser.send('Page.navigate',{url:pathToFileURL(page).href},sessionId);
+    let outcome='';
+    for(let attempts=0;attempts<280;attempts++){
+      const result=await browser.send('Runtime.evaluate',{expression:"document.getElementById('status')?.textContent",returnByValue:true},sessionId);
+      const value=(result.result as {value?:unknown}|undefined)?.value;
+      if(typeof value==='string')outcome=value;
+      if(/^(PASS |FAIL )/.test(outcome))break;
+      await browserDelay(50);
+    }
+    console.info(outcome);
+    expect(outcome).toBe('PASS D19 video-only: VP8 WebM, one video track, EBML, cancel and cleanup');
+  } finally {
+    try { await browser?.close(); }
+    finally { await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:175}); }
+  }
+},40_000);
