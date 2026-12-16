@@ -1,3 +1,4 @@
+import { PromptLibrary } from './PromptSnippetShelf.js';
 import { MacroPackForm } from './MacroBlockControls.js';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -361,6 +362,7 @@ export function ScratchCanvas({
   };
 
   return (
+    <PromptLibrary store={store}>
     <div className="cs-canvas-shell">
       {/* Canvas Sub-Header: Zoom, Chain Stats & Undo/Redo Quick Bar */}
       <div className="cs-canvas-toolbar">
@@ -818,6 +820,7 @@ export function ScratchCanvas({
         </div>
       )}
     </div>
+    </PromptLibrary>
   );
 }
 
