@@ -8,7 +8,8 @@ const MAX_MS = 30 * 60 * 1000;
 const MAX_GRID_BYTES = 256 * 1024;
 const MAX_MANIFEST_BYTES = 512 * 1024;
 const MAX_EXPORT_BYTES = 1024 * 1024;
-const encoder = new TextEncoder();
+let encoder: TextEncoder | undefined;
+const utf8Length = (value: string) => (encoder ??= new TextEncoder()).encode(value).length;
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const tierIds: readonly HardwareTierId[] = ['safe_720p', 'balanced_864p', 'high_1080p'];
 const timeSignatures = ['4/4', '3/4', '6/8'] as const;
@@ -61,7 +62,7 @@ function integer(value: unknown, min: number, max: number): number {
   return Number.isInteger(n) ? n : reject('expected integer');
 }
 function display(value: unknown, budget: number): string {
-  if (typeof value !== 'string' || value.length > budget || encoder.encode(value).length > budget ||
+  if (typeof value !== 'string' || value.length > budget || utf8Length(value) > budget ||
     /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/u.test(value)) return reject('invalid display text');
   return value;
 }
@@ -246,7 +247,7 @@ export function buildAnimaticManifest(project: AnimaticProjectSource, raw: unkno
         possibleEncoders: ['libx264', 'h264_nvenc'] },
     },
   } as const;
-  if (encoder.encode(JSON.stringify(manifest, null, 2)).length + 1 > MAX_MANIFEST_BYTES) {
+  if (utf8Length(JSON.stringify(manifest, null, 2)) + 1 > MAX_MANIFEST_BYTES) {
     reject('manifest exceeds byte budget');
   }
   return { manifest, timeline };
@@ -267,7 +268,7 @@ export function exportAnimaticText(project: AnimaticProjectSource, request: unkn
     'timeline.srt': timelineFiles(srtPlainText(timeline)).srt,
     'timeline.csv': files.csv,
   } as const;
-  if (Object.values(outputs).reduce((size, value) => size + encoder.encode(value).length, 0) > MAX_EXPORT_BYTES) {
+  if (Object.values(outputs).reduce((size, value) => size + utf8Length(value), 0) > MAX_EXPORT_BYTES) {
     reject('text export exceeds byte budget');
   }
   return outputs;
