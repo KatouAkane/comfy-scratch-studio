@@ -74,9 +74,11 @@ import {
 import type { ProcessManager } from '../process-manager.js';
 import type { SilentDeadlockWatchdog } from '../watchdog.js';
 import { type VramPurgeReason, type VramPurgedEventPayload, type PurgeAuditSnapshot, type IdleQueuePolicyState, type IdleQueuePolicyPatch, type QueueJobLifecycleListener, type PreparedSubmission, type InternalJobEntry } from "./contracts.js";
-import { QueueSchedulerPreflight } from "./preflight.js";
+import { QueueSchedulerSketch } from './sketch-lifecycle.js';
+import type { SketchReleaseTicket } from './live-sketch-slot.js';
 
-export abstract class QueueSchedulerIdle extends QueueSchedulerPreflight {
+export abstract class QueueSchedulerIdle extends QueueSchedulerSketch {
+  private activeManualPurgePromise: Promise<VramPurgedEventPayload> | null = null;
   override getQueueDepth(): number {
     const activeNormal =
       this.activeRun && this.activeRun.entry.lane === 'normal' && !this.activeRun.settled ? 1 : 0;
@@ -90,7 +92,7 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerPreflight {
   }
 
   override getJobsSnapshot(): QueueJobRecord[] {
-    return [...this.jobsById.values()].reverse().map((e) => e.record);
+    return [...this.jobsById.values()].reverse().filter((e) => !e.ephemeralSketch).map((e) => e.record);
   }
 
   override getJob(jobId: string): QueueJobRecord | undefined {
@@ -205,13 +207,25 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerPreflight {
    * and `pump()` waits until completion before dispatching any newly enqueued job.
    */
   override purgeNow(reason: VramPurgeReason = 'manual'): Promise<VramPurgedEventPayload> {
+    if (reason === 'manual' && !this.disposed && !this.activeRun && !this.retireQueueEntry &&
+        !this.hasSketchBackendWork() && !this.activeManualPurgePromise && !this.activeAutoPurgePromise &&
+        !this.deadlockRecoveryBarrier && !this.uncertainBackendBarrier) {
+      const ticket = this.takeSketchPurge('manual_retry');
+      if (ticket) return this.purgeWithFence(reason, ticket);
+    }
+    return this.purgeWithFence(reason);
+  }
+
+  private purgeWithFence(reason: VramPurgeReason, sketchTicket?: SketchReleaseTicket): Promise<VramPurgedEventPayload> {
     this.clearAutoPurgeTimer();
+    if (sketchTicket) this.lastCompletedJobDeferredAutoPurge = false;
     const isAutoPurge = reason !== 'manual';
 
     // R2-16: Coalesce overlapping return-from-away / idle auto-purge triggers BEFORE any `await`!
     if (isAutoPurge && this.activeAutoPurgePromise) {
       return this.activeAutoPurgePromise;
     }
+    if (this.activeManualPurgePromise) return this.activeManualPurgePromise;
 
     const observedGeneration = this.modelLoadGeneration;
     const state = this.processManager.state;
@@ -235,29 +249,33 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerPreflight {
 
     const isAutoPurgeBlockedByWork = (): boolean =>
       this.disposed ||
-      Boolean(this.activeRun) ||
+      Boolean(this.activeRun || this.retireQueueEntry ||
+        this.deadlockRecoveryBarrier || this.uncertainBackendBarrier) ||
       this.modelLoadGeneration !== observedGeneration ||
-      (isAutoPurge &&
-        (this.normalQueue.length > 0 || (this.idleQueue.length > 0 && this.isIdleQueueRunnable())));
+      (!sketchTicket && (this.hasSketchBackendWork() || this.sketchSlot.hasDeferredModels ||
+        (isAutoPurge && (this.normalQueue.length > 0 || (this.idleQueue.length > 0 && this.isIdleQueueRunnable())))));
+
+    const skipped = (confirmedCold = false): VramPurgedEventPayload => {
+      if (sketchTicket) this.settleSketchPurge(sketchTicket, confirmedCold);
+      return buildSkippedPayload();
+    };
 
     if (state === 'cold_stopped' || state === 'error') {
       if (this.modelLoadGeneration === observedGeneration && !this.activeRun) {
         this.modelsPotentiallyLoaded = false;
       }
       this.lastPurgeError = null;
-      return Promise.resolve(buildSkippedPayload());
+      return Promise.resolve(skipped(state === 'cold_stopped' && !isAutoPurgeBlockedByWork()));
     }
 
     if (isAutoPurgeBlockedByWork()) {
-      return Promise.resolve(buildSkippedPayload());
+      return Promise.resolve(skipped());
     }
 
     const executePurge = async (): Promise<VramPurgedEventPayload> => {
       if (!isAutoPurge && this.activeAutoPurgePromise) {
         await this.activeAutoPurgePromise.catch(() => {});
-        if (this.disposed || Boolean(this.activeRun)) {
-          return buildSkippedPayload();
-        }
+        if (isAutoPurgeBlockedByWork()) return skipped();
       }
 
       const readStatsSafe = async () => {
@@ -271,10 +289,10 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerPreflight {
 
       const beforeStats = await readStatsSafe();
 
+      // This is the shared purge, not an independent /free. Verify the local backend queue too.
+      if (sketchTicket && !await this.sketchBackendIsQuiescent()) return skipped();
       // R2-16: Re-check active job, queue, and generation RIGHT BEFORE issuing POST /free!
-      if (isAutoPurgeBlockedByWork()) {
-        return buildSkippedPayload();
-      }
+      if (isAutoPurgeBlockedByWork() || (sketchTicket && this.processManager.state !== 'ready_idle')) return skipped();
 
       await this.comfyClient.freeMemory({ unloadModels: true, freeMemory: true });
       let afterStats = await readStatsSafe();
@@ -354,23 +372,23 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerPreflight {
         pagefileFreeAfterBytes,
         reclaimedPagefileBytes,
       };
+      if (sketchTicket) this.settleSketchPurge(sketchTicket, true);
       this.onVramPurged?.(payload);
       return payload;
     };
 
-    if (isAutoPurge) {
-      let opPromise!: Promise<VramPurgedEventPayload>;
-      opPromise = Promise.resolve().then(executePurge).finally(() => {
-        if (this.activeAutoPurgePromise === opPromise) {
-          this.activeAutoPurgePromise = null;
-        }
-      });
-      // Register SYNCHRONOUSLY before returning (before first await resolves!)
-      this.activeAutoPurgePromise = opPromise;
-      return opPromise;
-    }
-
-    return executePurge();
+    let opPromise!: Promise<VramPurgedEventPayload>;
+    opPromise = Promise.resolve().then(executePurge).catch((error: unknown) => {
+      if (sketchTicket) this.settleSketchPurge(sketchTicket, false);
+      throw error;
+    }).finally(() => {
+      if (this.activeAutoPurgePromise === opPromise) this.activeAutoPurgePromise = null;
+      if (this.activeManualPurgePromise === opPromise) this.activeManualPurgePromise = null;
+    });
+    // Both kinds of release own the same serial boundary before their first await.
+    if (isAutoPurge) this.activeAutoPurgePromise = opPromise;
+    else this.activeManualPurgePromise = opPromise;
+    return opPromise;
   }
 
 
@@ -467,6 +485,7 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerPreflight {
 
   override async dispose(): Promise<void> {
     this.disposed = true;
+    const sketchRetired = this.stopSketchLifecycle();
     this.clearAutoPurgeTimer();
     this.stopIdlePollTimer();
     this.unsubscribeStepOutput();
@@ -486,11 +505,17 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerPreflight {
     if (this.activePinWorkPromise) {
       await this.activePinWorkPromise.catch(() => {});
     }
+    await sketchRetired.catch(() => {});
   }
 
   protected override handleReturnWhileIdleQueueActive(): void {
     this.pausedByReturn = true;
     this.lastCompletedJobDeferredAutoPurge = false;
+    if (this.hasSketchBackendWork() || this.sketchSlot.hasDeferredModels) {
+      this.pendingImmediatePurgeOnReturn = true;
+      void this.pump();
+      return;
+    }
     if (this.activeRun && this.activeRun.entry.lane === 'idle' && !this.activeRun.settled) {
       this.pendingImmediatePurgeOnReturn = true;
     } else if (!this.activeRun && this.modelsPotentiallyLoaded) {
@@ -612,7 +637,7 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerPreflight {
 
   protected override scheduleAutoPurgeIfIdle(): void {
     this.clearAutoPurgeTimer();
-    if (this.disposed || this.activeRun) return;
+    if (this.disposed || this.activeRun || this.hasSketchBackendWork() || this.sketchSlot.hasDeferredModels) return;
     if (this.normalQueue.length > 0) return;
     if (this.idleQueue.length > 0 && this.isIdleQueueRunnable()) return;
 
@@ -676,7 +701,8 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerPreflight {
         while (
           this.deadlockRecoveryBarrier ||
           this.uncertainBackendBarrier ||
-          this.activeAutoPurgePromise
+          this.activeAutoPurgePromise ||
+          this.activeManualPurgePromise
         ) {
           if (this.deadlockRecoveryBarrier) {
             await this.deadlockRecoveryBarrier;
@@ -687,11 +713,29 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerPreflight {
           if (this.activeAutoPurgePromise) {
             await this.activeAutoPurgePromise.catch(() => {});
           }
+          if (this.activeManualPurgePromise) {
+            await this.activeManualPurgePromise.catch(() => {});
+          }
           if (this.disposed) return;
         }
 
+        const normalHandover = this.normalQueue.length > 0 ||
+          (this.idleQueue.length > 0 && this.isIdleQueueRunnable()) || this.pendingImmediatePurgeOnReturn;
+        const confirmedCold = this.processManager.state === 'cold_stopped';
+        if (this.sketchSlot.isReleaseBlocked && !confirmedCold) return;
+        const sketchPurge = this.takeSketchPurge(confirmedCold ? 'manual_retry' :
+          normalHandover ? 'normal_transition' : 'idle');
+        if (sketchPurge) {
+          await this.purgeWithFence('idle_timeout', sketchPurge).catch(() => {});
+          if (this.sketchSlot.isReleaseBlocked) return;
+          this.pendingImmediatePurgeOnReturn = false;
+          continue;
+        }
+        if (this.sketchSlot.isReleasing) return;
         const nextEntry = this.dequeueNextRunnable();
         if (!nextEntry) {
+          const sketch = this.runSketchIfReady();
+          if (sketch) { await sketch; continue; }
           this.scheduleAutoPurgeIfIdle();
           return;
         }
@@ -710,14 +754,18 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerPreflight {
         }
 
         this.clearAutoPurgeTimer();
-        await this.executeSingleJob(nextEntry);
+        this.retireQueueEntry = nextEntry;
+        try { await this.executeSingleJob(nextEntry); }
+        finally { if (this.retireQueueEntry === nextEntry) this.retireQueueEntry = null; }
       }
     } finally {
       this.pumpInFlight = false;
+      this.armSketchWake();
     }
   }
 
   protected override notifyJobUpdated(record: QueueJobRecord): void {
+    if (this.shouldRouteSketchJob(record)) return;
     this.onJobUpdated?.(record);
     for (const listener of this.jobLifecycleListeners) {
       try {
