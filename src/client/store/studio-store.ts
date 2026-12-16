@@ -32,7 +32,7 @@ import type {
   ConfigureLiveSketchRequest, LiveSketchMode, LiveSketchResult, LiveSketchState,
   OfferLiveSketchFrameRequest, OfferLiveSketchFrameResult,
 } from '../../shared/live-sketch-types.js';
-import type { IdlePolicyView } from './studio-types.js';
+import type { AnimaticTextOptions, IdlePolicyView } from './studio-types.js';
 import * as workspaceOps from './workspace-ops.js';
 import { GalleryStore } from './gallery-store.js';
 import { makeWorkflowDoctorUpload, workflowDoctorTextFits, WORKFLOW_DOCTOR_SOURCE_TTL_MS,
@@ -295,6 +295,35 @@ export class StudioStore extends GalleryStore {
   }
 
   private healthPending=false;
+  get hasAnimaticTextExport(): boolean {
+    return typeof this.transport.exportAnimaticText === 'function';
+  }
+
+  async requestAnimaticText(options: AnimaticTextOptions, signal: AbortSignal) {
+    const send = this.transport.exportAnimaticText;
+    if (!send) throw new Error('当前宿主不支持 Animatic 文本导出。');
+    const { workspace, storyboard, syncedBaselineRevision: revision } = this;
+    const stable = () => revision > 0 && this.syncedBaselineRevision === revision && this.hostWorkspaceRevision === revision &&
+      this.workspace === workspace && this.storyboard === storyboard && !this.conflictDraft && !this.syncTimer &&
+      !this.pendingWorkspaceSyncCount && !this.hasUncommittedLocalWorkspaceEdits();
+    if (!storyboard || !stable() || !storyboard.tabs.some(tab =>
+      tab.tabId === storyboard.activeTabId && tab.workspace.workspaceId === workspace.workspaceId)) {
+      throw new Error('当前分镜未同步，请确认画布状态后再导出。');
+    }
+    const tabs = [...options.tabIds];
+    if (!tabs.length || tabs.length > 24 || new Set(tabs).size !== tabs.length || tabs.some(id =>
+      !storyboard.tabs.some(tab => tab.tabId === id && tab.status === 'succeeded' && tab.lastGalleryEntryId))) {
+      throw new Error('请选择已有完成成图的分镜。');
+    }
+    signal.throwIfAborted();
+    const files = await send.call(this.transport, {
+      ...options, tabIds: tabs, workspaceId: workspace.workspaceId, workspaceRevision: revision,
+    }, signal);
+    signal.throwIfAborted();
+    if (!stable()) throw new Error('导出期间分镜已变化，请重新选择；未下载文件。');
+    return files;
+  }
+
   private storyboardBusy = false;
   async manageStoryboard(route: Parameters<NonNullable<import('./studio-types.js').StudioTransport['storyboard']>>[0],
     body: Record<string,unknown> = {},
