@@ -101,7 +101,8 @@ export function planSavedExportLayout(roots: readonly SavedExportTarget[], reque
   closed(request, ['rootId', 'projectLabel', 'utcDate', 'slug', 'assets'], '投递预览参数无效。');
   const rootId = rootKey(request.rootId), seenRoots = new Set<string>();
   let target: Readonly<SavedExportTarget> | undefined;
-  for (const row of roots) {
+  for (let i = 0; i < roots.length; i++) {
+    const row = roots[i]!;
     closed(row, ['rootId', 'label', 'layout'], '投递槽描述无效。');
     const id = rootKey(row.rootId), name = label(row.label);
     need(!seenRoots.has(id) && SAVED_EXPORT_LAYOUTS.includes(row.layout), '投递槽标识重复或布局无效。');
