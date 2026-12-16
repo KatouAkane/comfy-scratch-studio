@@ -78,7 +78,8 @@ import { QueueSchedulerSketch } from './sketch-lifecycle.js';
 import type { SketchReleaseTicket } from './live-sketch-slot.js';
 
 export abstract class QueueSchedulerIdle extends QueueSchedulerSketch {
-  private activeManualPurgePromise: Promise<VramPurgedEventPayload> | null = null;
+  // Manual release keeps its ordinary-job generation guard. Only D18 must wait here.
+  private readonly activeManualPurges = new Set<Promise<VramPurgedEventPayload>>();
   override getQueueDepth(): number {
     const activeNormal =
       this.activeRun && this.activeRun.entry.lane === 'normal' && !this.activeRun.settled ? 1 : 0;
@@ -208,7 +209,7 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerSketch {
    */
   override purgeNow(reason: VramPurgeReason = 'manual'): Promise<VramPurgedEventPayload> {
     if (reason === 'manual' && !this.disposed && !this.activeRun && !this.retireQueueEntry &&
-        !this.hasSketchBackendWork() && !this.activeManualPurgePromise && !this.activeAutoPurgePromise &&
+        !this.hasSketchBackendWork() && this.activeManualPurges.size === 0 && !this.activeAutoPurgePromise &&
         !this.deadlockRecoveryBarrier && !this.uncertainBackendBarrier) {
       const ticket = this.takeSketchPurge('manual_retry');
       if (ticket) return this.purgeWithFence(reason, ticket);
@@ -225,7 +226,6 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerSketch {
     if (isAutoPurge && this.activeAutoPurgePromise) {
       return this.activeAutoPurgePromise;
     }
-    if (this.activeManualPurgePromise) return this.activeManualPurgePromise;
 
     const observedGeneration = this.modelLoadGeneration;
     const state = this.processManager.state;
@@ -249,11 +249,13 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerSketch {
 
     const isAutoPurgeBlockedByWork = (): boolean =>
       this.disposed ||
-      Boolean(this.activeRun || this.retireQueueEntry ||
-        this.deadlockRecoveryBarrier || this.uncertainBackendBarrier) ||
+      Boolean(this.activeRun) ||
       this.modelLoadGeneration !== observedGeneration ||
-      (!sketchTicket && (this.hasSketchBackendWork() || this.sketchSlot.hasDeferredModels ||
-        (isAutoPurge && (this.normalQueue.length > 0 || (this.idleQueue.length > 0 && this.isIdleQueueRunnable())))));
+      (sketchTicket
+        ? Boolean(this.retireQueueEntry || this.deadlockRecoveryBarrier || this.uncertainBackendBarrier)
+        : this.hasSketchBackendWork() || this.sketchSlot.hasDeferredModels ||
+          (isAutoPurge && (this.normalQueue.length > 0 ||
+            (this.idleQueue.length > 0 && this.isIdleQueueRunnable()))));
 
     const skipped = (confirmedCold = false): VramPurgedEventPayload => {
       if (sketchTicket) this.settleSketchPurge(sketchTicket, confirmedCold);
@@ -275,7 +277,7 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerSketch {
     const executePurge = async (): Promise<VramPurgedEventPayload> => {
       if (!isAutoPurge && this.activeAutoPurgePromise) {
         await this.activeAutoPurgePromise.catch(() => {});
-        if (isAutoPurgeBlockedByWork()) return skipped();
+        if (this.disposed || Boolean(this.activeRun)) return skipped();
       }
 
       const readStatsSafe = async () => {
@@ -383,11 +385,14 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerSketch {
       throw error;
     }).finally(() => {
       if (this.activeAutoPurgePromise === opPromise) this.activeAutoPurgePromise = null;
-      if (this.activeManualPurgePromise === opPromise) this.activeManualPurgePromise = null;
+      if (this.activeManualPurges.delete(opPromise) && this.activeManualPurges.size === 0 &&
+          (sketchTicket || this.sketchSlot.pendingCount || this.sketchSlot.hasDeferredModels)) {
+        void this.pump();
+      }
     });
-    // Both kinds of release own the same serial boundary before their first await.
+    // Keep the existing auto fence and register manual work before D18 can reserve.
     if (isAutoPurge) this.activeAutoPurgePromise = opPromise;
-    else this.activeManualPurgePromise = opPromise;
+    else this.activeManualPurges.add(opPromise);
     return opPromise;
   }
 
@@ -701,8 +706,7 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerSketch {
         while (
           this.deadlockRecoveryBarrier ||
           this.uncertainBackendBarrier ||
-          this.activeAutoPurgePromise ||
-          this.activeManualPurgePromise
+          this.activeAutoPurgePromise
         ) {
           if (this.deadlockRecoveryBarrier) {
             await this.deadlockRecoveryBarrier;
@@ -713,9 +717,6 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerSketch {
           if (this.activeAutoPurgePromise) {
             await this.activeAutoPurgePromise.catch(() => {});
           }
-          if (this.activeManualPurgePromise) {
-            await this.activeManualPurgePromise.catch(() => {});
-          }
           if (this.disposed) return;
         }
 
@@ -723,7 +724,8 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerSketch {
           (this.idleQueue.length > 0 && this.isIdleQueueRunnable()) || this.pendingImmediatePurgeOnReturn;
         const confirmedCold = this.processManager.state === 'cold_stopped';
         if (this.sketchSlot.isReleaseBlocked && !confirmedCold) return;
-        const sketchPurge = this.takeSketchPurge(confirmedCold ? 'manual_retry' :
+        const manualPurgeBusy = this.activeManualPurges.size > 0;
+        const sketchPurge = manualPurgeBusy ? null : this.takeSketchPurge(confirmedCold ? 'manual_retry' :
           normalHandover ? 'normal_transition' : 'idle');
         if (sketchPurge) {
           await this.purgeWithFence('idle_timeout', sketchPurge).catch(() => {});
@@ -734,7 +736,7 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerSketch {
         if (this.sketchSlot.isReleasing) return;
         const nextEntry = this.dequeueNextRunnable();
         if (!nextEntry) {
-          const sketch = this.runSketchIfReady();
+          const sketch = manualPurgeBusy ? null : this.runSketchIfReady();
           if (sketch) { await sketch; continue; }
           this.scheduleAutoPurgeIfIdle();
           return;
@@ -754,13 +756,11 @@ export abstract class QueueSchedulerIdle extends QueueSchedulerSketch {
         }
 
         this.clearAutoPurgeTimer();
-        this.retireQueueEntry = nextEntry;
-        try { await this.executeSingleJob(nextEntry); }
-        finally { if (this.retireQueueEntry === nextEntry) this.retireQueueEntry = null; }
+        await this.executeSingleJob(nextEntry);
       }
     } finally {
       this.pumpInFlight = false;
-      this.armSketchWake();
+      if (this.activeManualPurges.size === 0) this.armSketchWake();
     }
   }
 
