@@ -35,6 +35,7 @@ import {
   TICKET_TTL_MS,
   BootstrapError,
   type StoredBootstrapTicket,
+  type BootstrapSubprocessRunner,
   resolveExistingAncestorForStatfs,
   defaultRunSubprocess,
   buildInitialStages,
