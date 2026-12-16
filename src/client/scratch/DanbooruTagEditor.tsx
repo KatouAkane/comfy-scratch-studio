@@ -97,7 +97,7 @@ export function detectDanbooruTagConflicts(tags: readonly string[]) {
 
 export function DanbooruTagEditor({
   inputId = 'cs-danbooru-tags',
-  negative = false;
+  negative = false,
   tags,
   placeholder = '输入标签，中文也行（如「马尾」），回车自动转成英文…',
   autoFocus,
