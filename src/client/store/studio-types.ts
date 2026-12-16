@@ -766,10 +766,13 @@ export interface StudioTransport {
     readonly jsonText?: string;
     readonly dataBase64?: string;
     readonly applyToWorkspace?: boolean;
+    readonly includeDecompileReview?: boolean;
   }) => Promise<{
     readonly ok: boolean;
-    readonly report?: WorkflowInspectionReport;
+    readonly report?: WorkflowInspectionReport | null;
+    readonly appliedToWorkspace?: boolean;
     readonly workspace?: ScratchWorkspaceAst;
+    readonly workspaceRevision?: number;
     readonly compiled?: CompileOutput;
     readonly error?: string;
   }>;
