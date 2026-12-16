@@ -135,8 +135,8 @@ export class ModelStorageLibrary {
     const actionField = object(properties.action);
     const original = Array.isArray(actionField.enum) ? actionField.enum : [];
     const extra = presets ? {
-      id: { type: 'string', maxLength: 64 }, kind: { type: 'string', enum: [...PROMPT_SNIPPET_KINDS] },
-      english: { type: 'string', maxLength: 768 }, chinese: { type: 'string', maxLength: 768 },
+      id: { type: 'string' }, kind: { type: 'string', enum: [...PROMPT_SNIPPET_KINDS] },
+      english: { type: 'string' }, chinese: { type: 'string' },
     } : {};
     const fields = presets ? {
       snippets: { type: 'array', items: { type: 'object' } }, snippet: { type: 'object' }, deleted: { type: 'boolean' },
