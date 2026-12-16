@@ -296,6 +296,7 @@ export function createHostFoundation(adapter: ComfyHostAdapter, runtimeDeps?: Ho
 
   let eventSeq = 0;
   const sseClients = new Set<ServerResponse>();
+  const sketchSseClients = new Set<ServerResponse>();
   const recentAlertFrames: Array<{ readonly seq: number; readonly frame: string }> = [];
 
   const formatSseFrame = <T,>(type: SseEventType, payload: T): { seq: number; frame: string } => {
@@ -319,9 +320,10 @@ export function createHostFoundation(adapter: ComfyHostAdapter, runtimeDeps?: Ho
   let storyboard:StoryboardManager|undefined;
   const broadcastSse = <T,>(type: SseEventType, payload: T): void => {
     if(type==='gallery_updated')storyboard?.refresh();
-    if (sseClients.size === 0 && !REPLAYABLE_ALERT_EVENTS.has(type)) return;
+    const recipients = type === 'sketch_state' ? sketchSseClients : sseClients;
+    if (recipients.size === 0 && !REPLAYABLE_ALERT_EVENTS.has(type)) return;
     const { frame } = formatSseFrame(type, payload);
-    for (const clientRes of sseClients) {
+    for (const clientRes of recipients) {
       if (!clientRes.writableEnded) {
         clientRes.write(frame);
       }
@@ -521,6 +523,9 @@ export function createHostFoundation(adapter: ComfyHostAdapter, runtimeDeps?: Ho
         runtime.queueScheduler.getIdleQueueDepth() > 0 ||
         runtime.processManager.state === 'executing' ||
         sweepActive;
+      if (backendChanged && runtime.queueScheduler.hasSketchEnvironmentHold()) {
+        throw new EnvSecurityError('E_ENV_BUSY_QUEUE', 409, '请先关闭草图预览并等待临时会话释放。');
+      }
       if (backendChanged && (queueBusy || envSwitchInProgress || runtime.cloud.remoteCompute)) {
         throw new EnvSecurityError(
           'E_ENV_BUSY_QUEUE',
@@ -770,6 +775,7 @@ export function createHostFoundation(adapter: ComfyHostAdapter, runtimeDeps?: Ho
     schedulePersistWorkspace,
     refreshActiveWorkspaceAtCurrentRevision,
     sseClients,
+    sketchSseClients,
     recentAlertFrames,
     formatSseFrame,
     broadcastSse,
