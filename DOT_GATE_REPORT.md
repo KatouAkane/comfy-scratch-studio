@@ -25,3 +25,14 @@
 1. [基线](https://github.com/KatouAkane/comfy-scratch-studio-dot/actions/runs/49605994578) 及早期 [时钟改动](https://github.com/KatouAkane/comfy-scratch-studio-dot/actions/runs/49606452273) / [回归测试](https://github.com/KatouAkane/comfy-scratch-studio-dot/actions/runs/49607214026) 出现同样三处失败。仅修改夹具：`b2602e3` 在原生平台验证启动程序；`8c86c2c` 在 POSIX 上使用原生解释器和固定信任记录，保留 Windows 签名路径；`96209c3` 等待重试完成与异步清理。未放宽生产信任逻辑。修复后的 [push #9](https://github.com/KatouAkane/comfy-scratch-studio-dot/actions/runs/49609727690) 和 [PR #10](https://github.com/KatouAkane/comfy-scratch-studio-dot/actions/runs/49609742956) 通过。
 2. `d8ff330` 的 [push #27](https://github.com/KatouAkane/comfy-scratch-studio-dot/actions/runs/49614051342) 通过，但 [PR #28](https://github.com/KatouAkane/comfy-scratch-studio-dot/actions/runs/49614068588) 在 `host-queue-simulator-e2e.test.ts:272` 读到尚未广播的 `vram_purged`。`3bd07b2` 在取快照前等待该事件，保留全部断言；[PR #30](https://github.com/KatouAkane/comfy-scratch-studio-dot/actions/runs/49614676365) 通过。
 3. 两轮测试修复，共四次夹具提交；无连续失败的修复推送。并发策略取消的旧检查既不计为成功，也不计为失败。最终结论以最新提交的实际检查为准。
+
+
+## G2 · T023-W0 验收记录
+
+- 分支：`dot/g2-comfy-w0`，基于 G1 `ddf1f73`；[Draft PR #2](https://github.com/KatouAkane/comfy-scratch-studio-dot/pull/2)，不合并、不发布。
+- **D23 模块。** 八个目标入口从 29,094 行合计缩至 2,961 行，实现在 54 个职责模块中，单文件最大 962 行，不等于删除原实现。逐项核对 250 个显式类型或值导出及 29 条星号重导出、原宿主 59 个静态方法与路径组合；拆出的 51 条路由保留原分发。目标模块静态导入子图未见环。原 R1–R3 断言和断点续传回归均通过。
+- **D23 样式。** 实际挂载 CSS 按同口径 UTF-8 字节数从 238,805 降至 141,999，下降 40.54%；初始与全量按同一拼装口径统计。八层样式保留旧入口，DSH 单文件装载、注销和 AGY／独立版构建均经原门禁检查。重抽屉首次打开才创建，关闭时不重复渲染；大画廊为保留键盘访问支持分页及显示全部。
+- **D24 模型库。** 只读盘点共享／安装目录，显示分类、同 SHA 重复项、孤立和过期残片。共享目录中符合条件的残片或孤立文件仅能凭三分钟、单件、一次性确认清理，操作前重查文件身份；非空重复权重只提示，不自动删除。归档须先初始化共享 models，二进制校验后独占发布副本，不覆盖、不删除来源。超预算明确显示部分结果，精选分类表示清单路径匹配而非盘点时重新全文验签。
+- **D25 提示词。** 双语收藏经既有跨进程锁原子保存；两个编辑入口共享收藏、插入及可选冲突修复，保留原项目的正负词及权值。紧凑栏绑定实际生效的控制节点，含图片指令编辑。工具数保持原 1+12，新动作经既有鉴权、运行时长度及 UTF-8 容量检查。
+- **D26 浏览器实测。** 真实 Chromium 挂载工作台，使用模拟宿主 I/O；460×840 和 1200×840 分别在亮／暗主题通过布局、遮挡、抽屉、分页、键盘焦点和注销测试。实测所选档位文字 6.54:1、运行按钮 7.57:1，窄栏提示词及其同色占位字亮 18.90:1、暗 13.34:1。两个 PNG 做了非空像素检查；没有人工逐图验收、实体 DSH／AGY 或 GPU 实机验证，也不代表全界面 WCAG 认证。D24/D25 联测实际覆盖主动盘点、取消不提交、手动收藏、双语词条和冲突修正。
+- **实现提交** `6126b35267c232d6735a14541315717b8d177a0e`：[push #221](https://github.com/KatouAkane/comfy-scratch-studio-dot/actions/runs/49708720032)、[PR #222](https://github.com/KatouAkane/comfy-scratch-studio-dot/actions/runs/49708725962) 均通过。每侧 60 组、473 项通过、2 项既有跳过，构建后 5/5；跳过来自 t020-w3r-p0-trust-identity 和 r2-p1-regressions，各一。报告是独立文档提交，其最新 push／PR 状态以草稿 PR 及 Actions 为准。
