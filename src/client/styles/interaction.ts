@@ -43,7 +43,7 @@ body[data-ds-dark-theme] .cs-shield-strip-toggle{color:#93c5fd}
 :where(.cs-studio-root button:has(>.cs-ui-icon)){display:inline-flex;align-items:center;gap:6px}
 :where(.cs-studio-root button:has(>.cs-ui-icon:only-child)){justify-content:center}
 :where(.cs-studio-root :is(strong,span):has(>.cs-ui-icon)){display:inline-flex;align-items:center;gap:5px}
-.cs-studio-root ::placeholder{color:var(--cs-dim);opacity:1}
+.cs-studio-root ::placeholder,.cs-studio-root .cs-twin-custom-form ::placeholder{color:inherit;opacity:1}
 .cs-studio-root button:disabled{cursor:not-allowed}
 @container (min-width: 1020px){.cs-palette-host,.cs-palette-host--collapsed-narrow,.cs-palette-host--sheet-open{grid-area:palette;display:flex;max-height:none;height:100%;border-bottom:0;border-right:1px solid var(--cs-line)}
 .cs-workbench-body{grid-template-areas:"palette canvas stage";grid-template-columns:264px minmax(0,1fr) minmax(320px,41%);grid-template-rows:minmax(0,1fr)}
