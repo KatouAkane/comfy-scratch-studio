@@ -319,6 +319,8 @@ export function createHostServices(state: HostFoundation) {
       return {cloudBundle,started:false,autoRunExemptBlocked:false,summaryZh:'已导出云端启动包'};
     }
     return withEnvApplyLock(async()=>{
+      if (runtime.queueScheduler.hasSketchEnvironmentHold())
+        throw Error('请先关闭草图预览并等待临时会话释放');
       if(state.envSwitchInProgress || runtime.queueScheduler.getQueueDepth() || runtime.queueScheduler.getIdleQueueDepth() ||
          runtime.processManager.state==='executing' || batchSweepManager.getActiveSweep()?.status==='running')
         throw Error('请等待队列和环境切换完成');
