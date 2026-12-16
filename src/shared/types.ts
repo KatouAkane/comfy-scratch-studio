@@ -3,6 +3,8 @@
  * Upstream ground truth: docs/ARCHITECTURE.md §3–§9 & PROJECT_RULES.md.
  */
 
+import type { WorkflowDecompileReview } from './workflow-review-types.js';
+
 /**
  * Non-CORS-safelisted custom header attached by Client & `/stage` write `fetch()` calls.
  * Preserved by all DSH Desktop `forwardWebRequest` shells (including older builds that strip
@@ -1407,6 +1409,8 @@ export interface WorkflowInspectionReport {
   readonly sanitizedWorkspace: ScratchWorkspaceAst;
   readonly compileVerifiedOk: boolean;
   readonly compileDiagnostics: readonly CompileDiagnostic[];
+  /** D17: explicitly requested review projection; never an executable workspace. */
+  readonly decompileReview?: WorkflowDecompileReview;
 }
 
 /* -------------------------------------------------------------------------- */
