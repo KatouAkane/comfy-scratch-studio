@@ -1,7 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { exportAnimaticText, type AnimaticShotSource } from '../shared/animatic-manifest.js';
-import type { GalleryArtworkRecord, StoryboardState } from '../shared/types.js';
-import { buildGalleryAssetViewUrl, extractGalleryAssetFilenameFromUrl } from './gallery-library.js';
+import type { StoryboardState } from '../shared/types.js';
+import { buildGalleryAssetViewUrl, extractGalleryAssetFilenameFromUrl,
+  type AnimaticGalleryIdentity, type AnimaticGalleryFrame } from './gallery-library.js';
 import { readJsonBody, sendJson } from './http-helpers.js';
 
 const maxBodyBytes = 512 * 1024;
@@ -17,7 +18,7 @@ interface AnimaticWorkspaceView {
 }
 interface AnimaticExportContext {
   readonly workspace: () => AnimaticWorkspaceView;
-  readonly gallery: () => Promise<readonly GalleryArtworkRecord[] | null>;
+  readonly gallery: (scope: readonly AnimaticGalleryIdentity[]) => Promise<ReadonlyMap<string, AnimaticGalleryFrame> | null>;
 }
 
 function fail(res: ServerResponse, status: number, code: string, error: string): void {
@@ -88,16 +89,20 @@ export async function serveStoryboardAnimatic(
     fail(res, 409, 'E_ANIMATIC_STALE', '当前分镜项目已变化，请同步后重试。');
     return;
   }
-  const chosen = tabIds.map(id => {
+  const chosen: { tab: StoryboardState['tabs'][number]; need: AnimaticGalleryIdentity }[] = [];
+  for (const id of tabIds) {
     const found = before.board.tabs.filter(tab => tab.tabId === id);
-    return found.length === 1 ? found[0] : undefined;
-  });
-  if (chosen.some(tab => !tab || tab.status !== 'succeeded' || !validId(tab.lastGalleryEntryId) || !validId(tab.lastJobId))) {
-    fail(res, 409, 'E_ANIMATIC_FRAME_UNAVAILABLE', '所选分镜没有可确认的成图。');
-    return;
+    const tab = found.length === 1 ? found[0] : undefined;
+    if (!tab || tab.status !== 'succeeded' || !validId(tab.lastGalleryEntryId) || !validId(tab.lastJobId)) {
+      fail(res, 409, 'E_ANIMATIC_FRAME_UNAVAILABLE', '所选分镜没有可确认的成图。');
+      return;
+    }
+    chosen.push({ tab, need: {
+      entryId: tab.lastGalleryEntryId, jobId: tab.lastJobId, workspaceId: tab.workspace.workspaceId,
+    } });
   }
-  let gallery: readonly GalleryArtworkRecord[] | null;
-  try { gallery = await context.gallery(); } catch { gallery = null; }
+  let gallery: ReadonlyMap<string, AnimaticGalleryFrame> | null;
+  try { gallery = await context.gallery(chosen.map(({ need }) => need)); } catch { gallery = null; }
   if (res.destroyed || res.writableEnded) return;
   const after = context.workspace();
   if (!matches(after, workspaceId, workspaceRevision) || after.board !== before.board) {
@@ -109,17 +114,12 @@ export async function serveStoryboardAnimatic(
     return;
   }
   const shots: AnimaticShotSource[] = [];
-  for (const tab of chosen) {
-    if (!tab) {
-      fail(res, 409, 'E_ANIMATIC_FRAME_UNAVAILABLE', '所选分镜没有可确认的成图。');
-      return;
-    }
-    const records = gallery.filter(entry => entry.entryId === tab.lastGalleryEntryId);
-    const entry = records[0];
-    const uri = entry?.imageUrls[0];
+  for (const { tab, need } of chosen) {
+    const entry = gallery.get(need.entryId);
+    const uri = entry?.previewUrl;
     const filename = extractGalleryAssetFilenameFromUrl(uri);
-    if (records.length !== 1 || !entry || entry.jobId !== tab.lastJobId || entry.workspaceId !== tab.workspace.workspaceId ||
-      !filename || uri !== buildGalleryAssetViewUrl(filename)) {
+    if (!entry || entry.entryId !== need.entryId || entry.jobId !== need.jobId || entry.workspaceId !== need.workspaceId ||
+        !filename || uri !== buildGalleryAssetViewUrl(filename)) {
       fail(res, 409, 'E_ANIMATIC_FRAME_UNAVAILABLE', '所选分镜没有可确认的成图。');
       return;
     }
