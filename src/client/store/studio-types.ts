@@ -12,6 +12,10 @@ import type {
   ComfyScratchPublicSettings,
   ComfyScratchSecretKey,
   ComfyScratchSettingsPatchRequest,
+  ConfigureLiveSketchRequest,
+  LiveSketchResult,
+  OfferLiveSketchFrameRequest,
+  OfferLiveSketchFrameResult,
   CompileOutput,
   CuratedCustomNodeId,
   CustomNodeJobSnapshot,
@@ -370,6 +374,8 @@ export interface StudioStoreSnapshot {
 }
 
 export interface StudioTransport {
+  readonly configureLiveSketch?: (request: ConfigureLiveSketchRequest) => Promise<LiveSketchResult>;
+  readonly offerLiveSketchFrame?: (request: OfferLiveSketchFrameRequest) => Promise<OfferLiveSketchFrameResult>;
   readonly studioAction?:(route:string,body?:Record<string,unknown>)=>Promise<{
     workspace?:ScratchWorkspaceAst; customMacros?:import('../../shared/types.js').CustomMacroRecord[];
     health?:HealthSnapshotPayload; summaryZh?:string; cloudBundle?:{directory:string;models:string[];manualModels:string[]};
