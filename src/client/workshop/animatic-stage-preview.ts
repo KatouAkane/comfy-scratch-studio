@@ -38,7 +38,7 @@ export function planAnimaticStage(projectId: string, shots: readonly AnimaticSta
   const durationMs = Math.min(maxPreviewMs, manifest.clock.durationMs);
   const frameCount = Math.ceil(durationMs * fps / 1000);
   if (frameCount < 2) throw new Error('当前时间轴过短，不能生成线框短片。');
-  return { manifest, durationMs, frameCount, fps };
+  return { manifest, durationMs, frameCount, fps: fps as 8 | 12 | 16 | 24 };
 }
 
 export type AnimaticStagePlan = ReturnType<typeof planAnimaticStage>;
