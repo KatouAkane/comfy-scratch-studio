@@ -186,6 +186,16 @@ export class GalleryLibraryError extends Error {
   }
 }
 
+export interface AnimaticGalleryIdentity {
+  readonly entryId: string;
+  readonly jobId: string;
+  readonly workspaceId: string;
+}
+export interface AnimaticGalleryFrame extends AnimaticGalleryIdentity {
+  readonly tier: GalleryArtworkRecord['tier'];
+  readonly previewUrl: string | undefined;
+}
+
 export interface GalleryLibraryOptions {
   readonly resolveSharedDir: () => Promise<string> | string;
   readonly maxEntries?: number;
@@ -966,7 +976,7 @@ export class GalleryLibrary {
 
   /** Use only the already-bound cache if its configured root and index identity still agree.
    *  Never load, migrate, scan, lock on disk or create files for a metadata-only export. */
-  async getVerifiedCachedList(): Promise<readonly GalleryArtworkRecord[] | null> {
+  private async readVerifiedCache<T>(read: () => T): Promise<T | null> {
     return this.runExclusive(async () => {
       const loaded = this.loadedIdentity;
       if (!loaded || loaded.fileIno === null || !loaded.assetsDirRealPath) return null;
@@ -976,7 +986,39 @@ export class GalleryLibrary {
       const latest = await this.getStorageLocation();
       if (latest.indexPath !== location.indexPath || this.loadedIdentity !== loaded ||
           !sameGalleryStorageIdentity(loaded, current)) return null;
-      return this.getCachedList();
+      return read();
+    });
+  }
+
+  async getVerifiedCachedList(): Promise<readonly GalleryArtworkRecord[] | null> {
+    return this.readVerifiedCache(() => this.getCachedList());
+  }
+
+  /** D19 only: capture requested ownership, then copy at most 24 small metadata rows.
+   * Scan the verified warm cache once by entry ID; a duplicate remains ambiguous even
+   * when its job/workspace differs. Do not return early just because all IDs were found. */
+  async getVerifiedAnimaticFrames(scope: readonly AnimaticGalleryIdentity[]):
+    Promise<ReadonlyMap<string, AnimaticGalleryFrame> | null> {
+    if (scope.length < 1 || scope.length > 24) return null;
+    const expected = new Map<string, AnimaticGalleryIdentity>();
+    for (const { entryId, jobId, workspaceId } of scope) {
+      const prior = expected.get(entryId);
+      if (prior && (prior.jobId !== jobId || prior.workspaceId !== workspaceId)) return null;
+      expected.set(entryId, { entryId, jobId, workspaceId });
+    }
+    return this.readVerifiedCache(() => {
+      const result = new Map<string, AnimaticGalleryFrame>();
+      for (const item of this.entries) {
+        const requested = expected.get(item.entryId);
+        if (!requested) continue;
+        const workspaceId = item.workspaceSnapshot?.workspaceId ?? item.workspaceId;
+        if (result.has(item.entryId) || requested.jobId !== item.jobId || requested.workspaceId !== workspaceId) return null;
+        result.set(item.entryId, {
+          entryId: item.entryId, jobId: item.jobId, workspaceId: requested.workspaceId,
+          tier: item.tier, previewUrl: item.imageUrls[0],
+        });
+      }
+      return result.size === expected.size ? result : null;
     });
   }
 
