@@ -278,7 +278,7 @@ export class ModelStorage {
     await rename(entry.file, holding);
     try {
       const held = await at(holding);
-      abortUnless(held?.isFile() && held.nlink === 1n && identity(held) === identity(entry.stat) &&
+      abortUnless(held !== null && held.isFile() && held.nlink === 1n && identity(held) === identity(entry.stat) &&
         held.size === entry.stat.size && held.mtimeNs === entry.stat.mtimeNs);
       abortUnless(await this.cleanupAllowed(entry) && entry.dirs === await checkDirectory(root, parent));
       const checked = await at(holding);
@@ -320,7 +320,7 @@ export class ModelStorage {
       const expected = catalog.get((entry.view.category + '/' + name).toLowerCase())?.sha256;
       if (expected && expected.toLowerCase() !== sha) denied();
       const copied = await at(temp);
-      abortUnless(copied?.isFile() && copied.nlink === 1n && identity(created) === identity(copied) && copied.size === entry.stat.size);
+      abortUnless(copied !== null && copied.isFile() && copied.nlink === 1n && identity(created) === identity(copied) && copied.size === entry.stat.size);
       abortUnless(before === await checkDirectory(root, parent));
       const verified = /\.gguf$/iu.test(name) ? await verifyGgufFile(temp) : await verifySafetensorsFile(temp);
       abortUnless(verified.sizeBytes === entry.view.bytes);
