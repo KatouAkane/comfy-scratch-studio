@@ -1,4 +1,5 @@
 import { epDraftTransport, epEndpoint } from './ep-draft-transport.js';
+import { cspackTransport } from './cspack-transport.js';
 import type {
   BatchSweepPreviewResult,
   BatchSweepSnapshot,
@@ -202,6 +203,7 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
 
   return {
     ...epDraftTransport(resolvedBridge),
+    ...cspackTransport(resolvedBridge),
     async fetchGalleryRecipe(entryId) {
       return (await checked(await fetchGet('api/gallery/recipe?entryId=' + encodeURIComponent(entryId)))).entry;
     },
