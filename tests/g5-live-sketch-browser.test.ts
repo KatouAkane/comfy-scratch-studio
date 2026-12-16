@@ -914,3 +914,107 @@ it.skipIf(!chrome)('records a bounded synthetic canvas as actual video-only VP8 
     finally { await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:175}); }
   }
 },40_000);
+
+const epPlannerFixture=String.raw`import React, { useSyncExternalStore } from 'react';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
+import { StudioStore } from './src/client/store/studio-store.ts';
+import { StorySheetWorkshopModal } from './src/client/workshop/StorySheetWorkshopModal.tsx';
+import { buildPresetWorkspaceAst } from './src/shared/catalog.ts';
+const host=document.getElementById('host'), status=document.getElementById('status');
+function check(ok,label){if(!ok)throw Error(label);}
+const pause=()=>new Promise(r=>setTimeout(r,20));
+async function expectUntil(fn,label){for(let i=0;i<220;i++){if(fn())return;await pause();}check(false,label);}
+function must(query){const node=host.querySelector(query);check(node,'missing '+query);return node;}
+function click(el){check(el&&!el.disabled,'missing or disabled control');flushSync(()=>el.click());}
+function nav(text){click(Array.from(host.querySelectorAll('nav button')).find(el=>el.textContent===text));}
+function select(input,file){const dt=new DataTransfer();dt.items.add(file);input.files=dt.files;flushSync(()=>input.dispatchEvent(new Event('change',{bubbles:true})));}
+const date='2026-01-01T00:00:00.000Z', workspace={...buildPresetWorkspaceAst('break_dimension_cinema_lighting',{gateMode:'review_first'}),workspaceId:'ep-workspace'};
+const tab=number=>({tabId:'ep-view-'+number,workspace,shotCode:String(number),titleZh:'现有 '+number,notesZh:'',status:'draft',
+  lastJobId:null,lastGalleryEntryId:null,latestOutputUrl:null,updatedAt:date});
+const store=new StudioStore();
+function snapshot(count,seq){store.applyServerEnvelope({type:'snapshot',seq,timestamp:date,payload:{workspace,workspaceRevision:7,
+  storyboard:{activeTabId:'ep-view-0',tabs:Array.from({length:count},(_,i)=>tab(i))}}});}
+function View(){const snap=useSyncExternalStore(store.subscribe,store.getSnapshot,store.getSnapshot);return <StorySheetWorkshopModal store={store} snapshot={snap} close={()=>{}}/>;}
+const root=createRoot(host), original=File.prototype.arrayBuffer;
+let falsify=0, release;
+window.fetch=()=>{falsify++;throw Error('EP preview made a network request');};
+store.manageStoryboard=async()=>{falsify++;throw Error('EP preview attempted state mutation');};
+URL.createObjectURL=()=>{falsify++;throw Error('EP preview attempted media or export');};
+Storage.prototype.setItem=function(){falsify++;throw Error('EP preview attempted persistence');};
+File.prototype.arrayBuffer=function(){if(this.name==='late.cue')return new Promise(resolve=>{release=async()=>resolve(await original.call(this));});return original.call(this);};
+const manifest={schema:'MuseWish/album/1',title:'合成 <img src=x>',sample_rate:44100,signature_sha256:'a'.repeat(64),
+  tracks:[{title:'星',file:'first.wav',start_frame:0},{title:'岸',file:'second.wav',start_frame:66150}]};
+const grid={schema:'MuseWish/beat-grid/1',bpm:120,time_sig:'6/8',duration_ms:1500,
+  beats:Array.from({length:6},(_,i)=>({bar:1,beat:i+1,ms:i*250})),impact_peaks_ms:[250],
+  section_cuts:[{id:'A',start_ms:0,end_ms:1500}],words:[{text:'星',reading:'ほし',start_ms:250,end_ms:750}]};
+function cue(file){return ['\uFEFFTITLE "合成 CUE"','FILE "'+file+'" WAVE','TRACK 01 AUDIO','TITLE "星"','INDEX 01 00:00:00',
+  'TRACK 02 AUDIO','TITLE "岸"','INDEX 01 00:01:37',''].join('\r\n');}
+const readEP=(name,data)=>select(must('[data-ep-descriptor]'),new File([data],name));
+const state=()=>must('[data-ep-planner]').dataset.epState;
+const rows=()=>Array.from(host.querySelectorAll('[data-ep-row]'));
+async function run(){
+  snapshot(3,1);flushSync(()=>root.render(<View/>));
+  nav('BPM 卡点');select(must('input[accept=".wav,.mp3,.json"]'),new File([JSON.stringify(grid)],'ep-grid.json'));
+  await expectUntil(()=>must('output').textContent.includes('ep-grid.json'),'old grid input did not finish');
+  nav('专辑套图预览');check(must('fieldset').hidden&&must('fieldset').disabled,'legacy export/selection controls stayed active');
+  const before=JSON.stringify(store.getSnapshot().storyboard), w=JSON.stringify(store.getSnapshot().workspace);
+  check(state()==='idle'&&rows().length===0,'without selection the pane was already populated');
+  readEP('native.cue',cue('album_continuous.wav'));
+  await expectUntil(()=>state()==='preview','native CUE did not plan');
+  check(rows().map(x=>x.dataset.epRow).join(',')==='00,01,02'&&rows()[0].textContent.includes('1:1')&&
+    rows()[2].textContent.includes('1.493'),'CUE roles, order, and 75 Hz index');
+  readEP('late.cue',cue('album_continuous.wav'));await expectUntil(()=>!!release,'did not hold earlier read');
+  readEP('negative.cue',cue('../private.wav'));
+  await expectUntil(()=>state()==='rejected','target-like CUE was not blocked');await release();await pause();
+  check(state()==='rejected'&&rows().length===0,'stale read replaced newer rejection');
+  readEP('synthetic.album.json',JSON.stringify(manifest));
+  await expectUntil(()=>state()==='preview','native album descriptor did not plan');
+  check(rows()[0].textContent.includes('合成 <img src=x>')&&!must('[data-ep-planner]').querySelector('img')&&
+    rows()[2].textContent.includes('1.500')&&must('[data-ep-proof]').textContent.includes('未验证'),'album offset or inert source claims lost');
+  check(!host.querySelector('[data-ep-beat-evidence]'),'grid was attached implicitly');
+  click(must('[data-ep-include-grid]'));const evidence=must('[data-ep-beat-evidence]');
+  check(evidence.textContent.includes('6/8')&&evidence.textContent.includes('250 ms')&&evidence.textContent.includes('星 / ほし')&&
+    rows()[2].textContent.includes('1.500'),'grid mutated words or album timing');
+  check(before===JSON.stringify(store.getSnapshot().storyboard)&&w===JSON.stringify(store.getSnapshot().workspace),'preview mutated workspace or real tabs');
+  flushSync(()=>snapshot(23,2));
+  await expectUntil(()=>state()==='capacity','capacity did not follow the real storyboard snapshot');
+  check(rows().length===0&&must('[data-ep-planner] [role=alert]').textContent.includes('目前仅余 1'),'capacity was partial or misleading');
+  check(falsify===0,'network, state write, storage, media or export side effect');
+  nav('BPM 卡点');check(!host.querySelector('[data-ep-planner]')&&!must('fieldset').hidden,'other pane did not return');
+  nav('专辑套图预览');check(state()==='idle','closed preview retained the selected descriptor');
+  root.unmount();store.dispose();File.prototype.arrayBuffer=original;
+  status.textContent='PASS D20 EP: CUE, album, 6/8 evidence, stale and capacity, no side effects';
+}
+void run().catch(error=>{status.textContent='FAIL '+String(error?.message??error);});
+`;
+
+it.skipIf(!chrome)('mounts the D20 EP preview with no network or writes in actual Chromium',async()=>{
+  const code=buildSync({stdin:{contents:epPlannerFixture,resolveDir:process.cwd(),loader:'tsx'},bundle:true,write:false,
+    format:'iife',platform:'browser',logLevel:'error',define:{'process.env.NODE_ENV':'"production"'}}).outputFiles[0]!.text;
+  const dir=mkdtempSync(join(tmpdir(),'comfy-ep-preview-'));
+  let browser:Awaited<ReturnType<typeof chromeSocket>>|undefined;
+  try {
+    const page=join(dir,'index.html');
+    writeFileSync(page,'<!doctype html><meta charset="utf-8">'+
+      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'">'+
+      '<body><div id="host"></div><pre id="status">before D20 fixture</pre><script>'+code.replace(/<\/script/gi,'<\\/script')+'</script>');
+    browser=await chromeSocket(dir);
+    const {targetId}=await browser.send('Target.createTarget',{url:'about:blank'});
+    const {sessionId}=await browser.send('Target.attachToTarget',{targetId,flatten:true});
+    await browser.send('Emulation.setDeviceMetricsOverride',{width:460,height:840,deviceScaleFactor:1,mobile:false},sessionId);
+    await browser.send('Page.navigate',{url:pathToFileURL(page).href},sessionId);
+    let outcome='';
+    for(let i=0;i<350;i++){
+      const data=await browser.send('Runtime.evaluate',{expression:"document.getElementById('status')?.textContent",returnByValue:true},sessionId);
+      const value=(data.result as {value?:unknown}|undefined)?.value;
+      if(typeof value==='string')outcome=value;
+      if(/^(PASS |FAIL )/.test(outcome))break;
+      await browserDelay(50);
+    }
+    console.info(outcome);
+    expect(outcome).toBe('PASS D20 EP: CUE, album, 6/8 evidence, stale and capacity, no side effects');
+  } finally {
+    try{await browser?.close();}finally{await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:175});}
+  }
+},40_000);
