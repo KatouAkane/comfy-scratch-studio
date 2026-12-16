@@ -24,6 +24,7 @@ export class WorkflowInspectError extends Error {
 }
 
 export interface InspectWildWorkflowOptions {
+  readonly includeDecompileReview?: boolean;
   readonly decodeRecipe?: (json:string)=>{workspace:ScratchWorkspaceAst};
   readonly sourceFilename?: string;
   readonly installedCustomNodeIds?: readonly string[];
