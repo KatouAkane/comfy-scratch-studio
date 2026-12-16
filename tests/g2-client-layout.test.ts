@@ -10,6 +10,23 @@ import { companionPrompt } from '../src/client/scratch/ComfyScratchWorkbench.js'
 import { insertBlockAfter, updateBlockParam } from '../src/client/store/workspace-ops.js';
 import { buildPresetWorkspaceAst } from '../src/shared/index.js';
 
+import { matchesStoragePlan } from '../src/client/drawers/StorageLedger.js';
+import type { ModelStorageEntry } from '../src/shared/model-storage.js';
+
+it('binds disk approval to exactly one reviewed action, file, byte count and expiry', () => {
+  const entry:ModelStorageEntry = {id:'demo', root:'shared', relativePath:'test/stale.part',
+    category:'test', bytes:17, status:'partial', action:'cleanup'};
+  const plan = {ok:true, operation:'cleanup', ticket:'opaque', entries:[{...entry}], totalBytes:17, expiresAt:1500};
+  expect(matchesStoragePlan(plan,entry,1499)).toBe(true);
+  expect(matchesStoragePlan(plan,entry,1500)).toBe(false);
+  expect(matchesStoragePlan(plan,{...entry,action:null},500)).toBe(false);
+  for (const change of [{ticket:''},{operation:'archive'},{totalBytes:18},{entries:[entry,entry]},
+    ...[{root:'installation'},{id:'changed'},{bytes:0},{category:'x'},{action:null},{status:'duplicate'},
+      {relativePath:'other.part'}].map(patch=>({entries:[{...entry,...patch}]}))]) {
+    expect(matchesStoragePlan({...plan,...change},entry,500)).toBe(false);
+  }
+});
+
 it('keeps the entire inline stylesheet at least 40% below G2 baseline', () => {
   // Measured COMFY_SCRATCH_BASE_CSS (including all late patches), not just the facade's source size.
   const baseline = 238805;
@@ -56,6 +73,9 @@ it('follows explicit conditioning inputs before a fallback prompt block', () => 
 const chrome = ['/usr/bin/google-chrome','/usr/bin/chromium','/usr/bin/chromium-browser',
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(path => existsSync(path));
 const fixture = String.raw`
+import { PromptLibrary } from './src/client/scratch/PromptSnippetShelf.tsx';
+import { DanbooruTagEditor } from './src/client/scratch/DanbooruTagEditor.tsx';
+import { PromptSlotBuilder } from './src/client/scratch/PromptSlotBuilder.tsx';
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
@@ -116,7 +136,31 @@ async function run() {
     createdAt:'2025-12-01T12:00:00.000Z', positivePromptPreview:'studio lighting', baseModelName:'fixture',
   }));
   const store = getSharedStudioStore();
-  Object.assign(store, {transport: {fetchGallery: async () => ({ok:true, entries})}});
+  const file = {id:'stale', root:'shared', relativePath:'test/abandoned.part',
+    category:'test', bytes:17, status:'partial', action:'cleanup'};
+  const calls = [];
+  const snippets = [{id:'s1',labelZh:'视角测试',kind:'style',chinese:'俯拍',english:'from above'}];
+  async function studioAction(route,body) {
+    calls.push([route,body]);
+    if (route==='env/storage/scan') return {ok:true, entries:[file,{...file,id:'notice',status:'duplicate',
+      relativePath:'test/keep.gguf',action:null}], totalBytes:34,byCategory:{test:34},truncated:true};
+    if (route==='env/storage/prepare' && body.operation==='cleanup' && body.ids.join(',')==='stale') {
+      return {ok:true, operation:'cleanup', entries:[file], totalBytes:17, expiresAt:Date.now()+180000, ticket:'opaque-preview'};
+    }
+    if (route==='presets/snippets/list') return {ok:true,snippets:[...snippets]};
+    if (route==='presets/snippets/save') return {ok:true,snippet:{...body,id:'s2'}};
+    if (route==='presets/snippets/delete') return {ok:true,deleted:body.id==='s2'};
+    if (route==='macros') return {ok:true,customMacros:[]};
+    throw Error('unsupported host fixture: '+route);
+  }
+  Object.assign(store, {transport: {studioAction, fetchGallery: async () => ({ok:true, entries})}});
+  async function click(node) {
+    check(node && !node.disabled, 'missing or disabled action');
+    flushSync(()=>node.click()); await wait();
+  }
+  function button(box,label) {
+    return [...box.querySelectorAll('button')].find(el=>el.textContent.trim()===label);
+  }
   store.setLearningMode(false);
   note('registering slots');
   const view = createRoot(shell);
@@ -181,6 +225,23 @@ async function run() {
         await wait();
         const drawer = hit(panel);
         luminance(getComputedStyle(drawer).backgroundColor);
+        if (panel === '.cs-env-drawer' && compact) {
+          await click(must('[data-env-tab="inspect"]'));
+          await click(must('[data-storage-ledger] summary'));
+          const ledger = must('[data-storage-ledger]');
+          await click(button(ledger,'重新盘点'));
+          check(ledger.querySelector('meter')?.value===34 && ledger.textContent.includes('部分结果'), 'partial totals');
+          check(ledger.textContent.includes('仅供参考') && ledger.querySelectorAll('button').length===2, 'advisory action');
+          await click(button(ledger,'预览清理'));
+          const confirm = must('[data-storage-confirm]');
+          check(confirm.disabled && ledger.textContent.includes(file.relativePath), 'no review barrier');
+          check(!ledger.textContent.includes('opaque-preview'), 'ticket exposed');
+          await click(must('[data-storage-ledger] input[type=checkbox]'));
+          check(!confirm.disabled, 'review did not enable explicit confirmation');
+          await click(button(ledger,'取消'));
+          check(!ledger.querySelector('[data-storage-confirm]'), 'cancel did not disarm');
+          check(!calls.some(([route])=>route==='env/storage/commit'), 'unexpected automatic commit');
+        }
         if (panel === '.cs-lora-drawer') {
           check(drawer.querySelector('.cs-lora-lock-pill')?.textContent.includes('人工确认'), 'lost confirmation cue');
         }
@@ -207,6 +268,40 @@ async function run() {
     }
   }
   check(metrics[0][1] !== metrics[1][1], 'host theme did not switch');
+  // Exercise the actual editors against the same store, without relying on the block's fold state.
+  phase = 'offline bilingual snippets';
+  function Editors() {
+    const [tags,change] = React.useState(['from below','(portrait:1.25)']);
+    const [text,set] = React.useState('soft light, studio');
+    return <PromptLibrary store={store}>
+      <PromptSlotBuilder text={text} arch="krea2" onApply={set}/>
+      <DanbooruTagEditor tags={tags} onChange={change}/>
+      <output id="natural-value">{text}</output><output id="tags-value">{tags.join(', ')}</output>
+    </PromptLibrary>;
+  }
+  flushSync(()=>view.render(<Editors/>));
+  await wait();
+  const shelf = must('[data-snippet-library="tags"]');
+  await click(shelf.querySelector('summary'));
+  await click(button(shelf,'前置英文'));
+  check(must('#tags-value').textContent==='from above, from below, (portrait:1.25)', 'tag prefix or weight loss');
+  await click(button(must('[data-snippet-warning="view"]'),'移除 from below'));
+  check(must('#tags-value').textContent==='from above, (portrait:1.25)', 'wrong conflict removed');
+  const natural = must('[data-snippet-library="natural"]');
+  await click(natural.querySelector('summary'));
+  await click(button(natural,'前置中文'));
+  check(must('#natural-value').textContent==='俯拍, soft light, studio', 'Chinese template was not prepended');
+  await click(natural.querySelector('details summary'));
+  const input = natural.querySelector('fieldset input');
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'样例');
+  flushSync(()=>input.dispatchEvent(new Event('input',{bubbles:true})));
+  await click(button(natural,'用当前提示词填中文'));
+  await click(button(natural,'保存到本地'));
+  check(shelf.textContent.includes('样例'), 'save not shared with sibling editor');
+  await click(button(natural,'移除收藏'));
+  check(!calls.some(([route])=>route==='presets/snippets/delete'), 'delete not confirmed');
+  await click(button(natural,'确认移除「样例」'));
+  check(!shelf.textContent.includes('样例'), 'delete not reflected in other editor');
   view.unmount(); resetSharedStudioStoreForTest();
   for (const off of dispose.reverse()) off();
   check(!document.querySelector('style[data-plugin="dsh-plugin-comfy-scratch"]'), 'stylesheet survived disposal');
