@@ -4,7 +4,7 @@ export type WorkflowReviewStatus = 'recognized' | 'partial' | 'opaque' | 'invali
 export type WorkflowReviewReason =
   | 'unknown_class' | 'unsupported_shape' | 'blocked_dependency' | 'ambiguous' | 'cycle';
 export type WorkflowReviewBlockKind =
-  | 'model_illustrious_loader' | 'lora_stack_item' | 'prompt_positive' | 'prompt_negative'
+  | 'model_illustrious_loader' | 'model_krea2_loader' | 'lora_stack_item' | 'prompt_positive' | 'prompt_negative'
   | 'latent_canvas_size' | 'sampler_single_pass' | 'vae_unified_codec' | 'image_output_stage';
 
 export type WorkflowReviewScalarKey =
@@ -22,7 +22,8 @@ export interface WorkflowReviewEdge {
   readonly inputSlot: number;
 }
 
-export type WorkflowReviewAuxiliaryRole = 'vpredict_sampling' | 'external_vae' | 'preview_sink';
+export type WorkflowReviewAuxiliaryRole = 'vpredict_sampling' | 'external_vae' | 'preview_sink'
+  | 'legacy_removed_lora' | 'legacy_collapsed_sampler';
 
 export interface WorkflowReviewAuxiliaryNode {
   readonly node: number;
