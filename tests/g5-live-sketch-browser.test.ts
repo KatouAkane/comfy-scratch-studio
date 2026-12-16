@@ -1165,3 +1165,212 @@ it.skipIf(!chrome)('mounts D19 wireframe Stage playback and explicit native WebM
     finally { await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:175}); }
   }
 }, 35_000);
+
+const epReviewFixture = String.raw`import React, { useSyncExternalStore } from 'react';
+import { createRoot } from 'react-dom/client';
+import { flushSync } from 'react-dom';
+import { StudioStore, createHostTransport } from './src/client/store/studio-store.ts';
+import { DEFAULT_DSH_CLIENT_BRIDGE } from './src/client/runtime-bridge.ts';
+import { StorySheetWorkshopModal } from './src/client/workshop/StorySheetWorkshopModal.tsx';
+const host=document.getElementById('host'), out=document.getElementById('result');
+const lost=document.body.dataset.lost==='true';
+const real=window.fetch.bind(window), get=route=>real('/comfy-scratch/api/'+route).then(r=>r.json());
+function check(value,message){if(!value)throw Error(message);}
+const find=query=>host.querySelector(query);
+function pick(query){const el=find(query);check(el,'missing '+query);return el;}
+function click(el,twice=false){check(el&&!el.matches(':disabled'),'disabled control');flushSync(()=>{el.click();if(twice)el.click();});}
+function pane(text){click([...host.querySelectorAll('nav button')].find(b=>b.textContent===text));}
+const pause=()=>new Promise(resolve=>setTimeout(resolve,20));
+async function until(fn,label){for(let i=0;i<200;i++){if(fn())return;await pause();}throw Error(label+' / '+(find('[data-ep-status]')?.textContent??'closed'));}
+const state=()=>find('[data-ep-action]')?.dataset.epAction;
+const cue=['TITLE "Synthetic CUE"','FILE "not-read.wav" WAVE','TRACK 01 AUDIO','TITLE "云"','INDEX 01 00:00:00',
+  'TRACK 02 AUDIO','TITLE "海"','INDEX 01 00:01:37'].join('\r\n');
+const album=JSON.stringify({schema:'MuseWish/album/1',title:'合成 <cover>',sample_rate:44100,tracks:[
+  {title:'一',file:'synthetic-a.wav',start_frame:0},{title:'二',file:'synthetic-b.wav',start_frame:66150}]});
+async function choose(format){
+  const dt=new DataTransfer(), input=pick('[data-ep-descriptor]');
+  dt.items.add(new File([format==='cue'?cue:album],format==='cue'?'local.cue':'local.album.json'));
+  input.files=dt.files;
+  flushSync(()=>input.dispatchEvent(new Event('change',{bubbles:true})));
+  await until(()=>state()==='idle'&&!!find('[data-ep-prepare]'),'no review control');
+}
+async function run(){
+  const originalBoard=await get('storyboard/list'), baseline=await get('workspace');
+  const board={tabs:originalBoard.tabs,activeTabId:originalBoard.activeTabId};
+  let skew=0, reads=0, prepares=0, confirms=0, sideEffects=0, tamper=true, hold=false, resume;
+  const store=new StudioStore({initialWorkspace:baseline.workspace,now:()=>Date.now()+skew});
+  const offOrigin=createHostTransport({...DEFAULT_DSH_CLIENT_BRIDGE,apiBaseUrl:'https://other.invalid/comfy-scratch',authToken:'synthetic'});
+  check(!offOrigin.prepareEpDrafts&&!offOrigin.confirmEpDrafts,'cross-origin bridge can send a descriptor');
+  const base=document.createElement('base');base.href='https://other.invalid/';document.head.appendChild(base);
+  check(!createHostTransport().prepareEpDrafts,'changed base accepted');base.remove();
+  const envelope=(type,payload,seq)=>store.applyServerEnvelope({type,payload,seq,timestamp:'2026-01-12T00:00:00.000Z'});
+  envelope('snapshot',{workspace:baseline.workspace,workspaceRevision:baseline.workspaceRevision,storyboard:board},1);
+  const canvas=store.getSnapshot().workspace;
+  check(store.hasEpDraftReview&&canvas.gateMode==='auto_run'&&board.tabs.length===1,'missing live baseline');
+  const forbidden=()=>{sideEffects++;throw Error('unexpected side effect');};
+  Storage.prototype.setItem=forbidden;URL.createObjectURL=forbidden;store.manageStoryboard=forbidden;
+  window.fetch=async(input,options={})=>{
+    const target=new URL(input,document.baseURI),route=target.pathname;
+    if(target.origin!==location.origin||target.search||target.hash||options.mode!=='same-origin'||options.redirect!=='error')return forbidden();
+    if(route==='/comfy-scratch/api/storyboard/list'&&options.method==='GET'&&!options.body){reads++;return real(input,options);}
+    if(options.method!=='POST'||new Headers(options.headers).get('x-comfy-scratch-client')!=='1')return forbidden();
+    const body=JSON.parse(options.body);
+    if(route==='/comfy-scratch/api/storyboard/album-drafts/prepare'){
+      prepares++;
+      check(Object.keys(body).sort().join(',')==='activeTabId,descriptorBase64,format,workspaceId,workspaceRevision'&&
+        body.activeTabId===board.activeTabId&&body.workspaceId===canvas.workspaceId&&body.workspaceRevision===baseline.workspaceRevision&&
+        new TextDecoder().decode(Uint8Array.from(atob(body.descriptorBase64),c=>c.charCodeAt(0)))===(body.format==='cue'?cue:album),'incorrect descriptor wire');
+      const response=await real(input,options);check(response.status===200,'prepare rejected');
+      if(tamper){
+        tamper=false;const bad=await response.json();bad.rows[2].offset.ticks++;
+        return new Response(JSON.stringify(bad),{status:200,headers:{'content-type':'application/json'}});
+      }
+      if(hold){hold=false;await new Promise(resolve=>{resume=resolve;});}
+      return response;
+    }
+    if(route==='/comfy-scratch/api/storyboard/album-drafts/confirm'){
+      confirms++;
+      check(Object.keys(body).sort().join(',')==='confirmed,ticket'&&body.confirmed===true&&body.ticket&&
+        !host.textContent.includes(body.ticket)&&!JSON.stringify(store.getSnapshot()).includes(body.ticket),'ticket escaped or confirmation broadened');
+      const response=await real(input,options);check(response.status===201,'host did not append');
+      if(lost){await response.text();throw Error('synthetic lost receipt after durable append');}
+      return response;
+    }
+    return forbidden();
+  };
+  function View(){const snapshot=useSyncExternalStore(store.subscribe,store.getSnapshot,store.getSnapshot);
+    return <StorySheetWorkshopModal store={store} snapshot={snapshot} close={()=>root.unmount()}/>;}
+  const root=createRoot(host);
+  flushSync(()=>root.render(<View/>));pane('专辑套图预览');
+  const verify=async()=>{const before=prepares;click(pick('[data-ep-prepare]'),true);await until(()=>state()==='verified','no live verification');
+    check(prepares===before+1&&host.querySelectorAll('[data-ep-reviewed]').length===3&&
+      pick('[data-ep-scope]').textContent.includes('画布版本 '+baseline.workspaceRevision),'duplicate prepare or missing live scope');};
+  await choose('cue');
+  check(!prepares&&!confirms&&!reads&&!find('[data-ep-confirm]'),'selection contacted Host');
+  click(pick('[data-ep-prepare]'));await until(()=>state()==='failed','different rational offset accepted');
+  check(!find('[data-ep-confirm]'),'malformed review exposed confirmation');
+  await verify();check(pick('[data-ep-reviewed="02"]').textContent.includes('112/75'),'wrong CUE offset');
+  skew=120001;click(pick('[data-ep-confirm]'));skew=0;
+  await until(()=>state()==='stale','expired confirmation allowed');
+  await verify();flushSync(()=>envelope('storyboard_updated',structuredClone(board),2));
+  await until(()=>state()==='stale'&&!find('[data-ep-confirm]'),'same-size board did not invalidate');
+  await verify();await choose('album');check(!find('[data-ep-confirm]'),'file change retained old review');
+  await verify();click(pick('[data-ep-discard]'));check(!find('[data-ep-confirm]'),'cancel retained ticket');
+  hold=true;click(pick('[data-ep-prepare]'));await until(()=>!!resume,'no held request');
+  pane('BPM 卡点');pane('专辑套图预览');resume();await pause();
+  check(!find('[data-ep-confirm]')&&!find('[data-ep-rows]'),'late request revived closed preview');
+  await choose('album');await verify();
+  const changed={...board,tabs:[{...board.tabs[0],tabId:'different-shot'}],activeTabId:'different-shot'};
+  flushSync(()=>envelope('storyboard_updated',changed,3));
+  check(!find('[data-ep-confirm]')&&!find('[data-ep-rows]'),'active shot kept old local data');
+  flushSync(()=>envelope('storyboard_updated',structuredClone(board),4));
+  await choose('album');await verify();
+  check(!confirms&&!reads&&prepares===8&&pick('[data-ep-reviewed="02"]').textContent.includes('66150/44100')&&
+    !host.querySelector('cover')&&store.getSnapshot().storyboard.tabs.length===1,'preflight changed board or lost data');
+  click(pick('[data-ep-confirm]'),true);
+  await until(()=>state()===(lost?'unknown':'created'),'wrong confirmation outcome');
+  await pause();
+  const current=store.getSnapshot();
+  check(!find('[data-ep-confirm]')&&!find('[data-ep-prepare]')&&confirms===1&&reads===1&&!sideEffects,'duplicate write, refresh or extra effect');
+  check(current.workspace===canvas&&current.hostWorkspaceRevision===baseline.workspaceRevision&&current.storyboard.activeTabId===board.activeTabId&&
+    current.storyboard.tabs.length===4&&current.storyboard.tabs.slice(1).every(t=>t.workspace.gateMode==='review_first'&&t.status==='draft'),
+    'workbench not reconciled or activated drafts');
+  if(lost)check(pick('[data-ep-status]').textContent.includes('不要重复提交'),'ambiguous response treated as success');
+  root.unmount();store.dispose();
+  out.textContent='PASS D20 mounted: '+(lost?'lost receipt':'receipt')+', 1 confirm, 1 GET, 3 review-first drafts';
+}
+void run().catch(error=>{out.textContent='FAIL '+String(error?.message??error);});
+`;
+
+for (const lost of [false, true]) {
+  it.skipIf(!chrome)('mounts D20 explicit review against authenticated real Host in Chromium: '+(lost?'lost response':'normal response'), async () => {
+    const { createServer } = await import('node:http');
+    const { mkdir, readdir } = await import('node:fs/promises');
+    const { createDshHostAdapter, mountComfyScratchHost } = await import('../src/host/index.js');
+    const { buildPresetWorkspaceAst } = await import('../src/compiler/index.js');
+    const code = buildSync({ stdin:{contents:epReviewFixture,resolveDir:process.cwd(),loader:'tsx'},bundle:true,write:false,
+      format:'iife',platform:'browser',logLevel:'error',define:{'process.env.NODE_ENV':'"production"'} }).outputFiles[0]!.text;
+    const dir = mkdtempSync(join(tmpdir(),'comfy-ep-real-'));
+    const stateDir = join(dir,'plugin-state'), shared = join(dir,'shared'), file = join(stateDir,'storyboard-tabs.json');
+    const cookie = 'ep_fixture=synthetic', headers = { cookie };
+    let route: import('../src/dsh-ambient.js').WebRoute | undefined;
+    const ctx = {
+      webServer: { protocol:'http:', register(next:import('../src/dsh-ambient.js').WebRoute) { route=next;return ()=>{route=undefined;}; },getOrigin(){return null;} },
+      connection: { requestRejection({headers}: {headers:Record<string,unknown>}) {return headers.cookie===cookie?undefined:401;} },
+      tools: { register() {return ()=>{};} }, get(){return undefined;}, on(){return ()=>{};},
+      effect(fn:()=>void|(()=>void|Promise<void>)){return fn()??(()=>{});},
+    } as unknown as import('@deepseek-ai/cordis').Context;
+    const requests: string[] = [];
+    const server = createServer((req,res)=>{
+      if (req.url === '/index.html') {
+        res.writeHead(200,{'content-type':'text/html; charset=utf-8','set-cookie':cookie+'; HttpOnly; SameSite=Strict; Path=/',
+          'content-security-policy':"default-src 'none'; connect-src 'self'; script-src 'self'; style-src 'unsafe-inline'"});
+        res.end('<!doctype html><meta charset="utf-8"><body data-lost="'+lost+'"><div id="host"></div><pre id="result">starting</pre><script src="/fixture.js"></script>');return;
+      }
+      if(req.url==='/fixture.js'){res.writeHead(200,{'content-type':'text/javascript; charset=utf-8'}).end(code);return;}
+      if(req.url?.startsWith('/comfy-scratch/api/') && route){
+        requests.push(req.method+' '+req.url.slice('/comfy-scratch/api/'.length));
+        void route.handler(req,res);return;
+      }
+      res.writeHead(404).end();
+    });
+    let browser: Awaited<ReturnType<typeof chromeSocket>> | undefined;
+    let mounted: ReturnType<typeof mountComfyScratchHost> | undefined;
+    try {
+      await Promise.all([mkdir(stateDir),mkdir(shared)]);
+      const workspace = buildPresetWorkspaceAst('break_dimension_cinema_lighting',{workspaceId:'ep-canvas',gateMode:'auto_run'});
+      const original = {tabId:'ep-old',shotCode:'Old',titleZh:'Existing shot',notesZh:'unchanged',workspace,status:'draft',
+        lastJobId:null,lastGalleryEntryId:null,latestOutputUrl:null,updatedAt:'2026-01-12T00:00:00.000Z'} as const;
+      writeFileSync(file,JSON.stringify({activeTabId:original.tabId,tabs:[original]}));
+      mounted = mountComfyScratchHost(createDshHostAdapter(ctx,{
+        simulatorMode:'rx9070xt_twin',comfySharedDir:shared,defaultGateMode:'auto_run',
+      },{runtimeTempDir:dir}),{runtimeTempDir:dir});
+      await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+      const base = 'http://127.0.0.1:'+(server.address() as import('node:net').AddressInfo).port;
+      const get = async (path:string)=>(await fetch(base+'/comfy-scratch/api/'+path,{headers})).json();
+      expect((await fetch(base+'/comfy-scratch/api/workspace')).status).toBe(401);
+      const before = await get('storyboard/list'), oldCanvas = await get('workspace'), oldQueue = await get('queue');
+      expect(before.tabs).toHaveLength(1);
+      requests.length=0;
+      browser=await chromeSocket(dir);
+      const {targetId}=await browser.send('Target.createTarget',{url:'about:blank'});
+      const {sessionId}=await browser.send('Target.attachToTarget',{targetId,flatten:true});
+      await browser.send('Emulation.setDeviceMetricsOverride',{width:lost?460:1200,height:840,deviceScaleFactor:1,mobile:false},sessionId);
+      await browser.send('Page.navigate',{url:base+'/index.html'},sessionId);
+      let outcome='';
+      for(let attempt=0;attempt<400;attempt++){
+        const data=await browser.send('Runtime.evaluate',{expression:"document.getElementById('result')?.textContent",returnByValue:true},sessionId);
+        const value=(data.result as {value?:unknown}|undefined)?.value;
+        if(typeof value==='string')outcome=value;
+        if(/^(PASS |FAIL )/.test(outcome))break;
+        await browserDelay(50);
+      }
+      console.info(outcome);
+      expect(outcome).toBe('PASS D20 mounted: '+(lost?'lost receipt':'receipt')+', 1 confirm, 1 GET, 3 review-first drafts');
+      expect(requests).toEqual(['GET storyboard/list','GET workspace',...Array(8).fill('POST storyboard/album-drafts/prepare'),
+        'POST storyboard/album-drafts/confirm','GET storyboard/list']);
+      const persisted=JSON.parse(readFileSync(file,'utf8')) as import('../src/shared/types.js').StoryboardState;
+      expect(persisted.activeTabId).toBe(original.tabId);
+      expect(persisted.tabs[0]).toEqual(before.tabs[0]);
+      expect(persisted.tabs.slice(1).map(tab=>tab.titleZh)).toEqual(['合成 <cover>','一','二']);
+      for(const tab of persisted.tabs.slice(1)){
+        expect(tab).toMatchObject({status:'draft',lastJobId:null,lastGalleryEntryId:null,latestOutputUrl:null});
+        expect(tab.workspace).toMatchObject({gateMode:'review_first',detachedRootIds:[]});
+        expect(Object.keys(tab.workspace.blocks)).toEqual([tab.workspace.rootHatId]);
+        expect(tab.workspace.blocks[tab.workspace.rootHatId]).toMatchObject({kind:'hat_workflow_entry',params:{gateMode:'review_first'},inputs:{}});
+      }
+      expect(await get('workspace')).toEqual(oldCanvas);
+      expect((await get('queue')).jobs).toEqual(oldQueue.jobs);
+      expect(await readdir(shared)).not.toContain('exports');
+      expect(readFileSync(file,'utf8')).not.toMatch(/descriptorBase64|\.wav|\.cue|\.album\.json|ticket/);
+    } finally {
+      try { await browser?.close(); }
+      finally {
+        server.closeAllConnections();
+        if(server.listening)await new Promise<void>(resolve=>server.close(()=>resolve()));
+        await mounted?.dispose();
+        await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:175});
+      }
+    }
+  },45_000);
+}
