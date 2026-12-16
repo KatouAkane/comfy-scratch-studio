@@ -1,3 +1,5 @@
+import { normalizeDanbooruTags } from '../../compiler/presets.js';
+import { PromptSnippetShelf } from './PromptSnippetShelf.js';
 import { MacroBlockControls } from './MacroBlockControls.js';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
@@ -1029,12 +1031,10 @@ function renderBlockControls({
     case 'prompt_negative': {
       const isIllustriousMode = chainArch === 'illustrious' || block.arch === 'illustrious';
       const textVal = String(block.params.text ?? '');
-      const rawTags = Array.isArray(block.params.tags)
-        ? block.params.tags.map((t) => String(t))
-        : textVal
-            .split(/[,，\n]+/)
-            .map((t) => t.trim())
-            .filter(Boolean);
+      // Loaded recipes can store the subject and negative text outside the tag array.
+      // Matching the compiler avoids losing that text when the first tag edit rewrites both fields.
+      const storedTags = Array.isArray(block.params.tags) ? block.params.tags.map(String) : [];
+      const rawTags = isIllustriousMode ? normalizeDanbooruTags(storedTags,textVal) : storedTags;
 
       const wizard = block.kind==='prompt_positive' && <>
         <button type="button" data-director-tab="camera" className="cs-toolbar-btn">构图导演板 · 机位罗盘</button>
@@ -1045,7 +1045,7 @@ function renderBlockControls({
           : onUpdateParam(block.id,'text',next)}/></>;
       if (isIllustriousMode) {
         return (
-          <>{wizard}<DanbooruTagEditor
+          <>{wizard}<DanbooruTagEditor negative={block.kind==='prompt_negative'}
             inputId={`cs-${block.id}-tags`}
             tags={rawTags}
             autoFocus={shouldFocusPrompt}
@@ -1078,6 +1078,9 @@ function renderBlockControls({
             value={textVal}
             onChange={(e) => onUpdateParam(block.id, 'text', e.target.value)}
           />
+          {block.kind === 'prompt_negative' && <PromptSnippetShelf kind="negative" text={textVal}
+            onReplace={next=>onUpdateParam(block.id,'text',next)}
+            onInsert={(value,prefix)=>onUpdateParam(block.id,'text',(prefix?[value,textVal]:[textVal,value]).filter(Boolean).join(', '))}/>}
           {block.kind === 'prompt_negative' && effectiveArch === 'krea2' && (
             <div className="cs-inline-note">
               <UiIcon name="info" size={11} /> Krea 2 Turbo 锁定 cfg=1.0 时自动跳过负向引导以节省显存与算力
