@@ -1,3 +1,4 @@
+import { StorageLedger } from './StorageLedger.js';
 import { RemoteComputePanel } from './RemoteComputePanel.js';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
@@ -1407,6 +1408,7 @@ export function EnvironmentSetupDrawer({
           {/* ==================== TAB 4: FULL ENVIRONMENT DOCTOR & TWIN GPU SANDBOX ==================== */}
           {env.activeTab === 'inspect' && (
             <div className="cs-env-section">
+              <StorageLedger store={store}/>
               <div className="cs-env-inspect-actions">
                 <button
                   type="button"
