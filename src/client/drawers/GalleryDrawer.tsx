@@ -8,6 +8,45 @@ export interface GalleryDrawerProps {
   readonly snapshot: StudioStoreSnapshot;
 }
 
+// Render only the pages near the drawer viewport. The small placeholder keeps
+// the last measured height so scrolling back does not collapse the scroll range.
+const PAGE_SIZE = 8;
+function ArtworkPage({ entries, start, render, all }: {
+  entries: readonly GalleryArtworkRecord[];
+  start: number;
+  render: (entry: GalleryArtworkRecord) => React.ReactElement;
+  all: boolean;
+}) {
+  const page = React.useRef<HTMLDivElement>(null);
+  const [near, setNear] = useState(start === 0);
+  const [focused, setFocused] = useState(false);
+  const [height, setHeight] = useState(0);
+  const mounted = all || near || focused;
+  useEffect(() => {
+    const node = page.current;
+    if (!node || all) return;
+    if (typeof IntersectionObserver === 'undefined') { setNear(true); return; }
+    const observer = new IntersectionObserver(records => {
+      const current = records[records.length - 1];
+      if (!current) return;
+      if (!current.isIntersecting && node.querySelector('[data-gallery-entry]')) {
+        setHeight(Math.ceil(node.getBoundingClientRect().height));
+      }
+      setNear(current.isIntersecting);
+    }, { root: node.closest('.cs-gallery-body'), rootMargin: '720px 0px' });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [all]);
+  return <div ref={page} className="cs-gallery-grid" style={{gridColumn:'1 / -1', minWidth:0}}
+    role="group" tabIndex={mounted ? -1 : 0} aria-label={`第 ${start+1} 至 ${start+entries.length} 件作品`}
+    onFocusCapture={() => setFocused(true)}
+    onBlurCapture={e => { if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setFocused(false); }}>
+    {mounted ? entries.map(render) : <div aria-hidden="true"
+      style={{gridColumn:'1 / -1', height: height || entries.length * 380}}
+      />}
+  </div>;
+}
+
 function formatShortTime(iso: string): string {
   try {
     const d = new Date(iso);
@@ -35,6 +74,7 @@ export function GalleryDrawer({
   snapshot,
 }: GalleryDrawerProps): React.ReactElement | null {
   const gallery = snapshot.gallery;
+  const [showAll, setShowAll] = useState(false);
   const [dark,setDark]=useState(false);
   const [indices,pick]=useState<Record<string,number>>({});
   const [tolerance,setTolerance]=useState(28);
@@ -273,9 +313,14 @@ export function GalleryDrawer({
                 <label>去溢色 {strength.toFixed(2)}<input type="range" min={0} max={1} step={.05} value={strength} onChange={e=>setStrength(+e.target.value)}/></label>
                 <label>{lpi} LPI<input type="range" min={25} max={90} value={lpi} onChange={e=>setLpi(+e.target.value)}/></label>
                 <label><input type="checkbox" checked={preserveLineArt} onChange={e=>protectLines(e.target.checked)}/>保护线稿</label>
+                {filteredEntries.length > PAGE_SIZE && <button type="button" aria-pressed={showAll}
+                  onClick={() => setShowAll(old => !old)}>{showAll ? '按需显示作品' : '显示全部作品'}</button>}
                 <output>{message}</output>
               </div>
-              {filteredEntries.map((entry) => {
+              {Array.from({length: Math.ceil(filteredEntries.length / PAGE_SIZE)}, (_, page) => (
+                <ArtworkPage key={page} start={page * PAGE_SIZE} all={showAll}
+                  entries={filteredEntries.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)}
+                  render={(entry) => {
                 const index=indices[entry.entryId]??0;
                 const thumbUrl = store.resolveAssetUrl(entry.imageUrls[index] ?? '');
                 const isPinnedA = snapshot.stageCompare.pinnedAnchorA?.sourceId === entry.entryId;
@@ -454,7 +499,8 @@ export function GalleryDrawer({
                     </div>
                   </article>
                 );
-              })}
+              }} />
+              ))}
             </div>
           )}
         </div>
