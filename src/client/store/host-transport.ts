@@ -1,3 +1,4 @@
+import { epDraftTransport, epEndpoint } from './ep-draft-transport.js';
 import type {
   BatchSweepPreviewResult,
   BatchSweepSnapshot,
@@ -200,6 +201,7 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
   }
 
   return {
+    ...epDraftTransport(resolvedBridge),
     async fetchGalleryRecipe(entryId) {
       return (await checked(await fetchGet('api/gallery/recipe?entryId=' + encodeURIComponent(entryId)))).entry;
     },
@@ -747,6 +749,19 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
     },
     async storyboard(route,body={}){
       const url='api/storyboard/'+route;
+      // Same list endpoint, but never carry a descriptor, follow redirects or retry a confirmation.
+      if (route === 'list' && 'epDraftRefresh' in body && body.epDraftRefresh === true) {
+        if (!epEndpoint(resolvedBridge)) throw new Error('请在同源工作台更新分镜。');
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15_000);
+        try {
+          const res = await fetch(buildRuntimeApiUrl(resolvedBridge, url), {
+            method: 'GET', headers: readHeaders, mode: 'same-origin', cache: 'no-store', redirect: 'error', signal: controller.signal,
+          });
+          if (!res.ok || res.redirected) throw new Error('未能更新分镜。');
+          return await res.json();
+        } finally { clearTimeout(timer); }
+      }
       const resp=route==='list'?await fetchGet(url):await fetchWrite(url,'POST',JSON.stringify(body));
       return resp.json();
     },
