@@ -1,3 +1,4 @@
+import { PromptSnippetShelf } from './PromptSnippetShelf.js';
 import { useState } from 'react';
 import { normalizeDanbooruTags } from '../../compiler/presets.js';
 import { type ModelArch } from '../../shared/index.js';
@@ -13,12 +14,16 @@ export function composePromptSlots(arch: ModelArch, existing: string, values: re
 export function PromptSlotBuilder({arch, text, onApply}: {arch: ModelArch; text:string; onApply:(text:string)=>void}) {
   const [values,set] = useState(slots.map(()=>''));
   const tags = arch==='illustrious';
-  return <details className="cs-w4">
+  return <>
+  <details className="cs-w4">
     <summary>6 槽填空向导 · {tags?'英文标签':'自然语言'}</summary>
     {slots.map((label,i)=><label key={label}>{label}
       <input className="cs-well-input" placeholder={tags ? ['1girl','smile','red dress','garden','sunlight','highres'][i] : label}
         value={values[i]} onChange={e=>set(values.map((v,j)=>i===j?e.target.value:v))}/>
     </label>)}
     <button type="button" disabled={!values.some(v=>v.trim())} onClick={()=>onApply(composePromptSlots(arch,text,values))}>合并到提示词</button>
-  </details>;
+  </details>
+  {!tags && <PromptSnippetShelf kind="natural" text={text} onReplace={onApply}
+    onInsert={(value,prefix)=>onApply((prefix?[value,text]:[text,value]).filter(Boolean).join(', '))}/>}
+  </>;
 }
