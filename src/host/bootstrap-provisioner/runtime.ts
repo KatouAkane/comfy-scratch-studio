@@ -732,20 +732,27 @@ export class BootstrapRuntime {
             }
             expectedFullTotalLength = expectedBodyLen;
             expectedSliceBytes = expectedBodyLen;
-            await writeResumeMeta({
-              url,
-              finalUrl: resp.finalUrl,
-              etag: respEtag,
-              lastModified: respLastMod,
-              totalLength: expectedFullTotalLength,
-              expectedSha256,
-            });
           }
 
           const baseOffset = isPartial206 ? existingOffset : 0;
           let receivedInAttempt = 0;
           const maxModelBytes = 25 * GB;
-          const fh = await open(resumePath, isPartial206 ? 'a' : 'w');
+          // Attach the bounded reader before disk I/O. A short-lived connection can
+          // otherwise close while the sidecar is being persisted, losing its prefix.
+          const openResumeFile = async () => {
+            if (!isPartial206) {
+              await writeResumeMeta({
+                url,
+                finalUrl: resp.finalUrl,
+                etag: respEtag,
+                lastModified: respLastMod,
+                totalLength: expectedFullTotalLength,
+                expectedSha256,
+              });
+            }
+            return open(resumePath, isPartial206 ? 'a' : 'w');
+          };
+          let fh: Awaited<ReturnType<typeof open>> | undefined;
           try {
             for await (const chunk of readActiveChunks(resp, this.opts.idleChunkTimeoutMs ?? 25_000, params.signal)) {
               this.throwIfAborted(params.signal);
@@ -753,13 +760,17 @@ export class BootstrapRuntime {
               if (baseOffset + receivedInAttempt > maxModelBytes) {
                 throw new Error('权重文件超出 25GB 安全上限');
               }
+              fh ??= await openResumeFile();
+              this.throwIfAborted(params.signal);
               await fh.writeFile(chunk);
               const elapsedSec = Math.max(0.05, (this.now() - startedAtMs) / 1_000);
               const speedBps = Math.round(receivedInAttempt / elapsedSec);
               params.onBytesProgress(baseOffset + receivedInAttempt, speedBps);
             }
+            // Preserve the same length and binary validation for an empty body.
+            fh ??= await openResumeFile();
           } finally {
-            await fh.close().catch(() => {});
+            await fh?.close().catch(() => {});
             resp.dispose();
           }
 
