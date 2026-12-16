@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PanelProps } from '../scratch/LearningCoach.js';
 import type { AnimaticTextFilename } from '../store/studio-types.js';
 import { ComicEditor, download } from './ComicEditor.js';
+import { AnimaticStageCapture } from './AnimaticStageCapture.js';
 import { AlbumVisualPlanner } from './AlbumVisualPlanner.js';
 import { alignBpmTimeline, estimateBpmFromMp3, estimateBpmFromPcmMono, estimateBpmFromWav,
   parseBeatGridJson, timelineFiles, type Timeline } from '../../shared/bpm-analyzer.js';
@@ -186,8 +187,9 @@ export function StorySheetWorkshopModal({store,snapshot,close}:PanelProps & {clo
                 onClick={()=>downloadAnimatic('timeline.csv')}>CSV</button>
             </details>
           </div>
-          <p>仅导出文本；不录制影片。请选择已有完成成图的分镜。</p>
+          <p>上述按钮仅导出文本。请选择已有完成成图的分镜。</p>
         </section>
+        <AnimaticStageCapture store={store} snapshot={snapshot} shots={selected} timing={{ bpm, signature: sig, fps, counts: beats, grid }}/>
         <section><h3>剪辑场记 · 4k+1 帧</h3>
           {timeline.map(t=><p key={t.tabId} className="cs-mono">{t.shotCode} · {t.startSec.toFixed(3)} – {t.endSec.toFixed(3)} s · {t.frameCount} 帧</p>)}
         </section>
