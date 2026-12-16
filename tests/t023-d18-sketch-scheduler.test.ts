@@ -100,7 +100,7 @@ function setup() {
     return { params: { workspace, seedOverride: 10000 + sequence }, isCurrent: () => true,
       ...(opts.cleanup ? { cleanup: opts.cleanup } : {}) };
   });
-  return { scheduler, manager, simulator, calls, events, offer, workspace,
+  return { scheduler, manager, client, simulator, calls, events, offer, workspace,
     advance: (ms: number) => { now += ms; },
     gate: (mode: ExecutionGateMode) => { gateMode = mode; },
   };
@@ -200,6 +200,37 @@ describe('D18 shares the original queue and VRAM lifecycle in the loopback simul
       expect(h.events.some((e) => e.tag?.sequence === 3 && !!e.resultRef)).toBe(false);
     } finally {
       held.finish();
+    }
+  });
+
+  it('holds sketch staging until an already-running manual release finishes', async () => {
+    const h = setup();
+    await h.manager.ensureReady();
+    const releaseEntered = deferred();
+    const releaseFinish = deferred();
+    let prepared = false;
+    const recordedFree = h.client.freeMemory.bind(h.client);
+    h.client.freeMemory = async (args) => {
+      releaseEntered.finish();
+      await releaseFinish.promise;
+      return recordedFree(args);
+    };
+    const manual = h.scheduler.purgeNow('manual');
+    try {
+      await releaseEntered.promise;
+      expect(h.offer(1, { manual: true, beforePrepare: async () => { prepared = true; } }).accepted).toBe(true);
+      await h.scheduler.tick();
+      expect(prepared).toBe(false);
+      expect(h.scheduler.getSketchState()?.pendingCount).toBe(1);
+      expect(h.calls).toEqual([]);
+      releaseFinish.finish();
+      await manual;
+      await waitFor(() => h.events.some((e) => e.phase === 'succeeded' && e.tag?.sequence === 1));
+      expect(prepared).toBe(true);
+      expect(h.calls).toEqual(['free', 10001]);
+    } finally {
+      releaseFinish.finish();
+      await manual.catch(() => {});
     }
   });
 });
