@@ -1,3 +1,4 @@
+import { PromptSnippetShelf } from './PromptSnippetShelf.js';
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   DANBOORU_CATEGORY_LABELS_ZH,
@@ -10,6 +11,7 @@ import { UiIcon } from './UiIcons.js';
 
 export interface DanbooruTagEditorProps {
   readonly inputId?: string;
+  readonly negative?: boolean;
   readonly tags: readonly string[];
   readonly placeholder?: string;
   readonly autoFocus?: boolean;
@@ -95,6 +97,7 @@ export function detectDanbooruTagConflicts(tags: readonly string[]) {
 
 export function DanbooruTagEditor({
   inputId = 'cs-danbooru-tags',
+  negative = false;
   tags,
   placeholder = '输入标签，中文也行（如「马尾」），回车自动转成英文…',
   autoFocus,
@@ -131,7 +134,7 @@ export function DanbooruTagEditor({
 
   const showSuggestions = suggestOpen && suggestions.length > 0;
 
-  const pushTags = (pieces: readonly string[]): void => {
+  const pushTags = (pieces: readonly string[], prefix = false): void => {
     const next = [...tags];
     const seen = new Set(next.map((t) => splitWeightedTag(t).body.toLowerCase()));
     for (const piece of pieces) {
@@ -142,7 +145,7 @@ export function DanbooruTagEditor({
       seen.add(key);
       next.push(resolved);
     }
-    if (next.length !== tags.length) onChange(next);
+    if (next.length !== tags.length) onChange(prefix ? [...next.slice(tags.length), ...tags] : next);
   };
 
   const resetDraft = (): void => {
@@ -183,6 +186,7 @@ export function DanbooruTagEditor({
     showSuggestions && activeIndex >= 0 ? `${listboxId}-opt-${activeIndex}` : undefined;
 
   return (
+    <>
     <div
       className="cs-tag-editor"
       data-tag-editor="bilingual"
@@ -355,5 +359,9 @@ export function DanbooruTagEditor({
         中文直接打也行，回车自动换成英文标签 · 点胶囊加强权重 · ↑↓ 选联想词
       </div>
     </div>
+    <PromptSnippetShelf kind={negative ? 'negative' : 'tags'} text={tags.join(', ')}
+      onInsert={(value, prefix)=>pushTags(value.split(/[,，、\n]+/), prefix)}
+      onReplace={value=>onChange(value.split(/,\s*/).filter(Boolean))}/>
+    </>
   );
 }
