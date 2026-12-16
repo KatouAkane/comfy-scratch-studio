@@ -420,7 +420,18 @@ export interface EpDraftReceipt {
   readonly createdTabIds: readonly string[];
 }
 
+export const CSPACK_EXPORT_FILENAME = 'workspace.cspack.zip';
+export type CspackExportScope = EpDraftBaseline;
+export interface CspackExportReview {
+  readonly count: 1;
+  readonly scope: CspackExportScope;
+  readonly expiresAt: number;
+  readonly ticket: string;
+}
+
 export interface StudioTransport {
+  readonly prepareCspackExport?: (scope: CspackExportScope, signal: AbortSignal) => Promise<CspackExportReview>;
+  readonly confirmCspackExport?: (ticket: string, signal: AbortSignal) => Promise<Uint8Array<ArrayBuffer>>;
   readonly prepareEpDrafts?: (request: EpDraftPrepareRequest, signal: AbortSignal) => Promise<EpDraftReview>;
   readonly confirmEpDrafts?: (ticket: string) => Promise<EpDraftReceipt>;
   readonly exportAnimaticText?: (request: AnimaticTextRequest, signal: AbortSignal) => Promise<AnimaticTextFiles>;
