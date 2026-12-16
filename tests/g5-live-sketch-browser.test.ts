@@ -650,6 +650,11 @@ const byText=(selector,text)=>{
   check(node,'missing '+text);return node;
 };
 const byFile=name=>selectNode('[data-animatic-file="'+name+'"]');
+async function exactUtf8(blob, text){
+  // Blob.text() discards a UTF-8 BOM. Compare the actual CSV/download bytes, including the BOM.
+  const actual=new Uint8Array(await blob.arrayBuffer()), expected=new TextEncoder().encode(text);
+  return actual.length===expected.length&&actual.every((byte,index)=>byte===expected[index]);
+}
 function okResponse(index, extra=false){
   const {request,resolve}=requests[index];
   const {workspaceId:_id,workspaceRevision:_rev,...timing}=request;
@@ -699,7 +704,7 @@ async function run(){
   const expected=okResponse(2);
   await waitFor(()=>downloads.length===1,'expected a single manifest download');
   check(downloads[0].name==='animatic.json'&&downloads[0].blob.type==='application/json;charset=utf-8'&&
-    await downloads[0].blob.text()===expected['animatic.json'],'manifest Blob mismatch');
+    await exactUtf8(downloads[0].blob,expected['animatic.json']),'manifest Blob mismatch');
   check(JSON.parse(expected['animatic.json']).clock.beatUnitMs===250,'fixture lost MuseWish 6/8');
   click(byText('summary','其他文本格式'));
   for(const filename of ['timeline.json','timeline.srt','timeline.csv']){
@@ -709,7 +714,7 @@ async function run(){
     okResponse(previous+2);
     await waitFor(()=>downloads.length===previous+1,'missing or duplicate text download');
     const item=downloads.at(-1);
-    check(item.name===filename&&await item.blob.text()===expected[filename],'wrong single-file text');
+    check(item.name===filename&&await exactUtf8(item.blob,expected[filename]),'wrong single-file bytes: '+filename);
   }
   click(firstButton);
   await waitFor(()=>requests.length===7,'missing cancellation request');
