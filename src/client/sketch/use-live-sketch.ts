@@ -110,7 +110,7 @@ export class SketchSessionController {
           throw new Error('stale sketch scope');
         }
         return this.ports.offer({ action: 'submit_sketch_frame', ...aim, ...encoded, trigger,
-          ...(trigger === 'manual' && session.scope.gate === 'review_first' ? { userApproved: true as const } : {}) });
+          ...(trigger === 'manual' ? { userApproved: true as const } : {}) });
       },
       (reply, aim) => {
         const session = this.session;
