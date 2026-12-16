@@ -158,16 +158,13 @@ export function WorkflowDoctorDrawer({
 
   const handleFilesSelected = async (files: FileList | null): Promise<void> => {
     const file = files?.[0];
-    if (!file) return;
+    if (!file || store.isApplyingInspectedWorkflow) return;
     if (/\.csrecipe\.json$/i.test(file.name)) {
+      store.setWorkflowDoctorJsonDraft('');
       if (file.size>524288) {store.notifyStatus('配方超过 512 KB');return;}
       return store.recipe(await file.text());
     }
-    const ab = await file.arrayBuffer();
-    await store.inspectWildWorkflowInput({
-      filename: file.name,
-      bytes: new Uint8Array(ab),
-    });
+    await store.inspectWildWorkflowInput({ filename: file.name, file });
   };
 
   const handleInspectPastedJson = async (): Promise<void> => {
@@ -188,6 +185,8 @@ export function WorkflowDoctorDrawer({
   };
 
   const report = workflowDoctor.report;
+  const applicationBlock = store.workflowDoctorApplyBlockReason;
+  const busy = workflowDoctor.isInspecting || store.isApplyingInspectedWorkflow;
 
   return (
     <div
@@ -304,7 +303,7 @@ export function WorkflowDoctorDrawer({
               <button
                 type="button"
                 data-action="pick-workflow-file"
-                disabled={workflowDoctor.isInspecting}
+                disabled={busy}
                 className="cs-run-btn cs-run-btn--ready"
                 onClick={() => fileInputRef.current?.click()}
               >
@@ -323,7 +322,7 @@ export function WorkflowDoctorDrawer({
               <button
                 type="button"
                 data-action="load-sample-wild-workflow"
-                disabled={workflowDoctor.isInspecting}
+                disabled={busy}
                 className="cs-pill cs-pill--action"
                 title="加载一份含裸解码、潜空间二遍采样、CFG 3.5 与 .ckpt 权重的典型 4090 野生工作流体验自动清洗"
                 onClick={() => void handleLoadSampleWild4090()}
@@ -346,7 +345,7 @@ export function WorkflowDoctorDrawer({
                   <button
                     type="button"
                     data-action="submit-pasted-workflow"
-                    disabled={!workflowDoctor.jsonDraftText.trim() || workflowDoctor.isInspecting}
+                    disabled={!workflowDoctor.jsonDraftText.trim() || busy}
                     className="cs-run-btn cs-run-btn--ready"
                     onClick={() => void handleInspectPastedJson()}
                   >
@@ -461,6 +460,13 @@ export function WorkflowDoctorDrawer({
                 )}
               </div>
 
+              {report.decompileReview && (
+                <p className="cs-wf-meta-strip" aria-label="只读节点摘要">
+                  已识别积木 {report.decompileReview.counts.recognizedBlocks} · 未验证节点 {report.decompileReview.counts.unverifiedNodes}。
+                  这是只读、规范化的节点摘要，不是原始工作流。
+                </p>
+              )}
+              {applicationBlock && <p role="status">{applicationBlock}</p>}
               <div className="cs-wf-cta-bar">
                 {report.extracted.missingCustomNodeIds.includes('comfyui_gguf') && (
                   <button
@@ -480,7 +486,8 @@ export function WorkflowDoctorDrawer({
                   type="button"
                   data-action="apply-sanitized-workflow"
                   className="cs-run-btn cs-run-btn--ready cs-wf-apply-btn"
-                  onClick={() => store.applyInspectedWorkflowToCanvas()}
+                  disabled={applicationBlock !== null}
+                  onClick={() => void store.applyInspectedWorkflowToCanvas()}
                 >
                   <UiIcon name="check" size={13} />
                   <span>清洗并导入积木画布（先审再跑 · 支持 Ctrl+Z 撤回）</span>
