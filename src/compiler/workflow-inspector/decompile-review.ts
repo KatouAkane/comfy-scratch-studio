@@ -24,6 +24,8 @@ export interface WorkflowReviewSourceOptions {
   readonly litegraph?: CapturedLiteGraphReview;
   /** Labels alone never establish weight or runtime authority. */
   readonly validatedIllustriousProjection?: boolean;
+  /** Confirmed changes in the separately sanitized workspace, never outgoing metadata. */
+  readonly legacyKreaRemediation?: { readonly removedLoraNames: ReadonlySet<string> };
 }
 
 interface ActiveReviewGraph {
@@ -198,6 +200,80 @@ function canonicalBlocks(g: ActiveReviewGraph, opts: WorkflowReviewSourceOptions
   return { blocks, auxiliaries };
 }
 
+/**
+ * A bounded legacy Krea source may contain recognized settings which the ordinary sanitizer
+ * removes or replaces. Attest only this exact built-in chain, never run its original nodes.
+ */
+function legacyKreaBlocks(g: ActiveReviewGraph, opts: WorkflowReviewSourceOptions) {
+  const blocks = new Map<number, WorkflowReviewBlockKind>();
+  const auxiliaries = new Map<number, WorkflowReviewAuxiliaryRole>();
+  const result = { blocks, auxiliaries };
+  if (!opts.legacyKreaRemediation || g.order.length !== g.nodes.length || g.danglingLinks ||
+      g.nodes.length < 4 || g.nodes.length > 6) return result;
+
+  const target = (id: number, field: string): number | null => {
+    const pair = link(g.nodes[id]?.inputs[field]);
+    return pair?.[1] === 0 ? g.index.get(pair[0]) ?? null : null;
+  };
+  const match = (id: number | null, kind: string, keys: readonly string[]) => {
+    const n = id === null ? undefined : g.nodes[id];
+    return n?.class_type === kind && hasOnly(n, keys) ? n : undefined;
+  };
+  const outputs = g.nodes.flatMap((n, id) => n.class_type === 'SaveImage' ? [id] : []);
+  if (outputs.length !== 1) return result;
+  const output = outputs[0]!;
+  const sink = match(output, 'SaveImage', ['images', 'filename_prefix']);
+  if (!sink || (sink.inputs.filename_prefix !== undefined && typeof sink.inputs.filename_prefix !== 'string')) {
+    return result;
+  }
+  const decode = target(output, 'images');
+  if (decode === null || !match(decode, 'VAEDecode', ['samples'])) return result;
+  let primary = target(decode, 'samples');
+  if (primary === null) return result;
+
+  const validSettings = (node: ComfyNodeSpec): boolean =>
+    typeof node.inputs.steps === 'number' && Number.isInteger(node.inputs.steps) &&
+    node.inputs.steps >= 1 && node.inputs.steps <= 150 &&
+    typeof node.inputs.cfg === 'number' && Number.isFinite(node.inputs.cfg) &&
+    node.inputs.cfg >= 0 && node.inputs.cfg <= 20;
+  const normalized: [number, WorkflowReviewAuxiliaryRole][] = [];
+  const tail = match(primary, 'KSampler', ['latent_image', 'steps', 'cfg']);
+  if (tail && validSettings(tail)) {
+    const first = target(primary, 'latent_image');
+    if (first === null) return result;
+    normalized.push([primary, 'legacy_collapsed_sampler']);
+    primary = first;
+  }
+  const sampler = match(primary, 'KSampler', ['model', 'seed', 'steps', 'cfg']);
+  if (!sampler || !validSettings(sampler) || typeof sampler.inputs.seed !== 'number' ||
+      !Number.isSafeInteger(sampler.inputs.seed) || sampler.inputs.seed < 0) return result;
+  let loader = target(primary, 'model');
+  if (loader === null) return result;
+  const lora = match(loader, 'LoraLoader', ['model', 'lora_name']);
+  if (lora) {
+    const name = lora.inputs.lora_name;
+    if (typeof name !== 'string' || !/^[A-Za-z0-9_. -]{1,160}$/.test(name) ||
+        !/\.(?:ckpt|pt|pickle)$/i.test(name) || !opts.legacyKreaRemediation.removedLoraNames.has(name)) {
+      return result;
+    }
+    const base = target(loader, 'model');
+    if (base === null) return result;
+    normalized.push([loader, 'legacy_removed_lora']);
+    loader = base;
+  }
+  const model = match(loader, 'UNETLoader', ['unet_name']);
+  if (!model || (model.inputs.unet_name !== 'krea2_turbo_fp8_scaled.safetensors' &&
+      model.inputs.unet_name !== 'krea2_turbo_nvfp4.safetensors')) return result;
+  // No disconnected extras, unknown nodes, dangling edges, or untrusted dependencies can join this path.
+  if (4 + normalized.length !== g.nodes.length) return result;
+  blocks.set(loader, 'model_krea2_loader');
+  blocks.set(primary, 'sampler_single_pass');
+  blocks.set(decode, 'vae_unified_codec');
+  blocks.set(output, 'image_output_stage');
+  for (const [id, role] of normalized) auxiliaries.set(id, role);
+  return result;
+}
+
 function scalars(n: ComfyNodeSpec): WorkflowReviewScalar[] {
   const out: WorkflowReviewScalar[] = [];
   for (const key of SCALAR_KEYS) {
@@ -302,7 +378,7 @@ export function buildWorkflowDecompileReview(
   if (opts.litegraph?.exceedsBudget || rawGraph && !graph) return limited();
   if (!graph) return { ...limited(), status: 'opaque', provenance: offer };
 
-  const plausible = canonicalBlocks(graph, opts);
+  const plausible = opts.legacyKreaRemediation ? legacyKreaBlocks(graph, opts) : canonicalBlocks(graph, opts);
   const known = new Set([...plausible.blocks.keys(), ...plausible.auxiliaries.keys()]);
   const capsules = opaqueCapsules(graph, known);
   if (!capsules) return limited();
