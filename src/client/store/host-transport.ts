@@ -12,6 +12,8 @@ import type {
   ExecutionGateMode,
   GalleryArtworkRecord,
   HealthSnapshotPayload,
+  LiveSketchResult,
+  OfferLiveSketchFrameResult,
   HydratedModelPackCard,
   InstalledCustomNodeStatus,
   LoraDownloadResultPayload,
@@ -629,6 +631,14 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
         readonly error?: string;
       };
     },
+    async configureLiveSketch(request) {
+      const resp = await fetchWrite('api/workspace', 'PUT', JSON.stringify(request));
+      return (await resp.json()) as LiveSketchResult;
+    },
+    async offerLiveSketchFrame(request) {
+      const resp = await fetchWrite('api/queue/submit', 'POST', JSON.stringify(request));
+      return (await resp.json()) as OfferLiveSketchFrameResult;
+    },
     async inspectWorkflow(params) {
       const resp = await fetchWrite('api/workflow/inspect', 'POST', JSON.stringify(params));
       return (await resp.json()) as {
@@ -855,6 +865,7 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
         'custom_nodes_progress',
         'env_updated',
         'workflow_inspected',
+        'sketch_state',
         'storyboard_updated',
         'gallery_updated',
         'sweep_updated',
