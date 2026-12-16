@@ -777,6 +777,7 @@ export type SseEventType =
   | 'custom_nodes_progress'
   | 'env_updated'
   | 'workflow_inspected'
+  | 'sketch_state'
   | 'macros_updated'
   | 'storyboard_updated'
   | 'gallery_updated'
