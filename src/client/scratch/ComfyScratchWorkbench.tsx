@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { resolveHardwareTierId } from '../../compiler/index.js';
 import { collectActiveWorkflowTopology } from '../../compiler/guardrails.js';
 import { expandCustomMacroGroups } from '../../compiler/macro-expander.js';
@@ -51,6 +51,9 @@ import { StoryboardTabsBar } from './StoryboardTabsBar.js';
 import { StorySheetWorkshopModal } from '../workshop/StorySheetWorkshopModal.js';
 import { getLearningModeContext } from './LearningMode.js';
 import { stripEmoji, stripLeadingEmoji } from './display-copy.js';
+import { LiveSketchPad } from '../sketch/LiveSketchPad.js';
+import { LiveSketchPreview } from '../sketch/LiveSketchPreview.js';
+import { useLiveSketch } from '../sketch/use-live-sketch.js';
 
 export interface ComfyScratchWorkbenchProps {
   readonly mode: 'right-dock' | 'main-wide';
@@ -180,6 +183,7 @@ export function ComfyScratchWorkbench({
 }: ComfyScratchWorkbenchProps): React.ReactElement {
   const store = injectedStore ?? getSharedStudioStore();
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  const { session: sketchSession, view: sketch, gate: sketchGate, canPreview: sketchCanPreview } = useLiveSketch(store, snapshot);
   const [dragSession, setDragSession] = useState<DragSessionState | null>(null);
   const [paletteOpenInCompact, setPaletteOpenInCompact] = useState(false);
   const [stageCollapsedInDock, setStageCollapsedInDock] = useState(false);
@@ -199,6 +203,16 @@ export function ComfyScratchWorkbench({
   const broadcastRef = useRef<StageBroadcastBridge | null>(null);
 
   const root = useRef<HTMLDivElement>(null);
+  const sketchHadFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (sketch.open) {
+      sketchHadFocus.current = true;
+      root.current?.querySelector<HTMLElement>('[data-sketch-canvas]')?.focus();
+    } else if (sketchHadFocus.current) {
+      sketchHadFocus.current = false;
+      root.current?.querySelector<HTMLElement>('[data-action="open-run-menu"],[data-action="fix-guardrails"]')?.focus();
+    }
+  }, [sketch.open]);
   const [director,setDirector]=useState<DirectorTab>();
   const [dialog,setDialog] = useState<'search'|'doctor'|'workshop'>();
   const [peek,setPeek] = useState(false);
@@ -357,7 +371,7 @@ export function ComfyScratchWorkbench({
       if (target && target !== document.body && !el.contains(target)) return;
       if (dialog && e.key==='Escape') { setDialog(undefined); return; }
       if (hasModalDrawerOpen || saveFormOpen || el.querySelector('[role="dialog"]')) return;
-      if (target?.closest('input,textarea,select,[contenteditable]')) return;
+      if (target?.closest('input,textarea,select,[contenteditable],[data-sketch-panel]')) return;
       if (e.code==='Space' && !target?.closest('button,summary') && !paletteOpenInCompact && !computeMenuOpen && !runMenuOpen) {
         e.preventDefault();setPeek(true);return;
       }
@@ -371,8 +385,10 @@ export function ComfyScratchWorkbench({
       if (e.key==='Enter') {
         e.preventDefault();
         const current=store.getSnapshot();
-        if (!e.repeat && current.compiled.ok && !current.isSubmitting && !current.training.open && !current.lora.open)
+        if (!e.repeat && current.compiled.ok && !current.isSubmitting && !current.training.open && !current.lora.open) {
+          if (sketch.open) sketchSession.closePanel();
           void store.submitGenerate();
+        }
         else if (!current.compiled.ok) store.notifyStatus('请先解决主链阻断项');
         return;
       }
@@ -398,7 +414,7 @@ export function ComfyScratchWorkbench({
       window.removeEventListener('keyup',up);
       window.removeEventListener('blur',reset);
     };
-  }, [store,dialog,hasModalDrawerOpen,saveFormOpen,paletteOpenInCompact,computeMenuOpen,runMenuOpen]);
+  }, [store,dialog,hasModalDrawerOpen,saveFormOpen,paletteOpenInCompact,computeMenuOpen,runMenuOpen,sketch.open,sketchSession]);
 
   const { workspace, compiled, health, idleState } = snapshot;
   const activeTier = useMemo(
@@ -492,14 +508,15 @@ export function ComfyScratchWorkbench({
       data-cs-arch={activeChainArch}
       data-cs-tier={activeTier}
       data-cs-learning={snapshot.learningMode ? 'on' : 'off'}
+      data-live-sketch-open={sketch.open ? 'true' : undefined}
       onDragEnter={(e) => {
-        if (!hasExternalFilePayload(e) || hasModalDrawerOpen) return;
+        if (sketch.open || !hasExternalFilePayload(e) || hasModalDrawerOpen) return;
         e.preventDefault();
         fileDragDepthRef.current += 1;
         setExternalFileDragOver(true);
       }}
       onDragOver={(e) => {
-        if (!hasExternalFilePayload(e) || hasModalDrawerOpen) return;
+        if (sketch.open || !hasExternalFilePayload(e) || hasModalDrawerOpen) return;
         e.preventDefault();
       }}
       onDragLeave={(e) => {
@@ -510,7 +527,7 @@ export function ComfyScratchWorkbench({
         }
       }}
       onDrop={(e) => {
-        if (!hasExternalFilePayload(e) || hasModalDrawerOpen) return;
+        if (sketch.open || !hasExternalFilePayload(e) || hasModalDrawerOpen) return;
         fileDragDepthRef.current = 0;
         setExternalFileDragOver(false);
         const droppedFile = e.dataTransfer?.files?.[0];
@@ -846,7 +863,10 @@ export function ComfyScratchWorkbench({
                   className={`cs-run-btn cs-run-btn--split-main ${
                     warnCount > 0 ? 'cs-run-btn--warn' : 'cs-run-btn--ready'
                   }`}
-                  onClick={() => void store.submitGenerate('normal')}
+                  onClick={() => {
+                    if (sketch.open) sketchSession.closePanel();
+                    void store.submitGenerate('normal');
+                  }}
                 >
                   <UiIcon name="play" size={11} />
                   <span>
@@ -864,7 +884,7 @@ export function ComfyScratchWorkbench({
                   className={`cs-run-btn cs-run-btn--split-idle ${
                     warnCount > 0 ? 'cs-run-btn--warn' : 'cs-run-btn--ready'
                   }`}
-                  title="展开连抽、X/Y 参数对比网格与闲时队列"
+                  title="展开连抽、X/Y 参数对比网格、草图与闲时队列"
                   aria-label="展开生成与批量连抽菜单"
                   aria-expanded={runMenuOpen}
                   aria-haspopup="menu"
@@ -899,6 +919,7 @@ export function ComfyScratchWorkbench({
                     disabled={snapshot.sweep.activeSweep?.status === 'running'}
                     onClick={() => {
                       setRunMenuOpen(false);
+                      if (sketch.open) sketchSession.closePanel();
                       void store.quickSeedDraw(cnt, 'normal');
                     }}
                   >
@@ -934,10 +955,30 @@ export function ComfyScratchWorkbench({
                 <button
                   type="button"
                   role="menuitem"
+                  data-action="open-live-sketch"
+                  className="cs-run-menu-item"
+                  onClick={() => {
+                    setRunMenuOpen(false);
+                    setPaletteOpenInCompact(false);
+                    setPeek(false);
+                    sketchSession.openPanel();
+                  }}
+                >
+                  <UiIcon name="brush" size={13} />
+                  <div className="cs-run-menu-text">
+                    <strong>草图画板…</strong>
+                    <span>先在本地绘制，再选择单帧预览或开启实时预览</span>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
                   data-action="enqueue-idle"
                   className="cs-run-menu-item"
                   onClick={() => {
                     setRunMenuOpen(false);
+                    if (sketch.open) sketchSession.closePanel();
                     void store.submitGenerate('idle');
                   }}
                 >
@@ -1257,12 +1298,17 @@ export function ComfyScratchWorkbench({
       {/* 3. Adaptive Workbench Body:
           - Narrow (<780px / right-dock): Top Resizable Preview Stage + Bottom Scratch Canvas
           - Wide (>=780px / main-wide or fullscreen): Left Palette + Center Scratch Canvas + Right Preview Stage */}
-      <div className="cs-workbench-body">
+      <div className="cs-workbench-body" style={sketch.open ? {
+        gridTemplateAreas: '"canvas stage"',
+        gridTemplateColumns: 'minmax(0,1fr) minmax(300px,41%)',
+      } : undefined}>
         <div
-          className={`cs-stage-host ${stageCollapsedInDock ? 'cs-stage-host--collapsed' : ''}`}
-          style={{ '--cs-dock-stage-h': `${dockStageHeight}px` } as React.CSSProperties}
+          className={`cs-stage-host ${!sketch.open && stageCollapsedInDock ? 'cs-stage-host--collapsed' : ''}`}
+          style={{ '--cs-dock-stage-h': sketch.open ? '224px' : `${dockStageHeight}px` } as React.CSSProperties}
         >
-          <PreviewStagePanel peek={peek} onDoctor={()=>setDialog('doctor')}
+          {sketch.open ? <LiveSketchPreview variant={mode === 'right-dock' ? 'dock' : 'wide'}
+            phase={sketch.phase} image={sketch.image} previous={sketch.previous} detail={sketch.detail} />
+          : <PreviewStagePanel peek={peek} onDoctor={()=>setDialog('doctor')}
             variant={mode === 'right-dock' ? 'dock' : 'wide'}
             store={store}
             snapshot={snapshot}
@@ -1272,8 +1318,8 @@ export function ComfyScratchWorkbench({
             onPopoutWindow={handlePopoutStage}
             {...(onToggleFullscreen ? { onToggleFullscreen } : {})}
             onSelectJobBroadcast={(jobId) => broadcastRef.current?.selectJob(jobId)}
-          />
-          {!stageCollapsedInDock && (
+          />}
+          {!sketch.open && !stageCollapsedInDock && (
             <div
               className="cs-stage-resizer"
               role="separator"
@@ -1287,7 +1333,7 @@ export function ComfyScratchWorkbench({
           )}
         </div>
 
-        <div
+        {!sketch.open && <div
           className={`cs-palette-host ${
             !paletteOpenInCompact ? 'cs-palette-host--collapsed-narrow' : ''
           } ${paletteOpenInCompact ? 'cs-palette-host--sheet-open' : ''}`}
@@ -1309,9 +1355,9 @@ export function ComfyScratchWorkbench({
               })
             }
           />
-        </div>
+        </div>}
 
-        {paletteOpenInCompact && (
+        {!sketch.open && paletteOpenInCompact && (
           <div
             className="cs-palette-scrim"
             aria-hidden="true"
@@ -1320,13 +1366,34 @@ export function ComfyScratchWorkbench({
         )}
 
         <div className="cs-canvas-host">
-          <ScratchCanvas
+          {sketch.open ? <LiveSketchPad
+            variant={mode === 'right-dock' ? 'dock' : 'wide'}
+            canRequestPreview={sketchCanPreview && !sketch.starting}
+            liveEnabled={sketch.mode === 'live'}
+            onChange={sketchSession.change}
+            onManualPreview={sketchSession.manualPreview}
+            onClose={sketchSession.closePanel}
+            sessionControls={<div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', fontSize: 12 }}>
+              {sketchGate === 'auto_run' ? <button
+                type="button"
+                data-sketch-live=""
+                aria-pressed={sketch.mode === 'live'}
+                disabled={!sketchCanPreview || sketch.starting}
+                style={{ background: 'var(--cs-surface-elevated)', color: 'var(--cs-text-primary)', borderRadius: 6,
+                  border: '1px solid var(--cs-border-strong)', padding: '4px 8px', minHeight: 30 }}
+                onClick={sketch.mode === 'live' ? sketchSession.stopLive : sketchSession.startLive}
+              >{sketch.mode === 'live' ? '停止实时预览' : '允许本机实时预览'}</button> : null}
+              <span>{!sketchCanPreview ? '当前只能本地绘制；预览需已同步的安全本机工作区。'
+                : sketchGate === 'review_first' ? '先审模式：每次只有你点击刷新才预览本帧。'
+                : '开启后仅预览接下来的修改；不会安装模型。'}</span>
+            </div>}
+          /> : <ScratchCanvas
             store={store}
             snapshot={snapshot}
             externalDrag={dragSession}
             onUpdateExternalDrag={setDragSession}
             onStartBlockDrag={(block, e) => setDragSession(createBlockDragSession(block, e))}
-          />
+          />}
         </div>
       </div>
 
