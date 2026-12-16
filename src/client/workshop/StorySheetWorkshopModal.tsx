@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PanelProps } from '../scratch/LearningCoach.js';
-import type { AnimaticTextFilename } from '../store/studio-types.js';
+import { CSPACK_EXPORT_FILENAME, type AnimaticTextFilename } from '../store/studio-types.js';
 import { ComicEditor, download } from './ComicEditor.js';
 import { AnimaticStageCapture } from './AnimaticStageCapture.js';
 import { AlbumVisualPlanner } from './AlbumVisualPlanner.js';
@@ -26,6 +26,76 @@ async function measure(file:File){
     finally {await ctx.close();}
   }
   return (/\.wav$/i.test(file.name)?estimateBpmFromWav:estimateBpmFromMp3)(new Uint8Array(bytes));
+}
+
+function CspackDownloadPanel({store, snapshot}:PanelProps) {
+  type Preview = Awaited<ReturnType<typeof store.reviewCspackExport>>;
+  type Session = { controller: AbortController; preview?: Preview; confirming: boolean };
+  const session = useRef<Session|null>(null);
+  const [phase, setPhase] = useState<'idle'|'checking'|'review'|'sending'|'sent'|'failed'>('idle');
+  const [scope, setScope] = useState<Preview['scope']>();
+  const available = store.hasCspackExport;
+
+  function clear() {
+    session.current?.controller.abort();
+    session.current = null;
+  }
+  useEffect(() => {
+    clear();
+    setScope(undefined);
+    setPhase('idle');
+    return clear;
+  }, [store, snapshot.workspace, snapshot.storyboard, snapshot.hostWorkspaceRevision, snapshot.localWorkspaceVersion, available]);
+
+  const current = (item:Session) => session.current === item && !item.controller.signal.aborted;
+  function abandon() { clear(); setScope(undefined); setPhase('idle'); }
+  function prepare() {
+    if (!available || session.current) return;
+    const item: Session = { controller: new AbortController(), confirming: false };
+    session.current = item;
+    setPhase('checking');
+    void store.reviewCspackExport(item.controller.signal).then(preview => {
+      if (!current(item)) return;
+      item.preview = preview;
+      setScope(preview.scope);
+      setPhase('review');
+    }).catch(() => {
+      if (current(item)) { clear(); setScope(undefined); setPhase('failed'); }
+    });
+  }
+  function confirm() {
+    const item = session.current, preview = item?.preview;
+    if (!item || !preview || item.confirming || !current(item)) return;
+    item.confirming = true;
+    setPhase('sending');
+    void store.confirmCspackDownload(preview, true, item.controller.signal).then(bytes => {
+      if (!current(item)) return;
+      download(CSPACK_EXPORT_FILENAME, new Blob([bytes], {type:'application/zip'}));
+      clear();
+      setScope(undefined);
+      setPhase('sent');
+    }).catch(() => {
+      if (current(item)) { clear(); setScope(undefined); setPhase('failed'); }
+    });
+  }
+
+  const active = snapshot.storyboard?.tabs.find(t=>t.tabId===snapshot.storyboard?.activeTabId);
+  const status = phase==='checking'?'正在核对当前画布…':phase==='sending'?'正在验证下载字节…':
+    phase==='sent'?'已发起配方包下载。':phase==='failed'?'配方包核对失败或已失效，未下载。':null;
+  return <section aria-label="当前画布配方包" data-cspack-action={available?phase:'unavailable'}>
+    <h3>当前画布配方包</h3>
+    {available ? <>
+      <p>只下载当前画布的一份内置配方，包含提示词和积木设置。不包含图片、权重或本地路径，不会启动任务。</p>
+      {(phase==='idle'||phase==='sent'||phase==='failed') &&
+        <button type="button" data-cspack-prepare onClick={prepare} disabled={!active}>核对当前画布</button>}
+      {scope && phase==='review' && <p data-cspack-scope>当前分镜 {active?.titleZh} · 画布版本 {scope.workspaceRevision} · 1 份配方（先审后跑）</p>}
+      {scope && phase==='review' &&
+        <button type="button" data-cspack-confirm onClick={confirm}>确认下载 .cspack.zip</button>}
+      {(phase==='checking'||phase==='review'||phase==='sending') &&
+        <button type="button" data-cspack-cancel onClick={abandon}>取消配方包下载</button>}
+      {status && <output aria-live="polite" data-cspack-status>{status}</output>}
+    </> : <p>配方包下载仅在支持完整性校验的同源网页工作台可用。</p>}
+  </section>;
 }
 
 export function StorySheetWorkshopModal({store,snapshot,close}:PanelProps & {close:()=>void}){
@@ -120,6 +190,7 @@ export function StorySheetWorkshopModal({store,snapshot,close}:PanelProps & {clo
     <header className="cs-sheet-row"><strong>设定卡与漫格卡点</strong><button onClick={close}>关闭</button></header>
     <nav className="cs-sheet-row">{pages.map((label,i)=><button key={i} ref={el=>el?.toggleAttribute('autofocus',i===0)}
       aria-pressed={page===i} onClick={()=>{go(i);report('');}}>{label}</button>)}</nav>
+    <CspackDownloadPanel store={store} snapshot={snapshot}/>
     <fieldset disabled={busy||page===3} hidden={page===3} style={page===3?{display:'none'}:undefined}>
       <details><summary>已选 {selected.length} 镜 · 可用成图 {finished.length} 张</summary>
         {tabs?.map(t=><label key={t.tabId}><input type="checkbox" checked={ids.includes(t.tabId)}
