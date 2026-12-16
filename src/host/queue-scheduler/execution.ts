@@ -1,3 +1,4 @@
+import { compileLiveSketchPreviewOnHost } from '../../compiler/compile.js';
 import { requestLoopbackRelease } from '../loopback-federation.js';
 import { expandCustomMacroGroups } from '../../compiler/macro-expander.js';
 import { isVideo, videoDiagnostics } from '../../compiler/motion.js';
@@ -77,6 +78,13 @@ import { type InternalJobEntry, type ActiveRunControl } from "./contracts.js";
 import { verifyPromptGgufAssetsOnDisk, verifyCreativeWeights, adaptComfyPromptForRealBackend } from "./runtime-helpers.js";
 import { QueueSchedulerIdle } from "./idle-lifecycle.js";
 
+/** Verify the trusted preview compiler's sink, without mutating or rewriting the graph. */
+function hasOnlySketchPreviewOutput(prompt: ComfyPromptGraph): boolean {
+  if (isVideo(prompt)) return false;
+  const outputs = Object.values(prompt).filter((node) => /^(?:Save|Preview|VHS_VideoCombine)/.test(node.class_type));
+  return outputs.length === 1 && outputs[0]?.class_type === 'PreviewImage';
+}
+
 export class QueueScheduler extends QueueSchedulerIdle {
   protected override async executeSingleJob(entry: InternalJobEntry): Promise<void> {
     const clientId = `dsh_cs_${randomUUID()}`;
@@ -139,7 +147,7 @@ export class QueueScheduler extends QueueSchedulerIdle {
           const finalizeSucceeded = () => {
             this.lastCompletedJobDeferredAutoPurge =
               entry.deferAutoPurge && !this.pausedByReturn && !this.pendingImmediatePurgeOnReturn;
-            for (const listener of this.jobLifecycleListeners) {
+            for (const listener of entry.ephemeralSketch ? [] : this.jobLifecycleListeners) {
               try {
                 listener.onJobSucceeded?.({
                   job: finalizedRecord,
@@ -158,7 +166,7 @@ export class QueueScheduler extends QueueSchedulerIdle {
             }
             resolveDone();
           };
-          if (this.onJobSucceeded) {
+          if (!entry.ephemeralSketch && this.onJobSucceeded) {
             void Promise.resolve(
               this.onJobSucceeded({
                 job: finalizedRecord,
@@ -206,6 +214,11 @@ export class QueueScheduler extends QueueSchedulerIdle {
     });
 
     try {
+      if (!this.canDispatchSketchEntry(entry)) {
+        runControl.finish('cancelled');
+        return;
+      }
+      const compileForEntry = entry.ephemeralSketch ? compileLiveSketchPreviewOnHost : compileWorkspaceAst;
       // On-demand cold start (0 VRAM/RAM used prior to this point)
       await this.processManager.ensureReady();
       if (entry.lane === 'idle' || this.settings.belowNormalPriority) {
@@ -373,7 +386,7 @@ export class QueueScheduler extends QueueSchedulerIdle {
           measuredInputImages: boundMeasuredInputImages,
         };
 
-        const initialCompiled = compileWorkspaceAst(preSubmitMask.workspace, {
+        const initialCompiled = compileForEntry(preSubmitMask.workspace, {
             installedCustomNodeIds, vramGb: this.getVramGb?.(), backend:this.getRemoteBackend?.(),
           seedOverride: entry.record.seed,
           ...(boundMeasuredMasks ? { measuredMasks: boundMeasuredMasks } : {}),
@@ -482,7 +495,7 @@ export class QueueScheduler extends QueueSchedulerIdle {
             boundMeasuredInputImages = remappedRefs;
           }
 
-          const boundCompiled = compileWorkspaceAst(preSubmitMask.workspace, {
+          const boundCompiled = compileForEntry(preSubmitMask.workspace, {
             installedCustomNodeIds, vramGb: this.getVramGb?.(), backend:this.getRemoteBackend?.(),
             seedOverride: entry.record.seed,
             ...(boundMeasuredMasks ? { measuredMasks: boundMeasuredMasks } : {}),
@@ -501,7 +514,7 @@ export class QueueScheduler extends QueueSchedulerIdle {
           entry.comfyPrompt = initialCompiled.comfyPrompt;
         }
       } else if (hasPinnedLoras) {
-        const loraPinnedCompiled = compileWorkspaceAst(entry.workspaceSnapshot, {
+        const loraPinnedCompiled = compileForEntry(entry.workspaceSnapshot, {
           seedOverride: entry.record.seed,
           pinnedLoraPaths: effectivePinnedMap,
         });
@@ -574,6 +587,7 @@ export class QueueScheduler extends QueueSchedulerIdle {
           }
           case 'preview_binary': {
             this.watchdog.recordHeartbeat({ source: 'ws_preview_binary' });
+            if (entry.ephemeralSketch) break; // The sketch only publishes a generation-tagged guarded result.
             this.updateJobRecord(
               entry,
               {
@@ -746,6 +760,19 @@ export class QueueScheduler extends QueueSchedulerIdle {
         }
       }
 
+      if (entry.ephemeralSketch) {
+        if (!hasOnlySketchPreviewOutput(effectivePrompt)) {
+          runControl.finish('failed');
+          return;
+        }
+        const backendIdle = await this.sketchBackendIsQuiescent();
+        if (runControl.deadlockOwned) { await donePromise; return; }
+        if (runControl.settled || runControl.cancelRequested || this.disposed ||
+            runControl.wsClosedBeforeSubmit || !backendIdle || !this.claimSketchPost(entry)) {
+          if (!runControl.settled) runControl.finish(backendIdle ? 'cancelled' : 'failed');
+          return;
+        }
+      }
       this.modelsPotentiallyLoaded = true;
       this.modelLoadGeneration += 1;
       runControl.submitPhase = 'submitting';
