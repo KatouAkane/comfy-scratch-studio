@@ -26,7 +26,7 @@ function fail(res: ServerResponse, status: number, code: string, error: string):
 function validId(raw: unknown): raw is string {
   return typeof raw === 'string' && projectKey.test(raw);
 }
-function validSelection(body: Record<string, unknown>): body is {
+function validSelection(body: Record<string, unknown>): body is Record<string, unknown> & {
   readonly workspaceId: string;
   readonly workspaceRevision: number;
   readonly tabIds: string[];
