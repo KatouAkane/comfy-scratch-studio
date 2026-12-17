@@ -2,7 +2,8 @@ import { createPresetTools } from '../src/host/tools/presets.js';
 import { expect, it } from 'vitest';
 import { buildPresetWorkspaceAst } from '../src/shared/index.js';
 import { encodeCspackRecipes, sealCspackEditorRecipe } from '../src/host/cspack-encoder.js';
-import { decodeCspackRecipes } from '../src/host/cspack-decoder.js';
+import { exportCsrecipeJson } from '../src/compiler/csrecipe-codec.js';
+import { checkCspackV1Envelope, decodeCspackRecipes } from '../src/host/cspack-decoder.js';
 
 const fixture = (index: number) => buildPresetWorkspaceAst(
   index % 2 === 0 ? 'break_dimension_cinema_lighting' : 'delicate_brush_anime_wallpaper',
@@ -48,4 +49,25 @@ it('reports only a verified pack summary through the existing preset tool', asyn
   expect(JSON.stringify(result)).not.toContain('sample_0');
   expect(await tool.execute({ ...input, tier: 'safe_720p' }, exec)).toMatchObject({ ok: false });
   expect(await tool.execute({ ...input, cspackBase64: ' ' + input.cspackBase64 }, exec)).toMatchObject({ ok: false });
+});
+
+it('checks the raw sealed envelope before normalizing a workspace into review mode', () => {
+  const original = exportCsrecipeJson(fixture(0));
+  const recipe = JSON.parse(original);
+  expect(() => checkCspackV1Envelope(recipe)).not.toThrow();
+  expect(JSON.stringify(recipe)).toBe(original);
+  for (const target of [recipe, recipe.metadata, recipe.dependencies]) {
+    target.annotation = 'synthetic';
+    expect(() => checkCspackV1Envelope(recipe)).toThrow();
+    delete target.annotation;
+  }
+  // Older genuine v1 exports remain supported; this is not a version upgrade.
+  recipe.metadata.pluginVersion = '0.3.2';
+  expect(() => checkCspackV1Envelope(recipe)).not.toThrow();
+  recipe.metadata.titleZh = '另一个标题';
+  expect(() => checkCspackV1Envelope(recipe)).toThrow();
+  recipe.metadata.titleZh = recipe.workspace.title;
+  recipe.workspace.blocks[recipe.workspace.rootHatId].params.gateMode = 'auto_run';
+  expect(() => checkCspackV1Envelope(recipe)).toThrow();
+  expect(() => checkCspackV1Envelope({ ...JSON.parse(original), thumbnailDataUrl: '' })).toThrow();
 });

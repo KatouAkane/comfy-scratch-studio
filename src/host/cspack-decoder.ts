@@ -19,6 +19,28 @@ function crc32(bytes: Buffer): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+// The generic recipe codec deliberately projects a graph into review mode.
+// A sealed v1 pack has a narrower contract: check the original envelope
+// before projection so an inconsistency is not silently "repaired" on read.
+function exactFields(row: unknown, fields: readonly string[]): asserts row is Record<string, unknown> {
+  requirePack(typeof row === 'object' && row !== null && !Array.isArray(row) &&
+    Object.keys(row).length === fields.length && fields.every(key => Object.hasOwn(row, key)));
+}
+
+/** @internal Shape check only. Archive integrity and graph validity are separate checks. */
+export function checkCspackV1Envelope(recipe: unknown) {
+  exactFields(recipe, ['format', 'schemaVersion', 'metadata', 'workspace', 'macros', 'dependencies']);
+  exactFields(recipe.metadata, ['recipeId', 'titleZh', 'summaryZh', 'arch', 'recommendedTier', 'exportedAt', 'pluginVersion']);
+  exactFields(recipe.dependencies, ['requiredModelPacks', 'requiredCustomNodes', 'referencedLoras']);
+  const graph = recipe.workspace as { title?: unknown; gateMode?: unknown; rootHatId?: unknown;
+    blocks?: Record<string, { params?: { gateMode?: unknown } }> } | undefined;
+  requirePack(recipe.format === 'comfy-scratch-recipe' && recipe.schemaVersion === 1 &&
+    Array.isArray(recipe.macros) && recipe.macros.length === 0 &&
+    graph?.gateMode === 'review_first' && typeof graph.rootHatId === 'string' &&
+    graph.blocks?.[graph.rootHatId]?.params?.gateMode === 'review_first' &&
+    typeof graph.title === 'string' && graph.title === recipe.metadata.titleZh);
+}
+
 // Admit the encoder's single-disk STORE layout only. Names are derived here;
 // no member is decompressed, extracted to disk, or used as a local path.
 export function decodeCspackRecipes(input: Uint8Array) {
@@ -73,6 +95,7 @@ export function decodeCspackRecipes(input: Uint8Array) {
     const recipes = members.map(({ data }) => {
       const raw = data.toString('utf8');
       const recipe = JSON.parse(raw);
+      checkCspackV1Envelope(recipe);
       requirePack(recipe && Array.isArray(recipe.macros) && recipe.macros.length === 0 &&
         !Object.hasOwn(recipe, 'thumbnailDataUrl') && data.equals(Buffer.from(JSON.stringify(recipe))));
       // Enforce the same portable subset and bounded graph traversal as the producer.
