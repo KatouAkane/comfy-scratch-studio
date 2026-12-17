@@ -69,7 +69,9 @@ function Install-StudioNode {
             throw 'Extracted Node checksum did not match.'
         }
         if ($Domestic -and [IO.File]::Exists($installed)) { throw 'Existing unverified runtime retained. Move it aside before retrying.' }
-        Move-Item -LiteralPath $tmp -Destination $installed -Force
+        # Same directory, same volume. If another installer wins the race,
+        # never overwrite its executable after the earlier existence check.
+        [IO.File]::Move($tmp, $installed)
     } finally {
         Remove-Item -LiteralPath $zip,$tmp -Force -ErrorAction SilentlyContinue
     }

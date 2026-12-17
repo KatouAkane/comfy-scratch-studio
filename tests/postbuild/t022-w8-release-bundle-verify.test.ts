@@ -66,6 +66,9 @@ it('verifies all six digests, portable contents and a real isolated sidecar from
     const ps = files.get('bootstrap.ps1')!.toString();
     expect(ps).toContain('7df0bc9375723f4a86b3aa1b7cc73342423d9677a8df4538aca31a049e309c29');
     expect(ps).toMatch(/Get-FileHash .*?-Algorithm SHA256/);
+    expect(ps).toContain('[IO.File]::Move($tmp, $installed)');
+    expect(ps).not.toMatch(/Move-Item[^\r\n]*\$installed[^\r\n]*-Force/i);
+    expect(ps).toContain('f8d162c0641dcee512132f3bcf8a68169c7ecb852efd8e1a46c9fec5a0f469ed');
     expect(ps).not.toMatch(/SetEnvironmentVariable|\$env:Path\s*=|Set-ItemProperty/i);
     expect(files.get('启动 Comfy 积木工坊.bat')!.toString()).toMatch(/^@echo off\r\nchcp 65001 >nul/);
     expect(files.get('启动 Comfy 积木工坊.vbs')!.toString()).toContain('-WindowStyle Hidden');
