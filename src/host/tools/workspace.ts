@@ -8,6 +8,7 @@ import {
   QUICK_STYLE_PRESETS,
   resolveHardwareTierId,
 } from '../../compiler/index.js';
+import { firstLastWeights, safeFirstLastFramePath } from '../../compiler/motion.js';
 import { directorParameters } from '../director-schema.js';
 import type { ContentBlock, ToolDefinition, ToolRunContext } from '../../dsh-ambient.js';
 import {
@@ -235,7 +236,20 @@ export function createWorkspaceTools(controller: HostToolsController) {
       type: 'object',
       properties: {
         ...directorParameters,
-        action: { ...directorParameters.action, enum: [...directorParameters.action.enum, 'configure_live_sketch'] },
+        action: { ...directorParameters.action, enum: [...directorParameters.action.enum, 'configure_live_sketch', 'bind_first_last_frames'] },
+        firstLastFrames: {
+          type: 'object',
+          description: 'Bind two explicit input images to the existing video_motion_i2v block for review, without queuing. Requires the high tier and a measured 24 GiB GPU for execution.',
+          properties: {
+            startImagePath: { type: 'string', maxLength: 512 },
+            endImagePath: { type: 'string', maxLength: 512 },
+            orientation: { type: 'string', enum: ['landscape', 'portrait'] },
+            frameCount: { type: 'integer', minimum: 9, maximum: 65 },
+            fps: { type: 'number', minimum: 1, maximum: 60 },
+          },
+          required: ['startImagePath', 'endImagePath'],
+          additionalProperties: false,
+        },
         presetId: {
           type: 'string',
           description:
@@ -487,6 +501,47 @@ export function createWorkspaceTools(controller: HostToolsController) {
       if (args.action === 'configure_live_sketch') {
         return { ok: true, applied: false, actionSummaryZh: '草图预览须由用户在本机工作台开启和确认。',
           changedBlockIds: [], rejectedReasonZh: null, summary: { gateMode: working.gateMode }, submittedToQueue: false };
+      }
+      if (args.action === 'bind_first_last_frames') {
+        const reject = (reason: string) => ({
+          ok: false, applied: false, actionSummaryZh: '首尾帧未绑定', changedBlockIds: [],
+          rejectedReasonZh: reason, summary: summarizeWorkspaceForModel(working, compileWorkspaceAst(working)),
+          submittedToQueue: false,
+        });
+        const { startImagePath, endImagePath, orientation = 'landscape', frameCount = 33, fps = 16 } =
+          asRecord(args.firstLastFrames);
+        if (!safeFirstLastFramePath(startImagePath) || !safeFirstLastFramePath(endImagePath) ||
+            (orientation !== 'landscape' && orientation !== 'portrait') ||
+            typeof frameCount !== 'number' || !Number.isInteger(frameCount) ||
+            frameCount < 9 || frameCount > 65 || frameCount % 4 !== 1 ||
+            typeof fps !== 'number' || !Number.isFinite(fps) || fps < 1 || fps > 60) {
+          return reject('请选择 input 内两张 PNG、JPEG 或 WebP；帧数须在 9–65 范围内且符合 4k+1。');
+        }
+        const active = getOrderedActiveChain(working).filter(b => b.kind === 'video_motion_i2v');
+        const motion = active[0];
+        if (active.length !== 1 || !motion) return reject('请在主链中保留一个微动效积木。');
+        const next: ScratchWorkspaceAst = {
+          ...working, gateMode: 'review_first', updatedAt: new Date().toISOString(),
+          blocks: { ...working.blocks, [motion.id]: {
+            ...motion, params: { ...motion.params, ...firstLastWeights, engineMode: 'wan_i2v',
+              frameBinding: 'first_last', sourceImagePath: startImagePath, endImagePath,
+              width: orientation === 'portrait' ? 720 : 1280, height: orientation === 'portrait' ? 1280 : 720,
+              frameCount, fps },
+          } },
+        };
+        const prepared = compileWorkspaceAst(next);
+        if (!prepared.ok) {
+          return reject(prepared.diagnostics.find(d => d.severity === 'BLOCK')?.messageZh ?? prepared.summaryZh);
+        }
+        throwIfAborted(exec.signal);
+        const actionSummaryZh = '已绑定 Wan 2.1 首尾输入；等待审阅，不自动排队。';
+        const compiled = controller.setWorkspace(next, {
+          source: 'agent_tool', actionSummaryZh, changedBlockIds: [motion.id], forceReviewFirst: true,
+        });
+        return {
+          ok: true, applied: true, actionSummaryZh, changedBlockIds: [motion.id],
+          rejectedReasonZh: null, summary: summarizeWorkspaceForModel(next, compiled), submittedToQueue: false,
+        };
       }
       if (args.action!==undefined && args.action!=='patch_blocks') {
         try {

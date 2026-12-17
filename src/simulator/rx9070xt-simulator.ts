@@ -1,5 +1,5 @@
 import { renderParallaxWebP } from '../host/webp-motion-synthesizer.js';
-import { isVideo, safeVideoTile } from '../compiler/motion.js';
+import { firstLastNode, isVideo, safeVideoTile } from '../compiler/motion.js';
 import { creativeFootprint } from '../shared/twin-profiles.js';
 import { creativeNodes } from '../shared/creative-nodes.js';
 import { randomUUID } from 'node:crypto';
@@ -228,7 +228,7 @@ export function estimatePromptMemoryFootprint(prompt: ComfyPromptGraph): PromptM
   let temporalPixels = 0;
   // 2. Addon modules & resolution activation overhead
   for (const node of nodes) {
-    if (node.class_type === 'WanImageToVideo') {
+    if (node.class_type === 'WanImageToVideo' || node.class_type === firstLastNode) {
       temporalPixels += Number(node.inputs.length) * Number(node.inputs.width) * Number(node.inputs.height);
     }
     if (node.class_type === 'ControlNetLoader') {
@@ -1003,7 +1003,7 @@ export class Rx9070XtSimulator {
       type: ['flux'], clip_name: ['CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors'],
       ipadapter_file: ['ip-adapter-plus-face_sdxl_vit-h.safetensors','ip-adapter-plus_sdxl_vit-h.safetensors'],
       weight_type: ['linear','style transfer','composition'], combine_embeds: ['concat'], embeds_scaling: ['V only'],
-      direction: ['right'], spacing_color: ['black'], method: ['default'],
+      direction: ['right'], spacing_color: ['black'], method: ['default'], crop: ['none', 'center'],
     };
     for (const [name, spec] of Object.entries(creativeNodes)) {
       if (name.startsWith('IPAdapter') && !customNodeSet.has('comfyui_ipadapter_plus')) continue;
@@ -1393,7 +1393,7 @@ export class Rx9070XtSimulator {
     const nodes = Object.values(entry.prompt);
     const previewOnly = nodes.some(n => n.class_type === 'PreviewImage') &&
       !nodes.some(n => n.class_type === 'SaveImage' || n.class_type === 'SaveAnimatedWEBP');
-    const wan = nodes.find(n => n.class_type === 'WanImageToVideo');
+    const wan = nodes.find(n => n.class_type === 'WanImageToVideo' || n.class_type === firstLastNode);
     if (this.hipTileCrashEnabled && isVideo(entry.prompt)) {
       const unsafe = Object.entries(entry.prompt).find(([,n]) =>
         n.class_type === 'VAEDecode' || (n.class_type === 'VAEDecodeTiled' && !safeVideoTile(n.inputs)));

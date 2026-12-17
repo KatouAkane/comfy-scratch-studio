@@ -62,6 +62,26 @@ export const creativeNodes: Record<string, {
     output: ['CONDITIONING', 'CONDITIONING', 'LATENT'], title: '图生视频', note: '起始帧与动作提示词共同控制单次时序采样。',
     inputs: 'positive:CONDITIONING negative:CONDITIONING vae:VAE width:INT height:INT length:INT batch_size:INT start_image:IMAGE',
   },
+  WanFirstLastFrameToVideo: {
+    output: ['CONDITIONING', 'CONDITIONING', 'LATENT'], title: '首尾帧图生视频', note: '两张归一化端点图及两路视觉特征约束单次时序采样。',
+    inputs: 'positive:CONDITIONING negative:CONDITIONING vae:VAE width:INT height:INT length:INT batch_size:INT start_image:IMAGE end_image:IMAGE clip_vision_start_image:CLIP_VISION_OUTPUT clip_vision_end_image:CLIP_VISION_OUTPUT',
+  },
+  CLIPVisionEncode: {
+    output: ['CLIP_VISION_OUTPUT'], title: '端点图像编码', note: '提取归一化端点的视觉特征。',
+    inputs: 'clip_vision:CLIP_VISION image:IMAGE crop:COMBO',
+  },
+  ModelSamplingSD3: {
+    output: ['MODEL'], title: 'Wan 采样曲线', note: '调整单一扩散模型的时序调度。',
+    inputs: 'model:MODEL shift:FLOAT',
+  },
+  ImageFromBatch: {
+    output: ['IMAGE'], title: '提取图帧', note: '提取起始单帧或中间帧切片。',
+    inputs: 'image:IMAGE batch_index:INT length:INT',
+  },
+  ImageBatch: {
+    output: ['IMAGE'], title: '按顺序拼接图帧', note: '拼接同尺寸图帧，不追加采样。',
+    inputs: 'image1:IMAGE image2:IMAGE',
+  },
   SaveAnimatedWEBP: {
     output: [], title: '循环输出', note: '帧率决定循环播放速度。',
     inputs: 'images:IMAGE filename_prefix:STRING fps:FLOAT lossless:BOOLEAN quality:INT method:COMBO',

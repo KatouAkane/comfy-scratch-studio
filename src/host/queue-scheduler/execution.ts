@@ -1,7 +1,7 @@
 import { compileLiveSketchPreviewOnHost } from '../../compiler/compile.js';
 import { requestLoopbackRelease } from '../loopback-federation.js';
 import { expandCustomMacroGroups } from '../../compiler/macro-expander.js';
-import { isVideo, videoDiagnostics } from '../../compiler/motion.js';
+import { firstLastNode, hasFirstLastVram, isFirstLast, isVideo, videoDiagnostics } from '../../compiler/motion.js';
 import { safeWeight } from '../../compiler/creative-guards.js';
 import { referenceInputs } from '../../compiler/creative-guards.js';
 import { execFile } from 'node:child_process';
@@ -213,6 +213,8 @@ export class QueueScheduler extends QueueSchedulerIdle {
       status: 'submitting',
     });
 
+    const firstLast = isFirstLast(entry.comfyPrompt);
+    let firstLastVramGb: number | undefined;
     try {
       if (!this.canDispatchSketchEntry(entry)) {
         runControl.finish('cancelled');
@@ -232,6 +234,32 @@ export class QueueScheduler extends QueueSchedulerIdle {
           runControl.finish('cancelled');
         }
         return;
+      }
+
+      if (firstLast) {
+        // Do not use the cached or user-configured value for this 14B profile.
+        // Check before uploading snapshots to a remote backend or posting the prompt.
+        const device = (await this.comfyClient.getSystemStats()).devices?.[0];
+        const bytes = device?.vram_total;
+        const measured = typeof bytes === 'number' && device?.type && device.type !== 'cpu' ? bytes / 2 ** 30 : NaN;
+        if (!hasFirstLastVram(measured)) {
+          throw new ComfyPromptRejectedError('首尾帧要求实际 GPU 显存至少 24 GiB，无法确认时不派发。', 422);
+        }
+        firstLastVramGb = measured;
+        const info = (await this.comfyClient.getObjectInfo(firstLastNode))[firstLastNode] as {
+          input?: { required?: Record<string, unknown>; optional?: Record<string, unknown> };
+          output?: unknown;
+        } | undefined;
+        const sockets = { ...info?.input?.required, ...info?.input?.optional };
+        const expected = { start_image: 'IMAGE', end_image: 'IMAGE',
+          clip_vision_start_image: 'CLIP_VISION_OUTPUT', clip_vision_end_image: 'CLIP_VISION_OUTPUT' };
+        if (!Array.isArray(info?.output) || info.output.join(',') !== 'CONDITIONING,CONDITIONING,LATENT' ||
+            !Object.entries(expected).every(([key, type]) => {
+              const socket = sockets[key];
+              return Array.isArray(socket) && socket[0] === type;
+            })) {
+          throw new ComfyPromptRejectedError('后端缺少兼容 WanFirstLastFrameToVideo 的双端点接口，不降级为普通首帧。', 422);
+        }
       }
 
       // Second check for forbidden seed & live mask measurement + immutable `_frozen_masks/` snapshot right before submission (R1-07)
@@ -387,7 +415,7 @@ export class QueueScheduler extends QueueSchedulerIdle {
         };
 
         const initialCompiled = compileForEntry(preSubmitMask.workspace, {
-            installedCustomNodeIds, vramGb: this.getVramGb?.(), backend:this.getRemoteBackend?.(),
+            installedCustomNodeIds, vramGb: firstLastVramGb ?? this.getVramGb?.(), backend:this.getRemoteBackend?.(),
           seedOverride: entry.record.seed,
           ...(boundMeasuredMasks ? { measuredMasks: boundMeasuredMasks } : {}),
           ...(boundMeasuredInputImages ? { measuredInputImages: boundMeasuredInputImages } : {}),
@@ -496,7 +524,7 @@ export class QueueScheduler extends QueueSchedulerIdle {
           }
 
           const boundCompiled = compileForEntry(preSubmitMask.workspace, {
-            installedCustomNodeIds, vramGb: this.getVramGb?.(), backend:this.getRemoteBackend?.(),
+            installedCustomNodeIds, vramGb: firstLastVramGb ?? this.getVramGb?.(), backend:this.getRemoteBackend?.(),
             seedOverride: entry.record.seed,
             ...(boundMeasuredMasks ? { measuredMasks: boundMeasuredMasks } : {}),
             ...(boundMeasuredInputImages
@@ -687,9 +715,8 @@ export class QueueScheduler extends QueueSchedulerIdle {
 
       const activeSharedRoot = await this.resolveEffectiveSharedDirAsync();
       if (isVideo(entry.comfyPrompt)) {
-        const stats = await this.comfyClient.getSystemStats();
-        const total = stats.devices?.[0]?.vram_total;
-        const vramGb = total ? total / 2 ** 30 : this.getVramGb?.() || 8;
+        const total = firstLastVramGb === undefined ? (await this.comfyClient.getSystemStats()).devices?.[0]?.vram_total : undefined;
+        const vramGb = firstLastVramGb ?? (total ? total / 2 ** 30 : this.getVramGb?.() || 8);
         const blocked = videoDiagnostics(entry.comfyPrompt, entry.record.tier, vramGb).find(d => d.severity === 'BLOCK');
         if (blocked) throw new ComfyPromptRejectedError(blocked.messageZh,422);
       }
@@ -697,7 +724,7 @@ export class QueueScheduler extends QueueSchedulerIdle {
       await this.verifyPromptImpactPackCapabilityAsync(entry.comfyPrompt, entry.record.arch, entry.record.tier);
       let effectivePrompt = entry.comfyPrompt;
       if (this.settings.simulatorMode === 'disabled') {
-        if (Object.values(entry.comfyPrompt).some(n => /^(DualCLIPLoader|WanImageToVideo|IPAdapter|TextEncodeQwenImageEdit)/.test(n.class_type)))
+        if (firstLast || Object.values(entry.comfyPrompt).some(n => /^(DualCLIPLoader|WanImageToVideo|IPAdapter|TextEncodeQwenImageEdit)/.test(n.class_type)))
           await verifyCreativeWeights(entry.comfyPrompt,activeSharedRoot,
             this.processManager.remoteAttached ? await this.comfyClient.getObjectInfo() : undefined);
         let normalizeWindowsBackslash = false;
@@ -836,7 +863,8 @@ export class QueueScheduler extends QueueSchedulerIdle {
       if (runControl.cancelOperationPromise) {
         await runControl.cancelOperationPromise.catch(() => {});
       }
-      if (this.processManager.remoteAttached || isVideo(entry.comfyPrompt)) {
+      if ((this.processManager.remoteAttached || isVideo(entry.comfyPrompt)) &&
+          (!firstLast || runControl.submitPhase !== 'not_submitted')) {
         try {
           await this.comfyClient.freeMemory({ unloadModels: true, freeMemory: true });
           this.modelsPotentiallyLoaded = false;

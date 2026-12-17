@@ -1,7 +1,7 @@
 import { BLOCK_CATALOG, type CompileDiagnostic, type ModelArch, type ScratchBlockNode } from '../shared/index.js';
 import { regionBoxes } from './creative.js';
 import type { ActiveWorkflowTopology, ValidateAstGuardrailsOptions } from './guardrails.js';
-import { checkWan, wanSource } from './motion.js';
+import { checkWan, firstLastEndKey, firstLastWeights, hasFirstLastBinding, safeFirstLastFramePath, wanSource } from './motion.js';
 
 export function safeWeight(name: unknown, gguf = false) {
   return typeof name === 'string' && name.trim() === name && !/[:\x00-\x1f]/.test(name) &&
@@ -31,6 +31,10 @@ export function referenceInputs(blocks: readonly ScratchBlockNode[]) {
       'controlnet_guidance'].includes(block.kind)) continue;
     const path = String((block.kind === 'video_motion_i2v' ? block.params.sourceImagePath : block.params.imagePath) ?? '').trim();
     if (path) inputs.push({ id: block.id, path, block });
+    if (block.kind === 'video_motion_i2v' && block.params.frameBinding === 'first_last' &&
+        safeFirstLastFramePath(block.params.endImagePath)) {
+      inputs.push({ id: firstLastEndKey(block.id), path: block.params.endImagePath, block });
+    }
     const secondary = String(block.params.secondaryImagePath ?? '').trim();
     if (block.kind === 'image_instruction_edit' && secondary) {
       inputs.push({ id: block.id + ':secondary', path: secondary, block });
@@ -45,7 +49,9 @@ export function creativeChecks(t: ActiveWorkflowTopology, options?: ValidateAstG
   const refs = referenceInputs(t.activeBlocks);
   if (options?.requireHostMaskMeasurement) for (const ref of refs) {
     const m = options.measuredInputImages?.[ref.id];
-    if (!m?.valid || !m.frozenRelPath || m.sourcePath !== ref.path)
+    if (!m?.valid || !m.frozenRelPath || m.sourcePath !== ref.path ||
+        (ref.block.kind === 'video_motion_i2v' && hasFirstLastBinding(ref.block) &&
+          (!safeFirstLastFramePath(m.frozenRelPath) || !/^sha256:[a-f0-9]{64}$/.test(m.fingerprint))))
       out.push({ code: 'E_INPAINT_INPUT_UNFROZEN', severity: 'BLOCK', blockId: ref.block.id,
         messageZh: m?.reasonZh ?? '输入图像缺少匹配的冻结快照。', remediationZh: '请重新导入受控参考图。' });
   }
@@ -85,9 +91,19 @@ export function creativeChecks(t: ActiveWorkflowTopology, options?: ValidateAstG
     if (b.kind === 'video_motion_i2v') {
       if (count(b.kind) > 1 || !range(p.fps,1,60) || !['wan_i2v','parallax_25d'].includes(String(p.engineMode)))
         fail('请保留一个有效动效积木，帧率范围为 1 至 60。');
+      const flf = hasFirstLastBinding(b);
+      if (flf && (p.frameBinding !== 'first_last' || p.engineMode !== 'wan_i2v' ||
+          !safeFirstLastFramePath(p.sourceImagePath) || !safeFirstLastFramePath(p.endImagePath) ||
+          t.activeBlockIds.has(firstLastEndKey(b.id)) ||
+          Object.entries(firstLastWeights).some(([key, value]) => p[key] !== value))) {
+        fail('首尾帧必须绑定两张 input 内的 PNG、JPEG 或 WebP，且使用已验证 Wan 2.1 FLF 720p 权重组。');
+      }
+      if (!flf && p.videoModelName === firstLastWeights.videoModelName) {
+        fail('Wan 2.1 FLF 权重只能用于独立首尾帧绑定。');
+      }
       if (p.engineMode === 'wan_i2v') {
         out.push(...checkWan(t,b,options?.vramGb,options?.backend));
-        if (!wanSource(t,b)) fail('请指定 Wan 起始帧或参考图，以免串联第二个采样器。');
+        if (!flf && !wanSource(t,b)) fail('请指定 Wan 起始帧或参考图，以免串联第二个采样器。');
       } else if (!range(p.frameCount,9,65) || Number(p.frameCount)%4 !== 1 || !range(p.motionAmplitude,0,.25))
         fail('视差动效须为 9 至 65 帧且符合 4k+1，幅度范围 0 至 0.25。');
     }
