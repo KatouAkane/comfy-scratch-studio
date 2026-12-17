@@ -31,7 +31,8 @@ function canvas(tier: HardwareTierId = high, overrides: Record<string, unknown> 
     width: 1280, height: 720, ...overrides,
   } });
   if (!loaded.ok) throw Error(loaded.check.reasonZh);
-  return loaded;
+  if (!loaded.blockId) throw Error('expected motion block ID');
+  return { ...loaded, blockId: loaded.blockId };
 }
 
 function nodes(graph: ComfyPromptGraph, kind: string): ComfyNodeSpec[] {
