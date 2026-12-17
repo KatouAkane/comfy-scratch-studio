@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto';
 import { isProxy } from 'node:util/types';
 import { exportCsrecipeJson } from '../compiler/csrecipe-codec.js';
+import { findBunkoDualKeyframeMotion } from '../compiler/bunko-dual-keyframes.js';
 import { BLOCK_CATALOG, type ScratchWorkspaceAst } from '../shared/index.js';
 
 // In-memory encoder only. Inputs are editor graphs, never file names, archive
-// entries, user-supplied recipe JSON, media, or installation instructions.
+// entries, raw recipe JSON, media, or installation instructions. The one tagged
+// Bunko motion block only carries validated PNG basenames for later review.
 const MEMBER = 512 * 1024, TOTAL = 2 * 1024 * 1024;
 declare const brand: unique symbol;
 export type CspackRecipeSeal = { readonly [brand]: true };
@@ -68,13 +70,15 @@ function portable(ws: ScratchWorkspaceAst) {
     id = ws.blocks[id]!.nextId;
   }
   requireThat(active.size === Object.keys(ws.blocks).length);
+  const keyframes = findBunkoDualKeyframeMotion(ws);
   for (const b of Object.values(ws.blocks)) {
-    requireThat(!b.disabled && kinds.has(b.kind) && (b.kind !== 'hat_workflow_entry' || b.id === ws.rootHatId));
+    requireThat(!b.disabled && (kinds.has(b.kind) || b === keyframes) && (b.kind !== 'hat_workflow_entry' || b.id === ws.rootHatId));
     requireThat(Object.keys(b).every(k => [
       'id', 'kind', 'category', 'arch', 'collapsed', 'disabled', 'params', 'inputs', 'nextId',
     ].includes(k)));
     const defaults = BLOCK_CATALOG[b.kind].defaultParams;
-    for (const [k, value] of Object.entries(b.params)) {
+    // Bunko motion has an exact parameter whitelist and fixed Wan weights.
+    for (const [k, value] of b === keyframes ? [] : Object.entries(b.params)) {
       if (b.kind === 'hat_workflow_entry' && k === 'presetId') {
         requireThat(value === 'break_dimension_cinema_lighting' || value === 'delicate_brush_anime_wallpaper');
         continue;

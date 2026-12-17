@@ -7,6 +7,7 @@ import { portableWorkspace } from './png-ast-codec.js';
 import { expandCustomMacroGroups, readMacroPayload, validBlock } from './macro-expander.js';
 import { collectActiveWorkflowTopology } from './guardrails.js';
 import { compileWorkspaceAst } from './compile.js';
+import { findBunkoDualKeyframeMotion } from './bunko-dual-keyframes.js';
 import { expandWorkspaceMacros, isHardwareTierId } from './presets.js';
 
 const limit = 512 * 1024;
@@ -30,7 +31,9 @@ export function recipeDependencies(ast: ScratchWorkspaceAst) {
   const nodes = new Set<CuratedCustomNodeId>();
   const weights = new Set<string>();
   const loras = new Set<string>();
-  for (const {kind,params:p} of topology.activeBlocks) {
+  const keyframes = findBunkoDualKeyframeMotion(ast);
+  // The compatibility base block supplies a valid editor stack, not a second model to load.
+  for (const {kind,params:p} of keyframes ? [keyframes] : topology.activeBlocks) {
     for (const [key,value] of Object.entries(p)) {
       if (typeof value !== 'string' || !/(?:Name[12]?|File)$/i.test(key) || !value) continue;
       if (key === 'loraName') loras.add(value.split(/[\\/]/).pop()!);
@@ -76,6 +79,7 @@ function checked(ws: ScratchWorkspaceAst) {
     ws.blocks && !Array.isArray(ws.blocks) && Object.keys(ws.blocks).length <= 64 &&
     Object.entries(ws.blocks).every(([id,b]) => validBlock(b) && b.id === id) &&
     Object.hasOwn(ws.blocks,ws.rootHatId));
+  findBunkoDualKeyframeMotion(ws);
   const compiled = compileWorkspaceAst(ws);
   if (!compiled.ok) throw Error(compiled.diagnostics.filter(d => d.severity === 'BLOCK').map(d => d.code+' '+d.messageZh).join('、'));
   return compiled;

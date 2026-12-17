@@ -73,6 +73,8 @@ export * from './host-runtime.js';
 export * from './dsh-host-adapter.js';
 export * from './storyboard-manager.js';
 export * from './ecosystem-bridge.js';
+export * from './psd-v1.js';
+export * from './bunko-keyframe-cspack.js';
 export * from './lora-inspector.js';
 
 const workspacePaths = new Set([

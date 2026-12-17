@@ -1,0 +1,166 @@
+{
+  "format": "comfy-scratch-recipe",
+  "schemaVersion": 1,
+  "metadata": {
+    "recipeId": "bunko_k1k2_cut_001",
+    "titleZh": "Bunko K1 K2 · cut_001",
+    "summaryZh": "Wan 2.1 首尾原画 · 仅审阅",
+    "arch": "krea2",
+    "recommendedTier": "high_1080p",
+    "exportedAt": "2026-01-01T00:00:00.000Z",
+    "pluginVersion": "0.4.0"
+  },
+  "workspace": {
+    "schemaVersion": 1,
+    "workspaceId": "bunko_k1k2_cut_001",
+    "title": "Bunko K1 K2 · cut_001",
+    "gateMode": "review_first",
+    "rootHatId": "hat_1",
+    "blocks": {
+      "hat_1": {
+        "id": "hat_1",
+        "kind": "hat_workflow_entry",
+        "category": "preset_hat",
+        "arch": "krea2",
+        "params": {
+          "tier": "high_1080p",
+          "gateMode": "review_first",
+          "seed": 849201442,
+          "presetId": "break_dimension_cinema_lighting"
+        },
+        "inputs": {},
+        "nextId": "model_1"
+      },
+      "model_1": {
+        "id": "model_1",
+        "kind": "model_krea2_loader",
+        "category": "model",
+        "arch": "krea2",
+        "params": {
+          "unetName": "krea2_turbo_fp8_scaled.safetensors",
+          "weightDtype": "fp8_e4m3fn",
+          "clipName": "qwen3vl_4b_fp8_scaled.safetensors",
+          "clipType": "qwen_image",
+          "vaeName": "qwen_image_vae.safetensors"
+        },
+        "inputs": {},
+        "nextId": "prompt_pos_1"
+      },
+      "prompt_pos_1": {
+        "id": "prompt_pos_1",
+        "kind": "prompt_positive",
+        "category": "conditioning",
+        "arch": "krea2",
+        "params": {
+          "text": "Keep approved keyframe composition and continuity",
+          "autoQualityPrefix": false
+        },
+        "inputs": {},
+        "nextId": "latent_1"
+      },
+      "latent_1": {
+        "id": "latent_1",
+        "kind": "latent_canvas_size",
+        "category": "sampler",
+        "arch": "krea2",
+        "params": {
+          "width": 1280,
+          "height": 720,
+          "batchSize": 1,
+          "followHardwareTier": false
+        },
+        "inputs": {},
+        "nextId": "sampler_1"
+      },
+      "sampler_1": {
+        "id": "sampler_1",
+        "kind": "sampler_single_pass",
+        "category": "sampler",
+        "arch": "krea2",
+        "params": {
+          "steps": 20,
+          "cfg": 1,
+          "cfgExpertUnlocked": false,
+          "samplerName": "euler",
+          "scheduler": "simple",
+          "denoise": 1,
+          "seed": 849201442
+        },
+        "inputs": {
+          "model_in": "model_1",
+          "positive_in": "prompt_pos_1",
+          "latent_in": "latent_1"
+        },
+        "nextId": "vae_1"
+      },
+      "vae_1": {
+        "id": "vae_1",
+        "kind": "vae_unified_codec",
+        "category": "vae",
+        "arch": "krea2",
+        "params": {
+          "mode": "decode_tiled",
+          "tileSize": 512,
+          "overlap": 64,
+          "temporalSize": 64,
+          "temporalOverlap": 8,
+          "locked512x64": true
+        },
+        "inputs": {
+          "vae_in": "model_1",
+          "latent_in": "sampler_1"
+        },
+        "nextId": "flf_1"
+      },
+      "flf_1": {
+        "id": "flf_1",
+        "kind": "video_motion_i2v",
+        "category": "image_io",
+        "arch": "universal",
+        "params": {
+          "engineMode": "wan_i2v",
+          "frameBinding": "first_last",
+          "keyframeSource": "bunko_k1k2_v1",
+          "sourceImagePath": "k1.png",
+          "endImagePath": "k2.png",
+          "width": 1280,
+          "height": 720,
+          "frameCount": 9,
+          "fps": 24,
+          "motionPrompt": "",
+          "videoModelName": "wan2.1_flf2v_720p_14B_fp8_e4m3fn.safetensors",
+          "videoTextEncoderName": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+          "videoVaeName": "wan_2.1_vae.safetensors",
+          "videoClipVisionName": "CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors",
+          "stageDepthGuidePath": "depth.png",
+          "stageLineartGuidePath": "lineart.png"
+        },
+        "inputs": {
+          "image_in": "vae_1"
+        },
+        "nextId": "output_1"
+      },
+      "output_1": {
+        "id": "output_1",
+        "kind": "image_output_stage",
+        "category": "image_io",
+        "arch": "universal",
+        "params": {
+          "filenamePrefix": "Bunko_cut_001",
+          "autoPurgeAfterSave": true
+        },
+        "inputs": {
+          "image_in": "flf_1"
+        }
+      }
+    },
+    "detachedRootIds": [],
+    "updatedAt": "2026-01-01T00:00:00.000Z"
+  },
+  "macros": [],
+  "dependencies": {
+    "requiredModelPacks": [],
+    "requiredCustomNodes": [],
+    "referencedLoras": []
+  }
+}
