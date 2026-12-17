@@ -1,3 +1,4 @@
+import { reviewAssociatedFile, reviewNotice } from './file-review.js';
 import { createHmac, randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -24,12 +25,13 @@ export interface StandaloneOptions extends Pick<LocalStudioServerOptions,
   idleExitMs?: number;
   startupGraceMs?: number;
   sidecar?: boolean;
+  openFile?: string;
   launchCompanionWindow?: WindowLauncher;
 }
 
 interface InstanceRecord { pid: number; port: number; key: string }
 
-async function requestExisting(file: string) {
+async function requestExisting(file: string, review?: string) {
   let record: InstanceRecord;
   try {
     record = JSON.parse(await readFile(file, 'utf8'));
@@ -69,7 +71,7 @@ async function requestExisting(file: string) {
     if (probe.status === 204) {
       const response = await request({
         method:'POST',
-        headers:{[COMFY_SCRATCH_AUTH_TOKEN_HEADER]:record.key},
+        headers:{[COMFY_SCRATCH_AUTH_TOKEN_HEADER]:record.key, ...(review ? {'x-studio-review':review} : {})},
       });
       if (!response) return;
       if (response.ok) {
@@ -118,11 +120,12 @@ export async function startStandalone(options: StandaloneOptions = {}) {
     throw Error('启动宽限时间无效。');
   const idleMs = options.idleExitMs ?? 15_000;
   if (!Number.isInteger(idleMs) || idleMs < 1 || idleMs > 2147483647) throw new Error('空闲时间无效。');
+  const review = options.openFile === undefined ? undefined : await reviewAssociatedFile(options.openFile);
   await mkdir(dataDir, { recursive: true });
   const file = path.join(dataDir, 'standalone-instance.json');
   const launch = options.launchCompanionWindow ?? createWindowLauncher(dataDir);
   const instance = await withCrossProcessFileLock(dataDir, file + '.lock', async () => {
-    const existing = await requestExisting(file);
+    const existing = await requestExisting(file, review);
     if (existing) return { ...existing, reused: true as const };
 
     const fallbackSharedDir = options.fallbackSharedDir || await resolveInitialAgySharedDir({
@@ -202,7 +205,7 @@ export async function startStandalone(options: StandaloneOptions = {}) {
       await localServer.close();
       throw err;
     }
-    const appUrl = localServer.issueAppLaunchTicket({ platform: 'standalone_desktop' });
+    const appUrl = localServer.issueAppLaunchTicket({ platform: 'standalone_desktop', loadedRecipe: reviewNotice(review) });
     return { pid: process.pid, origin: localServer.origin, appUrl, reused: false as const, localServer, close, closed };
   });
   if (!options.sidecar) {
@@ -217,6 +220,7 @@ async function main() {
   const arg = (name: string) => args.find(item => item.startsWith(name + '='))?.slice(name.length + 1);
   const sidecar = args.includes('--tauri-sidecar');
   const instance = await startStandalone({
+    openFile: arg('--open-file'),
     dataDir: arg('--data-dir'), fallbackSharedDir: arg('--shared-dir'),
     autoDiscoverSharedDir: !args.includes('--no-auto-discover'),
     idleExitMs: Number(arg('--idle-exit-ms') ?? 15000), sidecar,
@@ -225,7 +229,7 @@ async function main() {
   });
   const { pid, origin, appUrl } = instance;
   if (sidecar) process.stdout.write(JSON.stringify({
-    event: 'comfy_scratch_sidecar_ready', version: PLUGIN_VERSION, origin, appUrl, pid,
+    event: 'comfy_scratch_sidecar_ready', version: PLUGIN_VERSION, origin, appUrl, pid, reused: instance.reused,
   }) + '\n');
   if (instance.reused) return;
   const shutdown = () => { void instance.close(); };

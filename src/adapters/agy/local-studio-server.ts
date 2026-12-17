@@ -1,3 +1,4 @@
+import { reviewNotice } from '../standalone/file-review.js';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -510,7 +511,11 @@ export async function startLocalStudioServer(
         if (crossSite || !isTimingSafeTokenEqual(req.headers[COMFY_SCRATCH_AUTH_TOKEN_HEADER] as string, options.instanceKey)) {
           return writeJsonResponse(res, 401, { error: 'Unauthorized' });
         }
-        return writeJsonResponse(res, 200, { pid: process.pid, appUrl: issueAppLaunchTicket({ platform: 'standalone_desktop' }) });
+        let loadedRecipe: AgyLoadedRecipeNotice | undefined;
+        try { loadedRecipe = reviewNotice(req.headers['x-studio-review']); }
+        catch { return writeJsonResponse(res, 400, {error: 'Invalid review summary'}); }
+        return writeJsonResponse(res, 200, { pid: process.pid,
+          appUrl: issueAppLaunchTicket({ platform: 'standalone_desktop', loadedRecipe }) });
       }
 
       // 3. Attach narrow origin-echo CORS headers ONLY AFTER timing-safe token validation passes

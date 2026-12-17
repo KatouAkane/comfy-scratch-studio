@@ -116,7 +116,7 @@ afterEach(() => {
   }
 });
 
-describe('v0.3.2 DSH 0.2.x / 0.3.0-rc.1 dual-host auth & safe transport parsing', () => {
+describe('v0.4.0 DSH 0.2.x / 0.3.0-rc.1 dual-host auth & safe transport parsing', () => {
   it('supports DSH 0.2.x legacy ctx.connection.requestRejection with bound `this` and rejects unauthorized requests', async () => {
     const legacyConnection = {
       expectedToken: 'legacy-ok',
@@ -158,7 +158,7 @@ describe('v0.3.2 DSH 0.2.x / 0.3.0-rc.1 dual-host auth & safe transport parsing'
     expect(res200.statusCode).toBe(200);
     const payload = JSON.parse(res200.chunks.join('')) as { ok: boolean; version: string };
     expect(payload.ok).toBe(true);
-    expect(payload.version).toBe('0.3.2');
+    expect(payload.version).toBe('0.4.0');
     expect(legacyConnection.calls).toBe(3);
   });
 
@@ -181,7 +181,7 @@ describe('v0.3.2 DSH 0.2.x / 0.3.0-rc.1 dual-host auth & safe transport parsing'
       activePeer,
     );
     expect(okGetRes.statusCode).toBe(200);
-    expect(JSON.parse(okGetRes.chunks.join(''))).toMatchObject({ ok: true, version: '0.3.2' });
+    expect(JSON.parse(okGetRes.chunks.join(''))).toMatchObject({ ok: true, version: '0.4.0' });
 
     // 2. Active peer succeeds on same-origin POST and still enforces CSRF guard
     const okPostRes = createMockResponse();
@@ -316,7 +316,7 @@ describe('v0.3.2 DSH 0.2.x / 0.3.0-rc.1 dual-host auth & safe transport parsing'
       engines: { dsh: string };
       dsh: { compatibility: { dsh: string } };
     };
-    expect(pkg.version).toBe('0.3.2');
+    expect(pkg.version).toBe('0.4.0');
     expect(pkg.engines.dsh).toBe('>=0.2.1-rc.1 <0.4.0');
     expect(pkg.dsh.compatibility.dsh).toBe('>=0.2.1-rc.1 <0.4.0');
 
@@ -325,7 +325,7 @@ describe('v0.3.2 DSH 0.2.x / 0.3.0-rc.1 dual-host auth & safe transport parsing'
       repoUrl: 'https://github.com/KatouAkane/comfy-scratch-studio',
       publishTimestamp: 1796600000,
     });
-    expect(marketIndex.plugins[0]!.versions[0]!.version).toBe('0.3.2');
+    expect(marketIndex.plugins[0]!.versions[0]!.version).toBe('0.4.0');
     expect(marketIndex.plugins[0]!.versions[0]!.engines.dsh).toBe('>=0.2.1-rc.1 <0.4.0');
   });
 });

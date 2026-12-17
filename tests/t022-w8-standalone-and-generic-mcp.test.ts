@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto';
+import { exportCsrecipeJson } from '../src/compiler/csrecipe-codec.js';
+import { encodeCspackRecipes, sealCspackEditorRecipe } from '../src/host/cspack-encoder.js';
+import { reviewAssociatedFile, reviewNotice } from '../src/adapters/standalone/file-review.js';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -184,4 +188,51 @@ it('keeps an accepted LoRA write alive after the client disconnects', () =>
       release();
       await first.close();
     }
+  }));
+
+it('checks double-click files locally, never forwarding a path or applying content on first/reused launch', () =>
+  isolated(async opts => {
+    const workspace = buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
+      workspaceId: 'public_test', gateMode: 'auto_run', seed: 10, subjectPrompt: 'synthetic_paper_boat',
+    });
+    const recipe = path.join(opts.dataDir, '蓝色 纸船.csrecipe.json');
+    const pack = path.join(opts.dataDir, '纸船 测试.cspack.zip');
+    const raw = exportCsrecipeJson(workspace);
+    const zip = encodeCspackRecipes([sealCspackEditorRecipe(workspace)]);
+    const sha = createHash('sha256').update(raw).digest('hex');
+    await writeFile(recipe, raw);
+    await writeFile(pack, zip.bytes);
+    expect(await reviewAssociatedFile(recipe)).toBe('r1:' + sha);
+    expect(await reviewAssociatedFile(pack)).toBe('p1:' + zip.sha256);
+    const first = await startStandalone({ ...opts, openFile: recipe, sidecar: true });
+    if (first.reused) throw Error('unexpected process');
+    try {
+      const before = first.localServer.mounted.getHealthSnapshot().activeWorkspaceId;
+      const second = await startStandalone({ ...opts, openFile: pack, sidecar: true });
+      expect(second.reused).toBe(true);
+      expect(second.pid).toBe(first.pid);
+      for (const [url, digest] of [[first.appUrl, sha], [second.appUrl, zip.sha256]] as const) {
+        expect(url).not.toContain(digest);
+        const res = await fetch(url, {redirect:'manual'});
+        expect(res.status).toBe(303);
+        const page = await fetch(first.origin + res.headers.get('location'), {
+          headers: { cookie: res.headers.get('set-cookie')!.split(';')[0]! },
+        });
+        const html = await page.text();
+        expect(html).toContain(digest.slice(0, 12));
+        expect(html).toContain('"appliedToCanvas":false');
+        expect(html).not.toContain('纸船');
+        expect(html).not.toContain('synthetic_paper_boat');
+      }
+      expect(first.localServer.mounted.getHealthSnapshot().activeWorkspaceId).toEqual(before);
+      expect(first.localServer.mounted.runtime.queueScheduler.getQueueDepth()).toBe(0);
+    } finally { await first.close(); }
+    expect(() => reviewNotice('p9:' + sha)).toThrow();
+    await writeFile(pack, zip.bytes.subarray(1));
+    await expect(reviewAssociatedFile(pack)).rejects.toThrow();
+    await writeFile(recipe, Buffer.alloc(512 * 1024 + 1));
+    await expect(reviewAssociatedFile(recipe)).rejects.toThrow();
+    const plain = path.join(opts.dataDir, 'plain.json');
+    await writeFile(plain, raw);
+    await expect(reviewAssociatedFile(plain)).rejects.toThrow();
   }));

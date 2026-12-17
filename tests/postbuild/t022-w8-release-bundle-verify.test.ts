@@ -32,7 +32,7 @@ it('verifies all six digests, portable contents and a real isolated sidecar from
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'cs-w8-release-'));
   try {
     const pack = await buildReleaseBundle({ outDir: path.join(tmp, 'out') });
-    expect(pack.version).toBe('0.3.2');
+    expect(pack.version).toBe('0.4.0');
     const sums = (await readFile(pack.sumsPath, 'utf8')).trim().split(/\r?\n/);
     expect(sums).toHaveLength(6);
     const names = (await readdir(pack.outDir)).filter(n => n !== 'SHA256SUMS.txt');
@@ -47,7 +47,22 @@ it('verifies all six digests, portable contents and a real isolated sidecar from
     const zip = await readFile(pack.standaloneZipPath);
     expect(zip.length).toBeLessThan(8 * 1024 * 1024);
     const files = unpack(zip);
-    expect(files.size).toBe(8);
+    expect(zip.length).toBeLessThan(1_000_000);
+    const launcher = 'Comfy积木工坊-国内免代理一键安装启动器.bat';
+    const originalNames = ['app/standalone.mjs', 'app/ui/app.html', 'app/icon.svg', 'LICENSE', '开始使用说明.txt',
+      'bootstrap.ps1', '启动 Comfy 积木工坊.vbs', '启动 Comfy 积木工坊.bat'];
+    expect(originalNames.filter(name => files.has(name))).toHaveLength(8);
+    expect(files.size).toBe(10);
+    expect(files.get(launcher)!.byteLength).toBeLessThan(8_000);
+    expect(files.get(launcher)!.toString()).toContain('-Domestic -Diagnostic');
+    expect(files.get(launcher)!.toString()).not.toMatch(/npx|curl|Invoke-WebRequest|https?:/i);
+    const register = files.get('associations.ps1')!.toString();
+    expect(register).toMatch(/^[\x00-\x7f]+$/);
+    for (const part of ['Software\\Classes', 'CurrentUser', '.csrecipe.json', '.cspack.zip', 'AppliesTo',
+      'DefaultAppliesTo', 'ShouldProcess', 'System.FileName:~>', '"--open-file=%1"', 'Get-FileHash']) expect(register).toContain(part);
+    expect(register).not.toMatch(/LocalMachine|UserChoice|HKLM|DeleteSubKeyTree|Invoke-WebRequest|cmd\.exe/i);
+    expect(files.get('app/ui/app.html')!.equals(agy.get('ui/app.html')!)).toBe(true);
+    console.info('G10 PORTABLE ZIP bytes', zip.length, 'BAT bytes', files.get(launcher)!.length);
     const ps = files.get('bootstrap.ps1')!.toString();
     expect(ps).toContain('7df0bc9375723f4a86b3aa1b7cc73342423d9677a8df4538aca31a049e309c29');
     expect(ps).toMatch(/Get-FileHash .*?-Algorithm SHA256/);
@@ -71,8 +86,9 @@ it('verifies all six digests, portable contents and a real isolated sidecar from
       const lines = createInterface({ input: child.stdout });
       const first = await Promise.race([once(lines, 'line'), exited.then(() => { throw new Error(error); })]);
       const ready = JSON.parse(first[0]);
-      expect(ready).toMatchObject({ pid: child.pid, version: '0.3.2', event: 'comfy_scratch_sidecar_ready' });
-      expect(new URL(ready.appUrl).origin).toBe(ready.origin);
+      expect(ready).toMatchObject({ pid: child.pid, version: '0.4.0', event: 'comfy_scratch_sidecar_ready' });
+      expect(ready.reused).toBe(false);
+    expect(new URL(ready.appUrl).origin).toBe(ready.origin);
       const page = await fetch(ready.appUrl, { redirect: 'manual' });
       expect(page.status).toBe(303);
       const html = await fetch(ready.origin + page.headers.get('location'), {

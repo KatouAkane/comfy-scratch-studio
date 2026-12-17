@@ -1,4 +1,4 @@
-# Comfy 积木工坊 · Comfy Scratch Studio v0.3.2
+# Comfy 积木工坊 · Comfy Scratch Studio v0.4.0
 
 把提示词、模型、采样和输出拼成一张可复用的画布。第一次用 ComfyUI，可以先在零显存仿真沙盒里走完一遍流程。要出真实作品，再接入本机或远程 ComfyUI 并准备相应模型。
 
@@ -10,13 +10,17 @@
 
 | 使用方式 | 下载文件 | 打开位置 |
 | --- | --- | --- |
-| Windows x64 独立桌面版 | `ComfyScratchStudio-v0.3.2-standalone-win.zip` | 独立窗口或默认浏览器 |
-| Antigravity 和通用 MCP | `comfy-scratch-v0.3.2-agy-plugin.zip` | 内嵌画布或本机伴随窗 |
-| DSH NEXT | `dsh-plugin-comfy-scratch.tgz` 或 `dsh-plugin-comfy-scratch-v0.3.2-win-installer.zip` | 会话侧栏或宽屏面板 |
+| Windows x64 独立桌面版 | `ComfyScratchStudio-v0.4.0-standalone-win.zip` | 独立窗口或默认浏览器 |
+| Antigravity 和通用 MCP | `comfy-scratch-v0.4.0-agy-plugin.zip` | 内嵌画布或本机伴随窗 |
+| DSH NEXT | `dsh-plugin-comfy-scratch.tgz` 或 `dsh-plugin-comfy-scratch-v0.4.0-win-installer.zip` | 会话侧栏或宽屏面板 |
 
 下载后用 PowerShell 的 `Get-FileHash -Algorithm SHA256 -LiteralPath "文件名"` 和同一发行页的 `SHA256SUMS.txt` 核对摘要。请完整解压 ZIP，再运行其中的文件。
 
 ### 1. 独立桌面版
+
+**国内入口（候选构建，非已发布版本）**：先校验并完整解压便携 ZIP，再运行「Comfy积木工坊-国内免代理一键安装启动器.bat」。启动器只使用同包的应用，不远程执行脚本。缺少已核验的 Node v22.23.1 x64 时须先确认，按 npmmirror → Node 官网顺序取压缩包并双验 ZIP 与 node.exe。离线可在 runtime 放入相同官方版本。包体口径为完整应用 ZIP，不含 Node、模型或第三方底座。若系统策略阻止脚本，请按组织策略处理。
+
+**可选文件关联**：从解压目录启动 Windows PowerShell 5.1，先执行 `.\associations.ps1 -Action Install -PreferCompoundDoubleClick -WhatIf`，确认后去掉 `-WhatIf` 再执行。只写当前用户 HKCU，支持 `.csrecipe.json` / `.cspack.zip`，不更改普通 JSON、ZIP 的全局默认值；撤销用 `.\associations.ps1 -Action Remove`，再移动目录。若 Explorer 优先服从默认应用或省略复合扩展名，请用「显示更多选项 → Review in Comfy Scratch Studio」。仅在本机读取、校验并唤起工坊，显示摘要，不替换画布、不入队。需要导入时在工坊中主动选择原文件并确认。
 
 双击「启动 Comfy 积木工坊.vbs」。启动器优先复用便携目录、系统、ComfyUI 或 DSH NEXT 中的 Node 20+。找不到时，会提示下载 [Node v22.23.1](https://nodejs.org/en/blog/release/v22.23.1) Windows x64 压缩包，先尝试国内镜像，再回退官方站点。它会核验固定的 SHA-256，只提取 `node.exe`，不改 PATH 或注册表。离线电脑可自行把可信的 Node 20+ 放到解压目录的 `runtime\node.exe`。
 
@@ -46,7 +50,7 @@ Claude Desktop、Cursor 等本地客户端可将下列服务合并到 MCP 配置
 
 ### 3. DSH NEXT 插件
 
-在「设置 → 插件 → 安装插件」选择本地 `.tgz`，或粘贴[固定下载链接](https://github.com/KatouAkane/comfy-scratch-studio/releases/latest/download/dsh-plugin-comfy-scratch.tgz)。需要固定版本时选 `dsh-plugin-comfy-scratch-0.3.2.tgz`。市场索引为 `dsh-index.json`。
+在「设置 → 插件 → 安装插件」选择本地 `.tgz`，或粘贴[固定下载链接](https://github.com/KatouAkane/comfy-scratch-studio/releases/latest/download/dsh-plugin-comfy-scratch.tgz)。需要固定版本时选 `dsh-plugin-comfy-scratch-0.4.0.tgz`。市场索引为 `dsh-index.json`。
 
 离线安装时先退出 DSH NEXT，包括托盘进程。解压安装包，运行「一键安装或更新到DSH.bat」，重新打开 DSH NEXT。需要撤回时退出宿主后运行「一键卸载回滚.bat」。
 

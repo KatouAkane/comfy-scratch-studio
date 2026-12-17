@@ -41,7 +41,7 @@ function buildLogoSvg() {
 }
 
 function buildPluginManifest(pkg) {
-  const version = typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.3.2';
+  const version = typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.4.0';
   const manifest = {
     name: 'comfy-scratch',
     displayName: 'Comfy 积木工坊',
@@ -172,7 +172,7 @@ export async function buildAppHtml() {
     format: 'iife',
     target: ['chrome124', 'es2022'],
     jsx: 'automatic',
-    minify: true,
+    minify: true, charset: 'utf8',
     legalComments: 'none',
     define: {
       'process.env.NODE_ENV': '"production"',

@@ -1,4 +1,4 @@
-param([switch]$Diagnostic)
+param([switch]$Diagnostic, [switch]$Domestic, [switch]$PrepareRuntime)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $root = Join-Path $env:APPDATA 'ComfyScratchStudio'
@@ -7,6 +7,12 @@ $installed = Join-Path $runtime 'node.exe'
 
 function Find-StudioNode {
     $paths = @((Join-Path $PSScriptRoot 'runtime\node.exe'), $installed)
+    if ($Domestic) {
+        foreach ($candidate in $paths) {
+            if ([IO.File]::Exists($candidate) -and (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash -eq 'f8d162c0641dcee512132f3bcf8a68169c7ecb852efd8e1a46c9fec5a0f469ed') { return $candidate }
+        }
+        return
+    }
     $paths += @(Get-Command node.exe -CommandType Application -All -ErrorAction SilentlyContinue |
         Select-Object -ExpandProperty Source)
     $programs = Join-Path $env:LOCALAPPDATA 'Programs'
@@ -59,6 +65,10 @@ function Install-StudioNode {
         try {
             [IO.Compression.ZipFileExtensions]::ExtractToFile($archive.GetEntry("$name/node.exe"), $tmp)
         } finally { $archive.Dispose() }
+        if ((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash -ne 'f8d162c0641dcee512132f3bcf8a68169c7ecb852efd8e1a46c9fec5a0f469ed') {
+            throw 'Extracted Node checksum did not match.'
+        }
+        if ($Domestic -and [IO.File]::Exists($installed)) { throw 'Existing unverified runtime retained. Move it aside before retrying.' }
         Move-Item -LiteralPath $tmp -Destination $installed -Force
     } finally {
         Remove-Item -LiteralPath $zip,$tmp -Force -ErrorAction SilentlyContinue
@@ -67,8 +77,19 @@ function Install-StudioNode {
 }
 
 try {
+    if ($PrepareRuntime) {
+        if ([IO.File]::Exists($installed)) { throw 'Existing runtime retained. Verify it before continuing.' }
+        $question = 'Install verified Node.js v22.23.1 x64 under your profile? Sources: npmmirror, then nodejs.org.'
+        if ((New-Object -ComObject WScript.Shell).Popup($question, 0, 'Comfy Scratch Studio', 292) -ne 6) { exit 1 }
+        $Domestic = $true
+        [void](Install-StudioNode)
+        exit 0
+    }
     $node = Find-StudioNode
-    if (!$node) { $node = Install-StudioNode }
+    if (!$node) {
+        if ($Domestic -and (Read-Host 'Fetch and verify Node v22.23.1 x64 (npmmirror, then nodejs.org)? [y/N]') -ne 'y') { exit 1 }
+        $node = Install-StudioNode
+    }
     $entry = Join-Path $PSScriptRoot 'app\standalone.mjs'
     if ($Diagnostic) { & $node $entry; exit $LASTEXITCODE }
     Start-Process -FilePath $node -ArgumentList ('"' + $entry + '"') -WindowStyle Hidden

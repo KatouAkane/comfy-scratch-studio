@@ -51,7 +51,7 @@ export function createZipArchiveBuffer(entries) {
     const crc = crc32(rawData);
 
     const alreadyCompressed = entry.store === true || /\.(?:tgz|gz|zip|png)$/i.test(relName);
-    const deflated = alreadyCompressed ? rawData : deflateRawSync(rawData, { level: 6 });
+    const deflated = alreadyCompressed ? rawData : deflateRawSync(rawData, { level: 9 });
     const useDeflate = !alreadyCompressed && deflated.length < rawData.length;
     const compMethod = useDeflate ? 8 : 0;
     const payload = useDeflate ? deflated : rawData;
@@ -399,6 +399,7 @@ export async function buildReleaseBundle(options = {}) {
   const standalone = await entries('standalone', [
     'app/standalone.mjs', 'app/ui/app.html', 'app/icon.svg', 'LICENSE', '开始使用说明.txt',
     'bootstrap.ps1', '启动 Comfy 积木工坊.vbs', '启动 Comfy 积木工坊.bat',
+    'associations.ps1', 'Comfy积木工坊-国内免代理一键安装启动器.bat',
   ]);
   if (!standalone[1].data.equals(agy[5].data)) throw new Error('Inconsistent workbench builds');
   const agyZipName = `comfy-scratch-v${version}-agy-plugin.zip`;
@@ -406,7 +407,10 @@ export async function buildReleaseBundle(options = {}) {
   const agyZipPath = path.join(outDir, agyZipName);
   const standaloneZipPath = path.join(outDir, standaloneZipName);
   const standaloneZip = createZipArchiveBuffer(standalone);
-  if (standaloneZip.length >= 8 * 1024 * 1024) throw new Error('Standalone ZIP must be under 8 MiB');
+  const launcherBytes = standalone.at(-1).data.length;
+  console.log('[portable] zip_bytes=' + standaloneZip.length + ' launcher_bytes=' + launcherBytes +
+    ' app_html_bytes=' + standalone[1].data.length + ' node_bundle_bytes=' + standalone[0].data.length);
+  if (standaloneZip.length >= 1_000_000 || launcherBytes >= 8_000) throw new Error('Portable ZIP or launcher exceeds its decimal byte budget');
   await writeFile(standaloneZipPath, standaloneZip);
   await writeFile(agyZipPath, createZipArchiveBuffer([...agy, {
     name: '通用 MCP 配置.txt',

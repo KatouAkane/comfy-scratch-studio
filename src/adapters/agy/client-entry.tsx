@@ -311,7 +311,7 @@ function applyInitialViewAction(
     store.notifyStatus(
       loadedRecipe.appliedToCanvas
         ? `已安全载入配方「${loadedRecipe.filename}」（保持先审积木再跑）`
-        : `配方未载入：${loadedRecipe.summaryZh}`,
+        : loadedRecipe.ok ? loadedRecipe.summaryZh : `配方未载入：${loadedRecipe.summaryZh}`,
     );
   }
   if (forceWorkspaceSync || loadedRecipe?.appliedToCanvas) {
@@ -382,7 +382,7 @@ function ComfyScratchAgyApp(): React.ReactElement {
     }
 
     let cancelled = false;
-    const app = new App({ name: 'Comfy 积木工坊', version: '0.3.2' }, {}, { autoResize: true });
+    const app = new App({ name: 'Comfy 积木工坊', version: '0.4.0' }, {}, { autoResize: true });
     appRef.current = app;
 
     // Register ALL handlers BEFORE app.connect() so no initial tool result or theme event is missed
