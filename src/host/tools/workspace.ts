@@ -239,13 +239,13 @@ export function createWorkspaceTools(controller: HostToolsController) {
         action: { ...directorParameters.action, enum: [...directorParameters.action.enum, 'configure_live_sketch', 'bind_first_last_frames'] },
         firstLastFrames: {
           type: 'object',
-          description: 'Bind two explicit input images to the existing video_motion_i2v block for review, without queuing. Requires the high tier and a measured 24 GiB GPU for execution.',
+          description: 'Review a high-tier video_motion_i2v binding without queuing. Input paths: 512 characters max. Frames: 9–65 (4k+1); FPS: 1–60. Execution requires 24 GiB measured GPU VRAM.',
           properties: {
-            startImagePath: { type: 'string', maxLength: 512 },
-            endImagePath: { type: 'string', maxLength: 512 },
+            startImagePath: { type: 'string' },
+            endImagePath: { type: 'string' },
             orientation: { type: 'string', enum: ['landscape', 'portrait'] },
-            frameCount: { type: 'integer', minimum: 9, maximum: 65 },
-            fps: { type: 'number', minimum: 1, maximum: 60 },
+            frameCount: { type: 'integer' },
+            fps: { type: 'number' },
           },
           required: ['startImagePath', 'endImagePath'],
           additionalProperties: false,
