@@ -1656,6 +1656,7 @@ export interface LocalInspectItem {
   totalFrequency:number; uniqueTags:number; training:Record<string,string>; previewUrl:string|null; messageZh:string;
 }
 export interface StoryboardTab {
+  importReview?: 'cspack';
   tabId:string; shotCode:string; titleZh:string; notesZh:string; workspace:ScratchWorkspaceAst;
   status:'draft'|'queued'|'running'|'succeeded'|'failed'; lastJobId:string|null;
   lastGalleryEntryId:string|null; latestOutputUrl:string|null; updatedAt:string;

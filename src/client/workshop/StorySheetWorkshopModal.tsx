@@ -98,6 +98,93 @@ function CspackDownloadPanel({store, snapshot}:PanelProps) {
   </section>;
 }
 
+function CspackImportPanel({store, snapshot}: PanelProps) {
+  type Preview = Awaited<ReturnType<typeof store.reviewCspackImport>>;
+  type Phase = 'idle'|'checking'|'review'|'creating'|'created'|'stale'|'failed'|'unknown';
+  const [file, select] = useState<File>();
+  const [review, setReview] = useState<Preview>();
+  const [phase, setPhase] = useState<Phase>('idle');
+  const session = useRef<{ controller: AbortController; confirming: boolean } | null>(null);
+  const available = store.hasCspackImport;
+  const active = snapshot.storyboard?.activeTabId;
+  const clear = (next: Phase) => {
+    session.current?.controller.abort();
+    session.current = null;
+    setReview(undefined);
+    setPhase(next);
+  };
+  useEffect(() => () => { session.current?.controller.abort(); session.current = null; }, [store]);
+  useEffect(() => {
+    if (session.current) clear('stale');
+  }, [snapshot.workspace, snapshot.hostWorkspaceRevision, snapshot.localWorkspaceVersion, available]);
+  useEffect(() => {
+    if (session.current && !session.current.confirming) clear('stale');
+  }, [snapshot.storyboard]);
+  useEffect(() => {
+    if (!review) return;
+    const timer = setTimeout(() => { if (!session.current?.confirming) clear('stale'); }, store.cspackImportTimeLeft(review));
+    return () => clearTimeout(timer);
+  }, [review, store]);
+
+  async function prepare() {
+    if (!file || !available || !active || session.current || phase === 'unknown') return;
+    if (!file.name.toLowerCase().endsWith('.cspack.zip') || file.size < 22 || file.size > 2 * 1024 * 1024) {
+      clear('failed'); return;
+    }
+    const item = { controller: new AbortController(), confirming: false };
+    session.current = item;
+    setPhase('checking');
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (session.current !== item) return;
+      const result = await store.reviewCspackImport(bytes, item.controller.signal);
+      if (session.current !== item) return;
+      if (!store.cspackImportTimeLeft(result)) { clear('stale'); return; }
+      setReview(result);
+      setPhase('review');
+    } catch { if (session.current === item) clear('failed'); }
+  }
+
+  async function confirm() {
+    const item = session.current;
+    if (!review || !item || item.confirming || !store.cspackImportTimeLeft(review)) return;
+    item.confirming = true;
+    setPhase('creating');
+    let result: Phase = 'unknown';
+    try { result = await store.saveCspackDrafts(review, true); }
+    finally {
+      if (session.current === item) { select(undefined); clear(result); }
+    }
+  }
+
+  const status = phase === 'checking' ? '正在核对配方包…' : phase === 'creating' ? '正在追加待审分镜…' :
+    phase === 'created' ? '已追加待审分镜；未切换画布，未入队。' : phase === 'unknown' ? '无法确认追加结果。请先查看现有分镜，不要重复提交。' :
+    phase === 'stale' ? '核对已过期或工作区发生变化，请重新核对。' : phase === 'failed' ? '配方包无效、容量不足或画布尚未同步；未提交导入。' : '';
+  return <section aria-label="导入配方包" data-cspack-import={available ? phase : 'unavailable'} style={{ overflowWrap: 'anywhere' }}>
+    <h3>导入配方包</h3>
+    {!available ? <p>请在支持完整性校验的同源网页工作台导入。</p> : <>
+      <p>选取本地 .cspack.zip（最大 2 MiB），核对后才可追加待审分镜。不会应用到当前画布、出图或安装依赖。</p>
+      <label>本地配方包 <input data-cspack-import-file type="file" accept=".cspack.zip" disabled={phase === 'creating'} onChange={event => {
+        const list = event.currentTarget.files;
+        const chosen = list?.length === 1 ? list.item(0) ?? undefined : undefined;
+        event.currentTarget.value = '';
+        if (session.current?.confirming) return;
+        select(chosen);
+        clear('idle');
+      }}/></label>
+      {file && !review && phase !== 'checking' && phase !== 'creating' && phase !== 'unknown' &&
+        <button type="button" data-cspack-import-prepare disabled={!active} onClick={() => void prepare()}>核对选中的配方包</button>}
+      {review && phase === 'review' && <>
+        <p>共 {review.titles.length} 份待审配方，SHA-256 <code>{review.sha256}</code></p>
+        <ol>{review.titles.map((item, index) => <li key={index}>{item}</li>)}</ol>
+        <button type="button" data-cspack-import-confirm className="cs-primary" onClick={() => void confirm()}>确认追加 {review.titles.length} 个待审分镜</button>
+      </>}
+      {(phase === 'checking' || phase === 'review') && <button type="button" data-cspack-import-cancel onClick={() => clear('idle')}>取消导入核对</button>}
+      <output data-cspack-import-status aria-live="polite">{status}</output>
+    </>}
+  </section>;
+}
+
 export function StorySheetWorkshopModal({store,snapshot,close}:PanelProps & {close:()=>void}){
   const dialog=useRef<HTMLDialogElement>(null);
   const animaticExport=useRef<AbortController|null>(null);
@@ -191,6 +278,7 @@ export function StorySheetWorkshopModal({store,snapshot,close}:PanelProps & {clo
     <nav className="cs-sheet-row">{pages.map((label,i)=><button key={i} ref={el=>el?.toggleAttribute('autofocus',i===0)}
       aria-pressed={page===i} onClick={()=>{go(i);report('');}}>{label}</button>)}</nav>
     <CspackDownloadPanel store={store} snapshot={snapshot}/>
+    <CspackImportPanel store={store} snapshot={snapshot}/>
     <fieldset disabled={busy||page===3} hidden={page===3} style={page===3?{display:'none'}:undefined}>
       <details><summary>已选 {selected.length} 镜 · 可用成图 {finished.length} 张</summary>
         {tabs?.map(t=><label key={t.tabId}><input type="checkbox" checked={ids.includes(t.tabId)}

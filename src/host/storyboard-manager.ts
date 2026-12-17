@@ -99,6 +99,11 @@ export class StoryboardManager {
     });
   }
   snapshot() { return this.state; }
+  requiresCspackReview(workspaceId?: string): boolean {
+    const board = this.state;
+    return board.tabs.some(t => t.importReview === 'cspack' &&
+      (t.tabId === board.activeTabId || t.workspace.workspaceId === workspaceId));
+  }
   async saveBoundWorkspace() {
     if (this.binding && JSON.stringify(this.o.current()) !== this.binding.local) {
       await this.execute({ action: 'save_bound' }, 'http_ui');
@@ -178,7 +183,8 @@ export class StoryboardManager {
     signal?.throwIfAborted();
     const gateMode = this.o.gate();
     const result = { ok: true, gateMode, accepted: false, preflightTabs };
-    if (gateMode === 'review_first' && (origin === 'agent_tool' || a.userApproved !== true))
+    if ((gateMode === 'review_first' || tabs.some(t => t?.importReview === 'cspack')) &&
+        (origin === 'agent_tool' || a.userApproved !== true))
       return { ...result, status: 'awaiting_user_approval' };
     if (prepared.length !== tabs.length) return { ...result, ok: false, status: 'blocked_by_guardrails' };
     if (this.o.revision() !== revision || shared !== scheduler.resolveEffectiveSharedDirSync()) throw Error('画布或环境已变化，请重新确认');
@@ -240,35 +246,55 @@ export class StoryboardManager {
     return this.serialize(async () => this.scopeEpBoard(await this.readBoardFile(), baseline).scope);
   }
 
-  /** Dedicated HTTP confirmation port. Deliberately absent from the generic action switch and tools. */
-  appendEpDrafts(scope: EpDraftScope, rows: readonly EpDraftRow[], expiresAt: number, signal?: AbortSignal) {
+  /** Dedicated HTTP confirmation ports, absent from generic actions and agent tools. */
+  async appendEpDrafts(scope: EpDraftScope, rows: readonly EpDraftRow[], expiresAt: number, signal?: AbortSignal) {
+    if (rows.length < 3 || rows.length > 13 || rows.some((row, index) =>
+      row.slot !== String(index).padStart(2, '0') || row.role !== (index === 0 ? 'ep_cover' : 'single_cover'))) {
+      throw new StoryboardEpDraftError('E_EP_TICKET', '确认清单已失效，请重新核对。');
+    }
+    return this.appendReviewed(scope, rows.length, expiresAt, signal, () => true, start => rows.map((row, index) => {
+      const entry = tab(newEpWorkspace(row), start + index + 1);
+      entry.shotCode = 'Tab ' + row.slot;
+      entry.notesZh = (row.role === 'ep_cover' ? '专辑主封面' : '单曲封面') + ' · 1:1 待审占位';
+      return entry;
+    }));
+  }
+
+  appendCspackDrafts(scope: EpDraftScope, rows: readonly ScratchWorkspaceAst[], expiresAt: number,
+    signal: AbortSignal, fresh: () => boolean) {
+    if (rows.length < 1 || rows.length > 8 || rows.some(w => w.gateMode !== 'review_first' ||
+      w.blocks[w.rootHatId]?.params.gateMode !== 'review_first')) epTicketExpired();
+    return this.appendReviewed(scope, rows.length, expiresAt, signal, fresh, start => rows.map((workspace, index) => {
+      const added = tab({ ...workspace, workspaceId: randomUUID(), updatedAt: now() }, start + index + 1);
+      added.importReview = 'cspack';
+      return added;
+    }));
+  }
+
+  private appendReviewed(scope: EpDraftScope, count: number, expiresAt: number, signal: AbortSignal | undefined,
+    fresh: () => boolean, create: (n: number) => StoryboardTab[]) {
     return this.serialize(() => withCrossProcessFileLock(this.o.root, this.file + '.lock', async () => {
       signal?.throwIfAborted();
       if (!(Date.now() < expiresAt)) epTicketExpired();
+      if (!fresh()) epStale();
       const { board, active, local, previous, scope: current } = this.scopeEpBoard(await this.readBoardFile(), scope);
       if (current.boardRevision !== scope.boardRevision || current.existingTabs !== scope.existingTabs) epStale();
-      if (rows.length < 3 || rows.length > 13 || rows.some((row, index) =>
-        row.slot !== String(index).padStart(2, '0') || row.role !== (index === 0 ? 'ep_cover' : 'single_cover'))) {
-        throw new StoryboardEpDraftError('E_EP_TICKET', '确认清单已失效，请重新核对。');
-      }
-      if (board.tabs.length + rows.length > MAX_STORYBOARD_TABS) {
+      if (board.tabs.length + count > MAX_STORYBOARD_TABS) {
         throw new StoryboardEpDraftError('E_EP_CAPACITY', '分镜容量不足，未创建任何分镜。');
       }
-
-      const added = rows.map((row, index) => {
-        const entry = tab(newEpWorkspace(row), board.tabs.length + index + 1);
-        entry.shotCode = 'Tab ' + row.slot;
-        entry.notesZh = (row.role === 'ep_cover' ? '专辑主封面' : '单曲封面') + ' · 1:1 待审占位';
-        return entry;
-      });
+      const added = create(board.tabs.length);
       board.tabs.push(...added);
+      const data = JSON.stringify(board);
+      if (Buffer.byteLength(data) > 64 * 1024 * 1024) {
+        throw new StoryboardEpDraftError('E_EP_CAPACITY', '分镜容量不足，未创建任何分镜。');
+      }
       const persist = this.o.persist ?? writeFileAtomicallyWithinRealRoot;
       signal?.throwIfAborted();
       if (!(Date.now() < expiresAt)) epTicketExpired();
-      await persist({ rootDir: this.o.root, targetPath: this.file, data: JSON.stringify(board) });
+      if (!fresh()) epStale();
+      await persist({ rootDir: this.o.root, targetPath: this.file, data });
       if (this.o.revision() !== scope.workspaceRevision || this.o.current() !== local ||
-          signal?.aborted || !(Date.now() < expiresAt)) {
-        // One atomic replace or rollback under the same lock; never publish an intermediate board.
+          signal?.aborted || !(Date.now() < expiresAt) || !fresh()) {
         await persist({ rootDir: this.o.root, targetPath: this.file, data: previous });
         signal?.throwIfAborted();
         if (!(Date.now() < expiresAt)) epTicketExpired();
@@ -278,7 +304,7 @@ export class StoryboardManager {
         tabId: active.tabId, workspaceId: active.workspace.workspaceId, updatedAt: active.workspace.updatedAt,
         disk: JSON.stringify(active.workspace), local: JSON.stringify(local),
       };
-      // No activation, current workspace/gate writes, scheduler access or reconciliation.
+      // Only install the durable board; no activation, job preparation or queue work.
       this.state = board;
       this.o.publish(board);
       return { activeTabId: board.activeTabId, createdTabIds: added.map(item => item.tabId) };
@@ -374,7 +400,10 @@ export class StoryboardManager {
           if (target === current) activate = s.tabs[0];
           break;
         case 'switch_tab': activate = target; break;
-        case 'duplicate_tab': activate = add(target.workspace); break;
+        case 'duplicate_tab':
+          activate = add(target.workspace);
+          if (target.importReview === 'cspack') activate.importReview = 'cspack';
+          break;
         case 'create_tab': {
           let ws = current.workspace;
           if (a.presetId) {
@@ -391,6 +420,9 @@ export class StoryboardManager {
             ws = { ...ws, blocks: { [hat.id]: { ...hat, inputs: {}, nextId: undefined } }, detachedRootIds: [] };
           }
           activate = add(ws);
+          if (!a.presetId && !a.workflowJson && a.blank !== true && current.importReview === 'cspack') {
+            activate.importReview = 'cspack';
+          }
           break;
         }
         case 'import_character_card':
@@ -406,6 +438,10 @@ export class StoryboardManager {
       if (activate) {
         signal?.throwIfAborted();
         if (rev !== o.revision()) throw Error('画布已更新，请重试');
+        if (activate.importReview === 'cspack') {
+          if (origin === 'agent_tool') throw Error('请在工作台手动打开待审配方。');
+          review = true;
+        }
         s.activeTabId = activate.tabId;
         if (o.alignGate) activate.workspace = o.alignGate(activate.workspace, review ? 'review_first' : o.gate());
       }
@@ -430,8 +466,10 @@ export class StoryboardManager {
       const restore = !binding && read && rev === this.initialRevision && o.revision() === rev;
       if (activate) o.activate(activate.workspace, review);
       else if (restore) {
-        if (o.restore) o.restore(current.workspace);
-        else o.activate(current.workspace, false);
+        const forceReview = current.importReview === 'cspack';
+        const workspace = forceReview && o.alignGate ? o.alignGate(current.workspace, 'review_first') : current.workspace;
+        if (o.restore) o.restore(workspace);
+        else o.activate(workspace, forceReview);
       }
       const synced = activate ?? saved ?? (!binding ? current : undefined);
       if (synced) {

@@ -129,3 +129,73 @@ export function cspackTransport(bridge: ClientRuntimeBridge):
     },
   };
 }
+
+export type CspackImportScope = CspackExportReview['scope'] & { readonly boardRevision: string; readonly existingTabs: number };
+export interface CspackImportReview {
+  readonly scope: CspackImportScope;
+  readonly ticket: string;
+  readonly expiresAt: number;
+  readonly sha256: string;
+  readonly titles: readonly string[];
+}
+const hashText = /^[a-f0-9]{64}$/u;
+async function importPost(bridge: ClientRuntimeBridge, step: 'prepare' | 'confirm', body: object, signal: AbortSignal) {
+  const base = cspackEndpoint(bridge);
+  if (!base) throw Error('请在同源工作台中导入配方包。');
+  signal.throwIfAborted();
+  const url = base + 'import/' + step;
+  const scoped = new AbortController(), abort = () => scoped.abort();
+  signal.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, 15_000);
+  try {
+    const response = await fetch(url, { method: 'POST', headers: buildRuntimeFetchHeaders(bridge, { isWrite: true, json: true }),
+      body: JSON.stringify(body), mode: 'same-origin', credentials: 'same-origin', redirect: 'error', cache: 'no-store', signal: scoped.signal });
+    if (response.status !== 200 || response.redirected || response.url !== url ||
+        response.headers.get('cache-control') !== 'no-store' || response.headers.has('content-disposition') ||
+        response.headers.get('content-type')?.split(';', 1)[0]?.trim() !== 'application/json') {
+      void response.body?.cancel().catch(() => {});
+      throw Error('配方包导入响应无效。');
+    }
+    const data: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(await readBytes(response, 16 * 1024, scoped.signal)));
+    scoped.signal.throwIfAborted();
+    return data;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', abort);
+  }
+}
+
+export async function prepareCspackImport(bridge: ClientRuntimeBridge, baseline: CspackExportReview['scope'],
+  bytes: Uint8Array<ArrayBuffer>, signal: AbortSignal): Promise<CspackImportReview> {
+  requireValid(bytes.byteLength >= 22 && bytes.byteLength <= maxZip);
+  signal.throwIfAborted();
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  signal.throwIfAborted();
+  const sha256 = Array.from(digest, n => n.toString(16).padStart(2, '0')).join('');
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  const r = await importPost(bridge, 'prepare', { ...baseline, cspackBase64: btoa(binary) }, signal);
+  closed(r, ['ok', 'scope', 'ticket', 'expiresAt', 'sha256', 'titles', 'gateMode']);
+  const { scope, ticket, expiresAt, titles } = r;
+  closed(scope, ['workspaceId', 'workspaceRevision', 'activeTabId', 'boardRevision', 'existingTabs']);
+  const { boardRevision, existingTabs } = scope;
+  requireValid(r.ok === true && r.gateMode === 'review_first' && r.sha256 === sha256 && typeof ticket === 'string' && uuid.test(ticket) &&
+    typeof expiresAt === 'number' && Number.isSafeInteger(expiresAt) && scope.workspaceId === baseline.workspaceId &&
+    scope.workspaceRevision === baseline.workspaceRevision && scope.activeTabId === baseline.activeTabId &&
+    typeof boardRevision === 'string' && hashText.test(boardRevision) && typeof existingTabs === 'number' &&
+    Number.isSafeInteger(existingTabs) && existingTabs >= 1 && Array.isArray(titles) && titles.length >= 1 && titles.length <= 8 &&
+    existingTabs + titles.length <= 24 && titles.every(t => typeof t === 'string' && t.length > 0 &&
+      Array.from(t).length <= 96 && !/[\p{Cc}\p{Cf}]/u.test(t)));
+  return Object.freeze({ scope: Object.freeze({ ...baseline, boardRevision, existingTabs }), ticket, expiresAt, sha256,
+    titles: Object.freeze([...titles] as string[]) });
+}
+
+export async function confirmCspackImport(bridge: ClientRuntimeBridge, review: CspackImportReview, signal: AbortSignal) {
+  const r = await importPost(bridge, 'confirm', { ticket: review.ticket, confirmed: true }, signal);
+  closed(r, ['ok', 'sha256', 'activeTabId', 'createdTabIds']);
+  const { createdTabIds } = r;
+  requireValid(r.ok === true && r.sha256 === review.sha256 && r.activeTabId === review.scope.activeTabId &&
+    Array.isArray(createdTabIds) && createdTabIds.length === review.titles.length && new Set(createdTabIds).size === createdTabIds.length &&
+    createdTabIds.every(t => typeof t === 'string' && uuid.test(t) && t !== r.activeTabId));
+  return createdTabIds as string[];
+}

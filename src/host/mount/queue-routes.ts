@@ -74,11 +74,12 @@ export async function serveQueueRoutes(
         : undefined;
     const userApproved = body.userApproved === true;
 
-    const hostPrepared = await compileWorkspaceOnHost(workspace, {
+    const keepCspackReview = () => state.storyboard?.requiresCspackReview(workspace.workspaceId) === true;
+    const hostPrepared = await compileWorkspaceOnHost(keepCspackReview() ? setGateModeOnAst(workspace, 'review_first') : workspace, {
       ...(seedOverride !== undefined ? { seedOverride } : {}),
     });
     const result = runtime.queueScheduler.submitWorkspace({
-      workspace: hostPrepared.workspace,
+      workspace: keepCspackReview() ? setGateModeOnAst(hostPrepared.workspace, 'review_first') : hostPrepared.workspace,
       targetQueue,
       userApproved,
       ...(seedOverride !== undefined ? { seedOverride } : {}),

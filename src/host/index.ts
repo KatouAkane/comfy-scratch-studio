@@ -42,6 +42,7 @@ import { actions } from './tools/storyboard.js';
 import { serveStoryboardAnimatic } from './storyboard-animatic.js';
 import { createStoryboardEpDraftRoutes } from './storyboard-ep-drafts.js';
 import { createStoryboardRecipePackRoutes } from './storyboard-recipe-pack.js';
+import { createStoryboardCspackImportRoutes } from './storyboard-cspack-import.js';
 
 export * from './cloud-compute-hub.js';
 export * from './macro-library.js';
@@ -146,12 +147,14 @@ export function mountComfyScratchHost(
   const state = createHostFoundation(adapter, runtimeDeps);
   const session = createHostServices(state);
   const serveEpDraft = createStoryboardEpDraftRoutes(state.storyboard!);
-  const recipePack = createStoryboardRecipePackRoutes(() => {
+  const recipeAuthority = () => {
     const owner = state.storyboard;
     return { workspace: state.activeWorkspace, workspaceRevision: state.workspaceRevision,
       gateEpoch: state.gateModeEpoch, gateMode: state.authoritativeGateMode,
       transitioning: state.envSwitchInProgress, owner, board: owner?.snapshot() };
-  });
+  };
+  const recipePack = createStoryboardRecipePackRoutes(recipeAuthority);
+  const cspackImport = createStoryboardCspackImportRoutes(recipeAuthority);
   const {
     settings,
     schedulePersistWorkspace,
@@ -238,6 +241,9 @@ export function mountComfyScratchHost(
         const route=pathname.slice(prefix.length);
         if (route === 'album-drafts/prepare' || route === 'album-drafts/confirm') {
           return await serveEpDraft(route, req, res, method, urlObj.searchParams);
+        }
+        if (route === 'recipe-pack/import/prepare' || route === 'recipe-pack/import/confirm') {
+          return await cspackImport.serve(route.endsWith('/prepare') ? 'prepare' : 'confirm', req, res, method, urlObj.searchParams);
         }
         if (route === 'recipe-pack/prepare' || route === 'recipe-pack/confirm') {
           return await recipePack.serve(route.endsWith('/prepare') ? 'prepare' : 'confirm', req, res, method, urlObj.searchParams);
@@ -529,6 +535,7 @@ export function mountComfyScratchHost(
     disposed = true;
     unregisterRoute();
     recipePack.dispose();
+    cspackImport.dispose();
     unregisterTools();
     const drain=state.storyboard?.dispose();
     unsubscribeExternalSettings?.();

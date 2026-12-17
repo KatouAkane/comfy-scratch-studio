@@ -1,7 +1,7 @@
 import { EP_DESCRIPTOR_MAX_BYTES, type EpDescriptorFormat } from '../../shared/ep-visual-plan.js';
 import type { StoryboardState } from '../../shared/types.js';
 import type { CspackExportReview, EpDraftReceipt, EpDraftReview } from './studio-types.js';
-import { cspackEndpoint } from './cspack-transport.js';
+import { cspackEndpoint, confirmCspackImport, prepareCspackImport, type CspackImportReview } from './cspack-transport.js';
 import { epEndpoint } from './ep-draft-transport.js';
 import { macroInstance, unpackMacroGroupInWorkspace } from '../../compiler/macro-expander.js';
 import { canApplySanitizedWorkflow, inspectAndSanitizeWildWorkflow } from '../../compiler/index.js';
@@ -51,6 +51,7 @@ export { reconcileWorkspaceEditsFromBaseline } from './workspace-reconcile.js';
 
 export type EpDraftPreview = Omit<EpDraftReview, 'ticket'>;
 export type CspackPreview = Omit<CspackExportReview, 'ticket'>;
+export type CspackImportPreview = Omit<CspackImportReview, 'ticket'>;
 
 interface WorkflowDoctorOrigin {
   readonly epoch: number;
@@ -386,6 +387,82 @@ export class StudioStore extends GalleryStore {
       if (!proof.valid() || signal.aborted) throw new Error(stale);
       return data;
     } finally { this.cspackBusy = false; }
+  }
+
+  private readonly cspackImports = new WeakMap<CspackImportPreview, {
+    review: CspackImportReview; board: StoryboardState; signal: AbortSignal;
+    sameCanvas: () => boolean; valid: () => boolean;
+  }>();
+
+  get hasCspackImport(): boolean {
+    return !this.epClosed && !!this.transport.storyboard && !!cspackEndpoint(this.getRuntimeBridge());
+  }
+
+  async reviewCspackImport(bytes: Uint8Array<ArrayBuffer>, signal: AbortSignal): Promise<CspackImportPreview> {
+    const { workspace, storyboard: board, syncedBaselineRevision: revision,
+      localWorkspaceVersion: version, localUserEditSeq: edit } = this;
+    const bridge = this.getRuntimeBridge();
+    const sameCanvas = () => !signal.aborted && this.hasCspackImport && this.getRuntimeBridge() === bridge &&
+      this.workspace === workspace && this.localWorkspaceVersion === version && this.localUserEditSeq === edit &&
+      revision > 0 && revision === this.syncedBaselineRevision && revision === this.hostWorkspaceRevision &&
+      !this.conflictDraft && !this.syncTimer && !this.pendingWorkspaceSyncCount && !this.hasUncommittedLocalWorkspaceEdits();
+    const usable = () => sameCanvas() && this.storyboard === board;
+    const stale = '画布或分镜未同步，请重新核对。';
+    if (!board || !usable() || this.storyboardBusy || this.cspackBusy || !board.tabs.some(tab =>
+        tab.tabId === board.activeTabId && tab.workspace.workspaceId === workspace.workspaceId)) throw Error(stale);
+    const issued = this.now();
+    this.storyboardBusy = true;
+    try {
+      const review = await prepareCspackImport(bridge, { workspaceId: workspace.workspaceId, workspaceRevision: revision,
+        activeTabId: board.activeTabId }, bytes, signal);
+      const valid = () => {
+        const now = this.now();
+        return usable() && now >= issued && now < review.expiresAt && review.expiresAt - now <= 60_000;
+      };
+      if (!valid() || review.scope.existingTabs !== board.tabs.length) throw Error(stale);
+      const preview = Object.freeze({ scope: review.scope, expiresAt: review.expiresAt, sha256: review.sha256, titles: review.titles });
+      this.cspackImports.set(preview, { review, board, signal, sameCanvas, valid });
+      signal.addEventListener('abort', () => this.cspackImports.delete(preview), { once: true });
+      return preview;
+    } finally { this.storyboardBusy = false; }
+  }
+
+  cspackImportTimeLeft(preview: CspackImportPreview): number {
+    return this.cspackImports.get(preview)?.valid() ? Math.max(0, preview.expiresAt - this.now()) : 0;
+  }
+
+  async saveCspackDrafts(preview: CspackImportPreview, confirmed: true): Promise<'stale' | 'created' | 'unknown'> {
+    const proof = this.cspackImports.get(preview), list = this.transport.storyboard;
+    this.cspackImports.delete(preview);
+    if (confirmed !== true || !proof?.valid() || !list || this.storyboardBusy || this.cspackBusy) return 'stale';
+    this.storyboardBusy = true;
+    try {
+      let ids: string[] | undefined;
+      try { ids = await confirmCspackImport(this.getRuntimeBridge(), proof.review, proof.signal); }
+      catch { /* The response can disappear after commit; never repeat this POST. */ }
+      if (!proof.sameCanvas()) return 'unknown';
+      const board = proof.board, activeTabId = preview.scope.activeTabId;
+      const prefix = (tabs: StoryboardState['tabs']) => board.tabs.every((t, i) => tabs[i]?.tabId === t.tabId);
+      if (this.storyboard === board) {
+        const fresh = await list.call(this.transport, 'list', { epDraftRefresh: true });
+        if (proof.sameCanvas() && this.storyboard === board && fresh.ok && fresh.activeTabId === activeTabId &&
+          Array.isArray(fresh.tabs) && fresh.tabs.length <= 24 && prefix(fresh.tabs) &&
+          fresh.tabs.some(t => t.tabId === activeTabId && t.workspace.workspaceId === preview.scope.workspaceId)) {
+          this.storyboard = { activeTabId, tabs: fresh.tabs };
+          this.emit();
+        }
+      }
+      const current = this.storyboard;
+      if (!proof.sameCanvas() || !current || !ids || current.activeTabId !== activeTabId || !prefix(current.tabs) ||
+        current.tabs.length !== board.tabs.length + ids.length) return 'unknown';
+      return ids.every((id, index) => {
+        const tab = current.tabs[board.tabs.length + index];
+        return tab?.tabId === id && tab.titleZh === preview.titles[index] && tab.importReview === 'cspack' &&
+          tab.status === 'draft' && !tab.lastJobId && !tab.lastGalleryEntryId && tab.workspace.gateMode === 'review_first' &&
+          tab.workspace.blocks[tab.workspace.rootHatId]?.params.gateMode === 'review_first';
+      }) ? 'created' : 'unknown';
+    } catch { return 'unknown'; }
+    finally { this.storyboardBusy = false; }
   }
 
   private storyboardBusy = false;

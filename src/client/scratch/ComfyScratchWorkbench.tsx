@@ -585,6 +585,7 @@ export function ComfyScratchWorkbench({
               role="radio"
               aria-checked={workspace.gateMode === 'auto_run'}
               data-gate-mode="auto_run"
+              disabled={snapshot.storyboard?.tabs.some(t => t.tabId === snapshot.storyboard?.activeTabId && t.importReview === 'cspack')}
               className={`cs-seg-btn ${workspace.gateMode === 'auto_run' ? 'cs-seg-btn--active' : ''}`}
               onClick={() => store.setGateMode('auto_run')}
             >

@@ -63,6 +63,10 @@ export async function serveWorkspaceRoutes(
     // or `activeWorkspace`, AND re-validate after async compilation so stale `auto_run` can NEVER
     // revoke a confirmed `review_first` gate or emit any revoking SSE!
     if (rawMode === 'auto_run') {
+      if (state.storyboard?.requiresCspackReview(candidateWs?.workspaceId)) {
+        sendJson(res, 409, { ok: false, code: 'E_CSPACK_REVIEW_REQUIRED', gateMode: 'review_first' });
+        return;
+      }
       const staleBaseline =
         (baseRevision !== undefined && baseRevision !== state.workspaceRevision) ||
         (baseRevision === undefined && state.authoritativeGateMode === 'review_first');
@@ -211,10 +215,9 @@ export async function serveWorkspaceRoutes(
     const revBeforeCompile = state.workspaceRevision;
     const gateEpochBeforeCompile = state.gateModeEpoch;
     // W3R-03: Unversioned legacy PUTs may NEVER change authoritative Host gateMode!
-    const preparedCandidate =
-      baseRevision === undefined
-        ? setGateModeOnAst(candidate, state.authoritativeGateMode)
-        : candidate;
+    const locked = state.storyboard?.requiresCspackReview(candidate.workspaceId) === true;
+    const preparedCandidate = locked ? setGateModeOnAst(candidate, 'review_first') :
+      baseRevision === undefined ? setGateModeOnAst(candidate, state.authoritativeGateMode) : candidate;
     const hostCompiled = await compileWorkspaceOnHost(preparedCandidate, {
       route: 'put_workspace',
     });
@@ -232,14 +235,13 @@ export async function serveWorkspaceRoutes(
       });
       return;
     }
-    if (
-      baseRevision !== undefined &&
-      hostCompiled.workspace.gateMode !== state.authoritativeGateMode
-    ) {
-      state.authoritativeGateMode = hostCompiled.workspace.gateMode;
+    const gated = locked || state.storyboard?.requiresCspackReview(hostCompiled.workspace.workspaceId) ?
+      setGateModeOnAst(hostCompiled.workspace, 'review_first') : hostCompiled.workspace;
+    if ((baseRevision !== undefined || locked) && gated.gateMode !== state.authoritativeGateMode) {
+      state.authoritativeGateMode = gated.gateMode;
       state.gateModeEpoch += 1;
     }
-    const nextRev = schedulePersistWorkspace(hostCompiled.workspace);
+    const nextRev = schedulePersistWorkspace(gated);
     const committedAst = state.activeWorkspace;
     broadcastSse('workspace_updated', {
       workspace: committedAst,

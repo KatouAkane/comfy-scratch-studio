@@ -1582,3 +1582,193 @@ it.skipIf(!chrome)('mounts D20 cspack confirmation and real authenticated ZIP in
     }
   }
 },45_000);
+
+const cspackIntakeFixture = String.raw`
+import React, {useSyncExternalStore} from 'react';
+import {createRoot} from 'react-dom/client';
+import {flushSync} from 'react-dom';
+import {COMFY_SCRATCH_BASE_CSS} from './src/client/styles.ts';
+import {StudioStore} from './src/client/store/studio-store.ts';
+import {StorySheetWorkshopModal} from './src/client/workshop/StorySheetWorkshopModal.tsx';
+const host=document.getElementById('host'), report=document.getElementById('result');
+const style=document.createElement('style'); style.textContent=COMFY_SCRATCH_BASE_CSS; document.head.append(style);
+const key=new URL(location.href).searchParams.get('case');
+if(key.endsWith('D'))document.body.setAttribute('data-ds-dark-theme','true');
+const choose=()=>host.querySelector('[data-cspack-import-file]');
+const panel=()=>host.querySelector('[data-cspack-import]');
+const phase=()=>panel()?.dataset.cspackImport;
+const pick=q=>panel()?.querySelector(q);
+function check(ok,label){if(!ok)throw Error(label+' / '+phase());}
+async function until(predicate,label){for(let i=0;i<160;i++){if(predicate())return;await new Promise(r=>setTimeout(r,20));}check(false,label);}
+function contrast(node){
+  function parsed(color){const parts=color.match(/[\d.]+/g)?.map(Number);check(parts&&parts.length>=3,'color unavailable');return parts;}
+  function luminance(rgb){const [r,g,b]=rgb.slice(0,3).map(c=>c/255).map(c=>c<=.04045?c/12.92:((c+.055)/1.055)**2.4);return .2126*r+.7152*g+.0722*b;}
+  const foreground=parsed(getComputedStyle(node).color);
+  let n=node, background;
+  while(n){const p=parsed(getComputedStyle(n).backgroundColor);if((p[3]??1)===1){background=p;break;}n=n.parentElement;}
+  check(background&&((foreground[3]??1)===1),'no opaque contrast baseline');
+  const a=luminance(foreground),b=luminance(background),ratio=(Math.max(a,b)+.05)/(Math.min(a,b)+.05);
+  check(ratio>=4.5,'contrast '+ratio.toFixed(3));
+  const rect=node.getBoundingClientRect();check(rect.width>0&&rect.left>=0&&rect.right<=innerWidth+1,'control clipped horizontally');
+  return ratio.toFixed(2);
+}
+async function run(){
+  const api='/comfy-scratch/api/', real=window.fetch.bind(window);
+  const get=p=>real(api+p).then(r=>r.json());
+  const state=await get('workspace'), previous=await get('storyboard/list');
+  const store=new StudioStore({initialWorkspace:state.workspace});
+  store.applyServerEnvelope({type:'snapshot',seq:1,timestamp:'2026-01-12T00:00:00.000Z',payload:{
+    workspace:state.workspace,workspaceRevision:state.workspaceRevision,storyboard:{activeTabId:previous.activeTabId,tabs:previous.tabs}}});
+  const original=store.getSnapshot().workspace;
+  let prepares=0, confirms=0, refreshes=0;
+  window.fetch=(input,opts={})=>{
+    const url=new URL(input,document.baseURI);
+    check(url.origin===location.origin&&opts.mode==='same-origin'&&opts.cache==='no-store','unexpected transport');
+    if(url.pathname===api+'storyboard/recipe-pack/import/prepare')prepares++;
+    else if(url.pathname===api+'storyboard/recipe-pack/import/confirm'){
+      confirms++;
+      const body=JSON.parse(opts.body);
+      check(Object.keys(body).sort().join(',')==='confirmed,ticket'&&body.confirmed===true&&
+        !JSON.stringify(store.getSnapshot()).includes(body.ticket)&&!panel().textContent.includes(body.ticket),'ticket escaped');
+    } else if(url.pathname===api+'storyboard/list'&&opts.method==='GET')refreshes++;
+    else check(false,'unexpected request '+url.pathname);
+    return real(input,opts);
+  };
+  const root=createRoot(host);
+  function View(){const snapshot=useSyncExternalStore(store.subscribe,store.getSnapshot,store.getSnapshot);
+    return <StorySheetWorkshopModal store={store} snapshot={snapshot} close={()=>root.unmount()}/>;}
+  flushSync(()=>root.render(<View/>));
+  check(phase()==='idle'&&!prepares&&!confirms,'initial interaction not idle');
+  const source=Uint8Array.from(atob('__CSPACK_INTAKE_BASE64__'),c=>c.charCodeAt(0));
+  const file=new File([source],'synthetic.cspack.zip',{type:'application/zip'});
+  function select(){const selection=new DataTransfer();selection.items.add(file);const input=choose();input.files=selection.files;
+    flushSync(()=>input.dispatchEvent(new Event('change',{bubbles:true})));}
+  select();
+  check(!prepares&&!confirms,'select without review sent a request');
+  const prepare=pick('[data-cspack-import-prepare]');
+  check(prepare&&!prepare.disabled,'prepare disabled');
+  const pickedContrast=[contrast(choose()),contrast(prepare)];
+  flushSync(()=>prepare.click());
+  await until(()=>phase()==='review','not reviewed');
+  check(panel().textContent.includes('__CSPACK_INTAKE_SHA__'),'missing digest');
+  check(prepares===1&&!confirms&&store.getSnapshot().storyboard.tabs.length===1,'preview changed board');
+  const save=pick('[data-cspack-import-confirm]'), cancel=pick('[data-cspack-import-cancel]');
+  check(save&&cancel,'confirmation unreadable');
+  const measured=pickedContrast.concat(contrast(save),contrast(cancel),contrast(panel().querySelector('ol li')));
+  if(key==='1280D'){
+    flushSync(()=>{save.click();save.click();});
+    await until(()=>phase()==='created','not durably created');
+    const done=store.getSnapshot();
+    check(confirms===1&&refreshes===1&&done.workspace===original&&done.storyboard.activeTabId===previous.activeTabId&&
+      done.storyboard.tabs.length===2&&done.storyboard.tabs[1].importReview==='cspack','wrong applied state');
+    measured.push(contrast(pick('[data-cspack-import-status]')));
+  } else {
+    if(key==='460L')select(); else flushSync(()=>cancel.click());
+    check(phase()==='idle'&&!confirms&&!pick('[data-cspack-import-confirm]'),'late or residual confirmation');
+  }
+  report.textContent='PASS '+key+' '+measured.join('/');
+  root.unmount();store.dispose();
+}
+void run().catch(e=>{report.textContent='FAIL '+String(e?.message??e);});
+`;
+
+it.skipIf(!chrome && !process.env.CI)('reviews and saves CSPack drafts in a real authenticated Host at four Chromium theme/layout combinations', async () => {
+  expect(chrome, 'Chromium required for CSPack import in CI').toBeTruthy();
+  const { createServer } = await import('node:http');
+  const { mkdir } = await import('node:fs/promises');
+  const { createDshHostAdapter, mountComfyScratchHost } = await import('../src/host/index.js');
+  const { buildPresetWorkspaceAst } = await import('../src/compiler/index.js');
+  const { encodeCspackRecipes, sealCspackEditorRecipe } = await import('../src/host/cspack-encoder.js');
+  const workspace = buildPresetWorkspaceAst('break_dimension_cinema_lighting', {
+    workspaceId: 'import-live-canvas', gateMode: 'auto_run', subjectPrompt: '合成纸船',
+  });
+  const pack = encodeCspackRecipes([sealCspackEditorRecipe({ ...workspace, title: '合成待审配方' })]);
+  const contents = cspackIntakeFixture.replace('__CSPACK_INTAKE_BASE64__', pack.bytes.toString('base64'))
+    .replace('__CSPACK_INTAKE_SHA__', pack.sha256);
+  const code = buildSync({ stdin:{contents,resolveDir:process.cwd(),loader:'tsx'},bundle:true,write:false,
+    format:'iife',platform:'browser',logLevel:'error',define:{'process.env.NODE_ENV':'"production"'} }).outputFiles[0]!.text;
+  const dir=mkdtempSync(join(tmpdir(),'comfy-cspack-intake-')), shared=join(dir,'shared'), stateDir=join(dir,'plugin-state');
+  const file=join(stateDir,'storyboard-tabs.json'), cookie='cspack_fixture=synthetic_import';
+  let route: import('../src/dsh-ambient.js').WebRoute | undefined;
+  const ctx={
+    webServer:{protocol:'http:',register(next:import('../src/dsh-ambient.js').WebRoute){route=next;return ()=>{route=undefined;};},getOrigin(){return null;}},
+    connection:{requestRejection({headers}:{headers:Record<string,unknown>}){return headers.cookie===cookie?undefined:401;}},
+    tools:{register(){return ()=>{};}},get(){return undefined;},on(){return ()=>{};},
+    effect(fn:()=>void|(()=>void|Promise<void>)){return fn()??(()=>{});},
+  } as unknown as import('@deepseek-ai/cordis').Context;
+  const requests:string[]=[];
+  const server=createServer((req,res)=>{
+    if(req.url?.startsWith('/index.html?case=')){
+      res.writeHead(200,{'content-type':'text/html; charset=utf-8','set-cookie':cookie+'; HttpOnly; SameSite=Strict; Path=/',
+        'content-security-policy':"default-src 'none'; connect-src 'self'; script-src 'self'; style-src 'unsafe-inline'"});
+      res.end('<!doctype html><meta charset="utf-8"><div id="host" class="cs-studio-root"></div><pre id="result">starting</pre><script src="/fixture.js"></script>');return;
+    }
+    if(req.url==='/fixture.js'){res.writeHead(200,{'content-type':'text/javascript; charset=utf-8'}).end(code);return;}
+    if(req.url?.startsWith('/comfy-scratch/api/')&&route){requests.push(req.method+' '+req.url);void route.handler(req,res);return;}
+    res.writeHead(404).end();
+  });
+  let browser:Awaited<ReturnType<typeof chromeSocket>>|undefined;
+  let mounted:ReturnType<typeof mountComfyScratchHost>|undefined;
+  try{
+    await Promise.all([mkdir(stateDir),mkdir(shared)]);
+    const original={tabId:'cspack-active',shotCode:'Synthetic',titleZh:'合成镜头',notesZh:'',workspace,status:'draft',
+      lastJobId:null,lastGalleryEntryId:null,latestOutputUrl:null,updatedAt:'2026-01-12T00:00:00.000Z'} as const;
+    writeFileSync(file,JSON.stringify({activeTabId:original.tabId,tabs:[original]}));
+    mounted=mountComfyScratchHost(createDshHostAdapter(ctx,{simulatorMode:'rx9070xt_twin',comfySharedDir:shared,
+      defaultGateMode:'auto_run'},{runtimeTempDir:dir}),{runtimeTempDir:dir});
+    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    const base='http://127.0.0.1:'+(server.address() as import('node:net').AddressInfo).port;
+    const api=base+'/comfy-scratch/api/', origin=base;
+    const get=async (p:string)=>(await fetch(api+p,{headers:{cookie}})).json();
+    const post=(p:string,body:object,method='POST')=>fetch(api+p,{method,headers:{cookie,origin,
+      'content-type':'application/json','sec-fetch-site':'same-origin'},body:JSON.stringify(body)});
+    const start=await get('workspace'), jobs=(await get('queue')).jobs;
+    const before=readFileSync(file);
+    browser=await chromeSocket(dir);
+    const metrics:string[]=[];
+    for(const [width,height,theme] of [[460,840,'L'],[460,840,'D'],[1280,720,'L'],[1280,720,'D']] as const){
+      const {targetId}=await browser.send('Target.createTarget',{url:'about:blank'});
+      const {sessionId}=await browser.send('Target.attachToTarget',{targetId,flatten:true});
+      await browser.send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false},sessionId);
+      const label=String(width)+theme;
+      await browser.send('Page.navigate',{url:base+'/index.html?case='+label},sessionId);
+      let outcome='';
+      for(let attempt=0;attempt<400;attempt++){
+        const data=await browser.send('Runtime.evaluate',{expression:"document.getElementById('result')?.textContent",returnByValue:true},sessionId);
+        const value=(data.result as {value?:unknown}|undefined)?.value;
+        if(typeof value==='string')outcome=value;
+        if(/^(PASS |FAIL )/.test(outcome))break;
+        await browserDelay(30);
+      }
+      expect(outcome, label).toMatch(new RegExp('^PASS '+label+' '));
+      metrics.push(outcome);
+      if(label!=='1280D')expect(readFileSync(file).equals(before)).toBe(true);
+      await browser.send('Target.closeTarget',{targetId});
+    }
+    console.info('G10 CSPack actual Chromium contrast',metrics);
+    const persisted=JSON.parse(readFileSync(file,'utf8'));
+    expect(persisted.tabs).toHaveLength(2);
+    expect(persisted.tabs[0]).toEqual(original);
+    const added=persisted.tabs[1];
+    expect(added).toMatchObject({importReview:'cspack',titleZh:'合成待审配方',status:'draft',lastJobId:null});
+    expect(added.workspace.workspaceId).not.toBe(workspace.workspaceId);
+    expect(added.workspace.blocks[added.workspace.rootHatId].params.gateMode).toBe('review_first');
+    expect(requests.filter(x=>x.endsWith('/recipe-pack/import/prepare'))).toHaveLength(4);
+    expect(requests.filter(x=>x.endsWith('/recipe-pack/import/confirm'))).toHaveLength(1);
+    expect(await get('workspace')).toEqual(start);
+    expect((await get('queue')).jobs).toEqual(jobs);
+    const batch=await post('storyboard/run-batch',{tabIds:[added.tabId]});
+    expect(await batch.json()).toMatchObject({accepted:false,status:'awaiting_user_approval'});
+    expect((await post('storyboard/switch',{tabId:added.tabId})).status).toBe(200);
+    const locked=await get('workspace');
+    expect(locked.workspace.gateMode).toBe('review_first');
+    expect((await post('workspace/gate-mode',{gateMode:'auto_run',baseRevision:locked.workspaceRevision})).status).toBe(409);
+    const put=await post('workspace',{workspace:{...locked.workspace,gateMode:'auto_run'},baseRevision:locked.workspaceRevision},'PUT');
+    expect(await put.json()).toMatchObject({ok:true,workspace:{gateMode:'review_first'}});
+    expect((await get('queue')).jobs).toEqual(jobs);
+  }finally{
+    try{await browser?.close();}
+    finally{server.closeAllConnections();if(server.listening)await new Promise<void>(resolve=>server.close(()=>resolve()));
+      await mounted?.dispose();await rm(dir,{recursive:true,force:true,maxRetries:8,retryDelay:175});}
+  }
+},80_000);

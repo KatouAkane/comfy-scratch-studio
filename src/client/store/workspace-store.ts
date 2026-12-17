@@ -1833,6 +1833,12 @@ export abstract class WorkspaceStore {
   }
 
   setGateMode(mode: ExecutionGateMode): void {
+    if (mode === 'auto_run' && this.storyboard?.tabs.some(t => t.importReview === 'cspack' &&
+        (t.tabId === this.storyboard?.activeTabId || t.workspace.workspaceId === this.workspace.workspaceId))) {
+      this.flashStatus('配方包分镜固定先审后跑，请手动确认每次生成。');
+      this.emit();
+      return;
+    }
     if (this.workspace.gateMode === mode) return;
     const nextAst = setWorkspaceGateMode(this.workspace, mode);
     this.commitWorkspace(
