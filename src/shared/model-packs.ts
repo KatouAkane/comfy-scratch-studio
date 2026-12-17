@@ -698,6 +698,79 @@ const RAW_PACKS: readonly Omit<CuratedModelPackSpec, 'nominalTotalBytes'>[] = [
     ],
   },
   {
+    packId: 'wan21_flf2v_720p_14b_fp8',
+    category: 'essential_kit',
+    arch: 'universal',
+    minVramGbRecommended: 24,
+    sourceVerificationStatus: 'verified',
+    titleZh: 'Wan 2.1 FLF2V 720p 14B FP8 · 权重包',
+    subtitleZh: 'Apache-2.0；首尾帧专用权重。仅交付模型，不代表已通过本机显存或渲染验收。',
+    styleTagsZh: ['视频', '720p', '待真机验证'],
+    files: [
+      {
+        artifactKey: 'unet/wan2.1_flf2v_720p_14B_fp8_e4m3fn.safetensors', subfolder: 'unet', filename: 'wan2.1_flf2v_720p_14B_fp8_e4m3fn.safetensors',
+        sizeBytes: 16397952536, sha256: 'd68ca694a695274e48e00974128337e06e497d95a1dc09e86fd2a01a405f455f',
+        modelscopeUrl: 'https://www.modelscope.cn/models/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/master/split_files/diffusion_models/wan2.1_flf2v_720p_14B_fp8_e4m3fn.safetensors',
+        domesticUrl: 'https://hf-mirror.com/Comfy-Org/Wan-2.1/resolve/main/split_files/diffusion_models/wan2.1_flf2v_720p_14B_fp8_e4m3fn.safetensors',
+        fallbackUrl: 'https://huggingface.co/Comfy-Org/Wan-2.1/resolve/main/split_files/diffusion_models/wan2.1_flf2v_720p_14B_fp8_e4m3fn.safetensors',
+      },
+      {
+        artifactKey: 'clip/umt5_xxl_fp8_e4m3fn_scaled.safetensors', subfolder: 'clip', filename: 'umt5_xxl_fp8_e4m3fn_scaled.safetensors',
+        sizeBytes: 6735906897, sha256: 'c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68', sharedAcrossPacks: true,
+        modelscopeUrl: 'https://www.modelscope.cn/models/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/master/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors',
+        domesticUrl: 'https://hf-mirror.com/Comfy-Org/Wan-2.1/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors',
+        fallbackUrl: 'https://huggingface.co/Comfy-Org/Wan-2.1/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors',
+      },
+      {
+        artifactKey: 'vae/wan_2.1_vae.safetensors', subfolder: 'vae', filename: 'wan_2.1_vae.safetensors',
+        sizeBytes: 253815318, sha256: '2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b',
+        modelscopeUrl: 'https://www.modelscope.cn/models/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/master/split_files/vae/wan_2.1_vae.safetensors',
+        domesticUrl: 'https://hf-mirror.com/Comfy-Org/Wan-2.1/resolve/main/split_files/vae/wan_2.1_vae.safetensors',
+        fallbackUrl: 'https://huggingface.co/Comfy-Org/Wan-2.1/resolve/main/split_files/vae/wan_2.1_vae.safetensors',
+      },
+      {
+        artifactKey: 'clip_vision/CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors', subfolder: 'clip_vision', filename: 'CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors',
+        sizeBytes: 1264219396, sha256: '64a7ef761bfccbadbaa3da77366aac4185a6c58fa5de5f589b42a65bcc21f161', sharedAcrossPacks: true,
+        modelscopeUrl: 'https://www.modelscope.cn/models/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/master/split_files/clip_vision/clip_vision_h.safetensors',
+        domesticUrl: 'https://hf-mirror.com/Comfy-Org/Wan-2.1/resolve/main/split_files/clip_vision/clip_vision_h.safetensors',
+        fallbackUrl: 'https://huggingface.co/Comfy-Org/Wan-2.1/resolve/main/split_files/clip_vision/clip_vision_h.safetensors',
+      },
+    ],
+  },
+  {
+    packId: 'wan22_ti2v_5b_fp16',
+    category: 'essential_kit',
+    arch: 'universal',
+    minVramGbRecommended: 24,
+    sourceVerificationStatus: 'verified',
+    titleZh: 'Wan 2.2 TI2V 5B FP16 · 权重包',
+    subtitleZh: 'Apache-2.0；首帧档，不是首尾帧或 8G 量化档。仅交付模型。',
+    styleTagsZh: ['视频', '仅首帧', '待真机验证'],
+    files: [
+      {
+        artifactKey: 'unet/wan2.2_ti2v_5B_fp16.safetensors', subfolder: 'unet', filename: 'wan2.2_ti2v_5B_fp16.safetensors',
+        sizeBytes: 9999658848, sha256: '456f901338bd9eadbded3828b819109a9b68e8a525ca5cf8d0049a69fcfeca1e',
+        modelscopeUrl: 'https://www.modelscope.cn/models/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/resolve/master/split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors',
+        domesticUrl: 'https://hf-mirror.com/Comfy-Org/Wan-2.2/resolve/main/split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors',
+        fallbackUrl: 'https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors',
+      },
+      {
+        artifactKey: 'clip/umt5_xxl_fp8_e4m3fn_scaled.safetensors', subfolder: 'clip', filename: 'umt5_xxl_fp8_e4m3fn_scaled.safetensors',
+        sizeBytes: 6735906897, sha256: 'c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68', sharedAcrossPacks: true,
+        modelscopeUrl: 'https://www.modelscope.cn/models/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/master/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors',
+        domesticUrl: 'https://hf-mirror.com/Comfy-Org/Wan-2.1/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors',
+        fallbackUrl: 'https://huggingface.co/Comfy-Org/Wan-2.1/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors',
+      },
+      {
+        artifactKey: 'vae/wan2.2_vae.safetensors', subfolder: 'vae', filename: 'wan2.2_vae.safetensors',
+        sizeBytes: 1409400960, sha256: 'e40321bd36b9709991dae2530eb4ac303dd168276980d3e9bc4b6e2b75fed156',
+        modelscopeUrl: 'https://www.modelscope.cn/models/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/resolve/master/split_files/vae/wan2.2_vae.safetensors',
+        domesticUrl: 'https://hf-mirror.com/Comfy-Org/Wan-2.2/resolve/main/split_files/vae/wan2.2_vae.safetensors',
+        fallbackUrl: 'https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/vae/wan2.2_vae.safetensors',
+      },
+    ],
+  },
+  {
     packId: 'controlnet_union_flux1_pro2',
     category: 'controlnet_models',
     arch: 'flux',
@@ -954,6 +1027,10 @@ export function evaluatePackGpuFit(
         : '建议 >=12G 显存（共享 CLIP/VAE 免重下）',
       defaultRecommended: false,
     };
+  }
+
+  if (pack.packId === 'wan21_flf2v_720p_14b_fp8' || pack.packId === 'wan22_ti2v_5b_fp16') {
+    return { fitBadgeKind: 'swap_warning', fitBadgeZh: '仅权重包；显存与编译需真机验证', defaultRecommended: false };
   }
 
   if (/^(qwen_image_edit_|ipadapter_plus_|controlnet_union_flux1)/.test(pack.packId)) {

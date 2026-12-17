@@ -211,7 +211,18 @@ describe('T011: Distro Out-of-the-Box Compatibility, Peaceful Attach & Auto-Adap
   });
 
   it('routes 10+1 curated model packs across Blackwell NVFP4, RX 9070 XT 16G WMI cap, and deduplicates shared Qwen3VL/VAE bytes', () => {
-    expect(CURATED_BASE_MODEL_PACKS.length).toBe(18);
+    expect(CURATED_BASE_MODEL_PACKS.length).toBe(20);
+    const flf = CURATED_BASE_MODEL_PACKS.find(p => p.packId === 'wan21_flf2v_720p_14b_fp8')!;
+    const ti2v = CURATED_BASE_MODEL_PACKS.find(p => p.packId === 'wan22_ti2v_5b_fp16')!;
+    expect(flf.nominalTotalBytes).toBe(24_651_894_147);
+    expect(ti2v.nominalTotalBytes).toBe(18_144_966_705);
+    for (const pack of [flf, ti2v]) {
+      expect(pack.canvasBinding).toBeUndefined();
+      for (const member of pack.files) {
+        expect(member.sha256).toMatch(/^[a-f0-9]{64}$/);
+        expect(new URL(member.modelscopeUrl!).hostname).toBe('www.modelscope.cn');
+      }
+    }
 
     const rtx5070 = parseNvidiaSmiGpuOutput('NVIDIA GeForce RTX 5070 Laptop GPU, 8188, 12.0')!;
     expect(rtx5070.vendor).toBe('nvidia');

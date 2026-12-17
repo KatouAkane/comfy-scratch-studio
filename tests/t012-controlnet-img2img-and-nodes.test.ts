@@ -510,7 +510,7 @@ describe('T012: Hybrid ControlNet + Img2Img + Safe Face Detailer, Custom Node Ma
       ]),
     );
     expect(CURATED_CUSTOM_NODE_PACKS.length).toBe(5);
-    expect(CURATED_BASE_MODEL_PACKS.length).toBe(18);
+    expect(CURATED_BASE_MODEL_PACKS.length).toBe(20);
 
     const custom5090 = buildCustomTwinGpuProfile({
       labelZh: '自定义 RTX 5090 32GB',

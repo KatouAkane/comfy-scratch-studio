@@ -988,6 +988,8 @@ export type BootstrapModelPackId =
   | 'qwen_image_edit_gguf_q4km'
   | 'ipadapter_plus_sdxl_kit'
   | 'controlnet_union_flux1_pro2'
+  | 'wan21_flf2v_720p_14b_fp8'
+  | 'wan22_ti2v_5b_fp16'
   | 'essential_upscale_vae_kit';
 
 export type CuratedModelArtifactSubfolder = ModelSubfolderKind;
