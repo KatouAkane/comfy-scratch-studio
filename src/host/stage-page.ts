@@ -42,7 +42,7 @@ export function renderStandaloneStageHtml(options?: {
       --cs-border-strong: rgba(15, 23, 42, 0.2);
       --cs-text-primary: #0f1115;
       --cs-text-secondary: #596068;
-      --cs-text-tertiary: #7d838c;
+      --cs-text-tertiary: #596069;
       --cs-accent-primary: #3b5bdb;
       --cs-state-ok: #059669;
       --cs-state-warn: #d97706;

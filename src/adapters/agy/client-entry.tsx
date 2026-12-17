@@ -74,7 +74,7 @@ body[data-ds-dark-theme] #comfy-agy-root {
   --dsw-alias-bg-layer-2: var(--color-background-primary, #ffffff);
   --dsw-alias-label-primary: var(--color-text-primary, #0f1115);
   --dsw-alias-label-secondary: var(--color-text-secondary, #596068);
-  --dsw-alias-label-tertiary: var(--color-text-tertiary, #7d838c);
+  --dsw-alias-label-tertiary: var(--color-text-tertiary, #596069);
   --dsw-alias-border-l1: var(--color-border-primary, rgba(15, 23, 42, 0.18));
   --dsw-alias-border-l2: var(--color-border-secondary, rgba(15, 23, 42, 0.1));
   --dsw-focus-ring-color: var(--color-ring-primary, #3b5bdb);
