@@ -7,6 +7,7 @@ import {
 import type { ContentBlock, ToolDefinition, ToolRunContext } from '../../dsh-ambient.js';
 import type { CustomStylePresetRecord, QuickStylePresetId, ScratchWorkspaceAst } from '../../shared/index.js';
 import { PresetLibraryError } from '../preset-library.js';
+import { decodeCspackRecipes } from '../cspack-decoder.js';
 import {
   type HostToolsController,
   throwIfAborted,
@@ -52,11 +53,12 @@ export function createPresetTools(controller: HostToolsController) {
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'save', 'apply', 'delete','list_macros','save_macro','unpack_macro','delete_macro','export_csrecipe','import_csrecipe'],
+          enum: ['list', 'save', 'apply', 'delete','list_macros','save_macro','unpack_macro','delete_macro','export_csrecipe','import_csrecipe','import_cspack'],
           description:
             'Template library action: list all built-in and custom templates, save current Scratch canvas as a custom card, apply a template to the canvas, or delete a custom template.',
         },
         macroId:{type:'string'}, macroBlockId:{type:'string'}, csrecipeJson:{type:'string'}, outputPath:{type:'string'},
+        cspackBase64: { type: 'string', description: 'For import_cspack only: canonical Base64 of a sealed CSPACK. Validates for review; never applies or queues.' },
         blockIds:{type:'array',items:{type:'string'}},
         exposedKnobs:{type:'array',items:{type:'object', additionalProperties:false,
           required:['targetInnerBlockId','paramKey'],properties:{knobId:{type:'string'},labelZh:{type:'string'},
@@ -107,6 +109,7 @@ export function createPresetTools(controller: HostToolsController) {
           deletedPresetId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
           customMacros:{type:'array',items:{type:'object'}}, savedMacro:{type:'object'},
           csrecipeJson:{type:'string'}, dependencyReport:{type:'object'},
+          cspackReview: { type: 'object' },
           submittedToQueue: { type: 'boolean' },
         },
         required: [
@@ -165,7 +168,7 @@ export function createPresetTools(controller: HostToolsController) {
         return {
           toolKind: 'preset_manage',
           ok: value.ok === true,
-          applied: value.ok === true,
+          applied: value.ok === true && value.action !== 'import_cspack',
           action: value.action ?? 'list',
           messageZh: value.messageZh ?? '',
           activePresetId: value.activePresetId ?? null,
@@ -185,6 +188,25 @@ export function createPresetTools(controller: HostToolsController) {
         const raw = ws.blocks[ws.rootHatId]?.params.presetId;
         return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
       };
+
+      if (action === 'import_cspack') {
+        const result = { action, activePresetId: null, builtInPresets: [], customPresets: [],
+          savedPreset: null, deletedPresetId: null, submittedToQueue: false };
+        try {
+          const encoded = args.cspackBase64;
+          if (Object.keys(args).some(key => key !== 'action' && key !== 'cspackBase64') ||
+              typeof encoded !== 'string' || encoded.length === 0 || encoded.length > 2_796_204) {
+            throw new Error('Invalid request');
+          }
+          const bytes = Buffer.from(encoded, 'base64');
+          if (bytes.toString('base64') !== encoded) throw new Error('Noncanonical encoding');
+          const review = decodeCspackRecipes(bytes);
+          return { ...result, ok: true, messageZh: '配方包校验通过，仅预检，未应用或入队。',
+            cspackReview: { count: review.recipes.length, sha256: review.sha256, gateMode: 'review_first' } };
+        } catch {
+          return { ...result, ok: false, messageZh: '配方包未通过格式、容量或校验检查。' };
+        }
+      }
 
       if (!controller.presetLibrary) {
         return {

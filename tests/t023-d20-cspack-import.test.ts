@@ -1,3 +1,4 @@
+import { createPresetTools } from '../src/host/tools/presets.js';
 import { expect, it } from 'vitest';
 import { buildPresetWorkspaceAst } from '../src/shared/index.js';
 import { encodeCspackRecipes, sealCspackEditorRecipe } from '../src/host/cspack-encoder.js';
@@ -32,4 +33,19 @@ it('rejects a truncated, accidentally changed, or oversized local copy', () => {
   expect(() => decodeCspackRecipes(damaged)).toThrow();
   expect(() => decodeCspackRecipes(Buffer.alloc(2 * 1024 * 1024 + 1))).toThrow();
   expect(decodeCspackRecipes(bytes).recipes).toHaveLength(1);
+});
+
+it('reports only a verified pack summary through the existing preset tool', async () => {
+  const controller = new Proxy({}, { get() { throw new Error('Preview must not read or mutate host state'); } });
+  const { presetManageTool: tool } = createPresetTools(controller as Parameters<typeof createPresetTools>[0]);
+  const exec = { signal: new AbortController().signal };
+  const pack = encodeCspackRecipes([sealCspackEditorRecipe(fixture(0))]);
+  const input = { action: 'import_cspack', cspackBase64: pack.bytes.toString('base64') };
+  const result = await tool.execute(input, exec);
+  expect(result).toMatchObject({ ok: true, submittedToQueue: false,
+    cspackReview: { count: 1, sha256: pack.sha256, gateMode: 'review_first' } });
+  expect(tool.output.presentationMeta?.(input, result)).toMatchObject({ ok: true, applied: false });
+  expect(JSON.stringify(result)).not.toContain('sample_0');
+  expect(await tool.execute({ ...input, tier: 'safe_720p' }, exec)).toMatchObject({ ok: false });
+  expect(await tool.execute({ ...input, cspackBase64: ' ' + input.cspackBase64 }, exec)).toMatchObject({ ok: false });
 });
