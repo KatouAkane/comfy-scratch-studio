@@ -45,7 +45,7 @@ export function renderStandaloneStageHtml(options?: {
       --cs-text-tertiary: #596069;
       --cs-accent-primary: #3b5bdb;
       --cs-state-ok: #059669;
-      --cs-state-warn: #d97706;
+      --cs-state-warn: #a14807;
       --cs-state-error: #dc2626;
       --cs-stage-well: #eef1f6;
       --cs-glass-bg: rgba(255, 255, 255, 0.84);

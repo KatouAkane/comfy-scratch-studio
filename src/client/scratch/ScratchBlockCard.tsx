@@ -280,6 +280,7 @@ export function ScratchBlockCard({
       style={{
         paddingTop: insets.paddingTop,
         paddingBottom: insets.paddingBottom,
+        ['--cs-card-fill' as string]: borderVar,
       }}
       onClick={() => onSelect(block.id)}
     >
