@@ -1,0 +1,36 @@
+{
+  "productName": "Comfy Scratch Studio",
+  "version": "0.4.0",
+  "identifier": "studio.comfyscratch.desktop",
+  "build": {
+    "frontendDist": "ui"
+  },
+  "app": {
+    "windows": [],
+    "withGlobalTauri": false,
+    "security": {
+      "capabilities": []
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico"
+    ],
+    "resources": [
+      "sidecar/app/standalone.mjs",
+      "sidecar/app/ui/app.html",
+      "sidecar/app/icon.svg",
+      "sidecar/bootstrap.ps1",
+      "sidecar/LICENSE"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

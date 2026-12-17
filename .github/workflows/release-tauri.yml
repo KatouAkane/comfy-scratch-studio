@@ -1,0 +1,56 @@
+name: Build Windows desktop candidate
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  native-x64:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run build:standalone
+      - name: Stage exact sidecar resources and generate an icon outside Git
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $native = Join-Path $env:RUNNER_TEMP 'comfy-native'
+          if (Test-Path -LiteralPath $native) { throw 'Staging path already exists' }
+          Copy-Item -LiteralPath standalone-tauri -Destination $native -Recurse
+          $sidecar = Join-Path $native 'sidecar'
+          New-Item -Path (Join-Path $sidecar 'app/ui') -ItemType Directory -Force | Out-Null
+          foreach ($name in 'app/standalone.mjs','app/icon.svg','app/ui/app.html','bootstrap.ps1','LICENSE') {
+            Copy-Item -LiteralPath (Join-Path 'dist/standalone' $name) -Destination (Join-Path $sidecar $name)
+          }
+          Copy-Item -LiteralPath 'icon.svg' -Destination (Join-Path $native 'app-icon.svg')
+          Set-Location -LiteralPath $native
+          cargo install tauri-cli --version '=2.13.1' --locked
+          if ($LASTEXITCODE) { throw 'Tauri CLI installation failed' }
+          cargo tauri icon app-icon.svg --output icons
+          if ($LASTEXITCODE) { throw 'Icon generation failed' }
+          cargo generate-lockfile
+          if ($LASTEXITCODE) { throw 'Resolution failed' }
+          cargo test --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Native contract failed' }
+          cargo tauri build --target x86_64-pc-windows-msvc --bundles nsis -- --locked
+          if ($LASTEXITCODE) { throw 'Bundle failed' }
+          $out = @(Get-ChildItem -LiteralPath 'target/x86_64-pc-windows-msvc/release/bundle/nsis' -Filter '*-setup.exe' -File)
+          if ($out.Count -ne 1 -or $out[0].Length -le 0 -or $out[0].Length -ge 15000000) { throw 'Installer count or size invalid' }
+          $artifact = Join-Path $env:RUNNER_TEMP 'comfy-installer'
+          New-Item -Path $artifact -ItemType Directory | Out-Null
+          Copy-Item -LiteralPath $out[0].FullName -Destination $artifact
+          Copy-Item -LiteralPath 'Cargo.lock' -Destination $artifact
+          $sha = (Get-FileHash -LiteralPath $out[0].FullName -Algorithm SHA256).Hash
+          ($sha + '  ' + $out[0].Name) | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $artifact 'SHA256SUMS.txt')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comfy-desktop-x64
+          path: ${{ runner.temp }}/comfy-installer/
+          if-no-files-found: error
+          retention-days: 7
