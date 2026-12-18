@@ -60,3 +60,12 @@
 - 同线程 Top-10 / Fix-Top-3：① 子进程超时与清理（已修）；② 局部掉音、增益/尾长异常（已修）；③ 输入篡改/发布前分支漂移（已修）；④ 主观原生 AV；⑤ 源 WAV 与交付 AAC 响度不可混称；⑥ 工具链版本重现；⑦ Windows 11 真机；⑧ 实际 GPU/桌面绘图软件；⑨ preflight 结构化故障报告；⑩ 单镜头及占位字幕的覆盖限制。前三项修复以已链接复跑为证，未修改 Wire A–D。
 
 本仓口径：Comfy：PSD 9 层，桥接、K1/K2 与通用 PSD 测试已有证据；未做真实 Krita 或 GPU 往返。
+
+## G23 Wave 2 机器验收记录
+
+- 六卡专用联跑：[50201733065](https://github.com/KatouAkane/flow-video-director-dot/actions/runs/50201733065)，四站实际退出码均为 0。Flow 同源普通 [Dot Gate 50201733072](https://github.com/KatouAkane/flow-video-director-dot/actions/runs/50201733072) 另行全绿。验收绑定下列实现 SHA；本档案提交不改实现。
+- 准确来源：Bunko `1f31d4a787d14777edcafa06a78c2afe137fdb52`；Comfy `027c69ece2590c4dc79e4f1e94f9f4f6bc5bbd7d`；MuseWish `d0291c999dd268875e7a35e47ce9bb4225bfdeb2`；Flow `5b59c4a53410d501ae7e888998316340cf231274`。Flow 的 G22 先行基线 `2f94dd18504d51c37ee155b3e20a6f553d38b5a0`。
+- [合成回放与五轨工程](https://github.com/KatouAkane/flow-video-director-dot/actions/runs/50201733065/artifacts/17184538458)：12 秒、24 fps、288 帧；回放 MP4 SHA-256 `0653eb7601a596cd94921da1e97308e0e4c2a42952165d834380b2b47defc8bc`，五轨包 `132f0e30356db0f471aa3c0ff674785fda4697da3a03bc273e9d4d302e52115c`。外层 GitHub artifact 由 Actions 保留至 2026-12-25 10:32 JST，不是永久文件库。
+- 同线程 Fix-Top-3：① 从真实四仓入口、校验实时分支与完整有界收据；修复首轮 Flow 将 Job 的切段 ID 读错，复跑四站 exit 0。② 验实际 B/姿势/像素，单层改动、13 PNG 未改、Twin 清单相同，前两卡各 28 帧检验说话者与闭口听者。③ 验三个实际渲染平面与同钟的两条 Muse 前母带 PCM，不复用扁平轨；独立解码查 Alpha/起点/长度，另以原主混输出预演。
+- Top-10 余项：真实机位越轴（第 3、5 卡）、黑板/字幕读得清的主观验收、FCPXML 模式及实机导入、连续有声回放、Krita/Win11/NVENC 真机、整集与性能棘轮、制品留存。第 1 帧段黑板投影与字幕像素检查不是实机双遍回放。
+- **验收口径：2026-12-18 10:40 JST，仓主同意按本轮机器量化证据收口与封存，原生两遍带声视听及官方 FCPXML 1.9 DTD 校验待本机终审补验。** 官方 Apple 1.9 DTD 未取得可信固定拷贝，未实际验证；macOS/Windows 非编导入、桌面 Krita、Windows 11/RTX5070 以及 G21 同机 24 次双模棘轮未验。只交合成、未使用付费 API，没有 main 或 G18 修改。最终报告分支以各自精确 SHA 的实际门禁为准。
