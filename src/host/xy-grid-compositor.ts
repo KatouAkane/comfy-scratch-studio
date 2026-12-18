@@ -1,5 +1,6 @@
 import { rasterizePosterGlyph } from './poster-glyphs.js';
 import { deflateSync, inflateSync } from 'node:zlib';
+import { pngCrc32 } from './png-crc32.js';
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MAX_INPUT_PNG_DIMENSION = 8192;
@@ -54,26 +55,6 @@ export interface ComposeXyGridPosterResult {
 /* IEEE 802.3 CRC-32 & Pure-Node PNG Codec (Zero Native C++ Dependencies)     */
 /* -------------------------------------------------------------------------- */
 
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n += 1) {
-    let c = n;
-    for (let k = 0; k < 8; k += 1) {
-      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32(buf: Uint8Array): number {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i += 1) {
-    c = CRC32_TABLE[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
-
 function makePngChunk(type: string, data: Buffer): Buffer {
   const typeBytes = Buffer.from(type, 'ascii');
   if (typeBytes.length !== 4) {
@@ -83,7 +64,7 @@ function makePngChunk(type: string, data: Buffer): Buffer {
   chunk.writeUInt32BE(data.length, 0);
   typeBytes.copy(chunk, 4);
   data.copy(chunk, 8);
-  const crc = crc32(chunk.subarray(4, 8 + data.length));
+  const crc = pngCrc32(chunk.subarray(4, 8 + data.length));
   chunk.writeUInt32BE(crc, 8 + data.length);
   return chunk;
 }
