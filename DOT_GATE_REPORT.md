@@ -48,3 +48,15 @@
 - **实际 Chromium 检查点** `4fd996ad52589c72c333e14aa53a517bd7baf934`：[push #361](https://github.com/KatouAkane/comfy-scratch-studio-dot/actions/runs/49770890864)、[PR #362](https://github.com/KatouAkane/comfy-scratch-studio-dot/actions/runs/49770902832) 均通过。每侧主测试 69 组，503 通过／2 既有跳过，构建后 5/5。工作台在 460×840、1200×840 的亮／暗主题实际挂载；抽样文字对比度分别为 18.90:1、13.34:1，检查了两张合成 PNG 的尺寸和字节、A／B／Z 可解码帧、两模式的手动确认、重新打开、D17 已识别／不透明工作流。浏览器使用替代传输；另有独立真实鉴权宿主 HTTP 加仿真后端测试，不代表二者直连的端到端或全部 D17／D18 条目验收。
 - **浏览器夹具修复。** [PR #358](https://github.com/KatouAkane/comfy-scratch-studio-dot/actions/runs/49769680004) 失败于 Chromium 启动；[PR #360](https://github.com/KatouAkane/comfy-scratch-studio-dot/actions/runs/49770388403) 的浏览器断言通过，但夹具清理失败。只修复测试夹具；不把未完成的运行计为通过。
 - **报告提交后的门禁**以本文件提交触发的 [Draft PR #3 检查](https://github.com/KatouAkane/comfy-scratch-studio-dot/pull/3/checks) 及相同提交的 push 为准。
+
+
+## G18 Wave 1 保底验收（2026-12-18 JST）
+
+- 四仓交叉基线：Bunko `bdc5a527c10b002481cb62bd1ece395cd1df8b03`；Comfy `74fc28fc4fbecffdc59ae1693fc2c840952da817`；MuseWish `772bd799a40767123e2d05437df57ad4af869536`；Flow `56ed31619a5cda1fbd1b979ba00e6883d42af393`。本节是报告补记，不替代这些已跑产物的原始收据。
+- [G18 联跑](https://github.com/KatouAkane/flow-video-director-dot/actions/runs/50115394130) 17 步退出 0，收录 38 项输入；加固复跑的 MP4、原 WAV/PCM16、ASS/VTT 均逐字节一致。[回放包](https://github.com/KatouAkane/flow-video-director-dot/actions/runs/50115394130/artifacts/17145581772) 为合成数据，保留至 2026-12-25 02:38 JST，不是永久归档。
+- 画面审计：1280×720、24 fps、288 帧、12 秒；PTS 首尾 0 / 287000（1/24000）。Iris 运动/口型取样第一句约 0.33–0.92 秒，第二句约 4.50–5.79 秒；另一路 Twin 不应驱动 Iris（核对线索，非主观观测）。黑板连续可读性、光包边缘观感仍待原生验看。
+- 波形审计：独立 WAV 24 kHz 双声道 PCM16，288000 采样帧；闪避 -7.5000 dB，原 WAV -14.0 LUFS / -4.1 dBTP；MP4 AAC 的 1197 个 40 ms 窗（10 ms 步进）最低相关 0.99808、最差绝对增益差 0.172 dB。计量不替代试听。
+- **原生双遍视听未执行**：云端控制界面未提供可供助手直接接收的连续有声回放。本保底封存按指令采用画面/波形量化替代，不宣称已看完或听完，也不把它算作真机验收。
+- 同线程 Top-10 / Fix-Top-3：① 子进程超时与清理（已修）；② 局部掉音、增益/尾长异常（已修）；③ 输入篡改/发布前分支漂移（已修）；④ 主观原生 AV；⑤ 源 WAV 与交付 AAC 响度不可混称；⑥ 工具链版本重现；⑦ Windows 11 真机；⑧ 实际 GPU/桌面绘图软件；⑨ preflight 结构化故障报告；⑩ 单镜头及占位字幕的覆盖限制。前三项修复以已链接复跑为证，未修改 Wire A–D。
+
+本仓口径：Comfy：PSD 9 层，桥接、K1/K2 与通用 PSD 测试已有证据；未做真实 Krita 或 GPU 往返。
