@@ -417,7 +417,7 @@ export function PreviewStagePanel({
               <UiIcon name="fullscreen" size={13} />
             </button>
           )}
-          {variant === 'dock' && onToggleCollapsed && (
+          {onToggleCollapsed && (
             <button
               type="button"
               className="cs-stage-mini-btn"
@@ -427,7 +427,7 @@ export function PreviewStagePanel({
               aria-expanded={!collapsed}
               onClick={onToggleCollapsed}
             >
-              <UiIcon name={collapsed ? 'chevron-down' : 'chevron-up'} size={13} />
+              <UiIcon name={variant === 'wide' ? (collapsed ? 'chevron-right' : 'minus') : (collapsed ? 'chevron-down' : 'chevron-up')} size={13} />
             </button>
           )}
         </div>

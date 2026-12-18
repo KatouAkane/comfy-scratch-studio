@@ -96,3 +96,9 @@ export {
   verifyTrustedPythonInterpreter,
   isPlausibleLocalPythonPathSync,
 } from './env-security/interpreter.js';
+export {
+  annotateDistroCandidatesTrust,
+  OperatorColdStartEnrollmentManager,
+  type PreparedEnrollmentInput,
+  type ConfirmedEnrollmentResult,
+} from './env-security/operator-enroll.js';

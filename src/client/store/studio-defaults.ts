@@ -230,6 +230,8 @@ export const DEFAULT_ENV_STATE: EnvDrawerState = {
   unreadAgentPlanCount: 0,
   lastErrorZh: null,
   localModels: EMPTY_INSTALLED_MODELS,
+  enrollmentTicket: null,
+  isEnrollingColdStart: false,
 };
 
 export const DEFAULT_HOST_SETTINGS_STATE: HostSettingsDrawerState = {

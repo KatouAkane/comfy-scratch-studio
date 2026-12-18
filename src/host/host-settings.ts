@@ -282,6 +282,7 @@ export interface HostRuntimeInstance {
   readonly galleryLibrary: GalleryLibrary;
   readonly bootstrapProvisioner: BootstrapProvisioner;
   readonly customNodeManager: CustomNodeManager;
+  readonly operatorEnrollmentManager?: import('./env-security.js').OperatorColdStartEnrollmentManager;
   waitForGalleryArchiveIdle(): Promise<void>;
   getTwinProfiles(): {
     readonly activeProfileId: TwinGpuProfileId;

@@ -4,7 +4,26 @@ import {getActiveChainIds} from '../store/workspace-ops.js';
 import {BLOCK_LEARNING_COPY,NODE_XRAY} from './learning-copy.js';
 import {tiers, type PanelProps} from './LearningCoach.js';
 
-const commands = {...tiers,doctor:'打开症状急救箱',native:'导出原生 LiteGraph JSON',shot:'新建分镜 Tab',workshop:'设定卡与漫格卡点 · BPM 工坊'};
+const commands = {
+  ...tiers,
+  recipe: '导出 .csrecipe.json 配方',
+  templates: '打开模板库',
+  import_workflow: '导入外部工作流 (.png / .json)',
+  gallery: '打开作品画廊',
+  lora: '搜索 / 挂载 LoRA',
+  train: '打开 LoRA 炼丹工坊',
+  sweep: '打开批量对比 / X-Y 网格',
+  env: '打开环境与系统设置',
+  toggle_mode: '切换简易模式 / 积木模式',
+  focus_canvas: '专注画布模式 (Ctrl+`)',
+  purge_vram: '立即释放显存 (/free)',
+  undo: '撤销上一步 (Ctrl+Z)',
+  redo: '重做 (Ctrl+Y)',
+  doctor: '打开症状急救箱',
+  native: '导出原生 LiteGraph JSON',
+  shot: '新建分镜 Tab',
+  workshop: '设定卡与漫格卡点 · BPM 工坊',
+};
 export function searchCommands(query:string,arch: ModelArch,fluxVariant?:string) {
   const q = query.toLowerCase().replace(/\s/g,'');
   function score(field:string) {
@@ -36,9 +55,12 @@ export function searchCommands(query:string,arch: ModelArch,fluxVariant?:string)
   return choices.filter(b=>Number.isFinite(b.rank)).sort((a,b)=>a.rank-b.rank);
 }
 
-export function CommandPaletteModal({store,snapshot,close,doctor,director,workshop}:PanelProps & {
+export function CommandPaletteModal({store,snapshot,close,doctor,director,workshop,onOpenTemplates,onToggleViewMode,onToggleFocusCanvas}:PanelProps & {
   workshop?:()=>void;
   close:()=>void;doctor:()=>void;director?:(tab:'pose'|'regions'|'camera')=>void;
+  onOpenTemplates?:()=>void;
+  onToggleViewMode?:()=>void;
+  onToggleFocusCanvas?:()=>void;
 }) {
   const [query,setQuery]=useState('');
   const [cursor,setCursor]=useState(0);
@@ -58,6 +80,19 @@ export function CommandPaletteModal({store,snapshot,close,doctor,director,worksh
     else if (key.startsWith('director:')) director?.(key.slice(9) as 'pose'|'regions'|'camera');
     else if (key==='doctor') doctor();
     else if (key==='workshop') workshop?.();
+    else if (key==='recipe') void store.recipe();
+    else if (key==='templates') onOpenTemplates?.();
+    else if (key==='import_workflow') store.openWorkflowDoctorDrawer();
+    else if (key==='gallery') store.openGalleryDrawer();
+    else if (key==='lora') store.openLoraDrawer();
+    else if (key==='train') store.openTrainingDrawer();
+    else if (key==='sweep') store.openSweepDrawer('xy_grid');
+    else if (key==='env') store.openEnvDrawer();
+    else if (key==='toggle_mode') onToggleViewMode?.();
+    else if (key==='focus_canvas') onToggleFocusCanvas?.();
+    else if (key==='purge_vram') void store.purgeVramNow();
+    else if (key==='undo') store.undo();
+    else if (key==='redo') store.redo();
     else if (key==='native') void store.exportNative();
     else if (key==='shot') void store.manageStoryboard('create');
     else {
@@ -94,5 +129,11 @@ export function CommandPaletteModal({store,snapshot,close,doctor,director,worksh
     <div ref={list}>{choices.map((choice,i)=><button key={choice.key} className="cs-command" aria-pressed={i===cursor}
       onClick={()=>run(i)}>{choice.label} <small>{choice.detail}</small> <b>{choice.reason}</b></button>)}</div>
     {!choices.length && '没有匹配项'}
+    <div className="cs-cmd-shortcuts" aria-hidden="true">
+      <span><kbd>Ctrl+K</kbd> 命令面板</span>
+      <span><kbd>Ctrl+Enter</kbd> 出图</span>
+      <span><kbd>Esc</kbd> 中止/关闭</span>
+      <span><kbd>Ctrl+`</kbd> 专注画布</span>
+    </div>
   </div>;
 }

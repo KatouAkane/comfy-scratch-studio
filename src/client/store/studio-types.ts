@@ -207,6 +207,8 @@ export interface EnvDrawerState {
   readonly unreadAgentPlanCount: number;
   readonly lastErrorZh: string | null;
   readonly localModels: InstalledModelsMap;
+  readonly enrollmentTicket?: import('../../shared/index.js').OperatorEnrollmentTicket | null;
+  readonly isEnrollingColdStart?: boolean;
 }
 
 export interface WorkflowDoctorDrawerState {
@@ -704,6 +706,39 @@ export interface StudioTransport {
     readonly health?: HealthSnapshotPayload;
     readonly curatedPacks?: readonly HydratedModelPackCard[];
     readonly workspace?: ScratchWorkspaceAst;
+    readonly error?: string;
+  }>;
+  readonly prepareColdStartEnroll?: (params: {
+    readonly comfyInstallDir: string;
+    readonly pythonExecPath?: string;
+    readonly comfySharedDir?: string;
+    readonly hardwareProfile?: HardwareProfileSetting;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly ticket?: import('../../shared/index.js').OperatorEnrollmentTicket;
+    readonly code?: string;
+    readonly error?: string;
+  }>;
+  readonly claimColdStartEnrollToken?: (ticketId: string) => Promise<{
+    readonly ok: boolean;
+    readonly ticketId?: string;
+    readonly confirmationToken?: string;
+    readonly expiresAt?: string;
+    readonly error?: string;
+  }>;
+  readonly confirmColdStartEnroll?: (params: {
+    readonly ticketId: string;
+    readonly confirmationToken: string;
+    readonly userConfirmed: true;
+    readonly acknowledgeCustomNodes?: boolean;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly report?: EnvironmentDiagnosticReport;
+    readonly discoveredDistros?: readonly DiscoveredDistroCandidate[];
+    readonly health?: HealthSnapshotPayload;
+    readonly curatedPacks?: readonly HydratedModelPackCard[];
+    readonly workspace?: ScratchWorkspaceAst;
+    readonly workspaceRevision?: number;
     readonly error?: string;
   }>;
   readonly importLocalModelWeight?: (params: { artifactKey: string; sourceFilePath: string }) => Promise<{

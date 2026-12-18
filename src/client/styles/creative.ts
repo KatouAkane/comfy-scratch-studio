@@ -45,7 +45,6 @@ body[data-ds-dark-theme] .cs-arch-pill.cs-arch-pill--flux{background:#312e81;col
 .cs-stage-img{max-width:100%}
 .cs-stage-filmstrip-empty{white-space:normal;overflow-wrap: anywhere;min-width:0}
 .cs-stage-image-bar-group .cs-stage-mini-btn--text{flex:none;white-space:nowrap}
-.cs-block-title-group .cs-block-title{background:rgba(0,0,0,.25);padding:2px 5px;border-radius:5px}
 .cs-block-card .cs-w4{text-shadow:none}
 .cs-story nav button{max-width:none}
 .cs-story .cs-floating{top:12%}
@@ -55,13 +54,7 @@ body[data-ds-dark-theme] .cs-arch-pill.cs-arch-pill--flux{background:#312e81;col
 .cs-compile-ok{color:#047857}
 body[data-ds-dark-theme] .cs-compile-ok{color:#6ee7b7}
 .cs-inspector-msg{flex:1 1 160px}
-@container (min-width: 780px) and (max-width:1019px){.cs-preset-strip{grid-template-columns:repeat(auto-fit,minmax(175px,1fr));max-height:92px;overflow-y:auto}
-.cs-preset-strip .cs-preset-card{padding:6px 8px}
-.cs-preset-card .cs-arch-pill{display:none}}
-@container (max-width: 779px){.cs-studio-root .cs-preset-strip{display:flex;gap:6px;overflow-x:auto;white-space:nowrap}
-.cs-studio-root .cs-preset-strip .cs-preset-card{flex:none;padding:4px 8px}
-.cs-studio-root .cs-preset-strip .cs-preset-card-desc,.cs-studio-root .cs-preset-strip .cs-arch-pill{display:none}
-.cs-story nav button{padding:2px 6px;font-size:11px}
+@container (max-width: 779px){.cs-story nav button{padding:2px 6px;font-size:11px}
 .cs-lessons summary{white-space:nowrap;font-size:11px}
 .cs-lessons{padding:3px 8px}
 .cs-stage-telemetry{gap:3px;padding:3px 7px}}
@@ -147,7 +140,6 @@ export const W5_CSS = `
 .cs-pack{margin:0 8px;padding:4px 6px;background:var(--cs-card);max-height:40%;overflow:auto;flex:none}
 .cs-remote{gap:10px}
 .cs-remote strong{border-bottom:1px solid var(--cs-line);padding:6px 0}
-.cs-drawer-tabs:has([data-env-tab="remote"]){display:flex;flex-wrap:wrap}
 .cs-macro-controls{color:#fff;background:#C2410C;border-radius:8px}
 .cs-macro-controls>div{justify-content:space-between}
 .cs-my-block{height:18px;line-height:18px;padding:0 7px;font-size:11px;border-radius:999px;corner-shape: round;background:rgba(0,0,0,.18)}
@@ -155,22 +147,14 @@ export const W5_CSS = `
 export const COMPACT_CSS = `
 .cs-compact-prompt .cs-well-textarea{color:var(--cs-ink);background:var(--cs-lift);border-color:var(--cs-edge);font-size:13px;line-height:18px;padding:3px 7px}
 .cs-compact-prompt .cs-well-textarea:focus{outline:2px solid var(--cs-ring);outline-offset:1px}
-.cs-tier-btn--active,.cs-tier-btn--active:hover{background:#a13e12;color:white}
-.cs-run-btn--ready{background:#076047;color:white}
+.cs-tier-btn--active,.cs-tier-btn--active:hover{background:#1d4ed8;color:white}
+.cs-run-btn--ready{background:#047857;color:white}
 .cs-run-btn--blocked{background:#ad1d2b;color:white}
 .cs-run-btn--warn{background:#ffd07e;color:#391e08}
-@container (max-width: 560px){.cs-header-bar{padding:5px 7px;row-gap:4px;position:relative}
-.cs-header-left,.cs-header-right,.cs-window-actions,.cs-liberation-group{gap:3px}
-.cs-header-left,.cs-header-right{flex-wrap:wrap;align-items:center}
-.cs-header-left .cs-tier-btn,.cs-header-left .cs-seg-btn,.cs-header-right .cs-pill--env-unified{padding-inline:5px}
-.cs-header-right .cs-icon-head-btn{width:26px}
-.cs-liberation-group{flex-wrap:wrap}
-.cs-stage-host:not(.cs-stage-host--collapsed){min-height:180px;max-height:min(440px,66%)}
+@container (max-width: 560px){.cs-stage-host:not(.cs-stage-host--collapsed){min-height:180px;max-height:min(440px,66%)}
 .cs-run-group{position:static}
 .cs-run-menu-popover{left:8px;right:8px;width:auto;top:calc(100% + 4px)}
-.cs-story{padding:3px 8px}
-.cs-story nav{max-width:100%}
-.cs-header-sweep-pill,.cs-header-sweep-draft-pill{max-width:100%;white-space:normal}
+.cs-story{padding:3px 8px}.cs-story nav{max-width:100%}
 .cs-compact-prompt,.cs-header-left,.cs-header-right,.cs-workbench-body,.cs-canvas-host,.cs-drawer-body{min-width:0}
 .cs-gallery-grid{grid-template-columns:minmax(0,1fr)}
 .cs-block-title-group .cs-block-title{overflow-wrap: anywhere}}

@@ -31,6 +31,8 @@ import { stripEmoji, stripLeadingEmoji } from '../scratch/display-copy.js';
 export interface EnvironmentSetupDrawerProps {
   readonly store: StudioStore;
   readonly snapshot: StudioStoreSnapshot;
+  /** Wave 1: Render as full-page Settings view on wide desktop (left 188px nav rail + wide content) */
+  readonly fullPage?: boolean;
 }
 
 type TwinGpuVendorFilter = 'all' | 'nvidia' | 'amd' | 'intel_or_igpu' | 'custom';
@@ -153,9 +155,12 @@ function formatOwnershipBadge(mode: string | undefined): { label: string; cls: s
 export function EnvironmentSetupDrawer({
   store,
   snapshot,
+  fullPage = false,
 }: EnvironmentSetupDrawerProps): React.ReactElement | null {
   const { env, health, hostCapabilities, hostSettings } = snapshot;
   const showSettingsTab = hostCapabilities.showBuiltinSettingsTab;
+  const [enrollUserChecked, setEnrollUserChecked] = useState(false);
+  const [enrollNodesChecked, setEnrollNodesChecked] = useState(false);
   const [logsExpanded, setLogsExpanded] = useState(false);
   const [nodeLogsExpanded, setNodeLogsExpanded] = useState(false);
   const [distroHelpOpen, setDistroHelpOpen] = useState(false);
@@ -380,18 +385,25 @@ export function EnvironmentSetupDrawer({
     ...BOOTSTRAP_MODEL_CATEGORIES.map((c) => ({ id: c.id, label: stripLeadingEmoji(c.labelZh) })),
   ];
 
+  const envErrorLooksUntrusted = Boolean(
+    env.lastErrorZh &&
+      (/UNTRUSTED|外部附着|执行信任依据|冷启/.test(env.lastErrorZh)),
+  );
+  const firstUntrustedDistro = env.discoveredDistros.find((d) => d.coldStartTrusted === false) ?? env.discoveredDistros[0] ?? null;
+
   return (
     <div
-      className="cs-drawer-backdrop"
+      className={fullPage ? 'cs-env-fullpage-host' : 'cs-drawer-backdrop'}
       data-drawer="env-setup"
+      data-env-fullpage={fullPage ? 'true' : 'false'}
       onClick={(e) => {
-        if (e.target === e.currentTarget) store.closeEnvDrawer();
+        if (!fullPage && e.target === e.currentTarget) store.closeEnvDrawer();
       }}
     >
       <aside
-        className="cs-drawer-panel cs-env-drawer"
-        role="dialog"
-        aria-modal="true"
+        className={`cs-drawer-panel cs-env-drawer ${fullPage ? 'cs-env-drawer--fullpage' : ''}`}
+        role={fullPage ? 'region' : 'dialog'}
+        aria-modal={fullPage ? undefined : true}
         aria-label="环境兼容与精选底座商店"
       >
         {/* Header */}
@@ -418,18 +430,21 @@ export function EnvironmentSetupDrawer({
           </div>
           <button
             type="button"
-            className="cs-drawer-close"
-            aria-label="关闭环境与底座面板"
+            className={fullPage ? 'cs-toolbar-btn cs-env-back-btn' : 'cs-drawer-close'}
+            data-action="close-env-drawer"
+            aria-label="返回工坊"
             onClick={() => store.closeEnvDrawer()}
           >
-            <UiIcon name="close" size={12} />
+            {fullPage ? <span>← 返回工坊</span> : <UiIcon name="close" size={12} />}
           </button>
         </header>
 
-        {/* Tabs */}
+        <div className={fullPage ? 'cs-env-fullpage-layout' : 'cs-env-drawer-stack'}>
+        {/* Tabs: vertical 188px rail on wide full-page Settings, single-row scroll bar on narrow */}
         <nav
-          className={`cs-drawer-tabs ${showSettingsTab ? 'cs-drawer-tabs--five' : ''}`}
+          className={fullPage ? 'cs-env-sidebar-nav' : 'cs-drawer-tabs cs-drawer-tabs--scroll'}
           role="tablist"
+          aria-orientation={fullPage ? 'vertical' : 'horizontal'}
           aria-label="环境功能分页"
         >
           <button
@@ -483,7 +498,10 @@ export function EnvironmentSetupDrawer({
           </button>
           <button type="button" role="tab" aria-selected={env.activeTab==='remote'} data-env-tab="remote"
             className={'cs-drawer-tab '+(env.activeTab==='remote'?'cs-drawer-tab--active':'')}
-            onClick={()=>store.setEnvTab('remote')}>远程 / 云算力</button>
+            onClick={()=>store.setEnvTab('remote')}>
+            <UiIcon name="globe" size={12} />
+            <span>远程 / 云算力</span>
+          </button>
           {showSettingsTab && (
             <button
               type="button"
@@ -499,9 +517,46 @@ export function EnvironmentSetupDrawer({
           )}
         </nav>
 
+        <div className="cs-env-content-col">
         {env.lastErrorZh && (
-          <div className="cs-drawer-alert cs-drawer-alert--error" role="alert">
-            <UiIcon name="alert" size={12} /> {env.lastErrorZh}
+          <div className="cs-drawer-alert cs-drawer-alert--error cs-env-alert-bar" role="alert" data-env-error-bar="true">
+            <div className="cs-env-alert-text">
+              <UiIcon name="alert" size={13} />
+              <span>{env.lastErrorZh}</span>
+            </div>
+            <div className="cs-env-alert-actions">
+              {envErrorLooksUntrusted && firstUntrustedDistro ? (
+                <button
+                  type="button"
+                  className="cs-toolbar-btn cs-toolbar-btn--active"
+                  data-action="env-error-attach-external"
+                  onClick={() => void store.attachDiscoveredDistroExternal(firstUntrustedDistro)}
+                >
+                  改用外部附着 (:8188)
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="cs-toolbar-btn"
+                  data-action="env-error-retry"
+                  onClick={() => {
+                    store.clearEnvError();
+                    void store.refreshEnvironmentInspection();
+                  }}
+                >
+                  重试体检
+                </button>
+              )}
+              <button
+                type="button"
+                className="cs-env-alert-close"
+                data-action="dismiss-env-error"
+                aria-label="关闭错误提示"
+                onClick={() => store.clearEnvError()}
+              >
+                <UiIcon name="close" size={11} />
+              </button>
+            </div>
           </div>
         )}
 
@@ -1014,16 +1069,54 @@ export function EnvironmentSetupDrawer({
                             </span>
                           )}
                         </div>
-                        <button
-                          type="button"
-                          data-bind-distro={cand.candidateId}
-                          disabled={env.isApplying}
-                          className="cs-run-btn cs-run-btn--ready"
-                          onClick={() => void store.bindDiscoveredDistro(cand)}
-                        >
-                          <UiIcon name="magnet" size={12} />
-                          一键接入（无需下载）
-                        </button>
+                        <div className="cs-env-distro-actions">
+                          {cand.coldStartTrusted === false ? (
+                            <>
+                              <button
+                                type="button"
+                                data-bind-distro={cand.candidateId}
+                                data-action="attach-distro-external"
+                                disabled={env.isApplying}
+                                className="cs-run-btn cs-run-btn--ready"
+                                onClick={() => void store.attachDiscoveredDistroExternal(cand)}
+                              >
+                                <UiIcon name="magnet" size={12} />
+                                <span>一键外部附着接入（共用模型 · 连 :8188）</span>
+                              </button>
+                              <button
+                                type="button"
+                                data-enroll-distro={cand.candidateId}
+                                data-action="prepare-coldstart-enroll"
+                                disabled={env.isApplying || env.isEnrollingColdStart}
+                                className="cs-toolbar-btn"
+                                title="需核对 main.py、python.exe 与 custom_nodes 清单并人工确认后，才授权插件自动冷启"
+                                onClick={() => {
+                                  setEnrollUserChecked(false);
+                                  setEnrollNodesChecked(false);
+                                  void store.prepareColdStartEnrollment({
+                                    comfyInstallDir: cand.comfyCodeDir,
+                                    ...(cand.pythonExists ? { pythonExecPath: cand.pythonExecPath } : {}),
+                                    comfySharedDir: cand.primaryAssetRoot,
+                                  });
+                                }}
+                              >
+                                <UiIcon name="shield" size={12} />
+                                <span>授权由插件自动冷启</span>
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              data-bind-distro={cand.candidateId}
+                              disabled={env.isApplying}
+                              className="cs-run-btn cs-run-btn--ready"
+                              onClick={() => void store.bindDiscoveredDistro(cand)}
+                            >
+                              <UiIcon name="magnet" size={12} />
+                              <span>一键接入（支持自动冷启）</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
                       <div className="cs-env-distro-paths cs-mono">
                         <div>源码目录：{cand.comfyCodeDir}</div>
@@ -1031,9 +1124,92 @@ export function EnvironmentSetupDrawer({
                           解释器：{cand.pythonExecPath} {cand.pythonExists ? '✓' : '（未找到）'}
                         </div>
                         <div>已发现 .safetensors 权重：{cand.modelSummaryCount} 个</div>
+                        {cand.coldStartNoticeZh && (
+                          <div className="cs-env-distro-trust-note">{cand.coldStartNoticeZh}</div>
+                        )}
                       </div>
                     </div>
                   ))}
+                </div>
+              )}
+
+              {env.enrollmentTicket && (
+                <div className="cs-env-ticket-card" data-enroll-ticket-card="true" role="region" aria-label="人工授权冷启确认单">
+                  <div className="cs-env-ticket-head">
+                    <strong>
+                      <UiIcon name="shield" size={13} /> 显式授权由插件自动冷启 ComfyUI
+                    </strong>
+                    <button
+                      type="button"
+                      className="cs-toolbar-btn"
+                      onClick={() => store.dismissEnrollmentTicket()}
+                    >
+                      取消
+                    </button>
+                  </div>
+                  <div className="cs-env-distro-paths cs-mono">
+                    <div>入口脚本：{env.enrollmentTicket.mainPyPath}</div>
+                    <div>解释器：{env.enrollmentTicket.pythonExecPath ?? '（沿用默认解释器）'}</div>
+                    <div>
+                      既有第三方 custom_nodes：
+                      {env.enrollmentTicket.customNodeDirs.length + env.enrollmentTicket.customNodeFiles.length} 个
+                      {env.enrollmentTicket.customNodeDirs.length + env.enrollmentTicket.customNodeFiles.length > 0 &&
+                        `（${[...env.enrollmentTicket.customNodeDirs, ...env.enrollmentTicket.customNodeFiles].slice(0, 8).join(', ')}）`}
+                    </div>
+                  </div>
+                  <ul className="cs-env-enroll-warnings">
+                    {env.enrollmentTicket.riskWarningsZh.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                  <label className="cs-twin-toggle-row">
+                    <input
+                      type="checkbox"
+                      data-enroll-confirm-check="true"
+                      checked={enrollUserChecked}
+                      onChange={(e) => setEnrollUserChecked(e.target.checked)}
+                    />
+                    <span>我已核对上述真实 main.py 与解释器路径，授权本插件登记 SHA-256 信任锚并按需自动冷启</span>
+                  </label>
+                  {env.enrollmentTicket.customNodeDirs.length + env.enrollmentTicket.customNodeFiles.length > 0 && (
+                    <label className="cs-twin-toggle-row">
+                      <input
+                        type="checkbox"
+                        data-enroll-nodes-check="true"
+                        checked={enrollNodesChecked}
+                        onChange={(e) => setEnrollNodesChecked(e.target.checked)}
+                      />
+                      <span>我已知晓并信任该目录内既有第三方 custom_nodes 的代码执行风险</span>
+                    </label>
+                  )}
+                  <div className="cs-env-quick-bar">
+                    <button
+                      type="button"
+                      data-action="confirm-coldstart-enroll"
+                      className="cs-run-btn cs-run-btn--ready"
+                      disabled={
+                        env.isEnrollingColdStart ||
+                        !enrollUserChecked ||
+                        (env.enrollmentTicket.customNodeDirs.length + env.enrollmentTicket.customNodeFiles.length > 0 &&
+                          !enrollNodesChecked)
+                      }
+                      onClick={() =>
+                        void store.confirmColdStartEnrollment({
+                          acknowledgeCustomNodes: enrollNodesChecked,
+                        })
+                      }
+                    >
+                      <UiIcon name="check" size={12} />
+                      <span>{env.isEnrollingColdStart ? '正在计算 SHA-256 信任清单…' : '确认授权并启用自动冷启'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="cs-toolbar-btn"
+                      onClick={() => store.dismissEnrollmentTicket()}
+                    >
+                      放弃（仅用外部附着）
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -2312,6 +2488,8 @@ export function EnvironmentSetupDrawer({
               </form>
             </div>
           )}
+        </div>
+        </div>
         </div>
       </aside>
     </div>

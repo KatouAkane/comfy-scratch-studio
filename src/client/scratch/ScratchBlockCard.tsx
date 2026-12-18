@@ -65,7 +65,9 @@ export interface ScratchBlockCardProps {
   readonly isSelected: boolean;
   readonly isHighlighted: boolean;
   readonly isDragging?: boolean;
+  readonly visualCollapsed?: boolean;
   readonly diagnostics: readonly CompileDiagnostic[];
+  readonly onFixGuardrails?: () => void;
   readonly socketHover: SocketHoverFeedback | null;
   readonly rejectedFeedback: RejectedSnapFeedback | null;
   readonly shouldFocusPrompt: boolean;
@@ -159,7 +161,9 @@ export function ScratchBlockCard({
   isSelected,
   isHighlighted,
   isDragging = false,
+  visualCollapsed = false,
   diagnostics,
+  onFixGuardrails,
   socketHover,
   rejectedFeedback,
   shouldFocusPrompt,
@@ -198,9 +202,10 @@ export function ScratchBlockCard({
   const learningMode = useLearningMode();
   const coach = useCoach();
   const [learnCardOpen, setLearnCardOpen] = useState(false);
+  const effectiveCollapsed = Boolean(block.collapsed || visualCollapsed);
   const [boxSize, setBoxSize] = useState<{ width: number; height: number }>({
     width: 440,
-    height: block.collapsed ? 64 : 118,
+    height: effectiveCollapsed ? 46 : 114,
   });
 
   useIsomorphicLayoutEffect(() => {
@@ -209,7 +214,7 @@ export function ScratchBlockCard({
     const measure = () => {
       const rect = el.getBoundingClientRect();
       const nextW = Math.max(180, Math.round(rect.width || el.offsetWidth || 440));
-      const nextH = Math.max(54, Math.round(rect.height || el.offsetHeight || 110));
+      const nextH = Math.max(40, Math.round(rect.height || el.offsetHeight || 106));
       setBoxSize((prev) => (prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }));
     };
     measure();
@@ -219,7 +224,7 @@ export function ScratchBlockCard({
       return () => ro.disconnect();
     }
     return undefined;
-  }, [block.collapsed, block.params, diagnostics.length]);
+  }, [effectiveCollapsed, block.params, diagnostics.length]);
 
   useEffect(() => {
     if (shouldFocusPrompt && promptAreaRef.current) {
@@ -251,40 +256,57 @@ export function ScratchBlockCard({
 
   const currentTier = (block.params.tier as HardwareTierId | undefined) ?? 'balanced_864p';
 
+  const isExecuting = coach?.active === block.id;
+  const plainHintZh =
+    block.kind === 'sampler_single_pass'
+      ? '（画面采样步数与引导）'
+      : block.kind === 'vae_unified_codec'
+        ? '（防崩锁定 512/64）'
+        : block.kind === 'latent_canvas_size'
+          ? '（画幅与分辨率）'
+          : '';
+  const hasVaePort =
+    block.kind === 'vae_unified_codec' ||
+    inputPorts.some((p) => p.slotType === 'VAE_UNIFIED') ||
+    outputPorts.some((p) => p.slotType === 'VAE_UNIFIED');
+
   return (
     <div
       ref={cardRef}
-      data-executing-pulse={coach?.active===block.id ? 'true' : undefined}
+      data-executing-pulse={isExecuting ? 'true' : undefined}
       tabIndex={0}
       data-block-id={block.id}
       data-block-kind={block.kind}
       data-block-category={block.category}
       data-block-arch={block.arch}
       data-block-variant={variant}
+      data-block-collapsed={effectiveCollapsed ? 'true' : 'false'}
       className={[
         'cs-block-card',
         `cs-block-card--${variant}`,
         `cs-block-card--cat-${block.category}`,
         isDetached ? 'cs-block-card--detached' : '',
         isSelected ? 'cs-block-card--selected' : '',
+        isExecuting ? 'cs-block-card--running' : '',
         isHighlighted ? 'cs-block-card--highlighted' : '',
         isDragging ? 'cs-block-card--dragging' : '',
         block.disabled ? 'cs-block-card--disabled' : '',
         hasBlockError ? 'cs-block-card--error' : '',
         hasWarn ? 'cs-block-card--warn' : '',
-        block.collapsed ? 'cs-block-card--collapsed' : '',
+        effectiveCollapsed ? 'cs-block-card--collapsed' : '',
         isShaking ? 'cs-anim-shake' : '',
       ]
         .filter(Boolean)
         .join(' ')}
       style={{
-        paddingTop: insets.paddingTop,
-        paddingBottom: insets.paddingBottom,
+        paddingTop: effectiveCollapsed ? Math.max(8, insets.paddingTop - 4) : insets.paddingTop,
+        paddingBottom: effectiveCollapsed ? Math.max(6, insets.paddingBottom - 4) : insets.paddingBottom,
         ['--cs-card-fill' as string]: borderVar,
+        ['--cs-block-accent-raw' as string]: fillVar,
       }}
       onClick={() => onSelect(block.id)}
     >
-      {/* Precision Scratch 3.0 Interlocking SVG Shell */}
+      {/* Precision Scratch 3.0 Interlocking SVG Shell (Desaturated OKLCH Studio Surface) */}
       <svg
         className="cs-block-svg-frame"
         width={boxSize.width}
@@ -294,28 +316,31 @@ export function ScratchBlockCard({
         aria-hidden="true"
       >
         <path
+          className="cs-block-svg-body"
           d={outlinePath}
-          fill={fillVar}
+          fill="var(--cs-block-surface-tint)"
           stroke={
             hasBlockError
               ? 'var(--cs-state-error)'
-              : hasWarn
-                ? 'var(--cs-state-warn)'
-                : isSelected
-                  ? '#FFFFFF'
-                  : borderVar
+              : isExecuting || isSelected
+                ? 'var(--cs-block-accent)'
+                : hasWarn
+                  ? 'var(--cs-state-warn)'
+                  : 'var(--cs-block-idle-stroke)'
           }
-          strokeWidth={hasBlockError || isSelected ? 2 : 1.35}
+          strokeWidth={hasBlockError || isExecuting || isSelected ? 1.85 : 1.15}
           strokeLinejoin="round"
         />
         <path
+          className="cs-block-svg-specular"
           d={specularPath}
           fill="none"
-          stroke="rgba(255, 255, 255, 0.28)"
+          stroke="var(--cs-block-top-highlight)"
           strokeWidth="1"
           strokeLinecap="round"
         />
       </svg>
+      <span className="cs-block-accent-rail" aria-hidden="true" />
 
       {/* Block Interior Controls */}
       <div className="cs-block-inner">
@@ -342,30 +367,44 @@ export function ScratchBlockCard({
             <span className="cs-block-glyph-badge" title={MODULE_THEME_PALETTE[block.category].labelZh}>
               <SlotGlyphIcon slotType={categoryToGlyphType(block.category)} size={14} />
             </span>
-            <span className="cs-block-title">{stripEmoji(block.kind==='macro_custom_group'?String(block.params.labelZh):spec.titleZh)}</span>
+            <span className="cs-block-title">
+              {stripEmoji(block.kind === 'macro_custom_group' ? String(block.params.labelZh) : spec.titleZh)}
+              {!effectiveCollapsed && plainHintZh && (
+                <span className="cs-block-plain-hint">{plainHintZh}</span>
+              )}
+            </span>
           </div>
 
           <div className="cs-block-header-right">
-            {block.collapsed && (
+            {effectiveCollapsed && (
               <button
                 type="button"
                 className="cs-block-summary-pill"
                 title="点击展开编辑此积木参数"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onToggleCollapsed(block.id);
+                  onSelect(block.id);
+                  if (block.collapsed) onToggleCollapsed(block.id);
                 }}
               >
                 {formatCollapsedBlockSummary(block, effectiveArch, currentTier)}
               </button>
             )}
-            {block.kind === 'vae_unified_codec' && !block.collapsed && (
+            {effectiveCollapsed && hasVaePort && (
+              <span
+                className="cs-typed-socket--vae cs-block-badge cs-block-badge--vae-lock"
+                title="翡翠绿 VAE 512/64 槽口已锁定"
+              >
+                ⬡ {RX9070XT_LOCKED_VAE_TILE_SIZE}/{RX9070XT_LOCKED_VAE_OVERLAP}
+              </span>
+            )}
+            {block.kind === 'vae_unified_codec' && !effectiveCollapsed && (
               <span className="cs-block-badge cs-block-badge--vae-lock" title="VAE 分块已锁定 512/64，下调会导致显卡卡死">
                 <UiIcon name="lock" size={10} />
                 {RX9070XT_LOCKED_VAE_TILE_SIZE}/{RX9070XT_LOCKED_VAE_OVERLAP}
               </span>
             )}
-            {block.kind === 'sampler_single_pass' && effectiveArch === 'krea2' && !block.collapsed && (
+            {block.kind === 'sampler_single_pass' && effectiveArch === 'krea2' && !effectiveCollapsed && (
               <span className="cs-block-badge cs-block-badge--cfg-lock" title="Krea 2 Turbo 默认锁定 CFG 1.0（调高会让速度减半）">
                 <UiIcon name={block.params.cfgExpertUnlocked ? 'alert' : 'lock'} size={10} />
                 CFG {String(block.params.cfg ?? 1.0)}
@@ -406,15 +445,19 @@ export function ScratchBlockCard({
               <button
                 type="button"
                 className="cs-icon-mini"
-                title={block.collapsed ? '展开' : '收起'}
-                aria-label={block.collapsed ? '展开积木' : '收起积木'}
-                aria-expanded={!block.collapsed}
+                title={effectiveCollapsed ? '展开' : '收起'}
+                aria-label={effectiveCollapsed ? '展开积木' : '收起积木'}
+                aria-expanded={!effectiveCollapsed}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onToggleCollapsed(block.id);
+                  if (visualCollapsed && !block.collapsed) {
+                    onSelect(block.id);
+                  } else {
+                    onToggleCollapsed(block.id);
+                  }
                 }}
               >
-                <UiIcon name={block.collapsed ? 'chevron-right' : 'chevron-down'} size={12} />
+                <UiIcon name={effectiveCollapsed ? 'chevron-right' : 'chevron-down'} size={12} />
               </button>
               {!isRootHat && (
                 <>
@@ -484,7 +527,7 @@ export function ScratchBlockCard({
         )}
 
         {/* Collapsible Interior Body */}
-        {!block.collapsed && (
+        {!effectiveCollapsed && (
           <div className="cs-block-body" onPointerDown={(e) => e.stopPropagation()}>
             {/* Typed Input Sockets */}
             {inputPorts.length > 0 && (
@@ -599,27 +642,52 @@ export function ScratchBlockCard({
           </div>
         )}
 
-        {/* Inline Guardrail / Compiler Diagnostics */}
+        {/* Inline Guardrail / Compiler Diagnostics with One-Click In-Place Repair */}
         {diagnostics.length > 0 && (
           <div className="cs-block-diagnostics" onPointerDown={(e) => e.stopPropagation()}>
-            {diagnostics.map((diag, i) => (
-              <div
-                key={`${diag.code}-${i}`}
-                className={`cs-diag-item cs-diag-item--${diag.severity.toLowerCase()}`}
-              >
-                <div className="cs-diag-msg">
-                  <strong>
-                    <UiIcon
-                      name={diag.severity === 'BLOCK' ? 'ban' : diag.severity === 'WARN' ? 'alert' : 'info'}
-                      size={12}
-                    />
-                    {diag.code}
-                  </strong>{' '}
-                  {stripEmoji(diag.messageZh)}
+            {diagnostics.map((diag, i) => {
+              const inlineFixLabel =
+                diag.code === 'E_RX9070_VAE_TILE_UNSAFE'
+                  ? '一键修正为 512/64'
+                  : diag.code === 'E_KREA2_CFG_LOCKED' || diag.code === 'E_KREA2_CFG_LARGE_MASK_DEADLOCK'
+                    ? '锁定 Krea CFG 1.0'
+                    : '一键修复红线';
+              return (
+                <div
+                  key={`${diag.code}-${i}`}
+                  className={`cs-diag-item cs-diag-item--${diag.severity.toLowerCase()}`}
+                >
+                  <div className="cs-diag-head">
+                    <div className="cs-diag-msg">
+                      <strong>
+                        <UiIcon
+                          name={diag.severity === 'BLOCK' ? 'ban' : diag.severity === 'WARN' ? 'alert' : 'info'}
+                          size={12}
+                        />
+                        {diag.code}
+                      </strong>{' '}
+                      {stripEmoji(diag.messageZh)}
+                    </div>
+                    {diag.severity === 'BLOCK' && onFixGuardrails && (
+                      <button
+                        type="button"
+                        className="cs-diag-inline-fix-btn"
+                        data-action="block-inline-fix"
+                        data-diag-code={diag.code}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onFixGuardrails();
+                        }}
+                      >
+                        <UiIcon name="wrench" size={11} />
+                        <span>{inlineFixLabel}</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="cs-diag-fix">建议：{stripEmoji(diag.remediationZh)}</div>
                 </div>
-                <div className="cs-diag-fix">建议：{stripEmoji(diag.remediationZh)}</div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -1152,12 +1220,21 @@ function renderBlockControls({
       const samplerName = String(block.params.samplerName ?? 'euler');
       const scheduler = String(block.params.scheduler ?? 'simple');
       const isKrea2 = effectiveArch === 'krea2';
+      const stepsRecMin = isKrea2 ? 8 : 18;
+      const stepsRecMax = isKrea2 ? 16 : 32;
+      const stepsOutOfRange = steps < stepsRecMin || steps > stepsRecMax;
+      const cfgRecMin = isKrea2 ? 1.0 : 4.5;
+      const cfgRecMax = isKrea2 ? 1.0 : 7.5;
+      const cfgOutOfRange = cfg < cfgRecMin || cfg > cfgRecMax;
       return (
         <div className="cs-ctrl-stack">
           <div className="cs-ctrl-row cs-ctrl-row--wrap">
             <label className="cs-ctrl-label cs-ctrl-label--compact">
               <span className="cs-ctrl-label-row">
                 步数 Steps
+                <span className={`cs-range-hint ${stepsOutOfRange ? 'cs-range-hint--warn' : ''}`}>
+                  推荐 {stepsRecMin}–{stepsRecMax}
+                </span>
                 <ParamHint kind={block.kind} param="steps" />
               </span>
               <input
@@ -1166,7 +1243,7 @@ function renderBlockControls({
                 type="number"
                 min={4}
                 max={60}
-                className="cs-well-input cs-mono"
+                className={`cs-well-input cs-mono ${stepsOutOfRange ? 'cs-well-input--warn' : ''}`}
                 value={steps}
                 onChange={(e) => onUpdateParam(block.id, 'steps', Number(e.target.value) || 12)}
               />
@@ -1175,6 +1252,9 @@ function renderBlockControls({
               <span className="cs-ctrl-label-row">
                 CFG
                 {isKrea2 && !cfgUnlocked && <UiIcon name="lock" size={10} />}
+                <span className={`cs-range-hint ${cfgOutOfRange ? 'cs-range-hint--warn' : ''}`}>
+                  {isKrea2 ? '推荐 1.0' : `推荐 ${cfgRecMin}–${cfgRecMax}`}
+                </span>
                 <ParamHint kind={block.kind} param="cfg" />
               </span>
               <input
@@ -1185,7 +1265,7 @@ function renderBlockControls({
                 min={1}
                 max={12}
                 disabled={isKrea2 && !cfgUnlocked}
-                className="cs-well-input cs-mono"
+                className={`cs-well-input cs-mono ${cfgOutOfRange ? 'cs-well-input--warn' : ''}`}
                 value={cfg}
                 onChange={(e) => onUpdateParam(block.id, 'cfg', Number(e.target.value) || 1.0)}
               />

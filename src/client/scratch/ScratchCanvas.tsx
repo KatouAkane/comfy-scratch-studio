@@ -71,6 +71,9 @@ export interface ScratchCanvasProps {
   readonly externalDrag: DragSessionState | null;
   readonly onUpdateExternalDrag: (next: DragSessionState | null) => void;
   readonly onStartBlockDrag: (block: ScratchBlockNode, event: React.PointerEvent) => void;
+  readonly onOpenCommandPalette?: () => void;
+  readonly onSwitchToSimpleMode?: () => void;
+  readonly onOpenPaletteCompact?: () => void;
 }
 
 /** Canonical top-to-bottom pipeline order used to place ghost-slot one-click inserts. */
@@ -131,10 +134,17 @@ export function ScratchCanvas({
   externalDrag,
   onUpdateExternalDrag,
   onStartBlockDrag,
+  onOpenCommandPalette,
+  onSwitchToSimpleMode,
+  onOpenPaletteCompact,
 }: ScratchCanvasProps): React.ReactElement {
   const canvasSurfaceRef = useRef<HTMLDivElement | null>(null);
   const [hoverTarget, setHoverTarget] = useState<HoverDropTarget | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  // Default 'focus' in browser folds plumbing blocks into ~30px rows (6-8 blocks/screen); SSR keeps expanded
+  const [foldMode, setFoldMode] = useState<'focus' | 'expanded' | 'collapsed'>(() =>
+    typeof window === 'undefined' ? 'expanded' : 'focus',
+  );
   // The "all clear" row only appears after an explicit click, so the footer stays one line by default
   const [inspectorTouched, setInspectorTouched] = useState(false);
 
@@ -384,7 +394,48 @@ export function ScratchCanvas({
         </div>
 
         <div className="cs-canvas-controls">
-          <button type="button" className="cs-toolbar-btn" data-action="open-director-board" data-director-tab="pose">构图导演板</button>
+          {onSwitchToSimpleMode && (
+            <button
+              type="button"
+              className="cs-toolbar-btn"
+              data-action="switch-to-simple-mode"
+              title="切换回三步简易出图模式"
+              onClick={onSwitchToSimpleMode}
+            >
+              <span>← 简易模式</span>
+            </button>
+          )}
+          {onOpenPaletteCompact && (
+            <button
+              type="button"
+              className="cs-toolbar-btn"
+              data-action="toggle-palette-compact"
+              onClick={onOpenPaletteCompact}
+            >
+              <UiIcon name="puzzle" size={12} />
+              <span>积木箱</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="cs-toolbar-btn"
+            data-action="open-workflow-doctor"
+            title="导入外部 ComfyUI .png 成图或 .json 工作流并体检防崩红线"
+            onClick={() => store.openWorkflowDoctorDrawer()}
+          >
+            <UiIcon name="upload" size={12} />
+            <span>导入工作流</span>
+          </button>
+          <button
+            type="button"
+            className={`cs-toolbar-btn ${foldMode === 'expanded' ? 'cs-toolbar-btn--active' : ''}`}
+            data-action="canvas-fold-toggle"
+            title={foldMode === 'expanded' ? '全部折叠为单行摘要' : '全部展开所有积木'}
+            onClick={() => setFoldMode((m) => (m === 'expanded' ? 'collapsed' : 'expanded'))}
+          >
+            <UiIcon name={foldMode === 'expanded' ? 'compress' : 'expand'} size={12} />
+            <span>{foldMode === 'expanded' ? '全部折叠' : '全部展开'}</span>
+          </button>
           <button
             type="button"
             data-action="toggle-smart-compact"
@@ -468,6 +519,58 @@ export function ScratchCanvas({
             width: `${(100 / zoom).toFixed(2)}%`,
           }}
         >
+          {/* Empty-state 3 local-thumbnail starter cards (only when chain has no body blocks) */}
+          {chainIds.length <= 1 && (
+            <section className="cs-empty-starters" data-empty-starters="true" aria-label="快速起步引导">
+              <div className="cs-empty-starters-head">
+                <strong>从这 3 张起步卡开始</strong>
+                <span>选一张即刻拼好防崩积木链，也可以从左侧积木箱自由拖拽</span>
+              </div>
+              <div className="cs-empty-starters-grid">
+                <button
+                  type="button"
+                  className="cs-starter-card"
+                  onClick={() => store.applyQuickPreset('break_dimension_cinema_lighting')}
+                >
+                  <svg className="cs-starter-thumb" viewBox="0 0 120 64" aria-hidden="true">
+                    <rect width="120" height="64" rx="6" fill="oklch(0.28 0.05 245)" />
+                    <circle cx="88" cy="22" r="14" fill="oklch(0.75 0.12 65)" opacity="0.85" />
+                    <path d="M0 50 L36 30 L68 44 L96 26 L120 42 L120 64 L0 64 Z" fill="oklch(0.42 0.07 240)" />
+                  </svg>
+                  <strong>打破次元壁 · 电影实拍</strong>
+                  <span>Krea 2 自然语言写实光影，默认锁定 CFG 1.0</span>
+                </button>
+                <button
+                  type="button"
+                  className="cs-starter-card"
+                  onClick={() => store.applyQuickPreset('delicate_brush_anime_wallpaper')}
+                >
+                  <svg className="cs-starter-thumb" viewBox="0 0 120 64" aria-hidden="true">
+                    <rect width="120" height="64" rx="6" fill="oklch(0.29 0.06 315)" />
+                    <circle cx="34" cy="24" r="13" fill="oklch(0.76 0.11 350)" opacity="0.88" />
+                    <path d="M0 54 Q40 24 80 44 T120 34 L120 64 L0 64 Z" fill="oklch(0.45 0.09 305)" />
+                  </svg>
+                  <strong>细腻笔触 · 二次元壁纸</strong>
+                  <span>Illustrious SDXL 标签体系，自带高清放大防崩</span>
+                </button>
+                <button
+                  type="button"
+                  className="cs-starter-card"
+                  onClick={() => store.openWorkflowDoctorDrawer()}
+                >
+                  <svg className="cs-starter-thumb" viewBox="0 0 120 64" aria-hidden="true">
+                    <rect width="120" height="64" rx="6" fill="oklch(0.26 0.04 165)" />
+                    <rect x="24" y="16" width="72" height="10" rx="3" fill="oklch(0.72 0.11 162)" opacity="0.85" />
+                    <rect x="34" y="32" width="52" height="10" rx="3" fill="oklch(0.68 0.09 220)" opacity="0.8" />
+                    <rect x="44" y="48" width="32" height="8" rx="3" fill="oklch(0.74 0.10 55)" opacity="0.75" />
+                  </svg>
+                  <strong>导入现有工作流</strong>
+                  <span>拖入任意 .png 原图或 .json，自动清洗死锁红线</span>
+                </button>
+              </div>
+            </section>
+          )}
+
           {/* Active Interlocking Scratch Stack */}
           <div className="cs-stack-column" role="region" aria-label="主积木执行链">
             {chainIds.map((blockId, index) => {
@@ -475,6 +578,14 @@ export function ScratchCanvas({
               if (!block) return null;
               const isRootHat = blockId === workspace.rootHatId;
               const blockDiags = diagnosticsByBlock.get(blockId) ?? [];
+              const hasBlockDiagError = blockDiags.some((d) => d.severity === 'BLOCK');
+              const isSelectedBlock = snapshot.selectedBlockId === blockId;
+              const visualCollapsed =
+                foldMode === 'collapsed'
+                  ? !isSelectedBlock && !hasBlockDiagError
+                  : foldMode === 'focus'
+                    ? !isSelectedBlock && !hasBlockDiagError && block.kind !== 'prompt_positive'
+                    : false;
               const isBeingDragged =
                 externalDrag?.active &&
                 externalDrag.payload.source === 'block' &&
@@ -499,10 +610,12 @@ export function ScratchCanvas({
                     workspace={workspace}
                     chainArch={chainArch}
                     isRootHat={isRootHat}
-                    isSelected={snapshot.selectedBlockId === blockId}
+                    isSelected={isSelectedBlock}
                     isHighlighted={snapshot.highlightedBlockIds.includes(blockId)}
                     isDragging={Boolean(isBeingDragged)}
+                    visualCollapsed={visualCollapsed}
                     diagnostics={blockDiags}
+                    onFixGuardrails={() => store.fixGuardrails()}
                     socketHover={socketHover}
                     rejectedFeedback={rejectedFeedback}
                     shouldFocusPrompt={snapshot.focusPromptBlockId === blockId}
@@ -575,6 +688,17 @@ export function ScratchCanvas({
               );
             })}
             <ChainGhostSlots suggestions={ghostSuggestions} onAdd={handleGhostAdd} />
+            {onOpenCommandPalette && (
+              <button
+                type="button"
+                className="cs-insert-block-btn"
+                data-action="canvas-insert-block"
+                onClick={onOpenCommandPalette}
+              >
+                <UiIcon name="plus" size={12} />
+                <span>插入积木（按功能名 / 节点名搜索 · Ctrl+K）</span>
+              </button>
+            )}
           </div>
 
           {/* Detached Draft Tray (游离草稿积木区，不参与编译) */}

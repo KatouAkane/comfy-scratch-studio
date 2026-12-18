@@ -51,9 +51,11 @@ import {
   scanLocalComfyDistributions,
 } from './distro-detector.js';
 import {
+  annotateDistroCandidatesTrust,
   EnvSecurityError,
   type LegacyTrustMigrationReport,
   migrateLegacyTrustRecords,
+  OperatorColdStartEnrollmentManager,
   validateLocalFilesystemPath,
 } from './env-security.js';
 import { extractWorkspaceReferenceInputPath, GalleryLibrary } from './gallery-library.js';
@@ -599,17 +601,24 @@ export function createHostRuntime(
       ? deps.diskScanner()
       : scanDiskVolumes(deps.dshHome ? { dshHome: deps.dshHome } : undefined);
 
-  const scanLocalDistros = (
+  const operatorEnrollmentManager = new OperatorColdStartEnrollmentManager({
+    ...(deps.executionTrustContext ? { trustContext: deps.executionTrustContext } : {}),
+    ...(deps.dshHome ? { dshHome: deps.dshHome } : {}),
+  });
+
+  const scanLocalDistros = async (
     customRootDir?: string,
-  ): Promise<readonly DiscoveredDistroCandidate[]> =>
-    deps.distroScanner
-      ? deps.distroScanner(customRootDir)
-      : scanLocalComfyDistributions({
+  ): Promise<readonly DiscoveredDistroCandidate[]> => {
+    const raw = deps.distroScanner
+      ? await deps.distroScanner(customRootDir)
+      : await scanLocalComfyDistributions({
           configuredInstallDir: settings.comfyInstallDir,
           configuredSharedDir: settings.comfySharedDir,
           ...(customRootDir ? { customRootDir } : {}),
           ...(deps.dshHome ? { dshHome: deps.dshHome } : {}),
         });
+    return await annotateDistroCandidatesTrust(raw, deps.executionTrustContext);
+  };
 
   let runtimeOverridesCallback:
     | ((patch: RuntimeEnvOverrides) => Promise<AppliedEnvOverrideOutcome | void>)
@@ -1197,6 +1206,7 @@ export function createHostRuntime(
     galleryLibrary,
     bootstrapProvisioner,
     customNodeManager,
+    operatorEnrollmentManager,
     waitForGalleryArchiveIdle,
     getTwinProfiles: getTwinProfilesLive,
     selectTwinProfile,

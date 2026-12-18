@@ -89,6 +89,97 @@ export async function serveEnvironmentRoutes(
     return;
   }
 
+  if (method === 'POST' && pathname === `${API_PREFIX}/api/env/enroll/prepare`) {
+    const body = await readJsonBody(req);
+    if (!runtime.operatorEnrollmentManager) {
+      sendJson(res, 501, { ok: false, error: '当前宿主实例未启用显式冷启授权管理器' });
+      return;
+    }
+    const comfyInstallDir =
+      typeof body.comfyInstallDir === 'string' ? body.comfyInstallDir.trim() : '';
+    const pythonExecPath =
+      typeof body.pythonExecPath === 'string' && body.pythonExecPath.trim()
+        ? body.pythonExecPath.trim()
+        : undefined;
+    const comfySharedDir =
+      typeof body.comfySharedDir === 'string' && body.comfySharedDir.trim()
+        ? body.comfySharedDir.trim()
+        : undefined;
+    const hardwareProfile =
+      body.hardwareProfile === 'cuda_nvidia' || body.hardwareProfile === 'rocm_rx9070xt'
+        ? body.hardwareProfile
+        : 'auto';
+    const ticket = await runtime.operatorEnrollmentManager.prepareEnrollment({
+      comfyInstallDir,
+      ...(pythonExecPath ? { pythonExecPath } : {}),
+      ...(comfySharedDir ? { comfySharedDir } : {}),
+      hardwareProfile,
+    });
+    sendJson(res, 200, { ok: true, ticket });
+    return;
+  }
+
+  if (method === 'POST' && pathname === `${API_PREFIX}/api/env/enroll/claim`) {
+    const body = await readJsonBody(req);
+    if (!runtime.operatorEnrollmentManager) {
+      sendJson(res, 501, { ok: false, error: '当前宿主实例未启用显式冷启授权管理器' });
+      return;
+    }
+    const ticketId = typeof body.ticketId === 'string' ? body.ticketId.trim() : '';
+    const claimed = runtime.operatorEnrollmentManager.claimConfirmationToken(ticketId);
+    sendJson(res, 200, { ok: true, ...claimed });
+    return;
+  }
+
+  if (method === 'POST' && pathname === `${API_PREFIX}/api/env/enroll/confirm`) {
+    const body = await readJsonBody(req);
+    if (!runtime.operatorEnrollmentManager) {
+      sendJson(res, 501, { ok: false, error: '当前宿主实例未启用显式冷启授权管理器' });
+      return;
+    }
+    const ticketId = typeof body.ticketId === 'string' ? body.ticketId.trim() : '';
+    const confirmationToken =
+      typeof body.confirmationToken === 'string' ? body.confirmationToken.trim() : '';
+    const userConfirmed = body.userConfirmed === true;
+    const acknowledgeCustomNodes = body.acknowledgeCustomNodes === true;
+    const enrolled = await runtime.operatorEnrollmentManager.confirmAndEnroll({
+      ticketId,
+      confirmationToken,
+      userConfirmed,
+      acknowledgeCustomNodes,
+    });
+    const patch: RuntimeEnvOverrides = {
+      simulatorMode: 'disabled',
+      comfyInstallDir: enrolled.comfyCodeDir,
+      ...(enrolled.pythonExecPath ? { pythonExecPath: enrolled.pythonExecPath } : {}),
+      ...(enrolled.comfySharedDir ? { comfySharedDir: enrolled.comfySharedDir } : {}),
+      hardwareProfile: enrolled.hardwareProfile,
+    };
+    const applied = runtime.applyEnvironmentOverridesWithCatalog
+      ? await runtime.applyEnvironmentOverridesWithCatalog(patch)
+      : { report: await runtime.applyEnvironmentOverrides(patch) };
+    const packs =
+      applied.curatedPacks ??
+      (
+        await runtime.bootstrapProvisioner.getHydratedCatalog({
+          targetAssetRoot: applied.report.primaryAssetRoot,
+        })
+      ).packs;
+    const discoveredDistros = await runtime.scanLocalDistros();
+    sendJson(res, 200, {
+      ok: true,
+      enrolled,
+      report: applied.report,
+      discoveredDistros,
+      health: buildHealthSnapshot(),
+      curatedPacks: packs,
+      workspace: state.activeWorkspace,
+      workspaceRevision: state.workspaceRevision,
+      gateMode: state.activeWorkspace.gateMode,
+    });
+    return;
+  }
+
   if (method === 'POST' && pathname === `${API_PREFIX}/api/env/apply`) {
     const body = await readJsonBody(req);
     const inlineReleaseArchivePath =

@@ -552,6 +552,21 @@ export function createHostTransport(bridge?: ClientRuntimeBridge): StudioTranspo
         readonly error?: string;
       };
     },
+    async prepareColdStartEnroll(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持冷启授权登记' };
+      const resp = await fetchWrite('api/env/enroll/prepare', 'POST', JSON.stringify(params));
+      return await resp.json();
+    },
+    async claimColdStartEnrollToken(ticketId) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持领取授权凭证' };
+      const resp = await fetchWrite('api/env/enroll/claim', 'POST', JSON.stringify({ ticketId }));
+      return await resp.json();
+    },
+    async confirmColdStartEnroll(params) {
+      if (typeof fetch !== 'function') return { ok: false, error: '当前环境不支持确认冷启授权' };
+      const resp = await fetchWrite('api/env/enroll/confirm', 'POST', JSON.stringify(params));
+      return await resp.json();
+    },
     async importLocalModelWeight(params) {
       const resp = await fetchWrite('api/env/bootstrap/import-local-weight', 'POST', JSON.stringify(params));
       return await resp.json();

@@ -902,6 +902,26 @@ export interface DiscoveredDistroCandidate {
   readonly detectedTorchVersion: string | null;
   readonly recommendedHardwareProfile: HardwareBackendProfile;
   readonly modelSummaryCount: number;
+  readonly coldStartTrusted?: boolean;
+  readonly coldStartTrustAnchor?:
+    | 'host_trust_record'
+    | 'host_static_config'
+    | 'os_registered_distro'
+    | 'untrusted_portable';
+  readonly coldStartNoticeZh?: string;
+}
+
+export interface OperatorEnrollmentTicket {
+  readonly ticketId: string;
+  readonly installRootDir: string;
+  readonly comfyCodeDir: string;
+  readonly mainPyPath: string;
+  readonly pythonExecPath: string | null;
+  readonly comfySharedDir: string | null;
+  readonly customNodeDirs: readonly string[];
+  readonly customNodeFiles: readonly string[];
+  readonly riskWarningsZh: readonly string[];
+  readonly expiresAt: string;
 }
 
 export interface EnvironmentDiagnosticReport {

@@ -6,6 +6,7 @@ import { INTERACTION_CSS } from './styles/interaction.js';
 import { ASSETS_CSS } from './styles/assets.js';
 import { COMFY_SCRATCH_WAVE2B_CSS } from './styles/learning.js';
 import { W4_CSS, W6_CSS, W7_CSS, W5_CSS, COMPACT_CSS } from './styles/creative.js';
+import { WAVE1_DESKTOP_CSS } from './styles/wave1-desktop.js';
 
 // Concatenation order is the cascade. No async CSS, DOM writes or extra bundle here.
 export const COMFY_SCRATCH_BASE_CSS = [
@@ -20,5 +21,6 @@ export const COMFY_SCRATCH_BASE_CSS = [
   W6_CSS,
   W7_CSS,
   W5_CSS,
-  COMPACT_CSS
-].join('');
+  COMPACT_CSS,
+  WAVE1_DESKTOP_CSS
+].join('').replace(/\n+/g, '');

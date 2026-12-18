@@ -56,6 +56,26 @@ export class EnvironmentStore extends LoraTrainingStore {
     this.env = {
       ...this.env,
       open: false,
+      lastErrorZh: null,
+      enrollmentTicket: null,
+    };
+    this.emit();
+  }
+
+  clearEnvError(): void {
+    if (!this.env.lastErrorZh) return;
+    this.env = {
+      ...this.env,
+      lastErrorZh: null,
+    };
+    this.emit();
+  }
+
+  dismissEnrollmentTicket(): void {
+    if (!this.env.enrollmentTicket) return;
+    this.env = {
+      ...this.env,
+      enrollmentTicket: null,
     };
     this.emit();
   }
@@ -352,7 +372,210 @@ export class EnvironmentStore extends LoraTrainingStore {
     }
   }
 
+  /**
+   * BUG-6 Primary Path: External attach for untrusted portable / Qiuye distributions.
+   * Reuses `primaryAssetRoot` models/outputs & connects to `:8188` WITHOUT sending
+   * `comfyInstallDir` / `pythonExecPath`, avoiding `E_ENV_UNTRUSTED_ENTRYPOINT` 400 errors.
+   */
+  async attachDiscoveredDistroExternal(
+    candidate: DiscoveredDistroCandidate,
+    comfyBaseUrl?: string,
+  ): Promise<boolean> {
+    if (!this.transport.applyEnvironmentConfig) return false;
+    this.env = { ...this.env, isApplying: true, lastErrorZh: null };
+    this.emit();
+
+    try {
+      const trimmedBase = comfyBaseUrl?.trim();
+      const res = await this.transport.applyEnvironmentConfig({
+        simulatorMode: 'disabled',
+        comfySharedDir: candidate.primaryAssetRoot,
+        ...(trimmedBase ? { comfyBaseUrl: trimmedBase } : {}),
+        hardwareProfile: 'auto',
+      });
+      if (!res.ok) {
+        this.env = {
+          ...this.env,
+          isApplying: false,
+          lastErrorZh: res.error ?? '外部附着接入整合包失败',
+        };
+        this.emit();
+        return false;
+      }
+      if (res.health) {
+        this.health = res.health;
+      }
+      if (res.workspace) {
+        this.adoptAuthoritativeWorkspace(res.workspace, {
+          workspaceRevision: (res as { workspaceRevision?: number }).workspaceRevision,
+        });
+      }
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        bootstrapMode: 'models_only',
+        ...(res.report
+          ? {
+              report: res.report,
+              localModels: res.report.installedModelFiles,
+              curatedPacks: hydrateCuratedModelPacks({
+                gpu: res.report.detectedGpu,
+                installedFiles: res.report.installedModelFiles,
+                selectedPackIds: this.env.selectedPackIds,
+              }),
+            }
+          : {}),
+      };
+      const reachable = Boolean(res.report?.externalEndpointReachable);
+      this.flashStatus(
+        reachable
+          ? `已外部附着接入「${candidate.labelZh}」（共用模型库 · :8188 在线）`
+          : `已外部附着接入「${candidate.labelZh}」（共用模型库已绑定；请启动本地启动器后自动连接 :8188）`,
+      );
+      this.emit();
+      return true;
+    } catch (err) {
+      this.env = {
+        ...this.env,
+        isApplying: false,
+        lastErrorZh: err instanceof Error ? err.message : '外部附着接入请求异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  /**
+   * BUG-6 Advanced Optional Path Step 1: Prepare explicit operator cold-start enrollment ticket.
+   */
+  async prepareColdStartEnrollment(params: {
+    readonly comfyInstallDir: string;
+    readonly pythonExecPath?: string;
+    readonly comfySharedDir?: string;
+  }): Promise<boolean> {
+    if (!this.transport.prepareColdStartEnroll) return false;
+    this.env = { ...this.env, isEnrollingColdStart: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const res = await this.transport.prepareColdStartEnroll({
+        comfyInstallDir: params.comfyInstallDir,
+        ...(params.pythonExecPath ? { pythonExecPath: params.pythonExecPath } : {}),
+        ...(params.comfySharedDir ? { comfySharedDir: params.comfySharedDir } : {}),
+        hardwareProfile: 'auto',
+      });
+      if (!res.ok || !res.ticket) {
+        this.env = {
+          ...this.env,
+          isEnrollingColdStart: false,
+          lastErrorZh: res.error ?? '生成冷启授权确认单失败',
+        };
+        this.emit();
+        return false;
+      }
+      this.env = {
+        ...this.env,
+        isEnrollingColdStart: false,
+        enrollmentTicket: res.ticket,
+      };
+      this.emit();
+      return true;
+    } catch (err) {
+      this.env = {
+        ...this.env,
+        isEnrollingColdStart: false,
+        lastErrorZh: err instanceof Error ? err.message : '冷启授权预检异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
+  /**
+   * BUG-6 Advanced Optional Path Step 2: Claim single-use token & confirm operator enrollment.
+   */
+  async confirmColdStartEnrollment(options?: {
+    readonly acknowledgeCustomNodes?: boolean;
+  }): Promise<boolean> {
+    const ticket = this.env.enrollmentTicket;
+    if (
+      !ticket ||
+      !this.transport.claimColdStartEnrollToken ||
+      !this.transport.confirmColdStartEnroll
+    ) {
+      return false;
+    }
+    this.env = { ...this.env, isEnrollingColdStart: true, lastErrorZh: null };
+    this.emit();
+    try {
+      const claim = await this.transport.claimColdStartEnrollToken(ticket.ticketId);
+      if (!claim.ok || !claim.confirmationToken) {
+        this.env = {
+          ...this.env,
+          isEnrollingColdStart: false,
+          lastErrorZh: claim.error ?? '领取冷启授权凭证失败',
+        };
+        this.emit();
+        return false;
+      }
+      const res = await this.transport.confirmColdStartEnroll({
+        ticketId: ticket.ticketId,
+        confirmationToken: claim.confirmationToken,
+        userConfirmed: true,
+        acknowledgeCustomNodes: options?.acknowledgeCustomNodes === true,
+      });
+      if (!res.ok) {
+        this.env = {
+          ...this.env,
+          isEnrollingColdStart: false,
+          lastErrorZh: res.error ?? '确认冷启授权失败',
+        };
+        this.emit();
+        return false;
+      }
+      if (res.health) {
+        this.health = res.health;
+      }
+      if (res.workspace) {
+        this.adoptAuthoritativeWorkspace(res.workspace, {
+          workspaceRevision: res.workspaceRevision,
+        });
+      }
+      this.env = {
+        ...this.env,
+        isEnrollingColdStart: false,
+        enrollmentTicket: null,
+        bootstrapMode: 'models_only',
+        ...(res.discoveredDistros ? { discoveredDistros: res.discoveredDistros } : {}),
+        ...(res.report
+          ? {
+              report: res.report,
+              localModels: res.report.installedModelFiles,
+              curatedPacks: hydrateCuratedModelPacks({
+                gpu: res.report.detectedGpu,
+                installedFiles: res.report.installedModelFiles,
+                selectedPackIds: this.env.selectedPackIds,
+              }),
+            }
+          : {}),
+      };
+      this.flashStatus('已完成人工授权并建立 SHA-256 冷启信任锚，现可由插件按需自动冷启 ComfyUI');
+      this.emit();
+      return true;
+    } catch (err) {
+      this.env = {
+        ...this.env,
+        isEnrollingColdStart: false,
+        lastErrorZh: err instanceof Error ? err.message : '冷启授权提交异常',
+      };
+      this.emit();
+      return false;
+    }
+  }
+
   async bindDiscoveredDistro(candidate: DiscoveredDistroCandidate): Promise<boolean> {
+    if (candidate.coldStartTrusted === false) {
+      return await this.attachDiscoveredDistroExternal(candidate);
+    }
     if (!this.transport.applyEnvironmentConfig) return false;
     this.env = { ...this.env, isApplying: true, lastErrorZh: null };
     this.emit();
