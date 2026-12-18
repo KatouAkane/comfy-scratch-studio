@@ -1,6 +1,6 @@
-# PROJECT_RULES — `dsh-plugin-comfy-scratch` 项目宪法（v0.1）
+# PROJECT_RULES — `dsh-plugin-comfy-scratch` 项目宪法（v0.4 · Wave Plus W2 契约冻结）
 
-> 本文件记录 `dsh-plugin-comfy-scratch` 的**不可违背工程铁律与硬件实测红线**。每轮 `CURRENT_TASK.md` 与 `REVIEW.md` 均须强制继承本清单（`T000` 勘探本机 `dsh` 真实 SDK 后将补齐第 6 节宿主接口实测约束）。
+> 本文件记录 `dsh-plugin-comfy-scratch` 的**不可违背工程铁律与硬件实测红线**（仓库源码遵循根目录 `PolyForm Noncommercial License 1.0.0`，第三方洁净室依赖与创作者产出豁免见 `THIRD_PARTY_NOTICES.md`）。每轮 `CURRENT_TASK.md` 与 `REVIEW.md` 均须强制继承本清单。
 
 ---
 
@@ -9,8 +9,8 @@
 - **宿主**：DeepSeek Harness (`dsh`)，Web GUI 端口**每次会话动态变化**（如 `127.0.0.1:4690`），**严禁任何代码硬编码 `3080` 或固定端口**；前端一律使用相对路径 / `window.location.origin` / `dsh` 上下文路由。
 - **目标机硬件**：Windows + AMD Ryzen 7 9700 + 32GB 系统内存（**页文件仅 8.7GB**）+ **AMD Radeon RX 9070 XT（15.92GB 可用显存，`gfx1201` Navi 48）**。
 - **ComfyUI 环境**：ComfyUI Desktop standalone `v0.42.1`（`win-amd`，Python 3.13.12，`torch 2.12.0+rocm7.14.0`），API 默认 `http://127.0.0.1:8188`，后端与共享目录分离：
-  - 后端：`E:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI`（须可配置）
-  - 共享资产：`E:\Comfy-Desktop\ComfyUI-Shared`（models/input/output，**严禁写死在 ComfyUI 源码目录下**）
+  - 后端：`<COMFY_ROOT>`（须可配置，严禁写死个人磁盘路径）
+  - 共享资产：`<COMFY_SHARED>`（models/input/output，**严禁写死在 ComfyUI 源码目录下**）
   - 已验证启动参数：`--disable-dynamic-vram --disable-smart-memory`
 - **双主力模型架构**：
   - **Krea 2 Turbo**：`krea2_turbo_fp8_scaled.safetensors` (12.53GB) + `qwen3vl_4b_fp8_scaled.safetensors` (4.9GB) + `qwen_image_vae.safetensors` (241MB) — `17.43GB > 15.92GB`，必然存在组件换出。
@@ -71,9 +71,9 @@
 ## 6. 本机 `dsh` 宿主接口实测约束（`T000` 实读源码冻结）
 
 1. **宿主与运行时真实版本基线**：
-   - 桌面端壳：`D:\Users\lenovo\AppData\Local\Programs\DSH NEXT`（`dsh-desktop-next@2.0.23-next`），主窗口运行于自定义协议 **`dsh-app://app/index.html`**（非 `http:` origin），内置 WebServer 配置为 `host: "127.0.0.1", port: 0`（每次启动随机端口）。
-   - 核心包：`@deepseek-ai/dsh@0.2.2-rc.3`、`@deepseek-ai/cordis@4.1.0`、`@deepseek-ai/schemastery@3.19.0`、React `18.3.1`（位于 `C:\Users\lenovo\.dsh\profiles\node_modules\dsh-desktop-next\node_modules\@deepseek-ai\*`）；活动 Profile 为 `C:\Users\lenovo\.dsh\profiles\desktop`。
-   - 本机当前不存在 `E:\Comfy-Desktop`，所有开发与门禁验收必须支持在内置 **RX 9070 XT 16G 高保真仿真器**下 100% 跑通。
+   - 桌面端壳：`<DSH_INSTALL_DIR>`（`dsh-desktop-next`），主窗口运行于自定义协议 **`dsh-app://app/index.html`**（非 `http:` origin），内置 WebServer 配置为 `host: "127.0.0.1", port: 0`（每次启动随机端口）。
+   - 核心包：`@deepseek-ai/dsh`、`@deepseek-ai/cordis`、`@deepseek-ai/schemastery`、React `18.3.1`（位于 `<DSH_HOME>\profiles\node_modules\...`）；活动 Profile 为 `<DSH_HOME>\profiles\desktop`。
+   - 所有开发与门禁验收必须支持在无外部 ComfyUI 目录下由内置 **RX 9070 XT 16G 高保真仿真器** 100% 跑通。
 2. **单包双面与根行同名铁律（`dsh-client-modules`）**：
    - `cordis.patch.yml` 插入行的 `name` **必须精确等于裸包名 `'dsh-plugin-comfy-scratch'`**（子路径 specifier 无法挂载浏览器 `./client` 半片）。
    - `dist/client.js` 必须打包为 `window.__ModuleLoader__.load({ id: "dsh-plugin-comfy-scratch", factory: (require) => ... })` 懒加载 CJS 格式；`react`、`react-dom`、`react/jsx-runtime`、`@deepseek-ai/cordis`、`@deepseek-ai/dsh-client-ui-primitives`、`@deepseek-ai/dsh-client-ui-slots` 必须作为宿主平台 external 由 `require(...)` 解析，严禁重复打入 bundle；CSS 注入必须在 `factory` / `ctx.effect` 内完成并随卸载清理。
