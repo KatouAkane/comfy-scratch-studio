@@ -64,8 +64,8 @@ body[data-ds-dark-theme] .cs-preset-save-error{color:#fca5a5}
 .cs-palette-host{border-bottom:1px solid var(--cs-line);background:var(--cs-card);max-height:240px;overflow:hidden;display:flex;flex-direction:column;flex-shrink:0}
 .cs-palette-host--collapsed-narrow{display:none}
 .cs-canvas-host{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;min-width:0;overflow:hidden}
-@container (min-width: 780px){.cs-workbench-body{display:grid;grid-template-columns:var(--cs-palette-col,0px) minmax(0,1fr) var(--cs-stage-col,384px);grid-template-areas:"palette canvas stage";grid-template-rows:minmax(0,1fr);min-height:0}
-.cs-workbench-body--no-palette{grid-template-columns:minmax(0,1fr) var(--cs-stage-col,384px);grid-template-areas:"canvas stage"}
+@container (min-width: 780px){.cs-workbench-body{display:grid;grid-template-columns:minmax(0,1fr) var(--cs-stage-col,340px);grid-template-areas:"canvas stage";grid-template-rows:minmax(0,1fr);min-height:0}
+.cs-workbench-body--no-palette{grid-template-columns:minmax(0,1fr) var(--cs-stage-col,340px);grid-template-areas:"canvas stage"}
 .cs-canvas-host{grid-area:canvas;height:100%;min-width:0}
 .cs-stage-host{grid-area:stage;position:relative;height:100%;min-height:0;max-height:none;border-bottom:0;border-left:1px solid var(--cs-line)}
 .cs-stage-host--collapsed{width:36px;min-width:36px;padding:0;overflow:hidden}

@@ -41,7 +41,7 @@ import {
 } from './LearningMode.js';
 import { SlotGlyphIcon, categoryToGlyphType } from './SlotGlyphIcon.js';
 import { UiIcon } from './UiIcons.js';
-import { stripEmoji } from './display-copy.js';
+import { formatDiagnosticForUi, stripEmoji } from './display-copy.js';
 import {
   buildScratchBlockPath,
   buildTopSpecularPath,
@@ -652,10 +652,12 @@ export function ScratchBlockCard({
                   : diag.code === 'E_KREA2_CFG_LOCKED' || diag.code === 'E_KREA2_CFG_LARGE_MASK_DEADLOCK'
                     ? '锁定 Krea CFG 1.0'
                     : '一键修复红线';
+              const uiDiag = formatDiagnosticForUi(diag);
               return (
                 <div
                   key={`${diag.code}-${i}`}
                   className={`cs-diag-item cs-diag-item--${diag.severity.toLowerCase()}`}
+                  title={`规则码：${uiDiag.rawCode}`}
                 >
                   <div className="cs-diag-head">
                     <div className="cs-diag-msg">
@@ -664,9 +666,9 @@ export function ScratchBlockCard({
                           name={diag.severity === 'BLOCK' ? 'ban' : diag.severity === 'WARN' ? 'alert' : 'info'}
                           size={12}
                         />
-                        {diag.code}
+                        {uiDiag.badgeZh}
                       </strong>{' '}
-                      {stripEmoji(diag.messageZh)}
+                      {uiDiag.messageZh}
                     </div>
                     {diag.severity === 'BLOCK' && onFixGuardrails && (
                       <button

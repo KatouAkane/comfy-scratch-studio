@@ -57,7 +57,8 @@ body[data-ds-dark-theme] .cs-icon-head-btn--active,body[data-ds-dark-theme] .cs-
 @media (hover:none){.cs-preset-delete-btn{opacity:.88}}
 .cs-palette-scrim{display:none}
 @container (max-width: 1019px){.cs-workbench-body{position:relative}
-.cs-palette-host--sheet-open{position:absolute;top:0;left:0;bottom:0;width:min(340px,88%);max-height:none;z-index:30;border-bottom:0;border-right:1px solid var(--cs-edge);background:var(--cs-lift);box-shadow:12px 0 32px rgba(15,23,42,.16);animation:cs-sheet-in 180ms cubic-bezier(.2,.9,.3,1)}
+.cs-palette-host:not(.cs-palette-host--sheet-open){display:none}
+.cs-palette-host--sheet-open{position:absolute;top:0;left:0;bottom:0;width:min(340px,88%);display:flex !important;max-height:none;height:100%;z-index:30;border-bottom:0;border-right:1px solid var(--cs-edge);background:var(--cs-lift);box-shadow:12px 0 32px rgba(15,23,42,.16);animation:cs-sheet-in 180ms cubic-bezier(.2,.9,.3,1)}
 body[data-ds-dark-theme] .cs-palette-host--sheet-open{box-shadow:12px 0 32px rgba(0,0,0,.5)}
 .cs-palette-host--sheet-open .cs-slot-legend{background:var(--cs-lift)}
 .cs-palette-scrim{display:block;position:absolute;inset:0;z-index:29;background:rgba(15,17,21,.18);animation:cs-fade-in 160ms ease}

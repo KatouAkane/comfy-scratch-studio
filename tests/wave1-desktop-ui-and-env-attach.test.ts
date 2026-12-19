@@ -16,6 +16,8 @@ import { ComfyScratchWorkbench } from '../src/client/scratch/ComfyScratchWorkben
 import { SimpleModePanel } from '../src/client/scratch/SimpleModePanel.js';
 import { TemplateLibraryPanel } from '../src/client/scratch/TemplateLibraryPanel.js';
 import { searchCommands } from '../src/client/scratch/CommandPaletteModal.js';
+import { formatDiagnosticForUi } from '../src/client/scratch/display-copy.js';
+import { StoryboardTabsBar } from '../src/client/scratch/StoryboardTabsBar.js';
 import { EnvironmentSetupDrawer } from '../src/client/drawers/EnvironmentSetupDrawer.js';
 import {
   AUX_LAYOUT_STORAGE_KEY,
@@ -340,5 +342,65 @@ describe('Wave 1 Desktop UI Overhaul & BUG-1..6 Regressions', () => {
     await expect(
       verifyTrustedComfyLayout(comfyCodeDir, process.platform, trustContext),
     ).rejects.toThrowError(EnvSecurityError);
+  });
+
+  it('Wave 1.1: neutralizes RX 9070 XT UI warnings on non-AMD GPUs, groups storyboard tools, and surfaces beginner guided learning', () => {
+    const diag = {
+      code: 'W_RX9070_SECOND_KSAMPLER_SLOW',
+      severity: 'WARN',
+      messageZh: 'RX 9070 XT 红线 2 标黄告警：已开启第二个采样阶段，组件换出可能导致耗时延长并伴随偶发 ROCm 死锁风险。',
+    };
+    const nvUi = formatDiagnosticForUi(diag, 'NVIDIA GeForce RTX 5070 Laptop GPU (8GB)');
+    expect(nvUi.rawCode).toBe('W_RX9070_SECOND_KSAMPLER_SLOW');
+    expect(nvUi.badgeZh).toBe('多卡二遍采样提示');
+    expect(nvUi.messageZh).not.toContain('RX 9070 XT');
+    expect(nvUi.messageZh).not.toContain('ROCm');
+
+    const amdUi = formatDiagnosticForUi(diag, 'AMD Radeon RX 9070 XT (16GB)');
+    expect(amdUi.messageZh).toContain('RX 9070 XT');
+
+    const store = new StudioStore({
+      initialWorkspace: buildPresetWorkspaceAst('break_dimension_cinema_lighting'),
+      transport: {},
+    });
+    const storyHtml = renderToStaticMarkup(
+      React.createElement(StoryboardTabsBar, {
+        store,
+        snapshot: store.getSnapshot(),
+        search: () => {},
+        workshop: () => {},
+      }),
+    );
+    expect(storyHtml).toContain('data-action="storyboard-tools-menu"');
+    expect(storyHtml).toContain('分镜工具 ▾');
+
+    const simpleHtml = renderToStaticMarkup(
+      React.createElement(SimpleModePanel, {
+        store,
+        snapshot: store.getSnapshot(),
+        activeTier: 'balanced_864p',
+        promptBinding: {
+          id: 'p1',
+          key: 'text',
+          label: '正向提示词',
+          tags: false,
+          value: '',
+          editable: true,
+        },
+        onExpandBlocks: () => {},
+        onLearnBlocksGuided: () => {},
+        onOpenTemplates: () => {},
+      }),
+    );
+    expect(simpleHtml).toContain('data-action="learn-blocks-guided"');
+    expect(simpleHtml).toContain('data-starter-prompt="日系海边少女"');
+
+    const wbHtml = renderToStaticMarkup(
+      React.createElement(ComfyScratchWorkbench, { mode: 'main-wide', store }),
+    );
+    expect(wbHtml).toContain('data-action="toggle-learning-mode-toolbar"');
+    expect(wbHtml).toContain('data-action="open-guided-tutorial"');
+    expect(wbHtml).toContain('data-action="open-learning-quests"');
+    store.dispose();
   });
 });

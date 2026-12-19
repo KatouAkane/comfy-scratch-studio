@@ -26,7 +26,7 @@ import { ChainGhostSlots, useLearningMode } from './LearningMode.js';
 import { computeChainGhostSuggestions } from './learning-copy.js';
 import { SlotGlyphIcon, categoryToGlyphType } from './SlotGlyphIcon.js';
 import { UiIcon } from './UiIcons.js';
-import { stripEmoji } from './display-copy.js';
+import { formatDiagnosticForUi, stripEmoji } from './display-copy.js';
 
 export type ActiveDragPayload =
   | {
@@ -74,6 +74,7 @@ export interface ScratchCanvasProps {
   readonly onOpenCommandPalette?: () => void;
   readonly onSwitchToSimpleMode?: () => void;
   readonly onOpenPaletteCompact?: () => void;
+  readonly onOpenGuidedTutorial?: () => void;
 }
 
 /** Canonical top-to-bottom pipeline order used to place ghost-slot one-click inserts. */
@@ -137,10 +138,12 @@ export function ScratchCanvas({
   onOpenCommandPalette,
   onSwitchToSimpleMode,
   onOpenPaletteCompact,
+  onOpenGuidedTutorial,
 }: ScratchCanvasProps): React.ReactElement {
   const canvasSurfaceRef = useRef<HTMLDivElement | null>(null);
   const [hoverTarget, setHoverTarget] = useState<HoverDropTarget | null>(null);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  // Default collapsed for WARN/INFO so canvas stays tall; BLOCK errors always auto-expand
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   // Default 'focus' in browser folds plumbing blocks into ~30px rows (6-8 blocks/screen); SSR keeps expanded
   const [foldMode, setFoldMode] = useState<'focus' | 'expanded' | 'collapsed'>(() =>
     typeof window === 'undefined' ? 'expanded' : 'focus',
@@ -408,12 +411,36 @@ export function ScratchCanvas({
           {onOpenPaletteCompact && (
             <button
               type="button"
-              className="cs-toolbar-btn"
+              className="cs-toolbar-btn cs-palette-toggle-btn"
               data-action="toggle-palette-compact"
+              title="打开左侧积木箱滑出抽屉"
               onClick={onOpenPaletteCompact}
             >
               <UiIcon name="puzzle" size={12} />
               <span>积木箱</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className={`cs-toolbar-btn ${learningMode ? 'cs-toolbar-btn--active' : ''}`}
+            data-action="toggle-learning-mode-toolbar"
+            aria-pressed={learningMode}
+            title="开启/关闭积木大白话讲解、? 小百科与缺块虚影提示"
+            onClick={() => store.toggleLearningMode()}
+          >
+            <UiIcon name="graduation" size={12} />
+            <span>{learningMode ? '讲解已开' : '积木讲解'}</span>
+          </button>
+          {onOpenGuidedTutorial && (
+            <button
+              type="button"
+              className="cs-toolbar-btn"
+              data-action="open-guided-tutorial"
+              title="打开 5 步互动教学与 5 关实战积木练习"
+              onClick={onOpenGuidedTutorial}
+            >
+              <UiIcon name="sparkle" size={12} />
+              <span>教学</span>
             </button>
           )}
           <button
@@ -444,12 +471,12 @@ export function ScratchCanvas({
             title={
               isSmartCompact
                 ? '展开主链全部积木详情面板'
-                : '精简视图：折叠底座/画幅/VAE等低频积木，聚焦提示词与控图'
+                : '隐藏低频积木，聚焦提示词与风格调整'
             }
             onClick={() => store.toggleSmartCompactView()}
           >
             <UiIcon name={isSmartCompact ? 'expand' : 'compress'} size={12} />
-            <span>{isSmartCompact ? '展开全部' : '精简视图'}</span>
+            <span>{isSmartCompact ? '展开全部' : '隐藏细节'}</span>
           </button>
           <button
             type="button"
@@ -839,68 +866,83 @@ export function ScratchCanvas({
         )}
       </div>
 
-      {/* Bottom Compiler & RX 9070 XT Guardrail Diagnostics Bar */}
+      {/* Bottom Compiler & Multi-GPU Guardrail Diagnostics Bar */}
       <footer className="cs-inspector-bar">
-        <div className="cs-inspector-head">
-          <button
-            type="button"
-            className="cs-inspector-toggle"
-            aria-expanded={inspectorOpen && (inspectorTouched || compiled.diagnostics.length > 0)}
-            onClick={() => {
-              setInspectorTouched(true);
-              setInspectorOpen((v) => (inspectorTouched || compiled.diagnostics.length > 0 ? !v : true));
-            }}
-          >
-            <UiIcon
-              name={
-                inspectorOpen && (inspectorTouched || compiled.diagnostics.length > 0)
-                  ? 'chevron-down'
-                  : 'chevron-right'
-              }
-              size={12}
-            />
-            <span className={compiled.ok ? 'cs-compile-ok' : 'cs-compile-block'}>
-              <UiIcon name={compiled.ok ? 'check' : 'ban'} size={12} />
-              {compiled.ok ? '可以生成' : `${blockDiagnosticsCount} 项参数冲突`}
-            </span>
-            <span className="cs-inspector-summary">{stripEmoji(compiled.summaryZh)}</span>
-          </button>
+        {(() => {
+          const hasHardBlock = !compiled.ok;
+          const isExpanded = hasHardBlock ? (inspectorTouched ? inspectorOpen : true) : inspectorOpen;
+          return (
+            <>
+              <div className="cs-inspector-head">
+                <button
+                  type="button"
+                  className="cs-inspector-toggle"
+                  aria-expanded={isExpanded && (inspectorTouched || compiled.diagnostics.length > 0)}
+                  onClick={() => {
+                    setInspectorTouched(true);
+                    setInspectorOpen(!isExpanded);
+                  }}
+                >
+                  <UiIcon
+                    name={
+                      isExpanded && (inspectorTouched || compiled.diagnostics.length > 0)
+                        ? 'chevron-down'
+                        : 'chevron-right'
+                    }
+                    size={12}
+                  />
+                  <span className={compiled.ok ? 'cs-compile-ok' : 'cs-compile-block'}>
+                    <UiIcon name={compiled.ok ? 'check' : 'ban'} size={12} />
+                    {compiled.ok ? '可以生成' : `${blockDiagnosticsCount} 项参数冲突`}
+                  </span>
+                  <span className="cs-inspector-summary">
+                    {stripEmoji(compiled.summaryZh)}
+                    {compiled.ok && warnDiagnosticsCount > 0 && !isExpanded ? ` · 点击查看 ${warnDiagnosticsCount} 项提示` : ''}
+                  </span>
+                </button>
 
-          {!compiled.ok && (
-            <button
-              type="button"
-              className="cs-fix-btn"
-              onClick={() => store.fixGuardrails()}
-            >
-              <UiIcon name="wrench" size={12} />
-              一键修复
-            </button>
-          )}
-        </div>
+                {!compiled.ok && (
+                  <button
+                    type="button"
+                    className="cs-fix-btn"
+                    onClick={() => store.fixGuardrails()}
+                  >
+                    <UiIcon name="wrench" size={12} />
+                    一键修复
+                  </button>
+                )}
+              </div>
 
-        {inspectorOpen && inspectorTouched && compiled.diagnostics.length === 0 && (
-          <div className="cs-inspector-empty" role="status">
-            没有需要处理的问题，所有安全护栏均已通过。
-          </div>
-        )}
+              {isExpanded && inspectorTouched && compiled.diagnostics.length === 0 && (
+                <div className="cs-inspector-empty" role="status">
+                  没有需要处理的问题，所有安全护栏均已通过。
+                </div>
+              )}
 
-        {inspectorOpen && compiled.diagnostics.length > 0 && (
-          <div className="cs-inspector-list">
-            {compiled.diagnostics.map((diag, idx) => (
-              <button
-                key={`${diag.code}-${idx}`}
-                type="button"
-                className={`cs-inspector-row cs-inspector-row--${diag.severity.toLowerCase()}`}
-                onClick={() => {
-                  if (diag.blockId) store.selectBlock(diag.blockId);
-                }}
-              >
-                <span className="cs-inspector-code cs-mono">{diag.code}</span>
-                <span className="cs-inspector-msg">{stripEmoji(diag.messageZh)}</span>
-              </button>
-            ))}
-          </div>
-        )}
+              {isExpanded && compiled.diagnostics.length > 0 && (
+                <div className="cs-inspector-list">
+                  {compiled.diagnostics.map((diag, idx) => {
+                    const uiDiag = formatDiagnosticForUi(diag, snapshot.health.gpuLabel);
+                    return (
+                      <button
+                        key={`${diag.code}-${idx}`}
+                        type="button"
+                        title={`规则码：${uiDiag.rawCode}`}
+                        className={`cs-inspector-row cs-inspector-row--${diag.severity.toLowerCase()}`}
+                        onClick={() => {
+                          if (diag.blockId) store.selectBlock(diag.blockId);
+                        }}
+                      >
+                        <span className="cs-inspector-code">{uiDiag.badgeZh}</span>
+                        <span className="cs-inspector-msg">{uiDiag.messageZh}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          );
+        })()}
       </footer>
 
       {/* Floating Pointer Drag Ghost */}

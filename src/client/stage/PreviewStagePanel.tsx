@@ -437,7 +437,7 @@ export function PreviewStagePanel({
       {displayedImageUrl && !collapsed && (
         <div className="cs-stage-image-bar" data-stage-image-bar="true">
           <div className="cs-stage-image-bar-group">
-            {onDoctor && <button className="cs-stage-mini-btn cs-stage-mini-btn--text" data-action="open-symptom-doctor" onClick={onDoctor}>急救箱</button>}
+            {onDoctor && <button className="cs-stage-mini-btn cs-stage-mini-btn--text" data-action="open-symptom-doctor" title="图画崩了或出图异常？点此查看常见症状一键修复" onClick={onDoctor}>画面修复</button>}
             {loop && <button className="cs-stage-mini-btn cs-stage-mini-btn--text" disabled={!!flash} onClick={freeze}>LOOP WEBP · {paused?'继续循环':'暂停定格'}</button>}
             {snapshot.stageCompare.pinnedAnchorA && (
               <button
@@ -860,7 +860,7 @@ export function PreviewStagePanel({
                         }
                       }}
                     >
-                      {isPinnedA ? 'A' : '钉A'}
+                      {isPinnedA ? '对比A' : '设为A'}
                     </button>
                   )}
                 </div>

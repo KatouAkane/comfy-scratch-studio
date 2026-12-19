@@ -190,6 +190,7 @@ export function ComfyScratchWorkbench({
   const [director, setDirector] = useState<DirectorTab>();
   const [dialog, setDialog] = useState<'search' | 'doctor' | 'workshop'>();
   const [peek, setPeek] = useState(false);
+  const [questsOpenOnce, setQuestsOpenOnce] = useState(false);
 
   const fileDragDepthRef = useRef(0);
   const computeMenuRef = useRef<HTMLDivElement>(null);
@@ -219,6 +220,28 @@ export function ComfyScratchWorkbench({
     setCoachDone(true);
     writeCoachMarkDone(true);
   }, []);
+
+  const enterGuidedBlocks = useCallback(() => {
+    setPrimaryTab('studio');
+    if (mode === 'main-wide') {
+      updateGlobalLayout((prev) => ({ ...prev, viewMode: 'blocks' }));
+    } else {
+      updateAuxLayout((prev) => ({ ...prev, auxTab: 'blocks' }));
+    }
+    if (!store.getSnapshot().learningMode) {
+      store.toggleLearningMode();
+    }
+  }, [mode, store, updateAuxLayout, updateGlobalLayout]);
+
+  const openGuidedTutorial = useCallback(() => {
+    setPrimaryTab('studio');
+    setCoachDone(false);
+  }, []);
+
+  const openLearningQuests = useCallback(() => {
+    enterGuidedBlocks();
+    setQuestsOpenOnce(true);
+  }, [enterGuidedBlocks]);
 
   const toggleFocusCanvas = useCallback(() => {
     updateGlobalLayout((prev) => {
@@ -616,13 +639,21 @@ export function ComfyScratchWorkbench({
             onOpenDirector={() => setDirector('pose')}
             onOpenLiveSketch={() => sketchSession.openPanel()}
             onOpenCommandPalette={() => setDialog('search')}
-            onTogglePalette={() =>
-              updateGlobalLayout((prev) => ({
-                ...prev,
-                paletteCollapsed: !prev.paletteCollapsed,
-                focusCanvas: false,
-              }))
-            }
+            onOpenGuidedTutorial={openGuidedTutorial}
+            onOpenLearningQuests={openLearningQuests}
+            onTogglePalette={() => {
+              const containerW = root.current?.clientWidth ?? 1280;
+              if (containerW < 1020) {
+                setPaletteOpenInCompact((v) => !v);
+                updateGlobalLayout((prev) => ({ ...prev, paletteCollapsed: false }));
+              } else {
+                updateGlobalLayout((prev) => ({
+                  ...prev,
+                  paletteCollapsed: !prev.paletteCollapsed,
+                  focusCanvas: false,
+                }));
+              }
+            }}
             onToggleStage={toggleStageCollapsed}
             onToggleFocusCanvas={toggleFocusCanvas}
             onSetComputeMenuOpen={setComputeMenuOpen}
@@ -682,8 +713,8 @@ export function ComfyScratchWorkbench({
             </div>
           )}
 
-          {/* Narrow dock compact prompt (always visible on simple tab so Prompt -> Run -> Preview is 1-line flow) */}
-          {!isWideMode && primaryTab === 'studio' && auxLayout.auxTab === 'simple' && prompt && (
+          {/* CompactPrompt only on aux preview (SimpleModePanel already has its own primary prompt box) */}
+          {!isWideMode && primaryTab === 'studio' && auxLayout.auxTab === 'preview' && prompt && (
             <CompactPrompt
               key={workspace.workspaceId + ':' + prompt.id + ':' + prompt.key}
               value={prompt.value}
@@ -715,7 +746,12 @@ export function ComfyScratchWorkbench({
             <StorySheetWorkshopModal store={store} snapshot={snapshot} close={() => setDialog(undefined)} />
           )}
           {snapshot.learningMode && (
-            <LearningQuestsPanel store={store} snapshot={snapshot} onDoctor={() => setDialog('doctor')} />
+            <LearningQuestsPanel
+              store={store}
+              snapshot={snapshot}
+              onDoctor={() => setDialog('doctor')}
+              defaultOpen={questsOpenOnce}
+            />
           )}
           {dialog === 'doctor' && (
             <SymptomDoctorModal store={store} snapshot={snapshot} close={() => setDialog(undefined)} />
@@ -755,7 +791,7 @@ export function ComfyScratchWorkbench({
                 <div className="cs-env-guidance-text">
                   <UiIcon name={health.hasExistingLocalDistro ? 'folder' : 'cpu'} size={14} />
                   {health.hasExistingLocalDistro ? (
-                    <span>检测到本机已安装 ComfyUI 整合包，支持 0 流量原位外部附着接入</span>
+                    <span>检测到本机已安装 ComfyUI，点「立即接入」可直接复用现有模型出图，无需重新下载</span>
                   ) : (
                     <span>
                       检测到本机显卡 <strong>{health.gpuLabel ?? '可用独显'}</strong>，可一键部署本地生图引擎
@@ -914,6 +950,10 @@ export function ComfyScratchWorkbench({
                           setAuxTab('blocks');
                         }
                       }}
+                      onLearnBlocksGuided={() => {
+                        enterGuidedBlocks();
+                        setCoachDone(false);
+                      }}
                       onOpenTemplates={() => setPrimaryTab('templates')}
                     />
                   ) : (
@@ -931,16 +971,26 @@ export function ComfyScratchWorkbench({
                           setAuxTab('simple');
                         }
                       }}
-                      onOpenPaletteCompact={!isWideMode ? () => setPaletteOpenInCompact((v) => !v) : undefined}
+                      onOpenPaletteCompact={() => setPaletteOpenInCompact((v) => !v)}
+                      onOpenGuidedTutorial={openGuidedTutorial}
                     />
                   )}
 
-                  {/* Non-blocking 3-step Novice Coach Mark */}
-                  {isWideMode && !sketch.open && !hasModalDrawerOpen && (
+                  {/* Non-blocking 5-step Interactive Guided Tutorial */}
+                  {!sketch.open && !hasModalDrawerOpen && (
                     <OnboardingCoachMark
                       visible={!coachDone}
                       onDismiss={dismissCoach}
-                      onOpenBlocks={() => updateGlobalLayout((prev) => ({ ...prev, viewMode: 'blocks' }))}
+                      onOpenBlocks={() => {
+                        if (isWideMode) updateGlobalLayout((prev) => ({ ...prev, viewMode: 'blocks' }));
+                        else setAuxTab('blocks');
+                      }}
+                      onOpenGuidedBlocks={enterGuidedBlocks}
+                      onOpenPalette={() => {
+                        enterGuidedBlocks();
+                        setPaletteOpenInCompact(true);
+                      }}
+                      onOpenQuests={openLearningQuests}
                     />
                   )}
                 </div>

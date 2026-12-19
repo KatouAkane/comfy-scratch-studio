@@ -19,8 +19,17 @@ export const W4_CSS = `
 .cs-water span:nth-child(3){background:var(--cs-mod-lora-fill)}
 .cs-water span:last-child{background:var(--cs-mod-vae-fill)}
 .cs-story,.cs-lessons{flex:none;border-bottom:1px solid var(--cs-line);border-radius:0}
-.cs-story nav{display:flex;gap:5px;white-space:nowrap;overflow-x:auto;scrollbar-width:thin}
-.cs-story nav button,.cs-diff button{border-radius:999px;corner-shape: round;flex:none}
+.cs-story{position:relative;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 10px}
+.cs-story nav{display:flex;align-items:center;gap:5px;white-space:nowrap;overflow-x:auto;scrollbar-width:none;min-width:0;flex:1 1 auto}
+.cs-story nav::-webkit-scrollbar,.cs-story-menu>summary::-webkit-details-marker{display:none}
+.cs-story nav button,.cs-diff button,.cs-story-menu>summary{border-radius:999px;corner-shape: round;flex:none}
+.cs-story-tab-btn{max-width:210px;overflow:hidden;text-overflow:ellipsis}
+.cs-story-actions{display:inline-flex;align-items:center;gap:5px;flex-shrink:0}
+.cs-story-menu{position:relative}
+.cs-story-menu>summary{list-style:none;cursor:pointer;padding:3px 9px;border:1px solid var(--cs-line);background:var(--cs-card);color:var(--cs-ink);font-size:11.5px;font-weight:600;white-space:nowrap}
+.cs-story-menu-pop{right:0;min-width:170px}
+.cs-story-menu-pop button{width:100%;text-align:left;border-radius:7px;padding:6px 9px;border:1px solid transparent;background:transparent;color:var(--cs-ink);font-size:12px;cursor:pointer}
+.cs-story-menu-pop button:hover:not(:disabled){background:var(--cs-hover);border-color:var(--cs-line)}
 .cs-story [data-shot-state=succeeded]{color:var(--cs-ok)}
 .cs-story [data-shot-state=failed]{color:var(--cs-err)}
 .cs-story [data-shot-state=queued]{color:var(--cs-state-warn)}
@@ -46,7 +55,7 @@ body[data-ds-dark-theme] .cs-arch-pill.cs-arch-pill--flux{background:#312e81;col
 .cs-stage-filmstrip-empty{white-space:normal;overflow-wrap: anywhere;min-width:0}
 .cs-stage-image-bar-group .cs-stage-mini-btn--text{flex:none;white-space:nowrap}
 .cs-block-card .cs-w4{text-shadow:none}
-.cs-story nav button{max-width:none}
+.cs-story nav button{max-width:210px}
 .cs-story .cs-floating{top:12%}
 .cs-inspector-bar{max-height:140px;overflow-y:auto}
 .cs-inspector-row{flex-wrap:wrap}

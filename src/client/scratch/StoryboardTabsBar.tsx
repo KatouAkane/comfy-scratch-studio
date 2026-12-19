@@ -17,18 +17,26 @@ export function StoryboardTabsBar({store,snapshot,search,workshop}:PanelProps & 
     snapshot.gallery.entries.find(g=>g.jobId===snapshot.selectedStageJobId)?.entryId ?? active?.lastGalleryEntryId;
   return <div className="cs-w4 cs-story" data-storyboard-bar="true">
     <nav aria-label="分镜">
-      <button onClick={search}>搜索积木 Ctrl+K</button>
-      <button onClick={workshop}>设定卡与漫格卡点</button>
-      {tabs.map(t=><button key={t.tabId} aria-pressed={active===t} disabled={busy}
+      {tabs.map(t=><button key={t.tabId} className="cs-story-tab-btn" aria-pressed={active===t} disabled={busy}
+        title={`${t.shotCode} ${t.titleZh}`}
         onClick={()=>void run('switch',{tabId:t.tabId})}>
         <span title={t.status} data-shot-state={t.status}>●</span> {t.shotCode} {t.titleZh}
       </button>)}
-      <button disabled={busy} onClick={()=>void run('create')}>+ 新建分镜</button>
-      <button disabled={!active || busy} onClick={()=>set('edit')}>编辑分镜</button>
-      <button disabled={!active || busy} onClick={()=>void run('duplicate',{tabId:active?.tabId})}>复制当前镜</button>
-      <button disabled={!active || busy} onClick={()=>set('batch')}>串行批跑分镜</button>
-      <button onClick={()=>set('bridge')}>角色卡与资产直通</button>
     </nav>
+    <div className="cs-story-actions">
+      <button type="button" className="cs-toolbar-btn" disabled={busy} title="新建一个分镜镜头" onClick={()=>void run('create')}>+ 新建</button>
+      <details className="cs-story-menu">
+        <summary data-action="storyboard-tools-menu" aria-label="分镜操作与角色卡工具">分镜工具 ▾</summary>
+        <div className="cs-story-menu-pop" role="menu">
+          <button type="button" role="menuitem" disabled={!active || busy} onClick={e=>{set('edit');e.currentTarget.closest('details')?.removeAttribute('open')}}>编辑当前分镜</button>
+          <button type="button" role="menuitem" disabled={!active || busy} onClick={e=>{void run('duplicate',{tabId:active?.tabId});e.currentTarget.closest('details')?.removeAttribute('open')}}>复制当前分镜</button>
+          <button type="button" role="menuitem" disabled={busy} onClick={e=>{set('batch');e.currentTarget.closest('details')?.removeAttribute('open')}}>串行批跑分镜</button>
+          {workshop && <button type="button" role="menuitem" onClick={e=>{workshop();e.currentTarget.closest('details')?.removeAttribute('open')}}>设定卡与漫格卡点</button>}
+          <button type="button" role="menuitem" onClick={e=>{set('bridge');e.currentTarget.closest('details')?.removeAttribute('open')}}>角色卡与资产直通</button>
+          <button type="button" role="menuitem" onClick={e=>{search();e.currentTarget.closest('details')?.removeAttribute('open')}}>搜索积木 (Ctrl+K)</button>
+        </div>
+      </details>
+    </div>
     {panel && <div role="dialog" key={active?.tabId} className="cs-w4 cs-floating" onKeyDown={e=>{if(e.key==='Escape')set(undefined)}}>
       <button autoFocus onClick={()=>set(undefined)}>关闭面板</button>
       {panel==='edit' && active && <form onSubmit={e=>{

@@ -35,6 +35,8 @@ export interface WorkbenchHeaderBarProps {
   readonly onOpenDirector: () => void;
   readonly onOpenLiveSketch: () => void;
   readonly onOpenCommandPalette: () => void;
+  readonly onOpenGuidedTutorial?: () => void;
+  readonly onOpenLearningQuests?: () => void;
   readonly onTogglePalette: () => void;
   readonly onToggleStage: () => void;
   readonly onToggleFocusCanvas: () => void;
@@ -79,6 +81,8 @@ export function WorkbenchHeaderBar({
   onOpenDirector,
   onOpenLiveSketch,
   onOpenCommandPalette,
+  onOpenGuidedTutorial,
+  onOpenLearningQuests,
   onTogglePalette,
   onToggleStage,
   onToggleFocusCanvas,
@@ -318,7 +322,7 @@ export function WorkbenchHeaderBar({
           className="cs-segmented"
           role="radiogroup"
           aria-label="运行门禁模式"
-          title="下载线上 LoRA、扩展节点与启动炼丹始终需人工确认，不受自动模式豁免"
+          title="改完再画：先确认积木再出图；改完即画：一键直出。下载模型与炼丹始终需人工确认"
         >
           <button
             type="button"
@@ -349,6 +353,12 @@ export function WorkbenchHeaderBar({
           {HARDWARE_TIER_ORDER.map((tierId) => {
             const info = HARDWARE_TIER_PRESETS[tierId];
             const selected = activeTier === tierId;
+            const friendlyTitle =
+              tierId === 'safe_720p'
+                ? `快速省显存 720p · ${info.estimatedHintZh}`
+                : tierId === 'balanced_864p'
+                  ? `均衡推荐 864p · ${info.estimatedHintZh}`
+                  : `高清精绘 1080p · ${info.estimatedHintZh}`;
             return (
               <button
                 key={tierId}
@@ -356,7 +366,7 @@ export function WorkbenchHeaderBar({
                 data-tier-btn={tierId}
                 aria-pressed={selected}
                 className={`cs-tier-btn ${selected ? 'cs-tier-btn--active' : ''}`}
-                title={info.estimatedHintZh}
+                title={friendlyTitle}
                 onClick={() => store.setHardwareTier(tierId)}
               >
                 {tierId === 'safe_720p' ? '720p' : tierId === 'balanced_864p' ? '864p' : '1080p'}
@@ -550,67 +560,176 @@ export function WorkbenchHeaderBar({
             <summary
               className="cs-icon-head-btn"
               data-action="toggle-compute-menu"
-              aria-label="算力与扩展工具"
-              title={`算力与扩展：${gpuShort} · LoRA · 炼丹 · 显存释放`}
+              aria-label="更多工具、清晰度与新手教学"
+              title={`更多工具、清晰度、新手教学与算力（${gpuShort}）`}
             >
               <UiIcon name="sliders" size={13} />
             </summary>
             <div className="cs-compute-popover" role="menu">
               <div className="cs-compute-pop-head">
                 <span className="cs-compute-pop-gpu">{gpuShort}</span>
-                <span className="cs-vae-badge-inline">⬡ VAE 512/64</span>
+                <span className="cs-vae-badge-inline">防爆显存保护</span>
               </div>
-              <button
-                type="button"
-                role="menuitem"
-                data-action="open-lora-drawer"
-                className="cs-compute-pop-item"
-                onClick={() => store.openLoraDrawer()}
-              >
-                <UiIcon name="lora" size={13} />
-                <span className="cs-compute-pop-text">
-                  <strong>搜索 / 挂载 LoRA</strong>
-                  <span>联网搜国内/国际安全 .safetensors 权重</span>
-                </span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                data-action="open-training-drawer"
-                className="cs-compute-pop-item"
-                onClick={() => store.openTrainingDrawer()}
-              >
-                <UiIcon name="flask" size={13} />
-                <span className="cs-compute-pop-text">
-                  <strong>LoRA 炼丹工坊（云端优先）</strong>
-                  <span>图集筛选、费用预算确认与自动回传验收</span>
-                </span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                data-action="toggle-learning-mode"
-                className={`cs-compute-pop-item ${snapshot.learningMode ? 'cs-compute-pop-item--active' : ''}`}
-                onClick={() => store.toggleLearningMode()}
-              >
-                <UiIcon name="graduation" size={13} />
-                <span className="cs-compute-pop-text">
-                  <strong>{snapshot.learningMode ? '关闭萌新双语讲解' : '开启萌新双语讲解'}</strong>
-                  <span>在积木上显示大白话解释与槽口连接提示</span>
-                </span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="cs-compute-pop-item"
-                onClick={onToggleViewMode}
-              >
-                <UiIcon name="puzzle" size={13} />
-                <span className="cs-compute-pop-text">
-                  <strong>{viewMode === 'simple' ? '切换为完整积木模式' : '切换为简易出图模式'}</strong>
-                  <span>随时在三步直出与 Scratch 积木编排间切换</span>
-                </span>
-              </button>
+
+              {/* Cohesive Group 1: Quality Tier & Run Cadence (always reachable on narrow widths) */}
+              <div className="cs-compute-pop-group">
+                <span className="cs-compute-pop-label">清晰度与出图节奏</span>
+                <div className="cs-compute-pop-inline">
+                  {HARDWARE_TIER_ORDER.map((tierId) => (
+                    <button
+                      key={`pop-${tierId}`}
+                      type="button"
+                      className={`cs-toolbar-btn ${activeTier === tierId ? 'cs-toolbar-btn--active' : ''}`}
+                      onClick={() => store.setHardwareTier(tierId)}
+                    >
+                      {tierId === 'safe_720p' ? '快速 720p' : tierId === 'balanced_864p' ? '均衡 864p' : '高清 1080p'}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className={`cs-toolbar-btn ${workspace.gateMode === 'review_first' ? 'cs-toolbar-btn--active' : ''}`}
+                    onClick={() => store.setGateMode('review_first')}
+                  >
+                    改完再画
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isCspackReview}
+                    className={`cs-toolbar-btn ${workspace.gateMode === 'auto_run' ? 'cs-toolbar-btn--active' : ''}`}
+                    onClick={() => store.setGateMode('auto_run')}
+                  >
+                    改完即画
+                  </button>
+                </div>
+              </div>
+
+              {/* Cohesive Group 2: Beginner Learning & Guided Tutorial */}
+              <div className="cs-compute-pop-group">
+                <span className="cs-compute-pop-label">新手教学与大白话讲解</span>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-action="toggle-learning-mode"
+                  className={`cs-compute-pop-item ${snapshot.learningMode ? 'cs-compute-pop-item--active' : ''}`}
+                  onClick={() => store.toggleLearningMode()}
+                >
+                  <UiIcon name="graduation" size={13} />
+                  <span className="cs-compute-pop-text">
+                    <strong>{snapshot.learningMode ? '关闭积木大白话讲解' : '开启积木大白话讲解'}</strong>
+                    <span>每块积木配人话作用、? 小百科与缺块虚影提示</span>
+                  </span>
+                </button>
+                {onOpenGuidedTutorial && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-action="reopen-guided-tutorial"
+                    className="cs-compute-pop-item"
+                    onClick={onOpenGuidedTutorial}
+                  >
+                    <UiIcon name="sparkle" size={13} />
+                    <span className="cs-compute-pop-text">
+                      <strong>5 步互动新手引导</strong>
+                      <span>手把手从简易出图过渡到自己拼积木</span>
+                    </span>
+                  </button>
+                )}
+                {onOpenLearningQuests && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-action="open-learning-quests"
+                    className="cs-compute-pop-item"
+                    onClick={onOpenLearningQuests}
+                  >
+                    <UiIcon name="check" size={13} />
+                    <span className="cs-compute-pop-text">
+                      <strong>5 关实战积木练习</strong>
+                      <span>每关载入一道残局小练习，修好自动打勾通关</span>
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {/* Cohesive Group 3: Creative & Power Tools (zero lost buttons on narrow widths) */}
+              <div className="cs-compute-pop-group">
+                <span className="cs-compute-pop-label">创作工具与视图</span>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="cs-compute-pop-item"
+                  onClick={onOpenCommandPalette}
+                >
+                  <UiIcon name="search" size={13} />
+                  <span className="cs-compute-pop-text">
+                    <strong>搜索积木与命令（Ctrl+K）</strong>
+                    <span>快速查找任意积木、预设或导出配方</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="cs-compute-pop-item"
+                  onClick={onOpenDirector}
+                >
+                  <UiIcon name="sliders" size={13} />
+                  <span className="cs-compute-pop-text">
+                    <strong>构图导演板</strong>
+                    <span>姿势、机位角度与多人物分区构图控制</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="cs-compute-pop-item"
+                  onClick={() => store.openSweepDrawer('xy_grid')}
+                >
+                  <UiIcon name="grid" size={13} />
+                  <span className="cs-compute-pop-text">
+                    <strong>X/Y 参数对比批扫</strong>
+                    <span>批量对比不同参数或权重并生成对照图</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-action="open-lora-drawer"
+                  className="cs-compute-pop-item"
+                  onClick={() => store.openLoraDrawer()}
+                >
+                  <UiIcon name="lora" size={13} />
+                  <span className="cs-compute-pop-text">
+                    <strong>搜索 / 挂载 LoRA 风格</strong>
+                    <span>联网搜安全 .safetensors 风格与角色权重</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-action="open-training-drawer"
+                  className="cs-compute-pop-item"
+                  onClick={() => store.openTrainingDrawer()}
+                >
+                  <UiIcon name="flask" size={13} />
+                  <span className="cs-compute-pop-text">
+                    <strong>LoRA 炼丹工坊（云端优先）</strong>
+                    <span>图集筛选、预算确认与自动回传验收</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="cs-compute-pop-item"
+                  onClick={onToggleViewMode}
+                >
+                  <UiIcon name="puzzle" size={13} />
+                  <span className="cs-compute-pop-text">
+                    <strong>{viewMode === 'simple' ? '切换为完整积木模式' : '切换为简易出图模式'}</strong>
+                    <span>随时在三步直出与积木精细编排间切换</span>
+                  </span>
+                </button>
+              </div>
+
               <button
                 type="button"
                 role="menuitem"
@@ -620,7 +739,7 @@ export function WorkbenchHeaderBar({
                 <UiIcon name="broom" size={13} />
                 <span className="cs-compute-pop-text">
                   <strong>立即释放显存 / 缓存</strong>
-                  <span>调用 /free 卸载驻留模型，电脑瞬间轻快</span>
+                  <span>卸载驻留模型，电脑瞬间恢复轻快</span>
                 </span>
               </button>
               <button
@@ -632,7 +751,7 @@ export function WorkbenchHeaderBar({
                 <UiIcon name="moon" size={13} />
                 <span className="cs-compute-pop-text">
                   <strong>{snapshot.idleState.awayModeEnabled ? '关闭离开电脑模式' : '开启离开电脑闲时队列'}</strong>
-                  <span>后台低优先级错峰渲染高档 1080p</span>
+                  <span>后台低优先级错峰渲染高清 1080p</span>
                 </span>
               </button>
               {mode !== 'right-dock' && (

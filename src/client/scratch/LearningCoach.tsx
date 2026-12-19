@@ -52,18 +52,19 @@ export function BlockCoach({block}:{block:ScratchBlockNode}) {
   </>;
 }
 
-export function LearningQuestsPanel({store,snapshot,onDoctor}:PanelProps & {onDoctor:()=>void}) {
+export function LearningQuestsPanel({store,snapshot,onDoctor,defaultOpen}:PanelProps & {onDoctor:()=>void;defaultOpen?:boolean}) {
   const {workspace,compiled,env,health,learningTier} = snapshot;
   const passed = evaluateLearningQuests(workspace,compiled);
   const profile = env.twinProfiles.find(p=>p.profileId===env.twinActiveProfileId);
   const hardware = health.simulatorMode==='disabled' || env.twinActiveProfileId==='mirror_host_gpu'
     ? env.report?.detectedGpu : profile;
   const v = computeWorkspaceVramLedger(workspace,{...health,...hardware});
-  return <details className="cs-w4 cs-lessons" onKeyDown={e=>{
+  return <details className="cs-w4 cs-lessons" open={defaultOpen || undefined} onKeyDown={e=>{
     if(e.key==='Escape') e.currentTarget.open=false;
   }}>
-    <summary className="cs-mono" title={hardware?.modelName ?? '默认估算 · RX 9070 XT'}>{tiers[learningTier]} · {passed.filter(Boolean).length}/5 · 显存估算 {v.total.toFixed(1)} / {v.capacity.toFixed(1)} GB</summary>
+    <summary className="cs-mono" title={hardware?.modelName ?? '默认估算 · 当前显卡与多卡兼容护栏'}><UiIcon name="graduation" size={12} /> 积木实战教学（{tiers[learningTier]}）· 已通关 {passed.filter(Boolean).length}/5 · 显存估算 {v.total.toFixed(1)} / {v.capacity.toFixed(1)} GB</summary>
     <div className="cs-coach-panel">
+      <p className="cs-simple-hint" style={{margin:'0 0 6px'}}>教学过程：① 点下面任意一关「载入本关小练习」→ ② 按积木上的大白话提示和「?」小百科动手改好 → ③ 改对后自动点亮「已通过」。</p>
       <select aria-label="学习档位" value={learningTier} onChange={e=>store.setLearningTier(e.target.value as LearningTier)}>
         {Object.entries(tiers).map(([key,label])=><option key={key} value={key}>{label}</option>)}
       </select>
