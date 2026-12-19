@@ -69,6 +69,8 @@ import {
   type WorkbenchPrimaryTab,
 } from './workbench-layout.js';
 
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+
 export interface ComfyScratchWorkbenchProps {
   readonly mode: 'right-dock' | 'main-wide';
   readonly store?: StudioStore;
@@ -230,7 +232,7 @@ export function ComfyScratchWorkbench({
     });
   }, [updateGlobalLayout]);
 
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (sketch.open) {
       sketchHadFocus.current = true;
       root.current?.querySelector<HTMLElement>('[data-sketch-canvas]')?.focus();

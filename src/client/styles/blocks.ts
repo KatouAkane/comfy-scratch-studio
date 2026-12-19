@@ -90,7 +90,7 @@ body[data-ds-dark-theme] :is(.cs-block-badge--vae-lock,.cs-block-badge--safe-tag
 .cs-block-badge--warn{background:#fef3c7;color:#92400e;border:1px solid #f59e0b}
 .cs-block-badge--error{background:#fee2e2;color:#991b1b;border:1px solid #ef4444}
 .cs-arch-pill{height:18px;padding:0 7px;border-radius:999px;corner-shape: round;font-size:10.5px;font-weight:700;display:inline-flex;align-items:center;white-space:nowrap}
-.cs-arch-pill--krea2{background:rgba(15,118,110,.88);color:#fef3c7;border:1px solid rgba(251,191,36,.55)}
+.cs-arch-pill--krea2{background:#0f6b64;color:#fffbeb;border:1px solid rgba(251,191,36,.55)}
 .cs-arch-pill--illustrious{background:rgba(79,70,229,.88);color:#fce7f3;border:1px solid rgba(244,114,182,.65)}
 .cs-arch-pill--universal{background:var(--cs-card);color:var(--cs-sub);border:1px solid var(--cs-line)}
 .cs-icon-mini{width:22px;height:22px;display:inline-flex;align-items:center;justify-content:center;border-radius:5px;border:1px solid var(--cs-line);background:var(--cs-card);color:var(--cs-sub);font-size:11px;cursor:pointer}

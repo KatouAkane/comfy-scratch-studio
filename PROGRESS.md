@@ -10,11 +10,11 @@
   - **`G15`**：纯 TypeScript 零 GPL 依赖 Big-Endian Adobe PSD v1（`8BPS`）多图层 RGBA 编解码器（`src/host/psd-v1.ts`，支持 9 层 RGBA 100% 逐像素往返与 Krita/CSP 直开）+ Bunko `K1/K2` 双原画导入生成 `review_first` `WanFirstLastFrameToVideo` 与 `.cspack` 离线打包（`src/compiler/bunko-dual-keyframes.ts`、`src/host/bunko-keyframe-cspack.ts`）；
   - **`G20`**：Krita 手修 `.psd` 逆向解包回流器（`src/host/psd-puppet-roundtrip.ts`，仅重导出像素变更图层并无损更新 `character_puppet_pack.json` / `K1/K2`）+ 24fps 番剧数字律表（`src/shared/production-timesheet.ts`，JSON & CSV）+ 离线导出 CLI（`scripts/g20-offline-export.mjs`、`scripts/g18-psd-bridge.mjs`）；
   - **Windows 11 双轨终审**：`npm.cmd run check` **86 套件 572 单测 + postbuild 3 套件 5 测试全绿**；Live Chromium/Edge CDP 6 模式（Dark/Light × `1280×720`/`460×840`/`768×768`）零溢出、零外网请求、CSP `frame-ancestors 'none'; base-uri 'none'; object-src 'none'` 完整、Dark 最小对比度 `5.18:1`、`v0.4.0` Light 色板零回归；清理 `PROJECT_RULES.md` 个人路径与版本/协议口径。
-- [x] **Wave 1 桌面化 UI 全量重铸与实机 BUG 清零（`v0.4.2-wave1-ui`）**（2026-12-18）
+- [x] **Wave 1 桌面化 UI 全量重铸与实机 BUG 清零（`v0.4.2-wave1-ui` → `v0.4.2-wave1-ui.1`）**（2026-12-18 / 2026-12-19）
   - **BUG-1~6 清零**：彻底移除常驻 13 卡 `.cs-preset-strip` 改归独立「模板库」视图与顶栏 28px 快捷下拉、将「导出 `.csrecipe.json`」移入模板库操作栏与 `Ctrl+K`、修复宽屏右舞台无法折叠/拖宽（支持双边拖拽+双击复位+`36px` 展开轨+``Ctrl+` `` 专注画布）、大屏 `⚙` 切换为顶栏下整页 Settings（左 188px 竖排 6 项导航零折行，窄栏单行横滑）、可关闭紧凑错误条附就地修复按钮；**BUG-6 双层分流**：便携/秋叶包默认零报错「一键外部附着接入（共用模型 · 连 `:8188`）」，可选两步显式人工授权冷启（`/api/env/enroll/{prepare,claim,confirm}` 写入 `operator_enrolled` v2 SHA-256 凭据，裸 HTTP `/api/env/apply` 拦截零削弱）。
   - **无蜘蛛网 OKLCH 积木与双态**：保留 Scratch 竖向凸榫几何与七色槽口（翡翠绿 `⬡ 512/64`），块体降饱和为中性卡片 + 12% OKLCH 底染 + 3px 左色条 + 紧凑折叠（`1440×900` 一屏可见 8/8 块）+ 就地红线一键修复；新增简易/积木双态、`global`/`aux_pane` 独立 `localStorage` 持久化、3 步可跳过 Coach Mark、空画布 3 起步卡与出图状态机主按钮。
-  - **双轨终审 PASS**：`npm.cmd run check` **87 套件 576 单测 + 3 端构建 + `verify:bundle` + `test:postbuild` 3 套件 5 测试全绿**（内联样式 `142,582 B <= 143,283 B`）；`browser (Model="flash")` 实测深/浅双主题 × `1440×900`/`1280×720`/`460×840` 全绿、零溢出、零报错、CSP 完整、复验 3 处排版微修全部 PASS。
+  - **双轨盲审闭环（`v0.4.2-wave1-ui.1`）**：连同硬件口径校准（`ca71b6e`）修复盲审 P1-01（`.cs-arch-pill--krea2` 改为不透明 `#0f6b64` / `#fffbeb`，浅/暗双模 WCAG AA `6.12:1`）与 P2-02（`ComfyScratchWorkbench` 改为 `useIsomorphicLayoutEffect` 消除 Vitest SSR 告警）；`npm.cmd run check` 全绿，完成远端推送与 AGY + DSH 双宿主同步。
 
 ## 当前指针
-- **最新完成**：**`v0.4.2-wave1-ui`（Wave 1 桌面化 UI 全量重铸与实机 BUG-1~6 清零）**，双轨终审 PASS 并完成 AGY + DSH 双宿主同步。
+- **最新完成**：**`v0.4.2-wave1-ui.1`（Wave 1 桌面化 UI 重铸、硬件口径校准与盲审 P1-01/P2-02 清零）**，双轨终审 PASS 并完成 AGY + DSH 双宿主同步。
 - **诚实边界**：尚未在真机桌面端 Krita 打开 `.psd` 做人工重存实测，也未在 `>=24 GiB` GPU 实跑 `Wan 14B` 权重。
