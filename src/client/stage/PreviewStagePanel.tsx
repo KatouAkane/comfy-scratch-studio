@@ -692,7 +692,7 @@ export function PreviewStagePanel({
                   snapshot.health.gpuLabel ||
                   (snapshot.health.hardwareProfile === 'cuda_nvidia'
                     ? 'NVIDIA CUDA'
-                    : 'RX 9070 XT 16G');
+                    : '多卡仿真基线');
                 const isColdBooting =
                   snapshot.health.backendState === 'cold_stopped' ||
                   snapshot.health.backendState === 'starting' ||

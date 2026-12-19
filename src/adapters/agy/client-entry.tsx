@@ -562,7 +562,7 @@ function ComfyScratchAgyApp(): React.ReactElement {
             <p className="cs-agy-boot-sub cs-agy-boot-error">{connectError}</p>
           ) : (
             <p className="cs-agy-boot-sub">
-              正在连接本地鉴权环回桥与 RX 9070 XT 16G 防崩工作台…
+              正在连接本地鉴权环回桥与多卡防崩工作台…
             </p>
           )}
         </div>

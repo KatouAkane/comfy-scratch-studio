@@ -97,7 +97,7 @@ export function WorkbenchHeaderBar({
   const blockErrorCount = compiled.diagnostics.filter((d) => d.severity === 'BLOCK').length;
   const warnCount = compiled.diagnostics.filter((d) => d.severity === 'WARN').length;
   const isSimulator = health.simulatorMode !== 'disabled';
-  const gpuShort = health.gpuLabel ?? (isSimulator ? 'RX 9070 XT 16G 仿真' : '本地 GPU');
+  const gpuShort = health.gpuLabel ?? (isSimulator ? '多卡仿真沙盒' : '本地 GPU');
 
   // Run state machine resolution: Running -> Queued -> Ready
   const runningJob = jobs.find((j) => j.status === 'running' || j.status === 'submitting') ?? null;

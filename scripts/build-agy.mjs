@@ -94,7 +94,7 @@ function buildAgentsRuleMarkdown() {
     '1. **双入口工作台优先（`open_comfy_scratch`）**：',
     '   - 需要可视化拼积木、实时看去噪帧、涂抹局部重绘、查看画廊或配置运行参数/密钥时，调用 `open_comfy_scratch` 唤起侧栏（`aux_pane`）或全屏（`global`）工作台。',
     '   - 导入通用配方或 PNG 原图时，直接向 `open_comfy_scratch` 传入 `recipePath`（例如 `*_scratch_recipe.json`），自动执行红线体检并载入画布，始终保持 `review_first`（先审积木再跑）。',
-    '2. **RX 9070 XT 16G 四条崩溃红线不可绕过**：',
+    '2. **多卡防爆与 RX 9070 XT 16G 四条兼容红线不可绕过（本机 RTX 5070 Laptop 8GB + 云端主力 Colab L4/A100，保留 32 卡物理矩阵护栏）**：',
     '   - `VAEDecodeTiled` 锁死 `tile_size = 512, overlap = 64`；',
     '   - 保底档/中档禁止隐式插入第二个 KSampler（高清放大默认走纯像素放大）；',
     '   - Krea 2 Turbo 默认锁死 `cfg = 1.0`，禁止 `cfg > 1.0` 叠加超过 25% 的大面积遮罩重绘。',
@@ -105,7 +105,7 @@ function buildAgentsRuleMarkdown() {
     '4. **图像缓存隔离（TTFT Hygiene）**：',
     '   - 界面「发给当前对话」按钮仅发送纯文本本地路径、Seed 与配方摘要；在长编码或写作主会话中，严禁直接把成图二进制加载进主对话上下文，如需视觉质检请派发只读 `research` 子代理。',
     '5. **单任务串行与按需冷启**：',
-    '   - 后端严格串行 `concurrency = 1`，平时不占显存；无本地 GPU 或未装 ComfyUI 时自动运行于内置零显存仿真沙盒，并在「环境与设置」抽屉支持一键探测/附着已有 `:8188` 实例。',
+    '   - 后端严格串行 `concurrency = 1`，平时不占显存；无本地 GPU 或未装 ComfyUI 时自动运行于内置多卡零显存仿真沙盒（以 RX 9070 XT 16G 与 32 卡矩阵为仿真基线），并在「环境与设置」抽屉支持一键探测/附着已有 `:8188` 实例。',
     '',
   ].join('\n');
 }
