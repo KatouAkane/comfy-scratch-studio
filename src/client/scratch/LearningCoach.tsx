@@ -52,14 +52,14 @@ export function BlockCoach({block}:{block:ScratchBlockNode}) {
   </>;
 }
 
-export function LearningQuestsPanel({store,snapshot,onDoctor,defaultOpen}:PanelProps & {onDoctor:()=>void;defaultOpen?:boolean}) {
+export function LearningQuestsPanel({store,snapshot,onDoctor,defaultOpen,onOpened}:PanelProps & {onDoctor:()=>void;defaultOpen?:boolean;onOpened?:()=>void}) {
   const {workspace,compiled,env,health,learningTier} = snapshot;
   const passed = evaluateLearningQuests(workspace,compiled);
   const profile = env.twinProfiles.find(p=>p.profileId===env.twinActiveProfileId);
   const hardware = health.simulatorMode==='disabled' || env.twinActiveProfileId==='mirror_host_gpu'
     ? env.report?.detectedGpu : profile;
   const v = computeWorkspaceVramLedger(workspace,{...health,...hardware});
-  return <details className="cs-w4 cs-lessons" open={defaultOpen || undefined} onKeyDown={e=>{
+  return <details className="cs-w4 cs-lessons" open={defaultOpen || undefined} onToggle={e => { if (e.currentTarget.open) onOpened?.(); }} onKeyDown={e=>{
     if(e.key==='Escape') e.currentTarget.open=false;
   }}>
     <summary className="cs-mono" title={hardware?.modelName ?? '默认估算 · 当前显卡与多卡兼容护栏'}><UiIcon name="graduation" size={12} /> 积木实战教学（{tiers[learningTier]}）· 已通关 {passed.filter(Boolean).length}/5 · 显存估算 {v.total.toFixed(1)} / {v.capacity.toFixed(1)} GB</summary>

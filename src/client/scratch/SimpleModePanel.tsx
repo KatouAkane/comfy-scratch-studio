@@ -32,6 +32,7 @@ export interface SimpleModePanelProps {
   readonly activeTier: HardwareTierId;
   readonly promptBinding?: SimplePromptBinding;
   readonly compact?: boolean;
+  readonly onPromptCommit?: (signal: 'scene' | 'edit') => void;
   readonly onExpandBlocks: () => void;
   readonly onLearnBlocksGuided?: () => void;
   readonly onOpenTemplates: () => void;
@@ -54,6 +55,7 @@ export function SimpleModePanel({
   activeTier,
   promptBinding,
   compact = false,
+  onPromptCommit,
   onExpandBlocks,
   onLearnBlocksGuided,
   onOpenTemplates,
@@ -76,7 +78,7 @@ export function SimpleModePanel({
     }
   }, [rawVal, displayValue]);
 
-  const commitPrompt = (nextRaw: string) => {
+  const commitPrompt = (nextRaw: string, signal: 'scene' | 'edit' = 'edit') => {
     if (!promptBinding || !promptBinding.editable) return;
     const normalized = promptBinding.tags
       ? normalizeDanbooruTags([], nextRaw.replace(/、/g, ',')).join(', ')
@@ -88,6 +90,7 @@ export function SimpleModePanel({
       promptBinding.key,
       promptBinding.tags ? normalizeDanbooruTags([], normalized) : normalized,
     );
+    onPromptCommit?.(signal);
   };
 
   const latentBlock = Object.values(workspace.blocks).find(
@@ -228,7 +231,7 @@ export function SimpleModePanel({
                   onClick={() => {
                     const text = promptBinding.tags ? s.tagsPrompt : s.naturalPrompt;
                     setDraft(s.naturalPrompt);
-                    commitPrompt(text);
+                    commitPrompt(text, 'scene');
                   }}
                 >
                   {s.label}

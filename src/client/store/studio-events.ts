@@ -1,0 +1,687 @@
+import type { StoryboardState } from '../../shared/types.js';
+import {
+  hydrateCuratedModelPacks,
+  type BatchSweepSnapshot,
+  type BootstrapJobSnapshot,
+  type ComfyScratchPublicSettings,
+  type CustomNodeJobSnapshot,
+  type CustomStylePresetRecord,
+  type DeadlockRecoveryOffer,
+  type EnvironmentDiagnosticReport,
+  type GalleryArtworkRecord,
+  type HealthSnapshotPayload,
+  type LoraDownloadProgressPayload,
+  type LoraSearchResultPayload,
+  type ProxyProbeStatus,
+  type QueueJobRecord,
+  type ScratchWorkspaceAst,
+  type SseEventEnvelope,
+  type TrainingSessionSnapshot,
+  type TwinGpuProfileId,
+  type TwinGpuProfileSpec,
+  type WorkflowInspectionReport,
+} from '../../shared/index.js';
+import type { LiveSketchState } from '../../shared/live-sketch-types.js';
+import type { IdlePolicyView } from './studio-types.js';
+import { WorkflowInspectionStore } from './workflow-inspection-store.js';
+
+export class StudioEvents extends WorkflowInspectionStore {
+  private healthPending=false;
+
+  applyServerEnvelope(envelope: SseEventEnvelope): void {
+    const payload = envelope.payload as Record<string, unknown> | null;
+    if (!payload) return;
+
+    if (envelope.type === 'sketch_state') {
+      if ('state' in payload) this.notifyLiveSketch(payload.state as LiveSketchState | null);
+      return;
+    }
+
+    if (envelope.type === 'snapshot') {
+      if (payload.health && typeof payload.health === 'object') {
+        const nextHealth = payload.health as HealthSnapshotPayload;
+        const changedDevice=nextHealth.remoteCompute?.baseUrlRedacted!==this.health.remoteCompute?.baseUrlRedacted ||
+          nextHealth.remoteCompute?.backend!==this.health.remoteCompute?.backend || nextHealth.remoteCompute?.vramTotalBytes!==this.health.remoteCompute?.vramTotalBytes;
+        this.health = nextHealth;
+        if(changedDevice) this.compiled=this.compileForDevice(this.workspace);
+        if(nextHealth.pendingRemoteConnection && !this.healthPending) this.openEnvDrawer({tab:'remote'});
+        this.healthPending=!!nextHealth.pendingRemoteConnection;
+        if (nextHealth.hostCapabilities) {
+          this.hostCapabilities = this.mergeHostCapabilities(nextHealth.hostCapabilities);
+        }
+      }
+      if (payload.publicSettings && typeof payload.publicSettings === 'object') {
+        const incomingSettings = payload.publicSettings as ComfyScratchPublicSettings;
+        if (incomingSettings.hostCapabilities) {
+          this.hostCapabilities = this.mergeHostCapabilities(incomingSettings.hostCapabilities);
+        }
+        this.hostSettings = {
+          ...this.hostSettings,
+          data: incomingSettings,
+        };
+      }
+      if (Array.isArray(payload.jobs)) {
+        this.jobs = payload.jobs as QueueJobRecord[];
+      }
+      if (Array.isArray(payload.recoveryOffers)) {
+        this.recoveryOffers = payload.recoveryOffers as DeadlockRecoveryOffer[];
+      }
+      if (payload.idleState && typeof payload.idleState === 'object') {
+        this.idleState = { ...this.idleState, ...(payload.idleState as Partial<IdlePolicyView>) };
+      }
+      if (payload.loraProbe && typeof payload.loraProbe === 'object') {
+        this.lora = { ...this.lora, proxyProbe: payload.loraProbe as ProxyProbeStatus };
+      }
+      if (payload.loraSearch && typeof payload.loraSearch === 'object') {
+        const prevSearch = payload.loraSearch as Partial<LoraSearchResultPayload>;
+        this.lora = {
+          ...this.lora,
+          ...(typeof prevSearch.query === 'string' ? { query: prevSearch.query } : {}),
+          ...(typeof prevSearch.domesticOnly === 'boolean'
+            ? { domesticOnly: prevSearch.domesticOnly }
+            : {}),
+          ...(prevSearch.proxyProbe ? { proxyProbe: prevSearch.proxyProbe } : {}),
+          ...(Array.isArray(prevSearch.localMatches)
+            ? { localMatches: prevSearch.localMatches }
+            : {}),
+          ...(Array.isArray(prevSearch.candidates) ? { candidates: prevSearch.candidates } : {}),
+          ...(Array.isArray(prevSearch.searchedSources)
+            ? { searchedSources: prevSearch.searchedSources }
+            : {}),
+          ...(Array.isArray(prevSearch.sourceErrors)
+            ? { sourceErrors: prevSearch.sourceErrors }
+            : {}),
+          ...(typeof prevSearch.searchedAt === 'string'
+            ? { searchedAt: prevSearch.searchedAt }
+            : {}),
+        };
+      }
+      if (payload.trainingSession && typeof payload.trainingSession === 'object') {
+        this.training = {
+          ...this.training,
+          session: payload.trainingSession as TrainingSessionSnapshot,
+        };
+      }
+      if (payload.bootstrapJob && typeof payload.bootstrapJob === 'object') {
+        const incomingJob = payload.bootstrapJob as BootstrapJobSnapshot;
+        const retainedToken =
+          incomingJob.status === 'awaiting_confirmation' &&
+          !incomingJob.ticket?.confirmationToken &&
+          this.env.job?.jobId === incomingJob.jobId
+            ? this.env.job.ticket?.confirmationToken
+            : undefined;
+        this.env = {
+          ...this.env,
+          job:
+            retainedToken && incomingJob.ticket
+              ? { ...incomingJob, ticket: { ...incomingJob.ticket, confirmationToken: retainedToken } }
+              : incomingJob,
+        };
+      }
+      if (payload.customNodeJob && typeof payload.customNodeJob === 'object') {
+        const incomingNodeJob = payload.customNodeJob as CustomNodeJobSnapshot;
+        const retainedToken =
+          incomingNodeJob.status === 'awaiting_confirmation' &&
+          !incomingNodeJob.ticket?.confirmationToken &&
+          this.env.customNodeJob?.jobId === incomingNodeJob.jobId
+            ? this.env.customNodeJob.ticket?.confirmationToken
+            : undefined;
+        this.env = {
+          ...this.env,
+          customNodeJob:
+            retainedToken && incomingNodeJob.ticket
+              ? {
+                  ...incomingNodeJob,
+                  ticket: { ...incomingNodeJob.ticket, confirmationToken: retainedToken },
+                }
+              : incomingNodeJob,
+        };
+      }
+      if (payload.twinProfiles && typeof payload.twinProfiles === 'object') {
+        const tp = payload.twinProfiles as {
+          activeProfileId?: TwinGpuProfileId;
+          profiles?: readonly TwinGpuProfileSpec[];
+        };
+        this.env = {
+          ...this.env,
+          ...(tp.activeProfileId ? { twinActiveProfileId: tp.activeProfileId } : {}),
+          ...(Array.isArray(tp.profiles) ? { twinProfiles: tp.profiles } : {}),
+        };
+      }
+      if (Array.isArray(payload.customPresets)) {
+        this.customPresets = payload.customPresets as CustomStylePresetRecord[];
+      }
+      if(payload.storyboard)this.storyboard=payload.storyboard as import('../../shared/types.js').StoryboardState;
+      if (Array.isArray(payload.galleryEntries)) {
+        this.gallery = {
+          ...this.gallery,
+          entries: payload.galleryEntries as GalleryArtworkRecord[],
+        };
+      }
+      if ('activeSweep' in payload) {
+        this.sweep = {
+          ...this.sweep,
+          activeSweep: (payload.activeSweep as BatchSweepSnapshot | null) ?? null,
+        };
+      }
+      if (payload.workspace && typeof payload.workspace === 'object') {
+        const incoming = payload.workspace as ScratchWorkspaceAst;
+        const incomingRev =
+          typeof payload.workspaceRevision === 'number' ? payload.workspaceRevision : null;
+        this.reconcileIncomingAuthoritativeWorkspace(incoming, incomingRev, 'snapshot');
+      }
+      this.emit();
+      if ('sketchState' in payload) this.notifyLiveSketch(payload.sketchState as LiveSketchState | null);
+      return;
+    }
+
+    if (envelope.type==='macros_updated' && Array.isArray(payload.customMacros)) {
+      this.customMacros=payload.customMacros;
+      this.emit();
+      return;
+    }
+    if (envelope.type === 'presets_updated' && Array.isArray(payload.customPresets)) {
+      this.customPresets = payload.customPresets as CustomStylePresetRecord[];
+      this.emit();
+      return;
+    }
+
+    if (envelope.type === 'workspace_updated' && payload.workspace && typeof payload.workspace === 'object') {
+      const incoming = payload.workspace as ScratchWorkspaceAst;
+      const incomingRev =
+        typeof payload.workspaceRevision === 'number' ? payload.workspaceRevision : null;
+      const source = typeof payload.source === 'string' ? payload.source : undefined;
+      const changedIds = Array.isArray(payload.changedBlockIds)
+        ? payload.changedBlockIds.filter((id): id is string => typeof id === 'string')
+        : [];
+      const actionSummaryZh =
+        typeof payload.actionSummaryZh === 'string' ? payload.actionSummaryZh : undefined;
+
+      // W3-04 / W3R-03 / W3R-09 / W3R-10: Always save the highest-revision authoritative Host AST & revision
+      // as an atomic pair BEFORE deciding whether to defer adoption during in-flight writes!
+      const prevHostRev = this.hostWorkspaceRevision;
+      if (incomingRev !== null && prevHostRev > 0 && incomingRev < prevHostRev) {
+        return;
+      }
+      if (incomingRev !== null && incomingRev > 0) {
+        this.recordAuthoritativeHostSnapshot(incoming, incomingRev);
+      }
+
+      if (source === 'agent_approval_request' || payload.awaitingUserApproval === true) {
+        if (source !== 'agent_approval_request') {
+          this.reconcileIncomingAuthoritativeWorkspace(incoming, incomingRev, 'workspace_updated');
+        }
+        this.awaitingApprovalNotice = {
+          summaryZh:
+            actionSummaryZh ??
+            '助手已拼好积木。当前需要先审阅，确认后请点「开始出图」。',
+          changedBlockIds: changedIds,
+          timestamp: Date.now(),
+        };
+        if (changedIds.length > 0) {
+          this.flashHighlight(changedIds);
+        }
+        this.flashStatus('待人工审阅：请确认高亮积木后点击「生成」');
+        this.emit();
+        return;
+      }
+
+      if (source === 'agent_tool') {
+        // W3R6-05: Route `agent_tool` workspace updates through unified reconciliation instead of
+        // blindly overwriting uncommitted local edits, then update Agent undo history / highlights / toast!
+        const prevWorkspace = this.workspace;
+        const agentOutcome = this.reconcileIncomingAuthoritativeWorkspace(
+          incoming,
+          incomingRev,
+          'workspace_updated',
+        );
+        if (
+          agentOutcome === 'adopted' ||
+          agentOutcome === 'merged' ||
+          agentOutcome === 'conflict_draft'
+        ) {
+          if (
+            this.pendingAgentUpdateNotice &&
+            incomingRev !== null &&
+            incomingRev >= this.pendingAgentUpdateNotice.revision
+          ) {
+            this.pendingAgentUpdateNotice = null;
+          }
+          this.applyAgentWorkspaceSideEffects(agentOutcome, prevWorkspace, {
+            changedBlockIds: changedIds,
+            ...(actionSummaryZh ? { actionSummaryZh } : {}),
+          });
+          this.emit();
+        } else if (agentOutcome === 'deferred') {
+          this.pendingAgentUpdateNotice = {
+            revision: incomingRev ?? this.hostWorkspaceRevision,
+            changedBlockIds: changedIds,
+            ...(actionSummaryZh ? { actionSummaryZh } : {}),
+          };
+        }
+        return;
+      }
+
+      const regularOutcome = this.reconcileIncomingAuthoritativeWorkspace(
+        incoming,
+        incomingRev,
+        'workspace_updated',
+      );
+      if (
+        regularOutcome === 'adopted' ||
+        regularOutcome === 'merged' ||
+        regularOutcome === 'conflict_draft'
+      ) {
+        this.emit();
+      }
+      return;
+    }
+
+    if (envelope.type === 'job_progress') {
+      const nestedJob =
+        payload.job && typeof payload.job === 'object'
+          ? (payload.job as QueueJobRecord)
+          : typeof payload.jobId === 'string'
+            ? (payload as unknown as QueueJobRecord)
+            : null;
+      if (!nestedJob) return;
+
+      const prevJobRecord = this.jobs.find((j) => j.jobId === nestedJob.jobId);
+      const newlySucceeded =
+        nestedJob.status === 'succeeded' && prevJobRecord?.status !== 'succeeded';
+      this.upsertJobRecord(nestedJob);
+      if (
+        nestedJob.status === 'running' ||
+        nestedJob.status === 'submitting' ||
+        nestedJob.status === 'succeeded' ||
+        this.selectedStageJobId === null
+      ) {
+        // W3R-08: Auto-selection on generation progress/success routes through unified setStageSelection!
+        this.setStageSelection({
+          jobId: nestedJob.jobId,
+          galleryEntryId: null,
+          imageIndex: 0,
+          forceBumpVersion: newlySucceeded,
+        });
+      }
+      if (
+        (nestedJob.status === 'succeeded' ||
+          nestedJob.status === 'failed' ||
+          nestedJob.status === 'cancelled' ||
+          nestedJob.status === 'deadlocked_terminated') &&
+        this.livePreview?.jobId === nestedJob.jobId
+      ) {
+        this.livePreview = null;
+      }
+      const nextHealth: HealthSnapshotPayload = {
+        ...this.health,
+        ...(typeof payload.backendState === 'string'
+          ? { backendState: payload.backendState as HealthSnapshotPayload['backendState'] }
+          : {}),
+        ...(typeof payload.queueDepth === 'number' ? { queueDepth: payload.queueDepth } : {}),
+        ...(typeof payload.idleQueueDepth === 'number'
+          ? { idleQueueDepth: payload.idleQueueDepth }
+          : {}),
+      };
+      this.health = nextHealth;
+      this.emit();
+      return;
+    }
+
+    if (
+      envelope.type === 'preview_frame' &&
+      typeof payload.jobId === 'string' &&
+      typeof payload.previewDataUrl === 'string'
+    ) {
+      const jobId = payload.jobId;
+      const step = typeof payload.step === 'number' ? payload.step : 0;
+      const totalSteps = typeof payload.totalSteps === 'number' ? payload.totalSteps : 12;
+      const previewDataUrl = payload.previewDataUrl;
+
+      this.livePreview = {
+        jobId,
+        step,
+        totalSteps,
+        previewDataUrl,
+        receivedAt: Date.now(),
+      };
+      const existing = this.jobs.find((j) => j.jobId === jobId);
+      if (existing) {
+        this.upsertJobRecord({
+          ...existing,
+          progressStep: step > 0 ? step : existing.progressStep,
+          totalSteps: totalSteps > 0 ? totalSteps : existing.totalSteps,
+          previewDataUrl,
+        });
+      }
+      // W3R-08: Preview SSE switching stage job routes through unified setStageSelection!
+      this.setStageSelection({ jobId, galleryEntryId: null });
+      this.emit();
+      return;
+    }
+
+    if (envelope.type === 'vram_purged') {
+      this.flashStatus('已自动释放显存与页文件缓存 (Auto-Purge)');
+      this.emit();
+      return;
+    }
+
+    if (envelope.type === 'watchdog_deadlock') {
+      const deadlockedJob =
+        payload.job && typeof payload.job === 'object' ? (payload.job as QueueJobRecord) : null;
+      if (deadlockedJob) {
+        this.upsertJobRecord(deadlockedJob);
+        // W3R-08: Deadlock event switching stage job routes through unified setStageSelection!
+        this.setStageSelection({ jobId: deadlockedJob.jobId, galleryEntryId: null });
+      }
+      const offer = payload.recoveryOffer as DeadlockRecoveryOffer | undefined;
+      if (offer) {
+        this.recoveryOffers = [
+          offer,
+          ...this.recoveryOffers.filter((item) => item.jobId !== offer.jobId),
+        ];
+      }
+      this.health = {
+        ...this.health,
+        backendState: 'ready_idle',
+      };
+      this.flashStatus('检测到静默死锁，已触发 8s 重启并禁止同 Seed 重排');
+      this.emit();
+      return;
+    }
+
+    if (envelope.type === 'lora_candidates') {
+      const incoming = payload as Partial<LoraSearchResultPayload>;
+      const candidates = Array.isArray(incoming.candidates) ? incoming.candidates : [];
+      const fromAgent = incoming.origin === 'agent_tool';
+      this.lora = {
+        ...this.lora,
+        ...(typeof incoming.query === 'string' ? { query: incoming.query } : {}),
+        ...(typeof incoming.domesticOnly === 'boolean'
+          ? { domesticOnly: incoming.domesticOnly }
+          : {}),
+        ...(incoming.proxyProbe ? { proxyProbe: incoming.proxyProbe } : {}),
+        ...(Array.isArray(incoming.localMatches) ? { localMatches: incoming.localMatches } : {}),
+        candidates,
+        ...(Array.isArray(incoming.searchedSources)
+          ? { searchedSources: incoming.searchedSources }
+          : {}),
+        ...(Array.isArray(incoming.sourceErrors) ? { sourceErrors: incoming.sourceErrors } : {}),
+        searchedAt:
+          typeof incoming.searchedAt === 'string'
+            ? incoming.searchedAt
+            : new Date().toISOString(),
+        isSearching: false,
+        lastErrorZh: null,
+        unreadAgentPushCount:
+          fromAgent && !this.lora.open
+            ? Math.max(1, candidates.length)
+            : this.lora.unreadAgentPushCount,
+      };
+      if (fromAgent) {
+        this.flashStatus(
+          candidates.length > 0
+            ? `助手找到了 ${candidates.length} 个候选 LoRA，请核对封面后再下载。`
+            : '助手已完成 LoRA 检索和网络代理检测。',
+        );
+      }
+      this.emit();
+      return;
+    }
+
+    if (
+      envelope.type === 'lora_download_progress' &&
+      typeof payload.candidateId === 'string'
+    ) {
+      const progress = payload as unknown as LoraDownloadProgressPayload;
+      const mappedState =
+        progress.status === 'completed'
+          ? 'installed'
+          : progress.status === 'failed'
+            ? 'failed'
+            : progress.status;
+      this.lora = {
+        ...this.lora,
+        downloadsByCandidateId: {
+          ...this.lora.downloadsByCandidateId,
+          [progress.candidateId]: progress,
+        },
+        candidates: this.lora.candidates.map((c) =>
+          c.candidateId === progress.candidateId
+            ? {
+                ...c,
+                downloadState: mappedState,
+                ...(progress.relativeLoraPath ? { installedRelPath: progress.relativeLoraPath } : {}),
+                ...(progress.mountedBlockId ? { installedBlockId: progress.mountedBlockId } : {}),
+                ...(progress.errorZh ? { downloadErrorZh: progress.errorZh } : {}),
+              }
+            : c,
+        ),
+      };
+      this.emit();
+      return;
+    }
+
+    if (envelope.type === 'training_status') {
+      const incomingSession =
+        payload.session && typeof payload.session === 'object'
+          ? (payload.session as TrainingSessionSnapshot)
+          : null;
+      if (!incomingSession) return;
+
+      const isAgentDraft = incomingSession.origin === 'agent_tool';
+      const isRunningOrFinished =
+        incomingSession.status === 'uploading_dataset' ||
+        incomingSession.status === 'training_running' ||
+        incomingSession.status === 'cancelling' ||
+        incomingSession.status === 'downloading_artifact' ||
+        incomingSession.status === 'verifying_safetensors' ||
+        incomingSession.status === 'completed';
+
+      this.training = {
+        ...this.training,
+        session: incomingSession,
+        activeTab:
+          this.training.open && isRunningOrFinished ? 'progress' : this.training.activeTab,
+        unreadAgentDraftCount:
+          isAgentDraft && !this.training.open ? 1 : this.training.unreadAgentDraftCount,
+        lastErrorZh: incomingSession.errorZh ?? (incomingSession.status === 'cancelled' || incomingSession.status === 'completed' ? null : this.training.lastErrorZh),
+      };
+
+      if (incomingSession.status === 'completed' && incomingSession.artifact) {
+        this.flashStatus(
+          `炼丹完成！${incomingSession.artifact.relativeLoraPath} 已校验落盘，可一键生成验收画布`,
+        );
+      } else if (isAgentDraft && !this.training.open) {
+        this.flashStatus('助手已拟好训练方案。请手动筛选图集并确认，自动出图不会启动训练。');
+      }
+      this.emit();
+      return;
+    }
+
+    if (envelope.type === 'bootstrap_progress') {
+      const incomingJob = payload as unknown as BootstrapJobSnapshot;
+      if (!incomingJob || typeof incomingJob.jobId !== 'string') return;
+      const isAgentPlan =
+        incomingJob.origin === 'agent_tool' && incomingJob.status === 'awaiting_confirmation';
+      const retainedToken =
+        incomingJob.status === 'awaiting_confirmation' &&
+        !incomingJob.ticket?.confirmationToken &&
+        this.env.job?.jobId === incomingJob.jobId
+          ? this.env.job.ticket?.confirmationToken
+          : undefined;
+      const mergedJob =
+        retainedToken && incomingJob.ticket
+          ? { ...incomingJob, ticket: { ...incomingJob.ticket, confirmationToken: retainedToken } }
+          : incomingJob;
+
+      this.env = {
+        ...this.env,
+        job: mergedJob,
+        unreadAgentPlanCount:
+          isAgentPlan && !this.env.open ? 1 : this.env.unreadAgentPlanCount,
+        lastErrorZh: incomingJob.errorZh ?? null,
+      };
+      if (incomingJob.status === 'completed') {
+        this.flashStatus('本地自适应部署/精选底座下载已完成！环境与模型库已就绪');
+        void this.refreshEnvironmentInspection();
+      } else if (isAgentPlan && !this.env.open) {
+        this.flashStatus('助手已准备好安装和下载方案，请在「底座/部署」确认后启动。');
+      }
+      this.emit();
+      return;
+    }
+
+    if (envelope.type === 'custom_nodes_progress') {
+      const incomingNodeJob = payload as unknown as CustomNodeJobSnapshot;
+      if (!incomingNodeJob || typeof incomingNodeJob.jobId !== 'string') return;
+      const isAgentNodePlan =
+        incomingNodeJob.origin === 'agent_tool' &&
+        incomingNodeJob.status === 'awaiting_confirmation';
+      const retainedToken =
+        incomingNodeJob.status === 'awaiting_confirmation' &&
+        !incomingNodeJob.ticket?.confirmationToken &&
+        this.env.customNodeJob?.jobId === incomingNodeJob.jobId
+          ? this.env.customNodeJob.ticket?.confirmationToken
+          : undefined;
+      const mergedNodeJob =
+        retainedToken && incomingNodeJob.ticket
+          ? {
+              ...incomingNodeJob,
+              ticket: { ...incomingNodeJob.ticket, confirmationToken: retainedToken },
+            }
+          : incomingNodeJob;
+
+      this.env = {
+        ...this.env,
+        customNodeJob: mergedNodeJob,
+        activeTab: isAgentNodePlan && this.env.open ? 'nodes' : this.env.activeTab,
+        unreadAgentPlanCount:
+          isAgentNodePlan && !this.env.open ? 1 : this.env.unreadAgentPlanCount,
+        lastErrorZh: incomingNodeJob.errorZh ?? null,
+      };
+      if (incomingNodeJob.status === 'completed') {
+        void this.refreshEnvironmentInspection();
+      } else if (isAgentNodePlan && !this.env.open) {
+        this.flashStatus('助手已准备好安装方案，请在「扩展节点」页确认。');
+      }
+      this.emit();
+      return;
+    }
+
+    if (envelope.type === 'env_updated') {
+      const rawObj = payload as Record<string, unknown>;
+      const rep = (rawObj.report ?? payload) as EnvironmentDiagnosticReport;
+      if (rep && typeof rep.checkedAt === 'string') {
+        this.env = {
+          ...this.env,
+          report: rep,
+          localModels: rep.installedModelFiles,
+          ...(rep.installedCustomNodes ? { customNodes: rep.installedCustomNodes } : {}),
+          ...(rep.activeTwinProfileId ? { twinActiveProfileId: rep.activeTwinProfileId } : {}),
+          curatedPacks: hydrateCuratedModelPacks({
+            gpu: rep.detectedGpu,
+            installedFiles: rep.installedModelFiles,
+            selectedPackIds: this.env.selectedPackIds,
+          }),
+        };
+        this.lora = {
+          ...this.lora,
+          allLocalLoras: rep.installedModelFiles.loras,
+        };
+        this.emit();
+      }
+      return;
+    }
+
+    if (envelope.type === 'workflow_inspected') {
+      const rawObj = payload as {
+        readonly report?: WorkflowInspectionReport;
+        readonly origin?: string;
+      };
+      if (rawObj?.report && typeof rawObj.report.inspectionId === 'string') {
+        if (this.workflowDoctor.isInspecting || this.workflowDoctorApplying) return;
+        this.invalidateWorkflowDoctorIntake();
+        const fromAgent = rawObj.origin === 'agent_tool';
+        this.workflowDoctor = {
+          ...this.workflowDoctor,
+          report: rawObj.report,
+          isInspecting: false,
+          lastErrorZh: null,
+          unreadAgentReportCount:
+            fromAgent && !this.workflowDoctor.open
+              ? this.workflowDoctor.unreadAgentReportCount + 1
+              : this.workflowDoctor.unreadAgentReportCount,
+        };
+        if (fromAgent && !this.workflowDoctor.open) {
+          this.flashStatus('助手已检查外部工作流并处理风险项，点击「导入工作流」核对详情。');
+        }
+        this.emit();
+      }
+      return;
+    }
+
+    if(envelope.type==='storyboard_updated'){
+      this.storyboard=payload as unknown as import('../../shared/types.js').StoryboardState;
+      this.emit();return;
+    }
+    if (envelope.type === 'gallery_updated') {
+      const rawObj = payload as {
+        readonly entries?: readonly GalleryArtworkRecord[];
+      };
+      if (Array.isArray(rawObj?.entries)) {
+        this.gallery = {
+          ...this.gallery,
+          entries: rawObj.entries,
+        };
+        this.emit();
+      }
+      return;
+    }
+
+    if (envelope.type === 'sweep_updated') {
+      const rawObj = payload as {
+        readonly sweep?: BatchSweepSnapshot | null;
+        readonly origin?: 'ui' | 'agent_tool';
+      };
+      if ('sweep' in rawObj) {
+        const incoming = rawObj.sweep ?? null;
+        const isAgentDraft =
+          incoming?.status === 'draft_awaiting_approval' &&
+          (rawObj.origin === 'agent_tool' || incoming.origin === 'agent_tool');
+        this.sweep = {
+          ...this.sweep,
+          activeSweep: incoming,
+          unreadAgentDraftCount:
+            isAgentDraft && !this.sweep.open
+              ? this.sweep.unreadAgentDraftCount + 1
+              : this.sweep.open
+                ? 0
+                : this.sweep.unreadAgentDraftCount,
+        };
+        if (isAgentDraft && !this.sweep.open && incoming) {
+          this.flashStatus(
+            `助手已规划「${incoming.titleZh}」（${incoming.totalCells} 格），待您打开工坊确认启动`,
+          );
+        }
+        this.emit();
+      }
+      return;
+    }
+
+    if (envelope.type === 'settings_updated') {
+      const rawObj = payload as { readonly settings?: ComfyScratchPublicSettings };
+      if (rawObj?.settings && typeof rawObj.settings === 'object') {
+        if (rawObj.settings.hostCapabilities) {
+          this.hostCapabilities = this.mergeHostCapabilities(rawObj.settings.hostCapabilities);
+        }
+        this.hostSettings = {
+          ...this.hostSettings,
+          data: rawObj.settings,
+          lastErrorZh: null,
+        };
+        this.emit();
+      }
+    }
+  }
+}

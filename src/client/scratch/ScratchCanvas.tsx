@@ -76,6 +76,7 @@ export interface ScratchCanvasProps {
   readonly onOpenCommandPalette?: () => void;
   readonly onSwitchToSimpleMode?: () => void;
   readonly onOpenPaletteCompact?: () => void;
+  readonly onCanvasAction?: (action: 'expand' | 'unfold' | 'edit' | 'palette') => void;
   readonly onOpenGuidedTutorial?: () => void;
 }
 
@@ -140,6 +141,7 @@ export function ScratchCanvas({
   onOpenCommandPalette,
   onSwitchToSimpleMode,
   onOpenPaletteCompact,
+  onCanvasAction,
   onOpenGuidedTutorial,
   toolbarHost,
 }: ScratchCanvasProps): React.ReactElement {
@@ -296,6 +298,7 @@ export function ScratchCanvas({
                 ...(tile.params ? { params: tile.params } : {}),
               });
               store.bindPort(newId, target.targetBlockId, target.targetPortId);
+              onCanvasAction?.('palette');
             }
           } else {
             // Stack drop
@@ -319,6 +322,7 @@ export function ScratchCanvas({
                 arch: tile.arch,
                 ...(tile.params ? { params: tile.params } : {}),
               });
+              onCanvasAction?.('palette');
             }
           }
         }
@@ -335,7 +339,7 @@ export function ScratchCanvas({
       window.removeEventListener('pointerup', handleUp);
       window.removeEventListener('pointercancel', handleUp);
     };
-  }, [externalDrag, onUpdateExternalDrag, store, workspace]);
+  }, [externalDrag, onUpdateExternalDrag, store, workspace, onCanvasAction]);
 
   const socketHover: SocketHoverFeedback | null =
     hoverTarget?.kind === 'socket'
@@ -469,7 +473,15 @@ export function ScratchCanvas({
             className={`cs-toolbar-btn ${foldMode === 'expanded' ? 'cs-toolbar-btn--active' : ''}`}
             data-action="canvas-fold-toggle"
             title={foldMode === 'expanded' ? '全部折叠为单行摘要' : '全部展开所有积木'}
-            onClick={() => setFoldMode((m) => (m === 'expanded' ? 'collapsed' : 'expanded'))}
+            onClick={() => {
+              const expanding = foldMode !== 'expanded';
+              const folded = canvasSurfaceRef.current?.querySelectorAll<HTMLElement>('[data-block-collapsed="true"]');
+              setFoldMode(expanding ? 'expanded' : 'collapsed');
+              if (expanding && Array.from(folded ?? []).some(row => {
+                const block = workspace.blocks[row.dataset.blockId ?? ''];
+                return block && !block.collapsed;
+              })) onCanvasAction?.('unfold');
+            }}
           >
             <UiIcon name={foldMode === 'expanded' ? 'compress' : 'expand'} size={12} />
             <span>{foldMode === 'expanded' ? '全部折叠' : '全部展开'}</span>
@@ -484,7 +496,7 @@ export function ScratchCanvas({
                 ? '展开主链全部积木详情面板'
                 : '隐藏低频积木，聚焦提示词与风格调整'
             }
-            onClick={() => store.toggleSmartCompactView()}
+            onClick={() => { store.toggleSmartCompactView(); onCanvasAction?.('expand'); }}
           >
             <UiIcon name={isSmartCompact ? 'expand' : 'compress'} size={12} />
             <span>{isSmartCompact ? '展开全部' : '隐藏细节'}</span>
@@ -664,11 +676,14 @@ export function ScratchCanvas({
                     rejectedFeedback={rejectedFeedback}
                     shouldFocusPrompt={snapshot.focusPromptBlockId === blockId}
                     onPromptFocused={() => store.clearFocusPrompt()}
-                    onSelect={(id) => store.selectBlock(id)}
+                    onSelect={id => {
+                      store.selectBlock(id);
+                      if (visualCollapsed && !block.collapsed) onCanvasAction?.('expand');
+                    }}
                     onStartDrag={onStartBlockDrag}
-                    onUpdateParam={(id, key, val) => store.updateBlockParam(id, key, val)}
+                    onUpdateParam={(id, key, val) => { store.updateBlockParam(id, key, val); onCanvasAction?.('edit'); }}
                     onSwitchTier={(tier: HardwareTierId) => store.setHardwareTier(tier)}
-                    onToggleCollapsed={(id) => store.toggleBlockCollapsed(id)}
+                    onToggleCollapsed={id => { store.toggleBlockCollapsed(id); onCanvasAction?.('expand'); }}
                     onToggleDisabled={(id) => store.toggleBlockDisabled(id)}
                     onDetach={(id) => store.detachBlock(id)}
                     onRemove={(id) => store.removeBlock(id)}
@@ -783,9 +798,9 @@ export function ScratchCanvas({
                       onPromptFocused={() => {}}
                       onSelect={(id) => store.selectBlock(id)}
                       onStartDrag={onStartBlockDrag}
-                      onUpdateParam={(id, key, val) => store.updateBlockParam(id, key, val)}
+                      onUpdateParam={(id, key, val) => { store.updateBlockParam(id, key, val); onCanvasAction?.('edit'); }}
                       onSwitchTier={(tier: HardwareTierId) => store.setHardwareTier(tier)}
-                      onToggleCollapsed={(id) => store.toggleBlockCollapsed(id)}
+                      onToggleCollapsed={id => { store.toggleBlockCollapsed(id); onCanvasAction?.('expand'); }}
                       onToggleDisabled={(id) => store.toggleBlockDisabled(id)}
                       onDetach={(id) => store.detachBlock(id)}
                       onRemove={(id) => store.removeBlock(id)}

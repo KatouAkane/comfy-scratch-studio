@@ -655,6 +655,8 @@ export function PreviewStagePanel({
       {!collapsed && (
         <div
           className={`cs-stage-viewport ${actualZoom ? 'cs-stage-viewport--actual' : ''}`}
+          data-stage-result={(!flash && displayedImageUrl && !isLiveRunning &&
+            (activeJob?.outputImageUrls.includes(displayedImageUrl) || activeGalleryEntry?.imageUrls.includes(displayedImageUrl))) || undefined}
           data-stage-has-image={displayedImageUrl ? 'true' : 'false'}
         >
           {isLiveRunning && (

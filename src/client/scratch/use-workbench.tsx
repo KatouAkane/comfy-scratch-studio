@@ -22,7 +22,8 @@ import { getCoachContext, useCoachValue } from './LearningCoach.js';
 import { type DirectorTab } from '../director/DirectorBoardDrawer.js';
 import { getLearningModeContext } from './LearningMode.js';
 import { useLiveSketch } from '../sketch/use-live-sketch.js';
-import { readCoachMarkDone, writeCoachMarkDone, type WorkbenchPrimaryTab } from './workbench-layout.js';
+import { useOnboarding } from './use-onboarding.js';
+import { type WorkbenchPrimaryTab } from './workbench-layout.js';
 import { useWorkbenchLayout } from './use-workbench-layout.js';
 import { companionPrompt } from './CompanionPrompt.js';
 import type { ComfyScratchWorkbenchProps } from './ComfyScratchWorkbench.js';
@@ -51,7 +52,6 @@ export function useWorkbench({
     root, isWideMode, paletteAsSheet, paletteOpenInCompact, setPaletteOpenInCompact,
     globalLayout, auxLayout, updateGlobalLayout, setAuxTab, paneId, dividerProps, paletteWidth, stageWidth,
   } = useWorkbenchLayout(mode);
-  const [coachDone, setCoachDone] = useState<boolean>(() => readCoachMarkDone());
   const [primaryTab, setPrimaryTab] = useState<WorkbenchPrimaryTab>('studio');
 
   const [dragSession, setDragSession] = useState<DragSessionState | null>(null);
@@ -69,10 +69,14 @@ export function useWorkbench({
   const broadcastRef = useRef<StageBroadcastBridge | null>(null);
   const sketchHadFocus = useRef(false);
 
-  const dismissCoach = useCallback(() => {
-    setCoachDone(true);
-    writeCoachMarkDone(true);
-  }, []);
+  const studioVisible = primaryTab === 'studio' && !sketch.open;
+  const onboarding = useOnboarding(
+    store, snapshot,
+    studioVisible && (isWideMode ? globalLayout.viewMode : auxLayout.auxTab) === 'blocks',
+    studioVisible && (isWideMode ? !globalLayout.stageCollapsed : auxLayout.auxTab === 'preview'),
+    root,
+  );
+  const { dispatch } = onboarding;
 
   const enterGuidedBlocks = useCallback(() => {
     setPrimaryTab('studio');
@@ -89,14 +93,16 @@ export function useWorkbench({
   const openGuidedTutorial = useCallback(() => {
     if (store.getSnapshot().env.open) store.closeEnvDrawer();
     setPrimaryTab('studio');
-    if (!isWideMode && auxLayout.auxTab === 'preview') setAuxTab('simple');
-    setCoachDone(false);
-  }, [store, isWideMode, auxLayout.auxTab, setAuxTab]);
+    setAuxTab('simple');
+    dispatch('restart');
+  }, [store, setAuxTab, dispatch]);
 
   const openLearningQuests = useCallback(() => {
     enterGuidedBlocks();
+    const lessons = root.current?.querySelector<HTMLDetailsElement>('.cs-lessons');
+    if (lessons) lessons.open = true;
     setQuestsOpenOnce(true);
-  }, [enterGuidedBlocks]);
+  }, [enterGuidedBlocks, root]);
 
   const toggleFocusCanvas = useCallback(() => {
     updateGlobalLayout((prev) => {
@@ -416,12 +422,12 @@ export function useWorkbench({
 
   return {
     store, snapshot, sketchSession, sketch, sketchGate,
-    sketchCanPreview, globalLayout, auxLayout, coachDone, setCoachDone, primaryTab,
+    sketchCanPreview, globalLayout, auxLayout, onboarding, primaryTab,
     setPrimaryTab, dragSession, setDragSession, paletteOpenInCompact, setPaletteOpenInCompact,
     computeMenuOpen, setComputeMenuOpen, runMenuOpen, setRunMenuOpen, externalFileDragOver,
     setExternalFileDragOver, director, setDirector, dialog, setDialog,
     peek, questsOpenOnce, fileDragDepthRef, computeMenuRef, runMenuRef,
-    paneId, dividerProps, broadcastRef, root, updateGlobalLayout, dismissCoach,
+    paneId, dividerProps, broadcastRef, root, updateGlobalLayout,
     enterGuidedBlocks, openGuidedTutorial, openLearningQuests, toggleFocusCanvas, Drawer,
     Coach, coach, hasModalDrawerOpen, handleFloatStage, handlePopoutStage,
     workspace, activeTier, activeChainArch, prompt, handleQuickInsertTile,

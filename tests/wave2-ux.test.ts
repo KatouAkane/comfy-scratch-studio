@@ -19,7 +19,7 @@ it('keeps one theme entry and every rounded capsule pair', () => {
   expect(css).toContain('--cs-nav-bg:#32465d;--cs-nav-fg:#edf5ff');
   expect(css).toContain('--cs-warn:var(--cs-state-warn)');
   expect(css.match(/data-ds-dark-theme/g)).toHaveLength(1);
-  expect(css.match(/corner-shape: round/g)).toHaveLength(65);
+  expect(css.match(/corner-shape: round/g)).toHaveLength(61);
   expect(css).not.toContain('var(--action)');
   expect(css).toContain('.cs-env-sidebar-nav .cs-drawer-tab--active{background:var(--cs-accent);color:var(--cs-on)');
 });

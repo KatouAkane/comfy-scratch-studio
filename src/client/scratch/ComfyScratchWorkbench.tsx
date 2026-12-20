@@ -43,12 +43,12 @@ export function ComfyScratchWorkbench(props: ComfyScratchWorkbenchProps): React.
   const { mode, onToggleFullscreen } = props;
   const {
     store, snapshot, sketchSession, sketch, sketchGate,
-    sketchCanPreview, globalLayout, auxLayout, coachDone, setCoachDone, primaryTab,
+    sketchCanPreview, globalLayout, auxLayout, onboarding, primaryTab,
     setPrimaryTab, dragSession, setDragSession, paletteOpenInCompact, setPaletteOpenInCompact,
     computeMenuOpen, setComputeMenuOpen, runMenuOpen, setRunMenuOpen, externalFileDragOver,
     setExternalFileDragOver, director, setDirector, dialog, setDialog,
     peek, questsOpenOnce, fileDragDepthRef, computeMenuRef, runMenuRef,
-    paneId, dividerProps, broadcastRef, root, updateGlobalLayout, dismissCoach,
+    paneId, dividerProps, broadcastRef, root, updateGlobalLayout,
     enterGuidedBlocks, openGuidedTutorial, openLearningQuests, toggleFocusCanvas, Drawer,
     Coach, coach, hasModalDrawerOpen, handleFloatStage, handlePopoutStage,
     workspace, activeTier, activeChainArch, prompt, handleQuickInsertTile,
@@ -57,6 +57,27 @@ export function ComfyScratchWorkbench(props: ComfyScratchWorkbenchProps): React.
   } = useWorkbench(props);
   const paletteAvailable = !sketch.open && (showPaletteInWide || (paletteAsSheet &&
     (isWideMode ? globalLayout.viewMode : auxLayout.auxTab) === 'blocks'));
+  const tutorial = !sketch.open && (
+    <OnboardingCoachMark
+      visible={onboarding.visible}
+      progress={onboarding.progress}
+      dispatch={onboarding.dispatch}
+      onDismiss={onboarding.dismiss}
+      blocks={(isWideMode ? globalLayout.viewMode : auxLayout.auxTab) === 'blocks'}
+      onOpenSimple={() => setAuxTab('simple')}
+      onOpenBlocks={() => {
+        if (isWideMode) updateGlobalLayout((prev) => ({ ...prev, viewMode: 'blocks' }));
+        else setAuxTab('blocks');
+      }}
+      onOpenGuidedBlocks={enterGuidedBlocks}
+      onOpenPalette={() => {
+        enterGuidedBlocks();
+        if (paletteAsSheet) setPaletteOpenInCompact(true);
+        else updateGlobalLayout(prev => ({ ...prev, paletteCollapsed: false }));
+      }}
+      onOpenQuests={openLearningQuests}
+    />
+  );
   return (
     <LearningModeContext.Provider value={snapshot.learningMode}>
       <Coach.Provider value={coach}>
@@ -64,6 +85,10 @@ export function ComfyScratchWorkbench(props: ComfyScratchWorkbenchProps): React.
           ref={root}
           className={`cs-studio-root cs-studio-root--${mode}`}
           onClickCapture={(event) => {
+            const target = event.target as Element;
+            if (target.closest('[data-stage-result]')) onboarding.observe('result');
+            if (target.closest('[data-action="run-generate"]:enabled') &&
+                (isWideMode ? globalLayout.viewMode : auxLayout.auxTab) === 'simple') onboarding.observe('run');
             const tab = (event.target as Element).closest<HTMLElement>('[data-director-tab]')?.dataset.directorTab;
             if (tab === 'pose' || tab === 'camera' || tab === 'regions') setDirector(tab);
           }}
@@ -244,6 +269,7 @@ export function ComfyScratchWorkbench(props: ComfyScratchWorkbenchProps): React.
               snapshot={snapshot}
               onDoctor={() => setDialog('doctor')}
               defaultOpen={questsOpenOnce}
+              onOpened={() => onboarding.observe('quests')}
             />
           )}
           {dialog === 'doctor' && (
@@ -300,7 +326,7 @@ export function ComfyScratchWorkbench(props: ComfyScratchWorkbenchProps): React.
                 >
                   <BlockPalette
                     macros={snapshot.customMacros}
-                    insertMacro={(id) => store.insertMacro(id)}
+                    insertMacro={(id) => { store.insertMacro(id); onboarding.observe('palette'); }}
                     deleteMacro={(macroId) =>
                       void store.studioAction('macros/delete', { macroId }).catch((e) => store.notifyStatus(String(e)))
                     }
@@ -309,13 +335,17 @@ export function ComfyScratchWorkbench(props: ComfyScratchWorkbenchProps): React.
                     compact={paletteAsSheet}
                     onSelectCategory={(cat) => store.setPaletteCategory(cat)}
                     onStartDragTile={(tile, e) => setDragSession(createPaletteDragSession(tile, workspace, e))}
-                    onQuickInsertTile={handleQuickInsertTile}
-                    onAddDraftTile={(tile) =>
+                    onQuickInsertTile={tile => {
+                      handleQuickInsertTile(tile);
+                      onboarding.observe('palette');
+                    }}
+                    onAddDraftTile={(tile) => {
                       store.addDetachedBlock(tile.kind, {
                         arch: tile.arch,
                         ...(tile.params ? { params: tile.params } : {}),
-                      })
-                    }
+                      });
+                      onboarding.observe('palette');
+                    }}
                   />
                   {showPaletteInWide && (
                     <div
@@ -383,6 +413,7 @@ export function ComfyScratchWorkbench(props: ComfyScratchWorkbenchProps): React.
                       activeTier={activeTier}
                       {...(prompt ? { promptBinding: prompt } : {})}
                       compact={!isWideMode}
+                      onPromptCommit={onboarding.observe}
                       onExpandBlocks={() => {
                         if (isWideMode) {
                           updateGlobalLayout((prev) => ({ ...prev, viewMode: 'blocks' }));
@@ -392,13 +423,14 @@ export function ComfyScratchWorkbench(props: ComfyScratchWorkbenchProps): React.
                       }}
                       onLearnBlocksGuided={() => {
                         enterGuidedBlocks();
-                        setCoachDone(false);
+                        if (!onboarding.visible) onboarding.dispatch('restart');
                       }}
                       onOpenTemplates={() => setPrimaryTab('templates')}
                     />
                   ) : (
                     <ScratchCanvas
                       toolbarHost={toolbarHost}
+                      onCanvasAction={onboarding.observe}
                       store={store}
                       snapshot={snapshot}
                       externalDrag={dragSession}
@@ -417,24 +449,7 @@ export function ComfyScratchWorkbench(props: ComfyScratchWorkbenchProps): React.
                     />
                   )}
 
-                  {/* Non-blocking 5-step Interactive Guided Tutorial */}
-                  {!sketch.open && (
-                    <OnboardingCoachMark
-                      visible={!coachDone}
-                      onDismiss={dismissCoach}
-                      onOpenBlocks={() => {
-                        if (isWideMode) updateGlobalLayout((prev) => ({ ...prev, viewMode: 'blocks' }));
-                        else setAuxTab('blocks');
-                      }}
-                      onOpenGuidedBlocks={enterGuidedBlocks}
-                      onOpenPalette={() => {
-                        enterGuidedBlocks();
-                        if (paletteAsSheet) setPaletteOpenInCompact(true);
-                        else updateGlobalLayout(prev => ({ ...prev, paletteCollapsed: false }));
-                      }}
-                      onOpenQuests={openLearningQuests}
-                    />
-                  )}
+                  {tutorial}
                 </div>
               )}
 
@@ -467,6 +482,7 @@ export function ComfyScratchWorkbench(props: ComfyScratchWorkbenchProps): React.
                           prompt.key,
                           prompt.tags ? raw.split(/,\s*/).filter(Boolean) : raw,
                         );
+                        onboarding.observe('edit');
                       }
                     }}
                   />
@@ -516,7 +532,7 @@ export function ComfyScratchWorkbench(props: ComfyScratchWorkbenchProps): React.
                       onSelectJobBroadcast={(jobId) => broadcastRef.current?.selectJob(jobId)}
                     />
                   )}
-
+                  {!isWideMode && onboarding.progress.step === 4 && tutorial}
                 </div>
               )}
             </div>

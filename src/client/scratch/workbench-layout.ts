@@ -171,29 +171,55 @@ export function writeAuxLayoutState(
   }
 }
 
-export function readCoachMarkDone(
-  storage?: Pick<Storage, 'getItem' | 'setItem'>,
+export interface CoachProgress {
+  readonly step: number;
+  readonly completed: readonly number[];
+  readonly done: boolean;
+}
+
+export const COACH_STEP_COUNT = 5;
+export const initialCoach: CoachProgress = { step: 0, completed: [], done: false };
+type CoachStorage = Pick<Storage, 'getItem' | 'setItem'>;
+
+function validStep(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < COACH_STEP_COUNT;
+}
+
+export function readCoachProgress(
+  storage?: CoachStorage,
   isBrowser = typeof window !== 'undefined',
-): boolean {
-  if (!isBrowser) return true;
+): CoachProgress {
+  const hidden = { ...initialCoach, done: true };
   const store = getSafeStorage(storage);
-  if (!store) return true;
+  if (!isBrowser || !store) return hidden;
   try {
-    return store.getItem(COACH_MARK_STORAGE_KEY) === '1';
+    const raw = store.getItem(COACH_MARK_STORAGE_KEY);
+    if (raw === '1') return hidden;
+    if (!raw || raw === '0') return initialCoach;
+    const state = JSON.parse(raw);
+    if (!validStep(state?.step) || !Array.isArray(state.completed)) return initialCoach;
+    return {
+      step: state.step,
+      completed: [...new Set<number>(state.completed.filter(validStep))],
+      done: state.done === true,
+    };
   } catch {
-    return true;
+    return initialCoach;
   }
 }
 
-export function writeCoachMarkDone(
-  done: boolean,
-  storage?: Pick<Storage, 'getItem' | 'setItem'>,
-): void {
-  const store = getSafeStorage(storage);
-  if (!store) return;
+export function writeCoachProgress(progress: CoachProgress, storage?: CoachStorage): void {
   try {
-    store.setItem(COACH_MARK_STORAGE_KEY, done ? '1' : '0');
+    getSafeStorage(storage)?.setItem(COACH_MARK_STORAGE_KEY, JSON.stringify(progress));
   } catch {
-    // ignore
+    // Keep the in-memory tutorial usable in restricted webviews.
   }
+}
+
+export function readCoachMarkDone(storage?: CoachStorage, isBrowser = typeof window !== 'undefined'): boolean {
+  return readCoachProgress(storage, isBrowser).done;
+}
+
+export function writeCoachMarkDone(done: boolean, storage?: CoachStorage): void {
+  writeCoachProgress({ ...initialCoach, done }, storage);
 }
