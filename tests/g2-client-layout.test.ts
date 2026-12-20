@@ -138,6 +138,13 @@ async function run() {
     category:'test', bytes:17, status:'partial', action:'cleanup'};
   const calls = [];
   const snippets = [{id:'s1',labelZh:'视角测试',kind:'style',chinese:'俯拍',english:'from above'}];
+  const importedTitle = '潮路文库 · 镜头手部配方';
+  const boardTabs = [
+    {tabId:'shot_a', shotCode:'Shot 1', titleZh:'原镜头', notesZh:'', workspace:store.getSnapshot().workspace,
+      status:'draft', lastJobId:null, lastGalleryEntryId:null, latestOutputUrl:null, updatedAt:store.getSnapshot().workspace.updatedAt},
+    {tabId:'shot_b', shotCode:'Shot 2', titleZh:'备选镜头', notesZh:'', workspace:store.getSnapshot().workspace,
+      status:'draft', lastJobId:null, lastGalleryEntryId:null, latestOutputUrl:null, updatedAt:store.getSnapshot().workspace.updatedAt},
+  ];
   async function studioAction(route,body) {
     calls.push([route,body]);
     if (route==='env/storage/scan') return {ok:true, entries:[file,{...file,id:'notice',status:'duplicate',
@@ -148,10 +155,22 @@ async function run() {
     if (route==='presets/snippets/list') return {ok:true,snippets:[...snippets]};
     if (route==='presets/snippets/save') return {ok:true,snippet:{...body,id:'s2'}};
     if (route==='presets/snippets/delete') return {ok:true,deleted:body.id==='s2'};
+    if (route==='presets/import-csrecipe') return {ok:true, workspace:{...store.getSnapshot().workspace, title:importedTitle},
+      dependencyReport:{missingModelPacks:[], missingCustomNodes:[]}};
     if (route==='macros') return {ok:true,customMacros:[]};
     throw Error('unsupported host fixture: '+route);
   }
-  Object.assign(store, {transport: {studioAction, fetchGallery: async () => ({ok:true, entries})}});
+  async function storyboard(route, body) {
+    calls.push(['storyboard/' + route, body]);
+    if (route === 'list') return {ok:true, activeTabId:'shot_a', tabs:boardTabs.map(t=>({...t}))};
+    if (route === 'update-meta') {
+      const target = boardTabs.find(t=>t.tabId===body.tabId);
+      if (target && typeof body.titleZh === 'string') target.titleZh = body.titleZh;
+      return {ok:true};
+    }
+    return {ok:true};
+  }
+  Object.assign(store, {transport: {studioAction, storyboard, fetchGallery: async () => ({ok:true, entries})}});
   async function click(node) {
     check(node && !node.disabled, 'missing or disabled action');
     flushSync(()=>node.click()); await wait();
@@ -368,6 +387,21 @@ async function run() {
             .find(b => b.textContent === '按需显示作品').click());
         }
         await escape();
+      }
+      if (!compact && dark) {
+        phase = 'external recipe import refreshes active shot title';
+        if (root.dataset.csViewMode !== 'blocks') {
+          await click(hit('[data-action="switch-to-blocks-mode"]'));
+        }
+        await store.manageStoryboard('list');
+        await wait();
+        check(root.textContent.includes('Shot 1 原镜头') && root.textContent.includes('Shot 2 备选镜头'),
+          'initial storyboard tabs missing before recipe import');
+        await store.recipe('{"format":"comfy-scratch-recipe"}');
+        await wait();
+        check(root.textContent.includes('Shot 1 ' + importedTitle), 'active shot title did not refresh in DOM');
+        check(!root.textContent.includes('Shot 1 原镜头'), 'stale active shot title lingered in DOM');
+        check(root.textContent.includes('Shot 2 备选镜头'), 'inactive shot title mutated unexpectedly');
       }
     }
   }

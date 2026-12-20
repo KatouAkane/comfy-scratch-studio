@@ -24,6 +24,31 @@ it('keeps one theme entry and every rounded capsule pair', () => {
   expect(css).toContain('.cs-env-sidebar-nav .cs-drawer-tab--active{background:var(--cs-accent);color:var(--cs-on)');
 });
 
+it('rejects hardcoded light-surface #fff/#fde68a foregrounds and unsynced background transitions in static CSS', () => {
+  const allowColor = new Set(['.cs-param-hint-bubble strong', '.cs-stage-arch-tag']);
+  const allowTransition = new Set(['.cs-split-handle', '.cs-stack-dropzone']);
+  const lightSurfaceBgs = ['var(--cs-card', 'var(--cs-muted', 'var(--cs-lift', 'transparent', 'none'];
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const violations: string[] = [];
+  for (const m of stripped.matchAll(/([^{}@;]+?)\{([^{}]+)\}/g)) {
+    const sel = m[1]!.replace(/\s+/g, ' ').trim();
+    const body = m[2]!;
+    if (/(?<![-\w])color\s*:\s*(?:#fff\b|#ffffff\b|#fde68a\b|white\b)/i.test(body) && !allowColor.has(sel)) {
+      const bg = body.match(/(?<![-\w])background(?:-color)?\s*:\s*([^;]+)/i)?.[1]?.trim() ?? '';
+      const isPaleYellow = body.toLowerCase().includes('#fde68a');
+      const isLightOrMissing = !bg || lightSurfaceBgs.some((tok) => bg.includes(tok));
+      if (isLightOrMissing || (isPaleYellow && !/rgba\(\s*[0-4]?\d\s*,|#[0-3]/i.test(bg))) {
+        violations.push(`COLOR [${sel}] bg=${bg || 'NONE'}`);
+      }
+    }
+    const tr = body.match(/(?<![-\w])transition\s*:\s*([^;]+)/i)?.[1];
+    if (tr && !allowTransition.has(sel) && /\bbackground(?:-color)?\b/i.test(tr) && !/(?<![-\w])color\b/i.test(tr)) {
+      violations.push(`TRANSITION [${sel}] ${tr.trim()}`);
+    }
+  }
+  expect(violations).toEqual([]);
+});
+
 it('shows three light models, accounts for hidden selections, and keeps all categories reachable', () => {
   const store = new StudioStore({ transport: {} });
   const render = () => renderToStaticMarkup(React.createElement(EnvironmentSetupDrawer, {

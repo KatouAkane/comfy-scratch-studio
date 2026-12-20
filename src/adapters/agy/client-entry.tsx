@@ -82,6 +82,8 @@ body[data-ds-dark-theme] #comfy-agy-root {
   --dsw-font-family: var(--font-sans, "Segoe UI", system-ui, -apple-system, sans-serif);
   width: 100%;
   height: 100%;
+  box-sizing: border-box;
+  padding-bottom: var(--cs-safe-bottom, 0px);
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -170,6 +172,10 @@ export function applyAgyHostTheme(ctx: AgyHostContext | undefined | null): void 
   }
   if (ctx.styles?.variables) {
     applyHostStyleVariables(ctx.styles.variables);
+  }
+  const safeBottom = ctx.safeAreaInsets?.bottom;
+  if (typeof safeBottom === 'number' && Number.isFinite(safeBottom) && safeBottom >= 0) {
+    document.documentElement.style.setProperty('--cs-safe-bottom', `${safeBottom}px`);
   }
 }
 

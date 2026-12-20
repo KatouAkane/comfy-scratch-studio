@@ -19,6 +19,11 @@
   - **体验与安全加固**：高隔离 `staticColdStartOnly` 默认 `false`（开启拦截 `/api/env/enroll/*` 返回 `403`）；简易中文默认词与本地雨窗/天台 SVG 待机图、`底座/部署` 3→20 款精选与 `已有整合包` 3 步卡、折叠积木去噪；P1 清零浅色控件对比度（`.cs-ref-preview-meta` `~5.7:1` / `.cs-tag-chip-weight` `#854900` / `.cs-well-btn--paint` `#19588e`）、Bunko `.csrecipe.json` 活体导入同步 Shot 标题 + 反转义 `(askzy)` + ControlNet 折叠摘要附控图文件名（20 节点零红线）、暗色 Env 激活导航 `8.81:1` 柔蓝灰及 3 卡底栏 `0.00px` 齐平。
   - **Windows 11 双轨终审 PASS**：`npm.cmd run check` **`88/88` 套件 `596` 通过 / `2` 条件跳过 + 3 端构建 + `verify:bundle` + `postbuild 5/5`** 全绿，真机浏览器定向抽验全绿。
 
+- [x] **Wave 2.5 `A+D` 门禁补盲与 `aux_pane` 安全区加固（`v0.4.4` · `train/wave2.5-a`）**（2026-12-20）
+  - **`A3` 侧栏安全区**：`open_comfy_scratch` `aux_pane` 入口显式声明 `hideFloatingComposer: true`，`client-entry.tsx` 注入 `ctx.safeAreaInsets?.bottom`（`--cs-safe-bottom`），`t021-b-agy-mcp-adapter.test.ts` 锁死断言；
+  - **`D2/D3` 门禁补盲**：补齐 `stage.ts` 3 处暗→浅 `color` 同步过渡并在 `wave2-ux.test.ts` 锁定静态 CSS 扫描（内联 CSS **`139,823 B <= 143,283 B`**，精确 `65` 处 `corner-shape: round`）；`g2-client-layout.test.ts` 与 `Gemini Helium` 活体浏览器双重锁死「外部 `.csrecipe.json` 导入实时刷新活跃 Shot 标题」（`Shot 01 打破次元壁·电影实拍光影` → `Shot 01 Bunko K1 K2 · cut_001`，`0` 控制台报错）。
+  - **Windows 11 双轨终审 PASS**：`npm.cmd run check` **`88/88` 套件 `597` 通过 / `2` 条件跳过 + 3 端构建 + `verify:bundle` + `postbuild 5/5`** 全绿。
+
 ## 当前指针
-- **最新完成**：**`v0.4.3-wave2-ux`（Wave 2 三大巨石拆分、CSS `139,772 B` / 65 圆角守线、Bunko 配方活体联调与全量 P1 精修）**，双轨终审 PASS 并同步 AGY + DSH 宿主。
+- **最新完成**：**`v0.4.4`（`train/wave2.5-a` · Wave 2.5 `A+D` `aux_pane` 底部安全区、静态 CSS 门禁与外部配方导入刷新 Shot 标题浏览器回归）**，双轨终审 PASS 并同步 AGY + DSH 宿主。
 - **诚实边界**：尚未在真机桌面端 Krita 打开 `.psd` 做人工重存实测，也未在真机 `:8188` 执行真实模型联网下载或 `>=24 GiB` `Wan 14B` 推理。

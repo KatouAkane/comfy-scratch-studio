@@ -423,9 +423,10 @@ describe('T021-B: Antigravity MCP App Adapter, LocalStudioServer & Pure-Text Cha
         AGY_UI_RESOURCE_URI,
       );
       const agyUiMeta = openMeta?.['com.google.antigravity/ui'] as
-        | { entrypoints?: Array<{ type: string; title: string }> }
+        | { entrypoints?: Array<{ type: string; title: string; hideFloatingComposer?: boolean }> }
         | undefined;
       expect(agyUiMeta?.entrypoints?.map((e) => e.type)).toEqual(['aux_pane', 'global']);
+      expect(agyUiMeta?.entrypoints?.find((e) => e.type === 'aux_pane')?.hideFloatingComposer).toBe(true);
 
       // 3. Call open_comfy_scratch with empty `{}` (entrypoint launch contract)
       const emptyOpen = await client.callTool({ name: AGY_OPEN_TOOL_NAME, arguments: {} });

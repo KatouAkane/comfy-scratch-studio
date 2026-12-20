@@ -392,7 +392,7 @@ export async function createAgyMcpAppServer(
         },
         'com.google.antigravity/ui': {
           entrypoints: [
-            { type: 'aux_pane', title: 'Comfy 积木工坊' },
+            { type: 'aux_pane', title: 'Comfy 积木工坊', hideFloatingComposer: true },
             { type: 'global', title: 'Comfy 积木工坊' },
           ],
         },

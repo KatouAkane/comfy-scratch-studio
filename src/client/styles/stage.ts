@@ -15,7 +15,7 @@ export const STAGE_CSS = `
 .cs-stage-status-pill--deadlocked_terminated{color:var(--cs-state-warn);border-color:rgba(217,119,6,.45)}
 .cs-stage-status-pill--deadlocked_terminated .cs-stage-status-dot{background:var(--cs-state-warn)}
 .cs-stage-header-actions{display:inline-flex;align-items:center;gap:4px;flex-shrink:0}
-.cs-stage-mini-btn{display:inline-flex;align-items:center;justify-content:center;min-width:26px;height:26px;padding:0 7px;border-radius:7px;border:1px solid var(--cs-line);background:var(--cs-card);color:var(--cs-ink);font-size:11.5px;font-weight:600;cursor:pointer;transition:background-color 120ms ease,border-color 120ms ease}
+.cs-stage-mini-btn{display:inline-flex;align-items:center;justify-content:center;min-width:26px;height:26px;padding:0 7px;border-radius:7px;border:1px solid var(--cs-line);background:var(--cs-card);color:var(--cs-ink);font-size:11.5px;font-weight:600;cursor:pointer;transition:background-color 120ms ease,color 120ms ease,border-color 120ms ease}
 .cs-stage-mini-btn:hover{background:var(--cs-hover);border-color:var(--cs-edge)}
 .cs-stage-mini-btn--active{background:var(--cs-accent);color:var(--cs-on);border-color:transparent}
 .cs-stage-guide-line{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 10px;background:rgba(59,91,219,.09);border-bottom:1px solid rgba(59,91,219,.22);color:var(--cs-ink);font-size:11.5px;flex-shrink:0}
@@ -33,7 +33,7 @@ export const STAGE_CSS = `
 .cs-deadlock-chip{padding:2px 7px;border-radius:999px;corner-shape: round;font-size:10.5px;font-weight:600;background:var(--cs-lift);border:1px solid var(--cs-line);color:var(--cs-ink)}
 .cs-deadlock-chip--vae{color:var(--cs-ok);border-color:rgba(5,150,105,.35)}
 .cs-deadlock-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:2px}
-.cs-deadlock-btn{border-radius:8px;padding:6px 11px;font-size:12px;font-weight:700;cursor:pointer;transition:opacity 120ms ease,background-color 120ms ease}
+.cs-deadlock-btn{border-radius:8px;padding:6px 11px;font-size:12px;font-weight:700;cursor:pointer;transition:opacity 120ms ease,background-color 120ms ease,color 120ms ease}
 .cs-deadlock-btn:disabled{opacity:.55;cursor:not-allowed}
 .cs-deadlock-btn--primary{border:0;background:#d97706;color:#fff}
 .cs-deadlock-btn--primary:hover:not(:disabled){background:#b45309}
@@ -137,7 +137,7 @@ export const STAGE_CSS = `
 .cs-twin-profile-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:6px;margin-top:8px}
 .cs-env-disk-label{flex-wrap:wrap}
 .cs-twin-empty-state{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:10px 12px;border-radius:8px;border:1px dashed var(--cs-line);background:var(--cs-lift);font-size:11.5px;color:var(--cs-sub)}
-.cs-twin-profile-item{display:flex;align-items:stretch;gap:6px;border:1px solid var(--cs-line);border-radius:8px;background:var(--cs-lift);transition:border-color 140ms ease,background 140ms ease;min-width:0}
+.cs-twin-profile-item{display:flex;align-items:stretch;gap:6px;border:1px solid var(--cs-line);border-radius:8px;background:var(--cs-lift);transition:border-color 140ms ease,background 140ms ease,color 140ms ease;min-width:0}
 .cs-twin-profile-item--active{border-color:var(--cs-accent);background:rgba(59,91,219,.09)}
 .cs-twin-profile-btn{flex:1;min-width:0;border:none;background:transparent;color:var(--cs-ink);padding:8px 10px;text-align:left;cursor:pointer;display:flex;flex-direction:column;gap:4px}
 .cs-twin-profile-top{display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:6px;font-size:12px;min-width:0}
