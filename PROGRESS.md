@@ -20,10 +20,12 @@
   - **Windows 11 双轨终审 PASS**：`npm.cmd run check` **`88/88` 套件 `596` 通过 / `2` 条件跳过 + 3 端构建 + `verify:bundle` + `postbuild 5/5`** 全绿，真机浏览器定向抽验全绿。
 
 - [x] **Wave 2.5 `A+D` 门禁补盲与 `aux_pane` 安全区加固（`v0.4.4` · `train/wave2.5-a`）**（2026-12-20）
-  - **`A3` 侧栏安全区**：`open_comfy_scratch` `aux_pane` 入口显式声明 `hideFloatingComposer: true`，`client-entry.tsx` 注入 `ctx.safeAreaInsets?.bottom`（`--cs-safe-bottom`），`t021-b-agy-mcp-adapter.test.ts` 锁死断言；
-  - **`D2/D3` 门禁补盲**：补齐 `stage.ts` 3 处暗→浅 `color` 同步过渡并在 `wave2-ux.test.ts` 锁定静态 CSS 扫描（内联 CSS **`139,823 B <= 143,283 B`**，精确 `65` 处 `corner-shape: round`）；`g2-client-layout.test.ts` 与 `Gemini Helium` 活体浏览器双重锁死「外部 `.csrecipe.json` 导入实时刷新活跃 Shot 标题」（`Shot 01 打破次元壁·电影实拍光影` → `Shot 01 Bunko K1 K2 · cut_001`，`0` 控制台报错）。
-  - **Windows 11 双轨终审 PASS**：`npm.cmd run check` **`88/88` 套件 `597` 通过 / `2` 条件跳过 + 3 端构建 + `verify:bundle` + `postbuild 5/5`** 全绿。
+  - **`A3` / `D2` / `D3`**：`open_comfy_scratch` `aux_pane` 声明 `hideFloatingComposer: true` + `--cs-safe-bottom`；`stage.ts` 过渡补齐与 `wave2-ux.test.ts` 静态 CSS 扫描；外部 `.csrecipe.json` 导入刷新活跃 Shot 标题双锁（88 套件 597 单测 PASS）。
+- [x] **Wave 2.5 C Store 减债、CSS 瘦身棘轮与 5 步真动作教学（`v0.4.5` · `train/wave2.5-c`）**（2026-12-21）
+  - **Store 减债与零环拆分**：5 座千行模块（`workspace-store` `2,309→631L`、`studio-store` `1,878→420L`、`gallery-store` `1,344→565L`、`workspace-ops` `1,321→595L`、`environment-store` `1,292→666L`）拆为 25 文件（新模块均 `<=781L`，`0` 运行时循环依赖，`0` 字段遮蔽，`index.ts` 保留全部 85 导出，Host/Compiler/Simulator/Adapters 零改动）。
+  - **CSS 死规则清扫与 5 步真动作教学**：移除 25 处零引用死类名与重复声明，`COMFY_SCRATCH_BASE_CSS` 降至 **`134,737 B <= 135,000 B`**（距 `143,283 B` 硬顶余 `8,546 B`，唯一 `data-ds-dark-theme = 1`，`61/61` 完整 `corner-shape: round`）；升级 5 步真实动作判定教学（实时绿勾、非阻塞跳步/稍后退出、JSON 持久恢复 + 旧 `'1'` 兼容与重开重置）。
+  - **Windows 11 双轨终审与外科微修 PASS**：`npm.cmd run check` **`89/89` 套件 `606` 通过 / `2` 环境条件跳过 + 3 端构建 + `verify:bundle` + `postbuild 5/5`** 全绿；真机浏览器 6 视口×双主题零溢出（原 340px `.cs-lessons` `402px` 清零，Light 对比度 `>=5.78:1` / Dark `>=7.45:1`，分割条 `384→444→384`，`0` 报错/外网），顺手修复已展开 `.cs-lessons` 下第 5 步亮勾、`.cs-coach-panel` 层级压盖及 `fixGuardrails()` 残留手动 BLOCK 提示。
 
 ## 当前指针
-- **最新完成**：**`v0.4.4`（`train/wave2.5-a` · Wave 2.5 `A+D` `aux_pane` 底部安全区、静态 CSS 门禁与外部配方导入刷新 Shot 标题浏览器回归）**，双轨终审 PASS 并同步 AGY + DSH 宿主。
+- **最新完成**：**`v0.4.5`（`train/wave2.5-c` · Wave 2.5 全生态封板：Store 减债拆分、`134,737 B` CSS 棘轮、5 步真动作教学）**，双轨终审 PASS 并同步 AGY + DSH 宿主。
 - **诚实边界**：尚未在真机桌面端 Krita 打开 `.psd` 做人工重存实测，也未在真机 `:8188` 执行真实模型联网下载或 `>=24 GiB` `Wan 14B` 推理。
