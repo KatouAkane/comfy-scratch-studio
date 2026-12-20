@@ -24,6 +24,7 @@ interface BootstrapPayload {
   readonly authToken: string;
   readonly capabilities: HostCapabilities;
   readonly initialView: AgyInitialView;
+  readonly surfaceHint?: 'global' | 'aux_pane';
   readonly workspaceId?: string;
   readonly loadedRecipe?: AgyLoadedRecipeNotice;
   readonly deliverySeq?: number;
@@ -99,22 +100,6 @@ body[data-ds-dark-theme] .cs-agy-shell {
   --dsw-alias-border-l2: var(--color-border-secondary, rgba(255, 255, 255, 0.12));
   --dsw-focus-ring-color: var(--color-ring-primary, #7aaaff);
 }
-
-.cs-app-theme {
-  align-self: flex-end;
-  flex: none;
-  margin: 3px 10px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  corner-shape: round;
-  border: 1px solid var(--dsw-alias-border-l1);
-  color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-card-fill);
-  font: 600 12px/18px var(--dsw-font-family);
-  cursor: pointer;
-}
-.cs-app-theme:focus-visible { outline: 2px solid var(--dsw-focus-ring-color); }
-.cs-app-content { flex: 1; min-height: 0; }
 
 .cs-agy-boot-state {
   width: 100%;
@@ -256,6 +241,7 @@ function parseBootstrapPayload(raw: unknown): BootstrapPayload | null {
     authToken: obj.authToken.trim(),
     capabilities,
     initialView,
+    ...(obj.surfaceHint === 'global' || obj.surfaceHint === 'aux_pane' ? { surfaceHint: obj.surfaceHint } : {}),
     ...(workspaceId ? { workspaceId } : {}),
     ...(rawRecipe ? { loadedRecipe: rawRecipe } : {}),
   };
@@ -341,6 +327,8 @@ function ComfyScratchAgyApp(): React.ReactElement {
   }
   const [hostCaps, setHostCaps] = useState<AgyHostCapabilities | undefined>(undefined);
   const [connectError, setConnectError] = useState<string | null>(null);
+  // Some hosts leave surfaceHint on auto. Infer that entry once, independently of later resizing.
+  const initialWide = useRef<boolean | null>(null);
   const [isWide, setIsWide] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 780 : false,
   );
@@ -353,7 +341,9 @@ function ComfyScratchAgyApp(): React.ReactElement {
     const el = shellRef.current;
     if (!el || typeof ResizeObserver !== 'function') return undefined;
     const updateWidth = (width: number) => {
-      if (width > 0) setIsWide(width >= 780);
+      if (width <= 0) return;
+      initialWide.current ??= width >= 780;
+      setIsWide(width >= 780);
     };
     updateWidth(el.getBoundingClientRect().width);
     const observer = new ResizeObserver((entries) => {
@@ -542,19 +532,13 @@ function ComfyScratchAgyApp(): React.ReactElement {
     );
   }, [store, bootstrap]);
 
+  const globalEntry = topLevel || bootstrap?.surfaceHint === 'global' ||
+    (!bootstrap?.surfaceHint && (initialWide.current ?? isWide));
   return (
     <div ref={shellRef} className="cs-agy-shell" data-agy-surface={isWide ? 'wide' : 'narrow'}>
-      {store && topLevel ? (
-        <>
-          <button className="cs-app-theme" type="button" onClick={() => setTheme(!dark, true)}>
-            {dark ? '切换浅色' : '切换深色'}
-          </button>
-          <div className="cs-app-content">
-            <ComfyScratchWorkbench mode={isWide ? 'main-wide' : 'right-dock'} store={store} />
-          </div>
-        </>
-      ) : store ? (
-        <ComfyScratchWorkbench mode={isWide ? 'main-wide' : 'right-dock'} store={store} />
+      {store ? (
+        <ComfyScratchWorkbench mode={globalEntry ? 'main-wide' : 'right-dock'} store={store}
+          theme={topLevel ? { dark, toggle: () => setTheme(!dark, true) } : undefined} />
       ) : (
         <div className="cs-agy-boot-state" role="status" data-agy-boot="true">
           <div className="cs-agy-boot-badge">Comfy 积木工坊 · Antigravity MCP App</div>

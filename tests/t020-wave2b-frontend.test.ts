@@ -154,7 +154,9 @@ describe('T020-W2B: beginner learning mode, encyclopedia cards & ghost slots', (
 
   it('keeps Wave 2B CSS on the sole dark selector with round corner-shape pills', () => {
     expect(COMFY_SCRATCH_BASE_CSS).toContain('.cs-ghost-slot');
-    expect(COMFY_SCRATCH_BASE_CSS).toContain('body[data-ds-dark-theme] .cs-learn-card');
+    expect(COMFY_SCRATCH_BASE_CSS.match(/data-ds-dark-theme/g)).toHaveLength(1);
+    expect(COMFY_SCRATCH_BASE_CSS).toMatch(/body\[data-ds-dark-theme\] \.cs-studio-root\{[^}]*--cs-text-primary:/);
+    expect(COMFY_SCRATCH_BASE_CSS.split('.cs-learn-card{')[1]?.split('}')[0]).toContain('color:var(--cs-ink');
     expect(COMFY_SCRATCH_BASE_CSS).not.toMatch(/prefers-color-scheme:\s*dark/);
     for (const block of COMFY_SCRATCH_BASE_CSS.split('}')) {
       if (/border-radius:\s*(999px|50%)/.test(block)) expect(block).toContain('corner-shape: round');

@@ -88,6 +88,7 @@ export const Config = z.object({
   watchdogSilentMs: z.number().min(1_000).default(600_000).volatile(),
   autoPurgeIdleMs: z.number().min(0).default(15_000).volatile(),
   belowNormalPriority: z.boolean().default(true).volatile(),
+  staticColdStartOnly: z.boolean().default(false).volatile(),
   githubMirrorPrefix: z.string().default('').volatile(),
   proxyUrl: z.string().default('').volatile(),
   civitaiApiKey: z.string().default('').role('secret').volatile(),
@@ -126,6 +127,7 @@ export interface HostPluginRawConfig {
   readonly watchdogSilentMs?: LiveConfigValue<number>;
   readonly autoPurgeIdleMs?: LiveConfigValue<number>;
   readonly belowNormalPriority?: LiveConfigValue<boolean>;
+  readonly staticColdStartOnly?: LiveConfigValue<boolean>;
   readonly githubMirrorPrefix?: LiveConfigValue<string>;
   readonly proxyUrl?: LiveConfigValue<string>;
   readonly civitaiApiKey?: LiveConfigValue<string>;
@@ -149,6 +151,7 @@ export interface ResolvedHostSettings {
   readonly watchdogSilentMs: number;
   readonly autoPurgeIdleMs: number;
   readonly belowNormalPriority: boolean;
+  readonly staticColdStartOnly?: boolean;
   readonly githubMirrorPrefix?: string;
   readonly proxyUrl: string;
   readonly civitaiApiKey: string;
@@ -458,6 +461,9 @@ export function createHostSettingsReader(
     get autoPurgeIdleMs() {
       if (readStorage) return Math.max(0, readStorage().autoPurgeIdleMs);
       return Math.max(0, num(raw.autoPurgeIdleMs, 15_000));
+    },
+    get staticColdStartOnly() {
+      return bool(raw.staticColdStartOnly, false) || readStorage?.().staticColdStartOnly === true;
     },
     get belowNormalPriority() {
       if (readStorage) return readStorage().belowNormalPriority;

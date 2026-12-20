@@ -68,6 +68,7 @@ export interface ComfyScratchPublicSettings {
   readonly watchdogSilentMs: number;
   readonly autoPurgeIdleMs: number;
   readonly belowNormalPriority: boolean;
+  readonly staticColdStartOnly?: boolean;
   readonly githubMirrorPrefix?: string;
   readonly systemProxyDetected?: boolean;
   readonly proxyUrl: string;
@@ -84,6 +85,7 @@ export interface ComfyScratchSettingsPatchRequest {
   readonly watchdogSilentMs?: number;
   readonly autoPurgeIdleMs?: number;
   readonly belowNormalPriority?: boolean;
+  readonly staticColdStartOnly?: boolean;
   readonly githubMirrorPrefix?: string;
   readonly proxyUrl?: string;
   readonly cloudTrainerBaseUrl?: string;

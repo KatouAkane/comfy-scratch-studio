@@ -138,8 +138,8 @@ export const PALETTE_TILES: readonly PaletteTileSpec[] = [
     kind: 'vae_unified_codec',
     category: 'vae',
     arch: 'universal',
-    titleZh: BLOCK_CATALOG.vae_unified_codec.titleZh,
-    subtitleZh: '统一翡翠绿槽口 · 分块 512/64 已锁定',
+    titleZh: '成图显影',
+    subtitleZh: '把处理结果还原成图片',
   },
   {
     tileId: 'inpaint_mask',
@@ -202,7 +202,7 @@ const PALETTE_CATEGORY_SHORT_LABEL: Readonly<Record<BlockModuleCategory, string>
   lora: 'LoRA',
   conditioning: '提示词',
   sampler: '采样画幅',
-  vae: 'VAE',
+  vae: '成图显影',
   image_io: '图像输出',
 };
 
@@ -368,7 +368,7 @@ export function BlockPalette({
         <div className="cs-slot-legend-grid">
           <span className="cs-legend-chip cs-legend-chip--vae">
             <SlotGlyphIcon slotType="VAE_UNIFIED" size={12} />
-            <span>VAE</span>
+            <span>成图显影</span>
           </span>
           <span className="cs-legend-chip">
             <SlotGlyphIcon slotType="MODEL_PIPE" size={12} />

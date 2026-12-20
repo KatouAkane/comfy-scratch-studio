@@ -1,5 +1,5 @@
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { browserDelay, chrome, chromeSocket } from './helpers/chromium.js';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -70,8 +70,6 @@ it('follows explicit conditioning inputs before a fallback prompt block', () => 
 });
 
 // No package download, remote driver or sandbox override. The test reports SKIP if no browser is installed.
-const chrome = ['/usr/bin/google-chrome','/usr/bin/chromium','/usr/bin/chromium-browser',
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(path => existsSync(path));
 const fixture = String.raw`
 import { PromptLibrary } from './src/client/scratch/PromptSnippetShelf.tsx';
 import { DanbooruTagEditor } from './src/client/scratch/DanbooruTagEditor.tsx';
@@ -170,6 +168,8 @@ async function run() {
     shell.style.width = capture+'px';
     const Slot=slots.get(capture===460?'sidebar.right.pane.tab':'main');
     flushSync(()=>view.render(<Slot/>));
+    await wait();
+    note('CAPTURE '+capture);
     return;
   }
   // Read back actual PNG pixels for each host; no viewport emulation or component CSS overrides.
@@ -203,8 +203,92 @@ async function run() {
       note('geometry '+phase);
       check(root.scrollWidth <= root.clientWidth, 'horizontal overflow ' + root.scrollWidth);
       check(!root.querySelector(modal), 'a drawer is open at rest');
+      if (compact) {
+        await click(hit('[data-aux-tab="simple"]'));
+        check(!root.querySelector('.cs-stage-host'), 'duplicate bottom stage');
+        const prompt = hit('.cs-simple-textarea');
+        check(prompt.clientHeight >= 4 * parseFloat(getComputedStyle(prompt).lineHeight), 'fourth line clipped');
+        check(prompt.value.match(/[\u4e00-\u9fff]/), 'default description should be Chinese');
+        check(root.querySelectorAll('.cs-run-btn:not(.cs-run-btn--split-idle)').length===1 &&
+          root.querySelectorAll('[data-action="run-generate"]').length===1, 'duplicate primary action');
+        await click(hit('[data-action="switch-to-blocks-mode"]'));
+        const layoutKeys = ['global','aux'].map(k=>'comfy-scratch.layout.'+k+'.v1');
+        const saved = layoutKeys.map(k=>localStorage.getItem(k));
+        for (const size of [340,599,780,1020,1280,460]) {
+          shell.style.width=size+'px';
+          await wait();
+          check(root.dataset.csViewMode==='blocks', 'blocks lost on resize to '+size);
+          check(root.scrollWidth<=size && hit('.cs-header-bar').getBoundingClientRect().height===44,
+            'invalid header at '+size+' (root '+root.scrollWidth+', height '+must('.cs-header-bar').getBoundingClientRect().height+')');
+          if (size<600) check(!root.querySelector('.cs-stage-host'), 'bottom stage at '+size);
+        }
+        check(layoutKeys.every((k,i)=>localStorage.getItem(k)===saved[i]), 'resize overwrote a layout key');
+        const surface=must('.cs-canvas-surface');
+        surface.scrollTop=surface.scrollHeight;
+        const scroll=surface.scrollTop;
+        flushSync(()=>store.openEnvDrawer({tab:'bootstrap'}));
+        await wait();
+        const cards=()=>shell.querySelectorAll('[data-pack-card]').length;
+        check(cards()===3,'default models');
+        const expand=must('[data-action="toggle-model-catalog"]');
+        await click(expand);
+        check(cards()===20 && must('[data-pack-cat="all"]'),'catalog did not expand');
+        await click(must('[data-pack-cat="anime_illustration"]'));
+        check(cards()>0 && cards()<20,'category ignored');
+        await click(expand);
+        check(cards()===3 && !shell.querySelector('[data-pack-cat]'),'failed to return to featured models');
+        const sheet=must('.cs-env-drawer .cs-drawer-body');
+        sheet.scrollTop=sheet.scrollHeight;
+        await click(hit('[data-env-tab="existing"]'));
+        check(sheet.scrollTop===0, 'new settings tab retained the previous offset');
+        await escape();
+        check(must('.cs-canvas-surface')===surface && surface.scrollTop===scroll,
+          'studio lost its scroll position '+scroll+' to '+surface.scrollTop);
+        await click(hit('[data-aux-tab="preview"]'));
+        shell.style.width='340px';await wait();
+        check(root.dataset.csViewMode==='preview','preview lost on resize');
+        shell.style.width=width+'px';await wait();
+        if (!must('.cs-preview-prompt').open) await click(hit('.cs-preview-prompt summary'));
+      }
+      if (!compact && !dark) {
+        const auxKey = 'comfy-scratch.layout.aux.v1', globalKey = 'comfy-scratch.layout.global.v1';
+        const previousAux = localStorage.getItem(auxKey);
+        check(JSON.parse(previousAux).auxTab==='preview', 'missing dock preference');
+        await click(hit('[data-action="switch-to-blocks-mode"]'));
+        for (const [pane, start, change] of [['palette',248,8],['stage',384,-8]]) {
+          const bar=hit('.cs-v-resizer--'+pane);
+          check(bar.parentElement.id===bar.getAttribute('aria-controls'), 'unbound divider');
+          const press=key=>flushSync(()=>bar.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true})));
+          press('ArrowRight');
+          check(Number(bar.getAttribute('aria-valuenow'))===start+change &&
+            JSON.parse(localStorage.getItem(globalKey))[pane+'Width']===start+change, 'divider key ignored');
+          press('Enter');
+          check(Number(bar.getAttribute('aria-valuenow'))===start, 'divider reset failed');
+        }
+        await click(hit('[data-action="toggle-palette-pane"]'));
+        const collapsed = localStorage.getItem(globalKey);
+        check(JSON.parse(collapsed).paletteCollapsed, 'desktop palette did not collapse');
+        shell.style.width='860px';await wait();
+        await click(hit('[data-action="toggle-palette-pane"]'));
+        const palette = must('.cs-palette-host--sheet-open');
+        await Promise.all(palette.getAnimations().map(animation => animation.finished));
+        hit('.cs-palette-host--sheet-open');
+        await escape();
+        check(!root.querySelector('.cs-palette-scrim'), 'scrim remained after closing palette');
+        shell.style.width='460px';await wait();
+        await click(hit('[data-aux-tab="simple"]'));
+        check(JSON.parse(localStorage.getItem(globalKey)).viewMode==='simple', 'wrong global key');
+        check(localStorage.getItem(auxKey)===previousAux, 'narrow desktop changed the dock preference');
+        shell.style.width=width+'px';await wait();
+      }
       hit('.cs-stage-host');
-      const ratios = [contrast('.cs-tier-btn--active'), contrast('.cs-run-btn')];
+      if (compact) await click(hit('[data-action="toggle-compute-menu"]'));
+      const ratios = [contrast(compact ? '.cs-compute-popover .cs-tier-btn--active' : '.cs-tier-btn--active')];
+      if (compact) {
+        ratios.push(contrast('.cs-vae-badge-inline'));
+        await click(hit('[data-action="toggle-compute-menu"]'));
+      }
+      ratios.push(contrast('.cs-run-btn'));
       if (compact) {
         ratios.push(contrast('.cs-compact-prompt textarea'));
         const active = must('.cs-compact-prompt textarea');
@@ -214,6 +298,18 @@ async function run() {
           'placeholder does not use the measured prompt ink');
       }
       metrics.push([phase, getComputedStyle(root).backgroundColor, ratios]);
+      if (compact && !dark) {
+        await click(hit('[data-aux-tab="simple"]'));
+        await click(hit('[data-action="coach-skip"]'));
+        await click(hit('[data-aux-tab="preview"]'));
+        await click(hit('[data-action="toggle-compute-menu"]'));
+        await click(must('[data-action="reopen-guided-tutorial"]'));
+        check(must('[data-coach-mark]').textContent.includes('1/5') && must('.cs-coach-target'),
+          'first step did not reopen from preview');
+        await click(hit('[data-action="coach-skip"]'));
+        check(!root.querySelector('[data-coach-mark]'),'guide did not dismiss');
+        await click(hit('[data-aux-tab="preview"]'));
+      }
       // Use actual drawer entry points and Escape listeners. No approval, run, or download is submitted.
       for (const [panel, open] of [
         ['.cs-env-drawer', () => store.openEnvDrawer()],
@@ -324,13 +420,14 @@ function note(text) { document.getElementById('status').textContent=text; }
 window.addEventListener('load',()=>run().catch(error=>note('FAIL '+phase+': '+error.message)), {once:true});
 `;
 
-it.skipIf(!chrome)('mounts actual client slots at 460x840 and 1200x840 in both DSH themes (requires Chrome)', () => {
+it.skipIf(!chrome)('mounts actual client slots at 460x840 and 1200x840 in both DSH themes (requires Chromium)', async () => {
   const bundle = buildSync({
     stdin: {contents:fixture, resolveDir:process.cwd(), loader:'tsx'}, bundle:true, write:false,
     format:'iife', platform:'browser', jsx:'automatic', target:'chrome124',
     define:{'process.env.NODE_ENV':'"production"'},
   }).outputFiles[0]!.text;
   const dir = mkdtempSync(join(tmpdir(),'comfy-dock-'));
+  let browser: Awaited<ReturnType<typeof chromeSocket>> | undefined;
   try {
     const file = join(dir,'index.html');
     // Size the DSH host, not the component. No app styles or browser metrics are overridden.
@@ -340,30 +437,43 @@ it.skipIf(!chrome)('mounts actual client slots at 460x840 and 1200x840 in both D
       '<script>window.addEventListener("error",e=>{document.getElementById("status").textContent="SCRIPT "+e.message+" line "+e.lineno});</script>' +
       '<script>' + bundle.replace(/<\/script/gi,'<\\/script') + '</script>';
     writeFileSync(file,html);
-    const args=['--headless','--disable-background-networking','--disable-dev-shm-usage','--no-first-run',
-      '--user-data-dir='+join(dir,'profile'),'--window-size=1440,1100'];
+    const chromeSession = browser = await chromeSocket(dir);
+    const { targetId } = await chromeSession.send('Target.createTarget', {url:'about:blank'});
+    const { sessionId } = await chromeSession.send('Target.attachToTarget',{targetId,flatten:true});
+    async function navigate(capture?: number) {
+      const suffix = capture ? '?capture=' + capture : '?verify';
+      await chromeSession.send('Page.navigate',{url:pathToFileURL(file).href+suffix},sessionId);
+      let outcome = '';
+      for (let attempt = 0; attempt < 650; attempt++) {
+        const response = await chromeSession.send('Runtime.evaluate', {
+          expression: "document.getElementById('status')?.textContent", returnByValue:true,
+        },sessionId);
+        const current = (response.result as {value?:unknown})?.value;
+        if (typeof current === 'string') outcome = current;
+        if (/^(FAIL |SCRIPT |PASS )/.test(outcome) || outcome === 'CAPTURE ' + capture) break;
+        await browserDelay(50);
+      }
+      return outcome;
+    }
     const captures:[number,string][]=[];
     for (const width of [460,1200]) {
-      const png=join(dir,'studio-'+width+'.png');
-      const shot=spawnSync(chrome!,[...args,'--virtual-time-budget=1250','--screenshot='+png,
-        pathToFileURL(file).href+'?capture='+width],{encoding:'utf8',timeout:18000});
-      if (shot.error) throw shot.error;
-      expect(shot.status,shot.stderr.slice(-900)).toBe(0);
-      const bytes=readFileSync(png);
+      expect(await navigate(width)).toBe('CAPTURE '+width);
+      const png = await chromeSession.send('Page.captureScreenshot', {
+        format:'png', captureBeyondViewport:false, clip:{x:0,y:0,width,height:840,scale:1},
+      },sessionId);
+      const bytes = Buffer.from(String(png.data ?? ''),'base64');
       expect(bytes.subarray(1,4).toString()).toBe('PNG');
+      expect([bytes.readUInt32BE(16),bytes.readUInt32BE(20)]).toEqual([width,840]);
       captures.push([width, 'data:image/png;base64,'+bytes.toString('base64')]);
     }
     // Keep only short diagnostics in CI; both profile and screenshots are disposable.
     const images = captures.map(([w,src])=>'<img hidden data-capture="'+w+'" src="'+src+'">').join('');
     writeFileSync(file,html.replace('<script>',()=>images+'<script>'));
-    const result = spawnSync(chrome!, [...args,'--virtual-time-budget=12000',
-      '--dump-dom',pathToFileURL(file).href], {encoding:'utf8',timeout:35000,maxBuffer:16*1024*1024});
-    if (result.error) throw result.error;
-    expect(result.status, result.stderr.slice(-900)).toBe(0);
-    const outcome = result.stdout.match(/<pre id="status">([^<]+)<\/pre>/)?.[1];
+    const outcome = await navigate();
     console.info('rendered studio: theme and contrast',outcome);
-    expect(outcome, result.stderr.slice(-600)).toMatch(/^PASS /);
+    expect(outcome).toMatch(/^PASS /);
   } finally {
-    rmSync(dir,{recursive:true,force:true,maxRetries:3});
+    try { await browser?.close(); }
+    finally { rmSync(dir,{recursive:true,force:true,maxRetries:10,retryDelay:175}); }
   }
 }, 85000);

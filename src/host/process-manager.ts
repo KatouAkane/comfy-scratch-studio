@@ -24,11 +24,28 @@ import {
   type ExecutionTrustContext,
   formatUrlOriginFromParts,
   resolveSafeLocalRealDirSync,
+  resolveSafeLocalRealFileSync,
   validateComfyBaseUrl,
   validateLocalFilesystemPath,
   verifyTrustedComfyLayout,
   verifyTrustedPythonInterpreter,
 } from './env-security.js';
+
+// Only startup configuration may pin executable paths. HTTP overrides and enrollment
+// records still undergo the normal digest checks, but cannot authorize new paths here.
+export function assertStaticLaunch(spec: Pick<ComfyLaunchSpec, 'cwd' | 'pythonCommand'>, trust?: ExecutionTrustContext) {
+  const root = trust?.hostConfiguredInstallDir && resolveSafeLocalRealDirSync(trust.hostConfiguredInstallDir);
+  const interpreter = trust?.hostConfiguredPythonPath && resolveSafeLocalRealFileSync(trust.hostConfiguredPythonPath);
+  const cwd = resolveSafeLocalRealDirSync(spec.cwd);
+  const python = resolveSafeLocalRealFileSync(spec.pythonCommand);
+  if (root && interpreter && cwd && python && python === interpreter) {
+    for (const suffix of ['', 'ComfyUI', 'ComfyUI-Installs/ComfyUI/ComfyUI']) {
+      if (resolveSafeLocalRealDirSync(path.join(root, suffix)) === cwd) return;
+    }
+  }
+  throw new EnvSecurityError('E_ENV_UNTRUSTED_ENTRYPOINT', 403,
+    '仅允许静态配置文件冷启。请在宿主启动配置中指定安装目录和解释器，或自行启动后连接。');
+}
 
 export type ProcessPriorityLevel = 'below_normal' | 'normal';
 
@@ -65,6 +82,7 @@ export interface ProcessManagerSettingsView {
   readonly comfySharedDir: string;
   readonly simulatorMode: SimulatorMode;
   readonly belowNormalPriority: boolean;
+  readonly staticColdStartOnly?: boolean;
   readonly hardwareProfile?: HardwareBackendProfile;
   readonly pythonExecPath?: string;
   readonly approvedRemoteComfyOrigin?: string;
@@ -1114,6 +1132,7 @@ export class ProcessManager {
         ...spec,
         args: ['-B', '-X', 'pycache_prefix=' + path.join(this.runtimeTempDir, 'pycache-' + randomUUID()), ...spec.args],
       };
+      if (this.settings.staticColdStartOnly) assertStaticLaunch(launchSpec, effectiveTrustContext);
       this.lastLaunchSpec = launchSpec;
       child = this.spawner(launchSpec);
       this.pinnedImpactChild = pinnedImpact ? child : null;

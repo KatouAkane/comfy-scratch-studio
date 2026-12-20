@@ -89,6 +89,12 @@ export async function serveEnvironmentRoutes(
     return;
   }
 
+  if (method === 'POST' && state.settings.staticColdStartOnly && pathname.startsWith(API_PREFIX + '/api/env/enroll/')) {
+    sendJson(res, 403, { ok: false, code: 'E_ENV_UNTRUSTED_ENTRYPOINT',
+      error: '仅允许静态配置文件冷启。请自行启动后连接，或在设置中关闭此限制。' });
+    return;
+  }
+
   if (method === 'POST' && pathname === `${API_PREFIX}/api/env/enroll/prepare`) {
     const body = await readJsonBody(req);
     if (!runtime.operatorEnrollmentManager) {

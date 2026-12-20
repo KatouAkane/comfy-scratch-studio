@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
 import type {
   LiveSketchFrameTag, LiveSketchMode, LiveSketchPhase, LiveSketchResult, LiveSketchState,
   OfferLiveSketchFrameRequest, OfferLiveSketchFrameResult,
@@ -39,7 +39,7 @@ interface BrowserSession {
   rank: number;
 }
 
-interface SketchView {
+export interface SketchView {
   readonly open: boolean;
   readonly starting: boolean;
   readonly mode: LiveSketchMode | null;
@@ -346,6 +346,8 @@ function readScope(store: StudioStore): SketchScope {
   };
 }
 
+const useIsomorphicLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect;
+
 export function useLiveSketch(store: StudioStore, snapshot: StudioStoreSnapshot) {
   const session = useMemo(() => new SketchSessionController({
     scope: () => readScope(store),
@@ -357,12 +359,12 @@ export function useLiveSketch(store: StudioStore, snapshot: StudioStoreSnapshot)
   }), [store]);
   const view = useSyncExternalStore(session.subscribe, session.getSnapshot, session.getSnapshot);
   const scope = readScope(store);
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     const unlisten = store.subscribeLiveSketch(session.receive);
     return () => { unlisten(); session.closePanel(); };
   }, [store, session]);
-  useLayoutEffect(() => { session.syncScope(); }, [session, scope.key]);
-  useLayoutEffect(() => {
+  useIsomorphicLayoutEffect(() => { session.syncScope(); }, [session, scope.key]);
+  useIsomorphicLayoutEffect(() => {
     if (snapshot.sseStatus === 'connected') void session.refreshActive();
   }, [session, snapshot.sseStatus]);
   return { session, view, gate: scope.gate, canPreview: scope.canPreview };

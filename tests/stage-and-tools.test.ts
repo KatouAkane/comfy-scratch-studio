@@ -894,7 +894,9 @@ describe('T005: Preview Stage, Option B Pop-out, Deadlock Recovery & DeepSeek Ag
     expect(toolviewKeys).toEqual([...COMFY_TOOLVIEW_KEYS].sort());
 
     // Confirm dark theme CSS selector covers toolview cards too
-    expect(COMFY_SCRATCH_BASE_CSS).toContain('body[data-ds-dark-theme] .cs-toolview-card');
+    expect(COMFY_SCRATCH_BASE_CSS.match(/data-ds-dark-theme/g)).toHaveLength(1);
+    expect(COMFY_SCRATCH_BASE_CSS).toMatch(/body\[data-ds-dark-theme\] \.cs-studio-root\{[^}]*--cs-text-primary:/);
+    expect(COMFY_SCRATCH_BASE_CSS.split('.cs-toolview-card{')[1]?.split('}')[0]).toContain('--cs-tv-text:var(--cs-ink');
   });
 
   it('closes black-box test report findings D1-D9 and V1 (AST/models render, truncation marker, tokenized/tri-state LoRA search, backend truth, VRAM purge delta, idempotent preset)', async () => {

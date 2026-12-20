@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { UiIcon } from './UiIcons.js';
 
 export interface OnboardingCoachMarkProps {
@@ -12,28 +12,28 @@ export interface OnboardingCoachMarkProps {
 
 const COACH_STEPS = [
   {
-    title: '① 先用「简易模式」10 秒出第一张图',
-    body: '不用懂任何节点参数：选一个风格预设、点一下「一键试试」场景词，按 Ctrl+Enter 或点右上「开始出图」就能看效果。',
+    title: '选一个场景',
+    body: '在简易页选择风格和场景，点顶栏「开始出图」。离线演练只展示流程。',
     actionLabel: null,
   },
   {
-    title: '② 开启「积木讲解」，用大白话看懂整条链路',
-    body: '点击下方按钮切到积木画布并自动开启讲解：每块积木都会出现通俗别名、一句话职责和「?」小百科，告诉你它到底管什么。',
+    title: '看看积木各管什么',
+    body: '点「带讲解展开积木」进入画布。展开一块积木，点问号查看用途。',
     actionLabel: '带讲解展开积木',
   },
   {
-    title: '③ 点开积木改参数，不懂就点「?」气泡',
-    body: '默认只展开提示词与关键块；点任意积木头部即可展开细调，参数旁的小「?」会用人话解释调大/调小后的画面变化。',
+    title: '展开积木，试着改光线',
+    body: '展开提示词积木，把暮色改成清晨。参数旁的问号会说明调整后的效果。',
     actionLabel: null,
   },
   {
-    title: '④ 从「积木箱」或链尾虚影学着加新功能',
-    body: '积木按「模型 / LoRA / 提示词 / 采样 / 解码」分色；只有同颜色同形状的插槽才能拼上，拼错了会自动弹开提醒，放心试不怕炸。',
+    title: '从积木箱添加功能',
+    body: '点选积木，或把它拖到匹配的插槽。小窗可从「画布工具」打开积木箱。',
     actionLabel: '打开积木箱看看',
   },
   {
-    title: '⑤ 挑战 5 关实战小练习（从入门到毕业）',
-    body: '想真正上手拼工作流？点下方打开内置 5 关互动练习：每关载入一道真实小残局，按提示修好就会自动打勾「已通过」！',
+    title: '继续练习',
+    body: '五关练习单独记录进度。打开练习后，按提示修复每个工作流。',
     actionLabel: '打开 5 关实战练习',
   },
 ] as const;
@@ -50,6 +50,34 @@ export function OnboardingCoachMark({
   onOpenQuests,
 }: OnboardingCoachMarkProps): React.ReactElement | null {
   const [stepIndex, setStepIndex] = useState(0);
+  const card = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!visible) { setStepIndex(0); return; }
+    const root = card.current?.closest('.cs-studio-root');
+    if (!root) return;
+    const prompt = '[data-block-kind="prompt_positive"] .cs-block-title';
+    const targets = [
+      ['.cs-simple-starters', prompt],
+      ['[data-action="learn-blocks-guided"]', prompt],
+      [prompt, '[data-action="switch-to-blocks-mode"]'],
+      ['.cs-palette-title', '[data-action="toggle-palette-pane"]', '.cs-canvas-tools summary'],
+      ['[data-action="toggle-compute-menu"]'],
+    ][stepIndex] ?? [];
+    let target: Element | undefined;
+    const highlight = () => {
+      target?.classList.remove('cs-coach-target');
+      target = targets.map(selector => root.querySelector(selector))
+        .find((node): node is Element => !!node?.getClientRects().length);
+      target?.classList.add('cs-coach-target');
+    };
+    highlight();
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(highlight);
+    observer?.observe(root);
+    return () => {
+      observer?.disconnect();
+      target?.classList.remove('cs-coach-target');
+    };
+  }, [visible, stepIndex]);
   if (!visible) return null;
   const step = COACH_STEPS[stepIndex] ?? COACH_STEPS[0];
   const isLast = stepIndex >= COACH_STEPS.length - 1;
@@ -69,11 +97,11 @@ export function OnboardingCoachMark({
   };
 
   return (
-    <aside className="cs-coach-card" data-coach-mark="true" aria-label="新手互动教学">
+    <aside ref={card} className="cs-coach-card" data-coach-mark="true" aria-label="五步新手引导">
       <div className="cs-coach-head">
         <span className="cs-coach-pill">
           <UiIcon name="graduation" size={11} />
-          <span>互动教学 {stepIndex + 1}/{COACH_STEPS.length}</span>
+          <span>新手引导 {stepIndex + 1}/{COACH_STEPS.length}</span>
         </span>
         <button
           type="button"

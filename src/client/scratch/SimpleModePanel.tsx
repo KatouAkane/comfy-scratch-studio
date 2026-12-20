@@ -8,6 +8,7 @@ import {
 import { getActiveChainIds, type StudioStore } from '../store/index.js';
 import { formatDiagnosticForUi, stripLeadingEmoji } from './display-copy.js';
 import { QUICK_PRESET_ORDER, type StudioSnapshot } from './TemplateLibraryPanel.js';
+import { NOVICE_PROMPT_STARTERS, sceneText } from './novice-scenes.js';
 import { UiIcon } from './UiIcons.js';
 
 const HARDWARE_TIER_ORDER: readonly HardwareTierId[] = [
@@ -43,24 +44,6 @@ const ASPECT_PRESETS: readonly { readonly id: string; readonly label: string; re
   { id: '4:3', label: '4:3 画报', w: 1280, h: 960 },
 ];
 
-const NOVICE_PROMPT_STARTERS: readonly { readonly label: string; readonly tagsPrompt: string; readonly naturalPrompt: string }[] = [
-  {
-    label: '日系海边少女',
-    tagsPrompt: 'masterpiece, best quality, 1girl, seaside boardwalk, golden hour sunset, summer wind, white dress, soft watercolor lighting',
-    naturalPrompt: '海边夕阳下的少女，微风吹动白色连衣裙与发丝，柔和的金色逆光与清澈海面，电影级浅景深',
-  },
-  {
-    label: '电影质感夜景',
-    tagsPrompt: 'masterpiece, best quality, cinematic rain night street, warm lantern glow, wet pavement reflection, atmospheric depth',
-    naturalPrompt: '雨后夜晚的温暖街角，橱窗与路灯在湿润路面上映出柔和倒影，自然胶片质感与空气纵深',
-  },
-  {
-    label: '柔光水彩插画',
-    tagsPrompt: 'masterpiece, best quality, delicate watercolor illustration, quiet sunlit library, floating dust motes, warm pastel palette',
-    naturalPrompt: '午后阳光斜照进安静的木质书房，柔和水彩笔触与空气中的微尘光斑，轻小说插画氛围',
-  },
-];
-
 /**
  * Novice-friendly 3-step Simple Mode canvas (Step 1 Style Preset -> Step 2 Prompt & Aspect -> Step 3 Generate).
  * Hides the full Scratch block stack until the user clicks "展开积木".
@@ -81,16 +64,17 @@ export function SimpleModePanel({
     ? formatDiagnosticForUi(blockErrors[0], snapshot.health.gpuLabel)
     : null;
   const rawVal = promptBinding?.value ?? '';
-  const [draft, setDraft] = useState(rawVal);
+  const displayValue = sceneText.get(rawVal) ?? rawVal;
+  const [draft, setDraft] = useState(displayValue);
   const echoRef = useRef(rawVal);
   const composingRef = useRef(false);
 
   useEffect(() => {
     if (rawVal !== echoRef.current) {
       echoRef.current = rawVal;
-      setDraft(rawVal);
+      setDraft(displayValue);
     }
-  }, [rawVal]);
+  }, [rawVal, displayValue]);
 
   const commitPrompt = (nextRaw: string) => {
     if (!promptBinding || !promptBinding.editable) return;
@@ -121,7 +105,7 @@ export function SimpleModePanel({
         <div className="cs-simple-head">
           <div>
             <h2 className="cs-simple-title">简易出图模式</h2>
-            <p className="cs-simple-sub">选风格 → 写画面（或点一键示例）→ 出图；想学原理可随时带讲解展开积木。</p>
+            <p className="cs-simple-sub">选好风格，描述画面，再点顶部的「开始出图」。</p>
           </div>
           <div className="cs-simple-head-actions">
             {onLearnBlocksGuided && (
@@ -129,7 +113,7 @@ export function SimpleModePanel({
                 type="button"
                 className="cs-toolbar-btn cs-toolbar-btn--active"
                 data-action="learn-blocks-guided"
-                title="切换到积木画布并自动开启大白话讲解与 5 步互动教学"
+                title="打开积木画布，查看每块积木的中文讲解"
                 onClick={onLearnBlocksGuided}
               >
                 <UiIcon name="graduation" size={12} />
@@ -229,7 +213,7 @@ export function SimpleModePanel({
             <span className="cs-simple-step-num">2</span>
             <strong>你想画什么？</strong>
             <span className="cs-simple-hint">
-              {promptBinding?.tags ? '点下方场景示例一键填入，或用逗号写英文画面词' : '直接用中文或英文写主体、光影与氛围'}
+              {promptBinding?.tags ? '选一个场景，或用逗号分隔画面关键词' : '描述主体、光线和氛围'}
             </span>
           </div>
           {promptBinding?.editable && (
@@ -243,7 +227,7 @@ export function SimpleModePanel({
                   data-starter-prompt={s.label}
                   onClick={() => {
                     const text = promptBinding.tags ? s.tagsPrompt : s.naturalPrompt;
-                    setDraft(text);
+                    setDraft(s.naturalPrompt);
                     commitPrompt(text);
                   }}
                 >
@@ -254,7 +238,7 @@ export function SimpleModePanel({
           )}
           <textarea
             className="cs-simple-textarea"
-            rows={compact ? 3 : 5}
+            rows={4}
             aria-label="简易模式画面提示词"
             placeholder="描述你想生成的画面主体、光影、材质与氛围…"
             readOnly={!promptBinding?.editable}
@@ -265,7 +249,7 @@ export function SimpleModePanel({
               commitPrompt(e.currentTarget.value);
             }}
             onBlur={() => {
-              if (!composingRef.current) setDraft(echoRef.current);
+              if (!composingRef.current) setDraft(sceneText.get(echoRef.current) ?? echoRef.current);
             }}
             onChange={(e) => {
               const next = e.currentTarget.value;
@@ -273,6 +257,12 @@ export function SimpleModePanel({
               if (!composingRef.current) commitPrompt(next);
             }}
           />
+          {displayValue !== rawVal && (
+            <details className="cs-simple-hint">
+              <summary>查看英文生图词</summary>
+              <p>{rawVal}</p>
+            </details>
+          )}
           <div className="cs-simple-controls-row">
             <div className="cs-simple-ctrl-group">
               <span className="cs-simple-ctrl-label">画幅比例</span>
@@ -319,22 +309,10 @@ export function SimpleModePanel({
         {/* Step 3: Action Footer */}
         <section className="cs-simple-footer">
           <div className="cs-simple-meta">
-            <span className="cs-env-chip cs-env-chip--ok" title="VAE Tiled 512/64 分块解码已自动锁定，防止 8GB 显存溢出">防爆显存已锁定</span>
-            <span className="cs-simple-hint">当前画幅 {curW}×{curH} · 按 Ctrl+Enter 直接出图</span>
+            <span className="cs-env-chip cs-env-chip--ok" title="分块显影可降低显存峰值">分块显影已开启</span>
+            <span className="cs-simple-hint">当前画幅 {curW}×{curH} · 按 Ctrl+Enter 或点顶栏出图</span>
           </div>
-          {!compact && (
-            <div className="cs-simple-cta-row">
-              <button
-                type="button"
-                className="cs-run-btn cs-run-btn--ready"
-                disabled={snapshot.isSubmitting || !compiled.ok}
-                onClick={() => void store.submitGenerate('normal')}
-              >
-                <UiIcon name="play" size={12} />
-                <span>{snapshot.isSubmitting ? '提交中…' : '立即开始出图'}</span>
-              </button>
-            </div>
-          )}
+
         </section>
       </div>
     </div>

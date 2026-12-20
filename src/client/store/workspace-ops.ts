@@ -1296,7 +1296,9 @@ export function formatCollapsedBlockSummary(
               : prep === 'lineart_anime'
                 ? '动漫线稿'
                 : '原图直传';
-      return `${prepShort} · ${Number(block.params.strength ?? 0.85).toFixed(2)}`;
+      const image = String(block.params.imagePath ?? '').trim().split(/[\\/]/).pop();
+      const model = String(block.params.controlNetName ?? '').trim().split(/[\\/]/).pop();
+      return [prepShort, Number(block.params.strength ?? 0.85).toFixed(2), image, model].filter(Boolean).join(' · ');
     }
     case 'detailer_face_refine': {
       const mode = String(block.params.engineMode ?? 'zero_sampler_enhance');

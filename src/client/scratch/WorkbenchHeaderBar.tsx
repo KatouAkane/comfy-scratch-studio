@@ -1,14 +1,10 @@
-import React, { useState } from 'react';
-import {
-  HARDWARE_TIER_PRESETS,
-  QUICK_STYLE_PRESETS,
-  type HardwareTierId,
-} from '../../shared/index.js';
+import React from 'react';
+import { HARDWARE_TIER_PRESETS, type HardwareTierId } from '../../shared/index.js';
 import type { StudioStore } from '../store/index.js';
-import { stripEmoji, stripLeadingEmoji } from './display-copy.js';
-import { QUICK_PRESET_ORDER, type StudioSnapshot } from './TemplateLibraryPanel.js';
+import { type StudioSnapshot } from './TemplateLibraryPanel.js';
 import type { WorkbenchPrimaryTab, WorkbenchViewMode } from './workbench-layout.js';
 import { UiIcon } from './UiIcons.js';
+import { HeaderPresetMenu } from './HeaderPresetMenu.js';
 
 const HARDWARE_TIER_ORDER: readonly HardwareTierId[] = [
   'safe_720p',
@@ -17,6 +13,8 @@ const HARDWARE_TIER_ORDER: readonly HardwareTierId[] = [
 ];
 
 export interface WorkbenchHeaderBarProps {
+  readonly theme?: { dark: boolean; toggle: () => void };
+  readonly onShowPreview?: () => void;
   readonly mode: 'right-dock' | 'main-wide' | 'fullscreen';
   readonly store: StudioStore;
   readonly snapshot: StudioSnapshot;
@@ -47,16 +45,6 @@ export interface WorkbenchHeaderBarProps {
   readonly onToggleFullscreen?: () => void;
 }
 
-function getActivePresetLabel(snapshot: StudioSnapshot): string {
-  const pid = snapshot.activePresetId;
-  if (pid && pid in QUICK_STYLE_PRESETS) {
-    return stripLeadingEmoji(QUICK_STYLE_PRESETS[pid as keyof typeof QUICK_STYLE_PRESETS].labelZh);
-  }
-  const custom = snapshot.customPresets.find((c) => c.presetId === pid);
-  if (custom) return `★ ${custom.labelZh}`;
-  return '自定义工作流';
-}
-
 /**
  * Single-row 44px desktop top bar (NO left activity rail).
  * Left: Segmented view switcher (工坊 | 模板库 | 画廊 | 导演板 | 批扫)
@@ -64,7 +52,7 @@ function getActivePresetLabel(snapshot: StudioSnapshot): string {
  * Right: Run state machine split button, Ctrl+K command palette, Compute popover, and Settings button
  */
 export function WorkbenchHeaderBar({
-  mode,
+  mode, theme, onShowPreview,
   store,
   snapshot,
   activeTier,
@@ -93,15 +81,23 @@ export function WorkbenchHeaderBar({
   onToggleFullscreen,
 }: WorkbenchHeaderBarProps): React.ReactElement {
   const { workspace, compiled, health, jobs } = snapshot;
-  const [presetMenuOpen, setPresetMenuOpen] = useState(false);
-  const [saveInlineOpen, setSaveInlineOpen] = useState(false);
-  const [draftTitle, setDraftTitle] = useState('');
-  const [saveBusy, setSaveBusy] = useState(false);
-
   const blockErrorCount = compiled.diagnostics.filter((d) => d.severity === 'BLOCK').length;
   const warnCount = compiled.diagnostics.filter((d) => d.severity === 'WARN').length;
   const isSimulator = health.simulatorMode !== 'disabled';
-  const gpuShort = health.gpuLabel ?? (isSimulator ? '多卡仿真沙盒' : '本地 GPU');
+  const gpu = health.gpuLabel ?? '';
+  const gpuShort = isSimulator ? '离线演练' : gpu || '显卡未检测';
+  const model = gpu.match(/(?:RTX|GTX)\s*\d{4}(?:\s*Ti)?/i)?.[0];
+  const memory = gpu.match(/(\d+(?:\.\d+)?)\s*Gi?B?\b/i)?.[1];
+  const gpuBrief = model ? [model, memory ? memory + 'GB' : ''].filter(Boolean).join(' · ') : gpuShort;
+  const connected = !isSimulator && ['ready_idle', 'executing'].includes(health.backendState);
+  const status = isSimulator ? '离线演练' : connected ? gpuBrief
+    : ['starting', 'restarting'].includes(health.backendState) ? '启动中' : '未连接';
+  const themeButton = theme && (
+    <button type="button" className="cs-toolbar-btn cs-app-theme" onClick={theme.toggle}
+      aria-label={theme.dark ? '切换浅色' : '切换深色'} title={theme.dark ? '切换浅色' : '切换深色'}>
+      {theme.dark ? '浅色' : '深色'}
+    </button>
+  );
 
   // Run state machine resolution: Running -> Queued -> Ready
   const runningJob = jobs.find((j) => j.status === 'running' || j.status === 'submitting') ?? null;
@@ -129,29 +125,20 @@ export function WorkbenchHeaderBar({
       : null;
   const activeSweep = snapshot.sweep.activeSweep?.status === 'running' ? snapshot.sweep.activeSweep : null;
 
-  const presetLabel = getActivePresetLabel(snapshot);
+  const taskName = activeBootstrap ? '部署' : activeTraining ? '训练' : activeSweep ? '批量' : '';
+  const taskProgress = activeBootstrap ? Math.round(activeBootstrap.overallPercent) + '%'
+    : activeTraining ? (activeTraining.totalSteps > 0
+        ? Math.round(activeTraining.progressStep / activeTraining.totalSteps * 100) + '%' : '准备中')
+    : activeSweep ? activeSweep.completedCount + '/' + activeSweep.totalCells : '';
+
   const isCspackReview = Boolean(
     snapshot.storyboard?.tabs.some(
       (t) => t.tabId === snapshot.storyboard?.activeTabId && t.importReview === 'cspack',
     ),
   );
 
-  const handleSaveInline = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const t = draftTitle.trim();
-    if (!t) return;
-    setSaveBusy(true);
-    const res = await store.saveCurrentAsCustomPreset({ labelZh: t });
-    setSaveBusy(false);
-    if (res.ok) {
-      setDraftTitle('');
-      setSaveInlineOpen(false);
-      setPresetMenuOpen(false);
-    }
-  };
-
   return (
-    <header className="cs-header-bar cs-header-bar--wave1">
+    <header className="cs-header-bar cs-header-bar--wave1" data-task={activeBootstrap || activeTraining || activeSweep || runningJob || firstQueued || blockErrorCount ? "true" : undefined}>
       {/* LEFT: Segmented Workspace Switcher (NO left activity rail) */}
       <div className="cs-header-left">
         <nav className="cs-nav-seg" aria-label="主工作区视图切换">
@@ -207,113 +194,7 @@ export function WorkbenchHeaderBar({
           </button>
         </nav>
 
-        {/* Compact Preset Quick-Picker Pill (replaces permanent 13-card strip; 0px height overhead at rest) */}
-        <details
-          className="cs-preset-dropdown"
-          open={presetMenuOpen}
-          onToggle={(e) => setPresetMenuOpen((e.currentTarget as HTMLDetailsElement).open)}
-        >
-          <summary className="cs-pill cs-pill--action cs-preset-pill-summary" title="切换预设或保存自定义模板">
-            <UiIcon name="sparkle" size={11} />
-            <span className="cs-preset-pill-name">{presetLabel}</span>
-            <UiIcon name="chevron-down" size={10} />
-          </summary>
-          <div className="cs-preset-popover" role="menu" aria-label="快捷预设列表">
-            <div className="cs-preset-pop-head">
-              <span>快速切换预设</span>
-              <button
-                type="button"
-                className="cs-simple-link"
-                onClick={() => {
-                  setPresetMenuOpen(false);
-                  if (snapshot.env.open) store.closeEnvDrawer();
-                  onSelectPrimaryTab('templates');
-                }}
-              >
-                打开完整模板库 →
-              </button>
-            </div>
-            <div className="cs-preset-pop-list">
-              {QUICK_PRESET_ORDER.map((presetId) => {
-                const meta = QUICK_STYLE_PRESETS[presetId];
-                const active = snapshot.activePresetId === presetId;
-                return (
-                  <button
-                    key={presetId}
-                    type="button"
-                    data-preset-card={presetId}
-                    className={`cs-preset-pop-item ${active ? 'cs-preset-pop-item--active' : ''}`}
-                    onClick={() => {
-                      store.applyQuickPreset(presetId);
-                      setPresetMenuOpen(false);
-                    }}
-                  >
-                    <strong>{stripLeadingEmoji(meta.labelZh)}</strong>
-                    <span>{stripEmoji(meta.summaryZh)}</span>
-                  </button>
-                );
-              })}
-              {snapshot.customPresets.map((custom) => {
-                const active = snapshot.activePresetId === custom.presetId;
-                return (
-                  <button
-                    key={custom.presetId}
-                    type="button"
-                    data-preset-card={custom.presetId}
-                    className={`cs-preset-pop-item ${active ? 'cs-preset-pop-item--active' : ''}`}
-                    onClick={() => {
-                      store.applyCustomPreset(custom.presetId);
-                      setPresetMenuOpen(false);
-                    }}
-                  >
-                    <strong>
-                      {custom.labelZh} <span className="cs-preset-custom-pill">★ 自定义</span>
-                    </strong>
-                    <span>{stripEmoji(custom.summaryZh)}</span>
-                  </button>
-                );
-              })}
-            </div>
-            <div className="cs-preset-pop-foot">
-              {!saveInlineOpen ? (
-                <button
-                  type="button"
-                  data-action="open-save-preset"
-                  className="cs-toolbar-btn"
-                  onClick={() => setSaveInlineOpen(true)}
-                >
-                  <UiIcon name="plus" size={11} />
-                  <span>存为自定义模板</span>
-                </button>
-              ) : (
-                <form className="cs-preset-save-row" onSubmit={(e) => void handleSaveInline(e)}>
-                  <input
-                    type="text"
-                    className="cs-preset-save-input"
-                    placeholder="模板名称"
-                    value={draftTitle}
-                    onChange={(e) => setDraftTitle(e.target.value)}
-                    disabled={saveBusy}
-                  />
-                  <button type="submit" className="cs-preset-save-btn cs-preset-save-btn--primary" disabled={saveBusy}>
-                    保存
-                  </button>
-                </form>
-              )}
-              <button
-                type="button"
-                className="cs-toolbar-btn"
-                onClick={() => {
-                  setPresetMenuOpen(false);
-                  void store.recipe();
-                }}
-              >
-                <UiIcon name="download" size={11} />
-                <span>导出 .csrecipe.json</span>
-              </button>
-            </div>
-          </div>
-        </details>
+        <HeaderPresetMenu store={store} snapshot={snapshot} onSelectPrimaryTab={onSelectPrimaryTab} />
       </div>
 
       {/* CENTER: Gate Mode + 3-Tier Switcher + Simulator Light Hint + Active Long-Task Capsule */}
@@ -375,23 +256,24 @@ export function WorkbenchHeaderBar({
           })}
         </div>
 
-        {isSimulator && (
-          <button
-            type="button"
-            className="cs-sim-hint-pill"
-            data-simulator-hint="true"
-            title="当前未连接本地真实 ComfyUI 引擎，出图仅演示流程。点击前往设置接入本地整合包"
-            onClick={() => store.openEnvDrawer({ tab: 'existing' })}
-          >
-            <span className="cs-dot cs-dot--executing" />
-            <span className="cs-sim-hint-text">仿真模式 · 不会生成真实图片</span>
-          </button>
-        )}
+        <button type="button" className="cs-sim-hint-pill" aria-label={status + " · 打开环境设置"} data-simulator-hint={isSimulator} data-connected={connected}
+          title={isSimulator ? '仿真模式 · 不会生成真实图片' : gpuShort}
+          onClick={() => store.openEnvDrawer({ tab: 'existing' })}>
+          <span className={connected ? 'cs-dot cs-dot--ready_idle' : 'cs-dot'} />
+          <span className="cs-sim-hint-text">{status}</span>
+          {connected && <span className="cs-status-short">已连接</span>}
+        </button>
+      </div>
 
+      {/* RIGHT: Run State Machine Button + Ctrl+K + Compute Popover + Settings */}
+      <div className="cs-header-right">
+        {themeButton}
         {(activeBootstrap || activeTraining || activeSweep) && (
           <button
             type="button"
             className="cs-pill cs-pill--action cs-task-capsule"
+            title={taskName + ' ' + taskProgress}
+            aria-label={'查看' + taskName + '进度 ' + taskProgress}
             onClick={() => {
               if (activeBootstrap) store.openEnvDrawer({ tab: 'bootstrap' });
               else if (activeTraining) store.openTrainingDrawer();
@@ -399,20 +281,15 @@ export function WorkbenchHeaderBar({
             }}
           >
             <UiIcon name="activity" size={11} />
-            <span>
-              {activeBootstrap
-                ? `部署 ${Math.round(activeBootstrap.overallPercent)}%`
-                : activeTraining
-                  ? `炼丹 ${activeTraining.totalSteps > 0 ? Math.round((activeTraining.progressStep / activeTraining.totalSteps) * 100) : 0}%`
-                  : `批扫 ${activeSweep!.completedCount}/${activeSweep!.totalCells}`}
-            </span>
+            <span>{taskName}<span className="cs-task-detail"> {taskProgress}</span></span>
           </button>
         )}
-      </div>
-
-      {/* RIGHT: Run State Machine Button + Ctrl+K + Compute Popover + Settings */}
-      <div className="cs-header-right">
-        <div className="cs-run-group" ref={runMenuRef}>
+        {jobs.length > 0 && onShowPreview && (
+          <button type="button" className="cs-icon-head-btn" aria-label="查看任务预览" title="查看任务预览" onClick={onShowPreview}>
+            <UiIcon name="image" size={14} />
+          </button>
+        )}
+        {!snapshot.env.open && primaryTab === 'studio' && <div className="cs-run-group" ref={runMenuRef}>
           {!compiled.ok ? (
             <button
               type="button"
@@ -421,29 +298,30 @@ export function WorkbenchHeaderBar({
               onClick={() => store.fixGuardrails()}
             >
               <UiIcon name="wrench" size={12} />
-              <span>{blockErrorCount} 项红线冲突 · 一键修复</span>
+              <span><span className="cs-run-detail">{blockErrorCount} 项冲突 · </span>一键修复</span>
             </button>
           ) : runningJob ? (
             <button
               type="button"
               data-action="cancel-running-job"
               className="cs-run-btn cs-run-btn--running"
-              title="点击中止当前渲染任务 (Esc)"
+              title={(runningStepText ?? '') + ' · 取消当前任务 (Esc)'}
+              aria-label={'取消当前任务 · ' + runningStepText}
               onClick={() => void store.cancelJob(runningJob.jobId)}
             >
               <UiIcon name="stop" size={11} />
-              <span>{runningStepText} · 取消</span>
+              <span><span className="cs-run-detail">{runningStepText} · </span>取消</span>
             </button>
           ) : firstQueued ? (
             <button
               type="button"
               data-action="cancel-queued-job"
               className="cs-run-btn cs-run-btn--warn"
-              title="点击取消排队任务"
+              title={'取消排队任务 · 共 ' + queuedJobs.length + ' 项'}
               onClick={() => void store.cancelJob(firstQueued.jobId)}
             >
               <UiIcon name="clock" size={11} />
-              <span>排队 #{queuedJobs.length} · 取消</span>
+              <span><span className="cs-run-detail">排队 #{queuedJobs.length} · </span>取消</span>
             </button>
           ) : (
             <div className="cs-run-split">
@@ -485,7 +363,7 @@ export function WorkbenchHeaderBar({
               >
                 <UiIcon name="dice" size={13} />
                 <span className="cs-compute-pop-text">
-                  <strong>同词四连抽（Seed ×4）</strong>
+                  <strong>同一描述生成四张图</strong>
                   <span>串行自动换 4 个随机种子并生成对比网格</span>
                 </span>
               </button>
@@ -537,7 +415,7 @@ export function WorkbenchHeaderBar({
               </button>
             </div>
           )}
-        </div>
+        </div>}
 
         {/* Ctrl+K Command Palette Shortcut */}
         <button
@@ -565,12 +443,53 @@ export function WorkbenchHeaderBar({
             >
               <UiIcon name="sliders" size={13} />
             </summary>
-            <div className="cs-compute-popover" role="menu">
+            <div className="cs-compute-popover" role="menu" onClick={event => {
+              if ((event.target as Element).closest('button')) event.currentTarget.closest('details')?.removeAttribute('open');
+            }}>
               <div className="cs-compute-pop-head">
                 <span className="cs-compute-pop-gpu">{gpuShort}</span>
-                <span className="cs-vae-badge-inline">防爆显存保护</span>
+                <span className="cs-vae-badge-inline">分块显影已开启</span>
               </div>
 
+              {themeButton}
+              {health.simulatorMode === 'rx9070xt_twin' &&
+                !snapshot.env.bannerDismissed &&
+                (health.hasExistingLocalDistro || health.canBootstrapLocalGpu) && (
+                  <div className="cs-env-guidance-banner" data-testid="env-guidance-banner">
+                    <div className="cs-env-guidance-text">
+                      <UiIcon name={health.hasExistingLocalDistro ? 'folder' : 'cpu'} size={14} />
+                      {health.hasExistingLocalDistro ? (
+                        <span>检测到本机已安装 ComfyUI，点「立即接入」可直接复用现有模型出图，无需重新下载</span>
+                      ) : (
+                        <span>
+                          检测到本机显卡 <strong>{health.gpuLabel ?? '可用独显'}</strong>，可一键部署本地生图引擎
+                        </span>
+                      )}
+                    </div>
+                    <div className="cs-env-guidance-actions">
+                      <button
+                        type="button"
+                        data-action="banner-open-env"
+                        className="cs-pill cs-pill--action cs-pill--env-cta"
+                        onClick={() =>
+                          store.openEnvDrawer({
+                            tab: health.hasExistingLocalDistro ? 'existing' : 'bootstrap',
+                          })
+                        }
+                      >
+                        {health.hasExistingLocalDistro ? '立即接入' : '查看部署方案'}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="关闭环境提示条"
+                        className="cs-env-banner-close"
+                        onClick={() => store.dismissEnvBanner()}
+                      >
+                        <UiIcon name="close" size={12} />
+                      </button>
+                    </div>
+                  </div>
+                )}
               {/* Cohesive Group 1: Quality Tier & Run Cadence (always reachable on narrow widths) */}
               <div className="cs-compute-pop-group">
                 <span className="cs-compute-pop-label">清晰度与出图节奏</span>
@@ -579,7 +498,7 @@ export function WorkbenchHeaderBar({
                     <button
                       key={`pop-${tierId}`}
                       type="button"
-                      className={`cs-toolbar-btn ${activeTier === tierId ? 'cs-toolbar-btn--active' : ''}`}
+                      className={`cs-toolbar-btn ${activeTier === tierId ? 'cs-toolbar-btn--active cs-tier-btn--active' : ''}`}
                       onClick={() => store.setHardwareTier(tierId)}
                     >
                       {tierId === 'safe_720p' ? '快速 720p' : tierId === 'balanced_864p' ? '均衡 864p' : '高清 1080p'}
@@ -629,7 +548,7 @@ export function WorkbenchHeaderBar({
                   >
                     <UiIcon name="sparkle" size={13} />
                     <span className="cs-compute-pop-text">
-                      <strong>5 步互动新手引导</strong>
+                      <strong>5 步新手引导</strong>
                       <span>手把手从简易出图过渡到自己拼积木</span>
                     </span>
                   </button>

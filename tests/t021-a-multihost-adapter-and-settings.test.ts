@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -252,6 +252,59 @@ describe('T021-A: Multi-host ComfyHostAdapter, Redacted Settings API & ClientRun
     expect(sseRes.writableEnded).toBe(true);
     expect(harness.getHandler()).toBeNull();
     expect(harness.getTools().length).toBe(0);
+  });
+
+  it('persists static-only cold start and gates every enrollment step before issuing credentials', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'comfy-static-'));
+    tempDirs.push(root);
+    const stateDir = path.join(root, 'state');
+    const fallbackSharedDir = path.join(root, 'shared');
+    const token = 'isolated-test-token';
+    const harness = createStandaloneMockAdapter({ stateDir, fallbackSharedDir, expectedToken: token });
+    const mounted = mountComfyScratchHost(harness.adapter, { runtimeTempDir: path.join(root, 'runtime') });
+    const post = async (route: string, data: Record<string, unknown>) => {
+      const res = createMockResponse();
+      await harness.getHandler()!(createMockRequest('POST', '/comfy-scratch/api/' + route,
+        { [COMFY_SCRATCH_AUTH_TOKEN_HEADER]: token }, data), res as unknown as ServerResponse);
+      return { status: res.statusCode, body: JSON.parse(res.chunks.join('')) };
+    };
+    try {
+      expect(harness.adapter.storage.readSettings().staticColdStartOnly).toBe(false);
+      const portable = path.join(root, 'portable');
+      const code = path.join(portable, 'ComfyUI');
+      await mkdir(path.join(code, 'comfy'), { recursive: true });
+      await mkdir(path.join(code, 'models'));
+      await writeFile(path.join(code, 'main.py'), 'import folder_paths\nimport server\nimport execution\nimport nodes\n');
+      for (const file of ['comfy/__init__.py', 'execution.py', 'nodes.py', 'server.py', 'folder_paths.py']) {
+        await writeFile(path.join(code, file), '# synthetic fixture\n');
+      }
+      const prepare = await post('env/enroll/prepare', { comfyInstallDir: portable });
+      expect(prepare).toMatchObject({ status: 200, body: { ok: true, ticket: { ticketId: expect.any(String) } } });
+      const { ticketId } = prepare.body.ticket;
+      const claim = await post('env/enroll/claim', { ticketId });
+      expect(claim).toMatchObject({ status: 200, body: { confirmationToken: expect.any(String) } });
+      const credentials = { ticketId, confirmationToken: claim.body.confirmationToken };
+      expect(await post('env/enroll/confirm', { ...credentials, userConfirmed: false })).toMatchObject({
+        status: 400, body: { code: 'E_ENV_UNTRUSTED_ENTRYPOINT' },
+      });
+      expect((await post('settings', { staticColdStartOnly: 'false' })).status).toBe(400);
+      expect(await post('settings', { staticColdStartOnly: true })).toMatchObject({
+        status: 200, body: { settings: { staticColdStartOnly: true } },
+      });
+      expect(createFileBackedHostStorageAdapter({ stateDir, fallbackSharedDir })
+        .readSettings().staticColdStartOnly).toBe(true);
+      for (const action of ['prepare', 'claim', 'confirm']) {
+        expect(await post('env/enroll/' + action, { ...credentials, comfyInstallDir: portable, userConfirmed: true })).toMatchObject({
+          status: 403, body: { code: 'E_ENV_UNTRUSTED_ENTRYPOINT' },
+        });
+      }
+      expect(await post('settings', { staticColdStartOnly: false })).toMatchObject({
+        status: 200, body: { settings: { staticColdStartOnly: false } },
+      });
+      expect((await post('env/enroll/prepare', { comfyInstallDir: portable })).status).toBe(200);
+    } finally {
+      await mounted.dispose();
+    }
   });
 
   it('enforces zero plaintext secret leakage across GET/POST /api/settings, /api/health, and SSE frames while hot-reloading runtime policies', async () => {

@@ -253,7 +253,7 @@ function deriveToolCardState(props: ToolCallViewProps): ParsedToolCardState {
  * (ARCHITECTURE.md §1.3 & §8).
  *
  * Displays block patch summary, review-first approval CTA, hardware guardrail badges,
- * and rendered output thumbnails inside the DeepSeek conversation stream.
+ * and rendered output thumbnails inside the host conversation stream.
  */
 export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactElement {
   const [expanded, setExpanded] = useState(false);
@@ -266,7 +266,7 @@ export function ComfyToolViewCard(props: ComfyToolViewCardProps): React.ReactEle
 
   return (
     <div
-      className={`cs-toolview-card ${card.accentClass} cs-tv-state--${card.state}`}
+      className={`cs-toolview-card cs-studio-root ${card.accentClass} cs-tv-state--${card.state}`}
       data-tool={props.toolName}
       data-tool-state={card.state}
       data-call-id={props.callId}

@@ -38,11 +38,10 @@ export const W4_CSS = `
 .cs-bundle{max-height:125px;flex:none}
 .cs-diff{max-height:72px;flex:none}
 .cs-peek{position:absolute;top:6px;left:6px}
-.cs-arch-pill.cs-arch-pill--flux{height:18px;font-size:11px;border-radius:999px;corner-shape: round;background:#e0e7ff;color:#312e81}
-body[data-ds-dark-theme] .cs-arch-pill.cs-arch-pill--flux{background:#312e81;color:#e0e7ff}
+.cs-arch-pill.cs-arch-pill--flux{height:18px;font-size:11px;border-radius:999px;corner-shape: round;background:var(--cs-muted);color:var(--cs-ink)}
 .cs-video-lock{background:#047857;color:white;padding:4px 8px;border-radius:8px}
 .cs-block-card[data-executing-pulse=true]{outline:2px solid var(--cs-ring);animation:cs-current 1.4s ease-in-out infinite alternate}
-@keyframes cs-current{to{box-shadow:0 0 12px var(--cs-ring)}}
+@keyframes cs-current{to{outline-offset:2px}}
 @media (prefers-reduced-motion:reduce){.cs-block-card[data-executing-pulse=true]{animation:none}}
 .cs-chain,.cs-stack-column,.cs-block-diagnostics,.cs-diag-item,.cs-inspector-bar,.cs-inspector-row,.cs-inspector-row span,.cs-inspector-head,.cs-inspector-summary,.cs-stage-telemetry,.cs-stage-telemetry span,.cs-status-toast{min-width:0;overflow-wrap: anywhere;word-break:break-word;white-space:normal}
 .cs-inspector-summary{display:block;overflow:visible}
@@ -60,8 +59,7 @@ body[data-ds-dark-theme] .cs-arch-pill.cs-arch-pill--flux{background:#312e81;col
 .cs-inspector-bar{max-height:140px;overflow-y:auto}
 .cs-inspector-row{flex-wrap:wrap}
 .cs-inspector-code{max-width:100%}
-.cs-compile-ok{color:#047857}
-body[data-ds-dark-theme] .cs-compile-ok{color:#6ee7b7}
+.cs-compile-ok{color:var(--cs-ok)}
 .cs-inspector-msg{flex:1 1 160px}
 @container (max-width: 779px){.cs-story nav button{padding:2px 6px;font-size:11px}
 .cs-lessons summary{white-space:nowrap;font-size:11px}
@@ -105,8 +103,7 @@ export const W6_CSS = `
 .cs-director :is(header,nav,footer){padding:8px}}
 `;
 export const W7_CSS = `
-.cs-studio-root .cs-workshop{--cs-panel-bg:#FFF;--cs-canvas-bg:#F4F5F7;margin:auto;padding:18px;width:min(1060px,95vw);max-width:95vw;max-height:94dvh;overflow:auto;overscroll-behavior:contain;color:var(--cs-ink);background:var(--cs-panel-bg);border:1px solid var(--cs-line);border-radius:16px;box-shadow:var(--cs-shadow);font:14px/1.5 var(--dsw-font-family,system-ui)}
-body[data-ds-dark-theme] .cs-workshop{--cs-panel-bg:#1A1D24;--cs-canvas-bg:#111318}
+.cs-studio-root .cs-workshop{--cs-panel-bg:var(--cs-lift);--cs-canvas-bg:var(--cs-muted);margin:auto;padding:18px;width:min(1060px,95vw);max-width:95vw;max-height:94dvh;overflow:auto;overscroll-behavior:contain;color:var(--cs-ink);background:var(--cs-panel-bg);border:1px solid var(--cs-line);border-radius:16px;box-shadow:var(--cs-shadow);font:14px/1.5 var(--dsw-font-family,system-ui)}
 .cs-workshop::backdrop{background:rgba(8,12,20,.58)}
 .cs-workshop,.cs-workshop *,.cs-proof-controls *{box-sizing:border-box;min-width:0;font-variant-numeric:tabular-nums}
 .cs-workshop header{justify-content:space-between;font-size:17px}
@@ -130,8 +127,7 @@ body[data-ds-dark-theme] .cs-workshop{--cs-panel-bg:#1A1D24;--cs-canvas-bg:#1113
 .cs-proof-controls{grid-column:1/-1}
 .cs-proof-controls label{flex:1 1 132px}
 .cs-gallery-thumb-wrap[data-proof] .cs-gallery-thumb{object-fit:contain}
-.cs-gallery-thumb-wrap[data-proof=grid]{--a:#E2E8F0;--b:#F8FAFC;background:conic-gradient(var(--a) 25%,var(--b) 0 50%,var(--a) 0 75%,var(--b) 0) 0 0/22px 22px}
-body[data-ds-dark-theme] .cs-gallery-thumb-wrap[data-proof=grid]{--a:#1E222B;--b:#2A303C}
+.cs-gallery-thumb-wrap[data-proof=grid]{--a:var(--cs-muted);--b:var(--cs-lift);background:conic-gradient(var(--a) 25%,var(--b) 0 50%,var(--a) 0 75%,var(--b) 0) 0 0/22px 22px}
 .cs-gallery-thumb-wrap[data-proof=dark]{background:#0B0D12}
 @media (max-width:740px){.cs-studio-root .cs-workshop{padding:10px}
 .cs-sheet-grid:not([hidden]){grid-template-columns:minmax(0,1fr)}}

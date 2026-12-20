@@ -329,7 +329,7 @@ export function BatchSweepDrawer({
                 <div>
                   <strong>
                     {activeSweep.origin === 'agent_tool'
-                      ? 'DeepSeek 批次草案已通过全格红线预检，待您人工确认'
+                      ? '助手拟定的批次已逐格通过安全检查，请确认后再启动。'
                       : '批次草案已就绪，待人工确认启动'}
                   </strong>
                   <p>

@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import { PromptLibrary } from './PromptSnippetShelf.js';
 import { MacroPackForm } from './MacroBlockControls.js';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -66,6 +67,7 @@ export type HoverDropTarget =
     };
 
 export interface ScratchCanvasProps {
+  readonly toolbarHost?: HTMLElement | null;
   readonly store: StudioStore;
   readonly snapshot: StudioStoreSnapshot;
   readonly externalDrag: DragSessionState | null;
@@ -139,6 +141,7 @@ export function ScratchCanvas({
   onSwitchToSimpleMode,
   onOpenPaletteCompact,
   onOpenGuidedTutorial,
+  toolbarHost,
 }: ScratchCanvasProps): React.ReactElement {
   const canvasSurfaceRef = useRef<HTMLDivElement | null>(null);
   const [hoverTarget, setHoverTarget] = useState<HoverDropTarget | null>(null);
@@ -374,10 +377,15 @@ export function ScratchCanvas({
     });
   };
 
-  return (
-    <PromptLibrary store={store}>
-    <div className="cs-canvas-shell">
-      {/* Canvas Sub-Header: Zoom, Chain Stats & Undo/Redo Quick Bar */}
+  const tools = (
+    <details className="cs-canvas-tools" onKeyDown={e => {
+      if (e.key === 'Escape') {
+        e.currentTarget.open = false;
+        e.currentTarget.querySelector('summary')?.focus();
+        e.stopPropagation();
+      }
+    }}>
+      <summary className="cs-toolbar-btn">画布工具</summary>
       <div className="cs-canvas-toolbar">
         <div className="cs-canvas-meta">
           <span className="cs-canvas-stat">主链 {chainIds.length} 块积木</span>
@@ -414,7 +422,10 @@ export function ScratchCanvas({
               className="cs-toolbar-btn cs-palette-toggle-btn"
               data-action="toggle-palette-compact"
               title="打开左侧积木箱滑出抽屉"
-              onClick={onOpenPaletteCompact}
+              onClick={event => {
+                event.currentTarget.closest('details')?.removeAttribute('open');
+                onOpenPaletteCompact();
+              }}
             >
               <UiIcon name="puzzle" size={12} />
               <span>积木箱</span>
@@ -530,9 +541,15 @@ export function ScratchCanvas({
             </button>
           </div>
         </div>
-      </div>
-
       <MacroPackForm store={store} blocks={chainIds.map(id=>workspace.blocks[id]!)}/>
+      </div>
+    </details>
+  );
+
+  return (
+    <PromptLibrary store={store}>
+    <div className="cs-canvas-shell">
+      {toolbarHost ? createPortal(tools, toolbarHost) : tools}
       {/* Dot-Grid Interactive Workspace Surface */}
       <div
         ref={canvasSurfaceRef}
@@ -864,7 +881,6 @@ export function ScratchCanvas({
             {snapshot.statusMessageZh}
           </div>
         )}
-      </div>
 
       {/* Bottom Compiler & Multi-GPU Guardrail Diagnostics Bar */}
       <footer className="cs-inspector-bar">
@@ -896,7 +912,7 @@ export function ScratchCanvas({
                     {compiled.ok ? '可以生成' : `${blockDiagnosticsCount} 项参数冲突`}
                   </span>
                   <span className="cs-inspector-summary">
-                    {stripEmoji(compiled.summaryZh)}
+                    {isExpanded ? stripEmoji(compiled.summaryZh) : '查看技术详情'}
                     {compiled.ok && warnDiagnosticsCount > 0 && !isExpanded ? ` · 点击查看 ${warnDiagnosticsCount} 项提示` : ''}
                   </span>
                 </button>
@@ -944,6 +960,7 @@ export function ScratchCanvas({
           );
         })()}
       </footer>
+      </div>
 
       {/* Floating Pointer Drag Ghost */}
       {externalDrag?.active && (

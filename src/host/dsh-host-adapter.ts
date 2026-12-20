@@ -68,6 +68,7 @@ export function createDshHostAdapter(
     setNum('watchdogSilentMs', raw.watchdogSilentMs);
     setNum('autoPurgeIdleMs', raw.autoPurgeIdleMs);
     setBool('belowNormalPriority', raw.belowNormalPriority);
+    setBool('staticColdStartOnly', raw.staticColdStartOnly);
     setStr('githubMirrorPrefix', raw.githubMirrorPrefix);
     setStr('proxyUrl', raw.proxyUrl);
     setStr('civitaiApiKey', raw.civitaiApiKey);

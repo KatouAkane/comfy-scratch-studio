@@ -42,8 +42,8 @@ export function isWeightedTag(tag: string): boolean {
 /** Splits a weighted capsule into its bare English body and weight label (if any). */
 export function splitWeightedTag(tag: string): { readonly body: string; readonly weight: string | null } {
   const match = WEIGHTED_TAG_RE.exec(tag.trim());
-  if (match && match[1] && match[2]) return { body: match[1].trim(), weight: match[2] };
-  return { body: tag.trim(), weight: null };
+  const body = (match?.[1] ?? tag).trim().replace(/\\([()])/g, '$1');
+  return { body, weight: match?.[2] ?? null };
 }
 
 /**
@@ -196,7 +196,7 @@ export function DanbooruTagEditor({
       <div className="cs-tag-list">
         {tags.map((tag, idx) => {
           const { body, weight } = splitWeightedTag(tag);
-          const zhLabel = lookupDanbooruZhLabel(tag);
+          const zhLabel = lookupDanbooruZhLabel(body);
           const isRawChinese = !zhLabel && CJK_RE.test(body);
           return (
             <span

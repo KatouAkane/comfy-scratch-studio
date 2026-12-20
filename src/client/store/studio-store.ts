@@ -170,10 +170,21 @@ export class StudioStore extends GalleryStore {
     try {
       if (json !== undefined) {
         await this.awaitCanvasSync();
+        const tabId = this.storyboard?.activeTabId;
         const {workspace,dependencyReport:d}=await this.studioAction('presets/import-csrecipe',{csrecipeJson:json});
         if (!workspace || !d) throw Error('配方无效');
         this.dependencyHint=[...d.missingModelPacks,...d.missingCustomNodes].join('、') || '已齐备';
         this.adoptAuthoritativeWorkspace(workspace);
+        const board = this.storyboard;
+        if (board && tabId && board.activeTabId === tabId) {
+          this.storyboard = { ...board, tabs: board.tabs.map(tab => tab.tabId === tabId
+            ? { ...tab, workspace, titleZh: workspace.title } : tab) };
+          this.emit();
+          if (this.transport.storyboard && !await this.manageStoryboard('update-meta', { tabId, titleZh: workspace.title })) {
+            this.notifyStatus('配方已载入，镜头标题未能保存。依赖检查 · '+this.dependencyHint);
+            return;
+          }
+        }
         this.notifyStatus('已载入配方，先审积木再跑。依赖检查 · '+this.dependencyHint);
         this.emit();
       } else {
@@ -1262,7 +1273,7 @@ export class StudioStore extends GalleryStore {
         this.awaitingApprovalNotice = {
           summaryZh:
             actionSummaryZh ??
-            'DeepSeek 已拼装积木并请求出图：当前为「先审积木再跑」安全模式，请审阅后点击「生成」',
+            '助手已拼好积木。当前需要先审阅，确认后请点「开始出图」。',
           changedBlockIds: changedIds,
           timestamp: Date.now(),
         };
@@ -1469,8 +1480,8 @@ export class StudioStore extends GalleryStore {
       if (fromAgent) {
         this.flashStatus(
           candidates.length > 0
-            ? `DeepSeek 推送 ${candidates.length} 个候选 LoRA 至确认抽屉（需人工核对封面后下载）`
-            : 'DeepSeek 已完成 LoRA 检索与 1500ms 代理探测',
+            ? `助手找到了 ${candidates.length} 个候选 LoRA，请核对封面后再下载。`
+            : '助手已完成 LoRA 检索和网络代理检测。',
         );
       }
       this.emit();
@@ -1541,7 +1552,7 @@ export class StudioStore extends GalleryStore {
           `炼丹完成！${incomingSession.artifact.relativeLoraPath} 已校验落盘，可一键生成验收画布`,
         );
       } else if (isAgentDraft && !this.training.open) {
-        this.flashStatus('DeepSeek 已起草炼丹审批单（需人工筛选图集并审批，不受自动直出豁免）');
+        this.flashStatus('助手已拟好训练方案。请手动筛选图集并确认，自动出图不会启动训练。');
       }
       this.emit();
       return;
@@ -1574,7 +1585,7 @@ export class StudioStore extends GalleryStore {
         this.flashStatus('本地自适应部署/精选底座下载已完成！环境与模型库已就绪');
         void this.refreshEnvironmentInspection();
       } else if (isAgentPlan && !this.env.open) {
-        this.flashStatus('DeepSeek 已准备好本地部署/底座下载方案，请在「环境/底座」面板确认后启动');
+        this.flashStatus('助手已准备好安装和下载方案，请在「底座/部署」确认后启动。');
       }
       this.emit();
       return;
@@ -1611,7 +1622,7 @@ export class StudioStore extends GalleryStore {
       if (incomingNodeJob.status === 'completed') {
         void this.refreshEnvironmentInspection();
       } else if (isAgentNodePlan && !this.env.open) {
-        this.flashStatus('DeepSeek 已起草扩展节点安装确认单，请在「环境/底座 → 扩展节点」页确认');
+        this.flashStatus('助手已准备好安装方案，请在「扩展节点」页确认。');
       }
       this.emit();
       return;
@@ -1662,7 +1673,7 @@ export class StudioStore extends GalleryStore {
               : this.workflowDoctor.unreadAgentReportCount,
         };
         if (fromAgent && !this.workflowDoctor.open) {
-          this.flashStatus('DeepSeek 已完成野生工作流体检与红线清洗，点击「导入工作流」可核对详情');
+          this.flashStatus('助手已检查外部工作流并处理风险项，点击「导入工作流」核对详情。');
         }
         this.emit();
       }
@@ -1709,7 +1720,7 @@ export class StudioStore extends GalleryStore {
         };
         if (isAgentDraft && !this.sweep.open && incoming) {
           this.flashStatus(
-            `DeepSeek 已规划「${incoming.titleZh}」（${incoming.totalCells} 格），待您打开工坊确认启动`,
+            `助手已规划「${incoming.titleZh}」（${incoming.totalCells} 格），待您打开工坊确认启动`,
           );
         }
         this.emit();

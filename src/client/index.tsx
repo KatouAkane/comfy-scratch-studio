@@ -261,7 +261,7 @@ export function apply(ctx: Context): void {
     ),
   );
 
-  // Chat stream tool.call.toolview cards for all 6 DeepSeek Agent Tools (ARCHITECTURE.md §1.3 & §8)
+  // Chat stream tool.call.toolview cards for registered agent tools (ARCHITECTURE.md §1.3 & §8)
   for (const toolKey of COMFY_TOOLVIEW_KEYS) {
     ctx.effect(() =>
       ctx.slots.inject('tool.call.toolview', () =>

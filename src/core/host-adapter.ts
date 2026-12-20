@@ -31,6 +31,7 @@ export interface ComfyScratchSettings {
   readonly watchdogSilentMs: number;
   readonly autoPurgeIdleMs: number;
   readonly belowNormalPriority: boolean;
+  readonly staticColdStartOnly?: boolean;
   readonly githubMirrorPrefix?: string;
   readonly proxyUrl: string;
   readonly civitaiApiKey: string;
@@ -51,6 +52,7 @@ export const DEFAULT_COMFY_SCRATCH_SETTINGS: ComfyScratchSettings = {
   watchdogSilentMs: 600_000,
   autoPurgeIdleMs: 15_000,
   belowNormalPriority: true,
+  staticColdStartOnly: false,
   githubMirrorPrefix: '',
   proxyUrl: '',
   civitaiApiKey: '',
@@ -169,6 +171,7 @@ export function redactHostSettingsForPublic(
     | 'watchdogSilentMs'
     | 'autoPurgeIdleMs'
     | 'belowNormalPriority'
+    | 'staticColdStartOnly'
     | 'githubMirrorPrefix'
     | 'proxyUrl'
     | 'cloudTrainerBaseUrl'
@@ -190,6 +193,7 @@ export function redactHostSettingsForPublic(
     watchdogSilentMs: settings.watchdogSilentMs,
     autoPurgeIdleMs: settings.autoPurgeIdleMs,
     belowNormalPriority: settings.belowNormalPriority,
+    staticColdStartOnly: settings.staticColdStartOnly,
     githubMirrorPrefix: settings.githubMirrorPrefix ?? '',
     proxyUrl: redactHostUrlForPublic(settings.proxyUrl),
     cloudTrainerBaseUrl: redactHostUrlForPublic(settings.cloudTrainerBaseUrl),
@@ -333,6 +337,13 @@ export function validateAndNormalizeSettingsPatch(
       );
     }
     storagePatch.autoPurgeIdleMs = Math.trunc(rawBody.autoPurgeIdleMs);
+  }
+
+  if (rawBody.staticColdStartOnly !== undefined) {
+    if (typeof rawBody.staticColdStartOnly !== 'boolean') {
+      throw new SettingsValidationError('E_SETTINGS_INVALID_POLICY', '冷启隔离开关必须为布尔值。');
+    }
+    storagePatch.staticColdStartOnly = rawBody.staticColdStartOnly;
   }
 
   if ('belowNormalPriority' in rawBody && rawBody.belowNormalPriority !== undefined) {
@@ -490,6 +501,7 @@ function sanitizePersistedSettingsObject(raw: unknown): Partial<ComfyScratchSett
   ) {
     out.autoPurgeIdleMs = Math.trunc(obj.autoPurgeIdleMs);
   }
+  if (typeof obj.staticColdStartOnly === 'boolean') out.staticColdStartOnly = obj.staticColdStartOnly;
   if (typeof obj.belowNormalPriority === 'boolean') {
     out.belowNormalPriority = obj.belowNormalPriority;
   }
@@ -608,6 +620,7 @@ export function createFileBackedHostStorageAdapter(
       watchdogSilentMs: pick('watchdogSilentMs'),
       autoPurgeIdleMs: pick('autoPurgeIdleMs'),
       belowNormalPriority: pick('belowNormalPriority'),
+      staticColdStartOnly: base.staticColdStartOnly === true || pick('staticColdStartOnly') === true,
       githubMirrorPrefix: pick('githubMirrorPrefix'),
       proxyUrl: pick('proxyUrl'),
       civitaiApiKey: pick('civitaiApiKey'),

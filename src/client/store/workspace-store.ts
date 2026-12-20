@@ -683,7 +683,7 @@ export abstract class WorkspaceStore {
       ...this.past.slice(-(this.maxUndo - 1)),
       {
         workspace: prevWorkspace,
-        labelZh: notice.actionSummaryZh ? `AI 编辑：${notice.actionSummaryZh}` : 'DeepSeek 自动拼装积木',
+        labelZh: notice.actionSummaryZh ? `AI 编辑：${notice.actionSummaryZh}` : '助手拼装积木',
         timestamp: this.now(),
       },
     ];
@@ -694,13 +694,13 @@ export abstract class WorkspaceStore {
     }
     if (outcome === 'adopted') {
       this.showUndoToast(
-        notice.actionSummaryZh ? `DeepSeek 已更新积木：${notice.actionSummaryZh}` : 'DeepSeek 已更新积木画布',
+        notice.actionSummaryZh ? `助手已更新积木：${notice.actionSummaryZh}` : '助手已更新积木画布',
       );
     } else if (outcome === 'merged') {
       this.showUndoToast(
         notice.actionSummaryZh
-          ? `已合并 DeepSeek 更新与本地编辑：${notice.actionSummaryZh}`
-          : '已合并 DeepSeek 更新与本地编辑',
+          ? `已合并助手的修改与本地编辑：${notice.actionSummaryZh}`
+          : '已合并助手的修改与本地编辑',
       );
     }
   }

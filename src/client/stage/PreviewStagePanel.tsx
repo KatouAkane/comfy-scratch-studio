@@ -1,3 +1,4 @@
+import { PresetIllustration } from './PresetIllustration.js';
 import { RecipeDiffBar } from './RecipeDiffBar.js';
 import { isLoopWebp } from './recipe-diff.js';
 import React, { useMemo, useState, useRef } from 'react';
@@ -684,29 +685,28 @@ export function PreviewStagePanel({
             />
           ) : (
             <div className="cs-stage-empty">
-              <div className="cs-stage-empty-glyph" aria-hidden="true">
+              {!isLiveRunning ? <PresetIllustration anime={snapshot.compiled.arch === 'illustrious'} /> : <div className="cs-stage-empty-glyph" aria-hidden="true">
                 <UiIcon name="image" size={22} />
-              </div>
+              </div>}
               {(() => {
-                const gpuDisplay =
-                  snapshot.health.gpuLabel ||
-                  (snapshot.health.hardwareProfile === 'cuda_nvidia'
-                    ? 'NVIDIA CUDA'
-                    : '多卡仿真基线');
+                const gpuDisplay = snapshot.health.simulatorMode !== 'disabled'
+                  ? '离线演练' : snapshot.health.gpuLabel || '本机显卡';
                 const isColdBooting =
                   snapshot.health.backendState === 'cold_stopped' ||
                   snapshot.health.backendState === 'starting' ||
                   snapshot.health.backendState === 'restarting';
                 const emptyTitle = !isLiveRunning
-                  ? '画面会在这里逐步浮现'
+                  ? '风格示意 · 尚未出图'
                   : isColdBooting
                     ? '正在启动生图引擎…'
                     : '正在准备第一帧…';
                 const emptySub = !isLiveRunning
-                  ? `${HARDWARE_TIER_PRESETS[snapshot.compiled.tier].labelZh} · ${gpuDisplay} · 点击「生成」或让 DeepSeek 帮你拼积木`
+                  ? snapshot.health.simulatorMode !== 'disabled'
+                    ? '离线演练只展示流程。接入引擎后可生成真实图片。'
+                    : '在顶栏点「开始出图」，这里会显示生成进度。'
                   : isColdBooting
                     ? `首次启动需把模型载入显存（${gpuDisplay}），就绪后将实时显示去噪画面`
-                    : `${gpuDisplay} · 单任务串行 · VAE 分块 ${RX9070XT_LOCKED_VAE_TILE_SIZE}/${RX9070XT_LOCKED_VAE_OVERLAP} 已锁定`;
+                    : `${gpuDisplay} · 单任务串行 · 成图显影分块 ${RX9070XT_LOCKED_VAE_TILE_SIZE}/${RX9070XT_LOCKED_VAE_OVERLAP} 已锁定`;
                 return (
                   <>
                     <strong className="cs-stage-empty-title">{emptyTitle}</strong>
@@ -768,9 +768,9 @@ export function PreviewStagePanel({
                 <span className="cs-stage-sep">·</span>
                 <span>Seed {activeJob.seed}</span>
                 <span className="cs-stage-sep">·</span>
-                <span className="cs-stage-vae-lock">
+                <details className="cs-stage-vae-lock"><summary>显影</summary>
                   ⬡ Tile {RX9070XT_LOCKED_VAE_TILE_SIZE}/{RX9070XT_LOCKED_VAE_OVERLAP}
-                </span>
+                </details>
               </>
             ) : (
               <>
@@ -780,9 +780,9 @@ export function PreviewStagePanel({
                 <span className="cs-stage-sep">·</span>
                 <span>Seed {snapshot.compiled.seed}</span>
                 <span className="cs-stage-sep">·</span>
-                <span className="cs-stage-vae-lock">
+                <details className="cs-stage-vae-lock"><summary>显影</summary>
                   ⬡ Tile {RX9070XT_LOCKED_VAE_TILE_SIZE}/{RX9070XT_LOCKED_VAE_OVERLAP}
-                </span>
+                </details>
               </>
             )}
           </div>
@@ -795,7 +795,7 @@ export function PreviewStagePanel({
         <div className="cs-stage-filmstrip" aria-label="历史出图胶片条" data-stage-filmstrip="true">
           {filmstripItems.length === 0 ? (
             <span className="cs-stage-filmstrip-empty">
-              生成记录会自动固化至作品画廊并保留 Seed 与配方，支持一键对比与局部重绘
+              生成的图片和配方会存入画廊，方便对比或局部重绘。
             </span>
           ) : (
             filmstripItems.map((item) => {
