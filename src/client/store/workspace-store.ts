@@ -588,7 +588,17 @@ export abstract class WorkspaceStore extends StageQueueStore {
       markDirty: true,
       highlightBlockIds: ['vae_1', 'sampler_1'],
     });
-    this.flashStatus('已自动修复硬件安全红线，当前工作流可安全运行');
+    if (this.compiled.ok) {
+      this.flashStatus('已自动修复硬件安全红线，当前工作流可安全运行');
+    } else {
+      const remaining = this.compiled.diagnostics.find((d) => d.severity === 'BLOCK');
+      this.flashStatus(
+        remaining
+          ? `已处理可自动修复项，仍有需手动处理的阻断项：${remaining.messageZh}`
+          : '仍有需手动处理的阻断项，请检查标红积木',
+      );
+    }
+    this.emit();
   }
 
   selectBlock(blockId: string | null): void {

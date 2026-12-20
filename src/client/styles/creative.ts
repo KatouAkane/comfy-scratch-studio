@@ -9,6 +9,8 @@ export const W4_CSS = `
 .cs-w4 small{font-size:11px;color:var(--cs-sub)}
 .cs-w4 form{border-top:var(--cs-rule);padding-block:8px}
 .cs-w4.cs-floating,.cs-coach-panel{position:absolute;top:12%;left:50%;transform:translateX(-50%);z-index:80;width:min(510px,94%);max-height:74%;padding:12px;overflow:auto;border:var(--cs-rule);box-shadow:var(--cs-shadow);background:var(--cs-lift);border-radius:12px}
+.cs-coach-panel{z-index:43}
+.cs-studio-root:has(.cs-coach-card) .cs-coach-panel{max-height:min(74%,calc(100cqh - 236px))}
 .cs-command{display:block;width:100%;text-align:left;margin-top:4px}
 .cs-quest{display:flex;gap:8px;justify-content:space-between;align-items:center;border-top:var(--cs-rule);padding:8px 0}
 .cs-quest button{flex-shrink:0}

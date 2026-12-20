@@ -76,7 +76,7 @@ export function useWorkbench({
     studioVisible && (isWideMode ? !globalLayout.stageCollapsed : auxLayout.auxTab === 'preview'),
     root,
   );
-  const { dispatch } = onboarding;
+  const { dispatch, observe } = onboarding;
 
   const enterGuidedBlocks = useCallback(() => {
     setPrimaryTab('studio');
@@ -92,17 +92,21 @@ export function useWorkbench({
 
   const openGuidedTutorial = useCallback(() => {
     if (store.getSnapshot().env.open) store.closeEnvDrawer();
+    const lessons = root.current?.querySelector<HTMLDetailsElement>('.cs-lessons');
+    if (lessons) lessons.open = false;
+    setQuestsOpenOnce(false);
     setPrimaryTab('studio');
     setAuxTab('simple');
     dispatch('restart');
-  }, [store, setAuxTab, dispatch]);
+  }, [store, root, setAuxTab, dispatch]);
 
   const openLearningQuests = useCallback(() => {
     enterGuidedBlocks();
     const lessons = root.current?.querySelector<HTMLDetailsElement>('.cs-lessons');
     if (lessons) lessons.open = true;
     setQuestsOpenOnce(true);
-  }, [enterGuidedBlocks, root]);
+    observe('quests');
+  }, [enterGuidedBlocks, root, observe]);
 
   const toggleFocusCanvas = useCallback(() => {
     updateGlobalLayout((prev) => {

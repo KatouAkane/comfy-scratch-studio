@@ -49,6 +49,8 @@ it('keeps the five modules and their extracted responsibilities within 800 lines
 it('keeps the full CSS with coach feedback under budget and pairs every capsule', () => {
   expect(Buffer.byteLength(css, 'utf8')).toBeLessThanOrEqual(135_000);
   expect(css).toContain('[data-coach-checked=true]');
+  expect(css).toContain('.cs-coach-panel{z-index:43}');
+  expect(css).toContain('.cs-studio-root:has(.cs-coach-card) .cs-coach-panel{max-height:min(74%,calc(100cqh - 236px))}');
   expect(css).not.toContain('corner-shape:round');
   for (const block of css.split('}')) {
     if (/border-radius:\s*(?:999px|50%)/.test(block)) expect(block).toContain('corner-shape: round');
@@ -114,6 +116,13 @@ it('requires a successful palette insertion or a real BLOCK transition, includin
   expect(coachSatisfied(3, added, { ...blocked, hostWorkspaceRevision: 42 }, 'canvas')).toBe(false);
   store.fixGuardrails();
   expect(coachSatisfied(3, blocked, store.getSnapshot(), 'canvas')).toBe(true);
+  expect(store.getSnapshot().statusMessageZh).toContain('当前工作流可安全运行');
+  store.addBlockAfter('reference_character_lock', 'prompt_pos_1');
+  expect(store.getSnapshot().compiled.ok).toBe(false);
+  store.fixGuardrails();
+  expect(store.getSnapshot().compiled.ok).toBe(false);
+  expect(store.getSnapshot().statusMessageZh).toContain('仍有需手动处理的阻断项');
+  expect(store.getSnapshot().statusMessageZh).not.toContain('当前工作流可安全运行');
 });
 
 it('accepts opening the gallery, viewing a result or opening quests, never an idle snapshot', () => {
