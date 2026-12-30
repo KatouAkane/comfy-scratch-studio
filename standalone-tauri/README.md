@@ -1,0 +1,8 @@
+# Windows desktop candidate 0.4.0
+
+The optional WebView2 wrapper loads only the existing loopback workbench; there are no webview commands or remote native capabilities. This folder is not a standalone app without the five resources staged by the Windows build job. Use a trusted release build with an independently confirmed digest, not an arbitrary CI artifact.
+
+- Local and Dot Gate: npm run check uses Node only. It validates the static shell contract and starts, authenticates and drains the *packaged* Node process, not the Rust shell.
+- Windows workflow: stage this source and the explicit dist/standalone allowlist under RUNNER_TEMP, derive the app icon from icon.svg, test the native handshake parser and build a current-user NSIS installer. Keep the resolved Cargo.lock beside the candidate for review. The job does not publish or sign an installer. A new manual workflow cannot be dispatched until present on the default branch.
+- Runtime: the WebView2 system runtime is required. Node is not bundled. A missing Node v22.23.1 x64 requires explicit confirmation before fetching the pinned ZIP (npmmirror, then nodejs.org). To work offline, place the matching official executable under %APPDATA%\ComfyScratchStudio\runtime\node.exe. An unrecognized existing executable is never replaced. The Rust launcher verifies its digest before spawning it.
+- Ticket URLs are secrets. Never paste them into logs. A second launch can borrow a live standalone server but cannot take over its stdin or shutdown rights. An owned host drains pending operations on EOF. Installer size, first run, numeric loopback connectivity, DPI, native dialogs, open-with behavior, crash recovery and live GPU release all require Windows validation.

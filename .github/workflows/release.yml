@@ -1,0 +1,88 @@
+name: Release Comfy Scratch Studio
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build-and-release:
+    name: Gate Check, Pack Installer & Publish Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Normalize Windows 8.3 short TEMP/TMP paths
+        shell: pwsh
+        run: |
+          $realTemp = node -p "require('node:fs').realpathSync.native(require('node:os').tmpdir())"
+          "TEMP=$realTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TMP=$realTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run full single-command verification gate
+        run: npm run check
+
+      - name: Pack desktop, MCP and DSH artifacts
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: npm run release:pack
+
+      - name: Publish to npm registry (OIDC Trusted Publisher with provenance, or NPM_TOKEN fallback)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          LEGACY_NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          TAG_ARGS="--access public --provenance"
+          if echo "${GITHUB_REF_NAME}" | grep -q '-'; then
+            TAG_ARGS="${TAG_ARGS} --tag beta"
+          fi
+          if [ -n "${LEGACY_NPM_TOKEN}" ]; then
+            npm config set "//registry.npmjs.org/:_authToken" "${LEGACY_NPM_TOKEN}"
+          fi
+          npx --yes npm@latest publish --registry https://registry.npmjs.org ${TAG_ARGS} || {
+            echo "::warning::npm publish skipped or Trusted Publisher not bound yet; GitHub Release artifacts will still be published."
+            exit 0
+          }
+
+      - name: Upload artifacts to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Comfy Scratch Studio ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          body: |
+            > 版本定位：0.x 公开抢先体验版（Early Access）——面向全体创作者开放并持续迭代演进，跨版本升级完整保留既有画廊作品、自定义模板与自制组合积木。
+
+            ### 选择使用方式
+            1. 独立桌面版（Windows x64）下载 *-standalone-win.zip，完整解压，双击「启动 Comfy 积木工坊.vbs」。首次缺少 Node 20+ 时自动下载校验便携版。
+            2. Antigravity 与 Claude Desktop、Cursor、VS Code 通用 MCP 版下载 *-agy-plugin.zip。使用插件根目录，或按「通用 MCP 配置.txt」配置 Node 22 服务并调用 open_comfy_scratch。
+            3. DSH NEXT 插件版在设置中安装 dsh-plugin-comfy-scratch.tgz，离线更新可退出宿主后解压 *-win-installer.zip 运行安装脚本。
+
+            下载后请核对 SHA256SUMS.txt。依 PolyForm-Noncommercial-1.0.0 授权非商业使用，禁止倒卖。
+          files: |
+            release-artifacts/*.tgz
+            release-artifacts/dsh-index.json
+            release-artifacts/*-win-installer.zip
+            release-artifacts/*-agy-plugin.zip
+            release-artifacts/*-standalone-win.zip
+            release-artifacts/SHA256SUMS.txt

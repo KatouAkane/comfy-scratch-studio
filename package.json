@@ -1,0 +1,126 @@
+{
+  "name": "dsh-plugin-comfy-scratch",
+  "version": "0.4.0",
+  "description": "Scratch-style modular ComfyUI studio (Early Access v0.4.0: Krea 2 Turbo, Illustrious SDXL & Flux, hardware guardrails, zero-VRAM GPU sandbox, MCP & standalone desktop)",
+  "type": "module",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "author": "KatouAkane",
+  "homepage": "https://github.com/KatouAkane/comfy-scratch-studio#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KatouAkane/comfy-scratch-studio.git"
+  },
+  "bugs": {
+    "url": "https://github.com/KatouAkane/comfy-scratch-studio/issues"
+  },
+  "icon": "./icon.svg",
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "comfyui",
+    "scratch",
+    "krea2",
+    "illustrious",
+    "sdxl",
+    "flux",
+    "mcp",
+    "antigravity",
+    "rocm",
+    "cuda",
+    "lora"
+  ],
+  "main": "./dist/host/index.js",
+  "types": "./dist/host/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/host/index.d.ts",
+      "default": "./dist/host/index.js"
+    },
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "default": "./dist/client.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "dist/host/index.js",
+    "dist/host/index.d.ts",
+    "dist/client.js",
+    "dist/client/index.d.ts",
+    "locale",
+    "cordis.patch.yml",
+    "icon.svg",
+    "LICENSE",
+    "README.md",
+    "package.json"
+  ],
+  "engines": {
+    "node": ">=20.0.0",
+    "dsh": ">=0.2.1-rc.1 <0.4.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-theme"
+      ]
+    },
+    "compatibility": {
+      "dsh": ">=0.2.1-rc.1 <0.4.0",
+      "profiles": [
+        "desktop",
+        "web"
+      ]
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --exclude \"tests/postbuild/**\"",
+    "build": "node scripts/build.mjs",
+    "build:agy": "node scripts/build-agy.mjs",
+    "build:standalone": "node scripts/build-standalone.mjs",
+    "verify:bundle": "node scripts/verify-bundle.mjs",
+    "test:postbuild": "vitest run tests/postbuild",
+    "check": "npm run typecheck && npm run test && npm run build && npm run build:agy && npm run build:standalone && npm run verify:bundle && npm run test:postbuild",
+    "build:market": "node scripts/build-market-index.mjs",
+    "release:pack": "node scripts/build-release-bundle.mjs",
+    "dsh:status": "node scripts/dsh-profile-mount.mjs status",
+    "dsh:mount": "node scripts/dsh-profile-mount.mjs mount",
+    "dsh:fast-sync": "node scripts/dsh-profile-mount.mjs fast-sync",
+    "dsh:unmount": "node scripts/dsh-profile-mount.mjs unmount"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.0",
+    "@deepseek-ai/schemastery": "^3.18.0"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "^4.1.0",
+    "@deepseek-ai/schemastery": "^3.19.0",
+    "@modelcontextprotocol/ext-apps": "^1.0.1",
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "@types/node": "^24.10.0",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "esbuild": "^0.25.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8",
+    "zod": "^3.25.76"
+  }
+}
